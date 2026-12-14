@@ -108,6 +108,7 @@ var _ driver.CredentialReporter = (*Driver)(nil)
 const (
 	planReasonAPIKey   = "an API key is billed by use and has no subscription plan window"
 	planReasonNotRead  = "this service does not read the plan's usage on this machine"
+	planReasonPolicy   = "the provider policy does not permit openai, so the plan's usage is not read"
 	planReasonSignedIn = "the sign-in is not usable, so the plan's usage cannot be read"
 )
 
@@ -120,6 +121,9 @@ func apiKeyPlanLimits() *fleet.PlanLimits {
 // the service made on its own interval, never a request made for this call. A
 // sign-in that is not usable, or a machine that reads none, says so and why.
 func (d *Driver) subscriptionPlanLimits(g fleet.RuntimeGrant) *fleet.PlanLimits {
+	if !d.providers.permits(grant.ProviderOpenAI) {
+		return &fleet.PlanLimits{Reason: planReasonPolicy}
+	}
 	if d.planUsage == nil {
 		return &fleet.PlanLimits{Reason: planReasonNotRead}
 	}

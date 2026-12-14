@@ -916,21 +916,18 @@ func main() {
 		grantLogins = grant.NewLogins(grantCtx, grantStore, grant.NewClient())
 		linkedEnv = sessionenv.NewLinked(stateDir)
 		grantDone := make(chan struct{})
-		usageDone := make(chan struct{})
 		go func() {
 			defer close(grantDone)
 			grantRefresher.Run(grantCtx)
 		}()
-		planUsage = grant.NewUsagePoller(grantRefresher,
+		var waitPlanUsage func()
+		planUsage, waitPlanUsage = startPlanUsagePoller(grantCtx, grantRefresher,
+			splitList(os.Getenv("FLEET_OPENCODE_PROVIDERS")),
 			grant.WithUsageLogf(func(format string, args ...any) { log.Printf("muster: "+format, args...) }))
-		go func() {
-			defer close(usageDone)
-			planUsage.Run(grantCtx)
-		}()
 		stopGrant = func() {
 			grantCancel()
 			<-grantDone
-			<-usageDone
+			waitPlanUsage()
 		}
 	}
 	if getenv("FLEET_RUNTIME_OPENCODE", "") == "1" {
@@ -1055,7 +1052,13 @@ func main() {
 				// muster #451: sessions whose provider policy permits openai get this
 				// machine's ChatGPT sign-in as an access token, and follow its renewals.
 				if grantRefresher != nil {
-					opts = append(opts, opencode.WithGrant(grantRefresher), opencode.WithPlanUsage(planUsage))
+					opts = append(opts, opencode.WithGrant(grantRefresher))
+					// muster #578: only a started poller is handed on; a nil
+					// *grant.UsagePoller would become a non-nil interface and
+					// Usage() would panic.
+					if planUsage != nil {
+						opts = append(opts, opencode.WithPlanUsage(planUsage))
+					}
 				}
 				// muster #498: what the credentials routes link and sign in, reaching sessions
 				// beside the declared sessionEnv entries.
@@ -1515,6 +1518,24 @@ func splitList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// startPlanUsagePoller starts the subscription plan-usage poller (muster #532)
+// only when the provider policy permits openai (muster #578): under a policy
+// that rules openai out, no session can use the stored sign-in, so polling
+// would send its access token to the provider for figures no client may see.
+// It returns nil and a no-op wait when nothing was started.
+func startPlanUsagePoller(ctx context.Context, src grant.UsageSource, providerEntries []string, opts ...grant.UsageOption) (*grant.UsagePoller, func()) {
+	if !opencode.ProviderPermitted(providerEntries, grant.ProviderOpenAI) {
+		return nil, func() {}
+	}
+	p := grant.NewUsagePoller(src, opts...)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Run(ctx)
+	}()
+	return p, func() { <-done }
 }
 
 // trustSeedInterval reads FLEET_TRUST_SEED_INTERVAL, defaulting to two

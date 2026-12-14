@@ -118,6 +118,21 @@ func TestPlanLimits_AKeyAndASignInForOneProviderEachSayTheirOwn(t *testing.T) {
 	}
 }
 
+// muster #578: under a provider policy that does not permit openai, no session
+// can use the sign-in, so the plan's usage is not read and the row says why.
+func TestPlanLimits_APolicyThatRulesOutOpenAIHasNoFiguresAndSaysSo(t *testing.T) {
+	d := credDriver(nil, withPolicy("deepseek"), withGrantPhase(grant.PhaseOK, ""),
+		withPlanUsage(grant.Usage{Available: true, FetchedAt: time.Now(),
+			Windows: []grant.UsageWindow{{Window: "5h", UsedPercent: 1, ResetsAt: time.Now()}}}))
+	got := d.subscriptionPlanLimits(fleet.RuntimeGrant{Provider: grant.ProviderOpenAI, State: fleet.GrantOK})
+	if got == nil || got.Available || len(got.Windows) != 0 || got.FetchedAt != nil {
+		t.Fatalf("planLimits = %+v, want not available with no windows", got)
+	}
+	if !strings.Contains(got.Reason, "provider policy") || !strings.Contains(got.Reason, "openai") {
+		t.Fatalf("reason = %q, want it to say the provider policy does not permit openai", got.Reason)
+	}
+}
+
 func TestPlanLimits_NoTokenLeavesWithTheFigures(t *testing.T) {
 	// newFakeGrants("X") hands out the access token "X".
 	d := credDriver(nil, withGrantPhase(grant.PhaseOK, ""), withPlanUsage(grant.Usage{
