@@ -2728,7 +2728,16 @@ service user can. (3) A repository's own instruction files reach the runtime: it
 directory's `AGENTS.md` and `CLAUDE.md` (up to 64 KB each; `@path` imports are not followed by one of
 the two harnesses measured). (4) The interpreters a session's tools use must be on a system or
 allow-listed directory — an interpreter under the user's home stops being readable once a sandbox
-confines the home.
+confines the home. (5) It does not remove a session's power over its own server credential: a
+holder of that credential can add a tool server at runtime through the runtime's own API
+(`POST /mcp`), which starts a child process. On the runtime measured (1.18.3) every route to
+that authenticated request is a shell — the fetch tool sends a fixed GET, with no method, body or
+auth header — so it is no authority a shell did not already have, and the child runs in the same
+sandbox, user, environment and process group and is reaped with the session. Recheck this on the
+supported runtime, which has moved past that measurement, because a fetch tool able to send a
+method or body would make the route reachable without a shell; and an operator tool server that
+can make arbitrary HTTP requests is equivalent to granting a shell (`install.md`, "Tool servers
+the operator gives opencode sessions"; muster #514).
 
 **`readsTurns`, `readsRecord`, `recordFormat`, `reportsConversation`, `respond` and `permissionModeChange` are what a person-facing
 client — one that shows a session and lets a person type into it — needs before it draws a control**

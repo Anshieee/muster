@@ -56,6 +56,20 @@ import (
 // scopes every OTHER credential; it cannot protect the model key itself. Give each lane its own spend-capped key.
 // Nor does it confine the filesystem — a session can still read what the
 // service user can; that is the sandbox's job (#281).
+//
+// It also cannot withhold the session's own server credential: whoever holds it
+// can add a tool server at runtime through opencode's own API (`POST /mcp`),
+// and the runtime starts that command as a child of itself. On the runtime
+// measured (1.18.3) every route to that authenticated request is the tool shell
+// — the fetch tool sends a fixed GET, with no method, body or auth header — so a
+// session with a shell runs nothing it could not already run, and a posture
+// that denies the shell cannot reach it. The child runs in the same sandbox,
+// user, environment and process group, and the reap at stop takes it down too.
+// Recheck this on the supported runtime, which has moved past that measurement:
+// a fetch tool able to send a method or body would make the route reachable
+// without a shell. And treat an operator tool server that can make arbitrary
+// HTTP requests as a shell for the session it is given to (install.md, "Tool
+// servers the operator gives opencode sessions"; muster #514).
 
 // ownedEnvNames are the variables this driver sets itself, keyed by envKey so
 // that a lookup is case-insensitive where the platform's environment is (a

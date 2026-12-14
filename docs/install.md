@@ -988,6 +988,17 @@ authority than starting a session).
   permission posture and the provider policy apply on top, unchanged: a tool server's
   calls are judged as those of any server a project defines. A local server runs inside
   the session's sandbox like every other tool.
+- **A generic HTTP tool server is the same as granting a shell.** A session holds
+  its own server credential, and the runtime's API starts another tool server on
+  `POST /mcp` when a request carries it. On the runtime measured (1.18.3) reaching
+  that authenticated route needs the session's shell (the runtime's fetch tool sends a
+  fixed GET, with no method, body or auth header), so it adds nothing to what a shell
+  can do. A server that makes arbitrary HTTP requests — a generic fetch server allowed
+  to call loopback — is the way to reach it without a shell: a session whose posture
+  denies `bash` could use that server's tool to send the authenticated `POST /mcp`.
+  Define one only for sessions you would give a shell to, and recheck this on the
+  supported runtime, which has moved past that measurement, because a fetch tool able
+  to send a method or body would make the route reachable on its own.
 - **A credential is a reference, never a value.** `environment` values must be exactly
   `{env:NAME}`; a header value is `{env:NAME}` or `<scheme> {env:NAME}` (`Bearer
   {env:NAME}`). The runtime expands the reference from the session's environment,
