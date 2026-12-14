@@ -190,10 +190,10 @@ func (d *Driver) checkMemory(stop <-chan struct{}) {
 		default:
 		}
 		srv := k.srv
-		if d.phaseOf(srv) != phaseRunning || srv.proc == nil || srv.proc.cmd == nil || srv.proc.cmd.Process == nil {
+		if d.phaseOf(srv) != phaseRunning || srv.proc.pid() == 0 {
 			continue
 		}
-		rss, ok := d.measureRSS(srv.proc.cmd.Process.Pid)
+		rss, ok := d.measureRSS(srv.proc.pid())
 		if !ok {
 			continue
 		}

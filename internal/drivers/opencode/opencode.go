@@ -287,6 +287,14 @@ type Driver struct {
 	// waits after a process start before it takes the next session (zero: no wait).
 	resumeParallel int
 	resumeGap      time.Duration
+	// adopt makes a clean stop leave persisted engines running and a start take them
+	// over (muster #576; adopt.go). spared is the scoped directories of the engines the
+	// start-up sweep left alone for that, so the sweeps after it leave them too.
+	adopt  bool
+	spared map[string]bool
+	// engineReader reads a running server's identity and credential for adoption; a test
+	// seam, readEngine by default.
+	engineReader func(pid int, root, bin string) (serverProc, string, string, error)
 	// resumeSleep is the wait between those starts; a test seam, time.After by default.
 	resumeSleep func(ctx context.Context, d time.Duration)
 	// probeTimeout bounds the startup `--version` probe (WithProbeTimeout).
@@ -1034,7 +1042,12 @@ func (d *Driver) Shutdown() error {
 		wg.Add(1)
 		go func(s *server) {
 			defer wg.Done()
-			// The service stopping is not the session closing (muster #282).
+			// The service stopping is not the session closing (muster #282), and with
+			// adoption the engine of a persisted session is not even stopped (muster #576).
+			if d.detachable(s) {
+				s.detach()
+				return
+			}
 			s.pauseForShutdown()
 		}(s)
 	}

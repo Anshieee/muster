@@ -959,6 +959,10 @@ func main() {
 		if resumeParallelNote != "" {
 			log.Print("muster: " + resumeParallelNote)
 		}
+		adoptRuntimes, adoptNote := parseAdoption(os.Getenv("FLEET_OPENCODE_ADOPT"))
+		if adoptNote != "" {
+			log.Print("muster: " + adoptNote)
+		}
 		if cfgFile.operatorAgentsFile() != "" {
 			log.Printf("muster: opencode operator agents configured (#396)")
 		}
@@ -1039,6 +1043,8 @@ func main() {
 				// trickle of starts and not a wall. On by default; `0`/`off` removes
 				// the pause.
 				opts = append(opts, opencode.WithResumePacing(resumeParallel, resumeGap))
+				// muster #576: a clean stop leaves the runtimes running and the next start adopts them.
+				opts = append(opts, opencode.WithAdoption(adoptRuntimes))
 				// muster #549: how long one listing waits for one server's status
 				// before answering from the last state it read. Unset keeps the
 				// driver's 5s bound, well inside the 30s deadline one busy server

@@ -114,10 +114,23 @@ func (d *Driver) sweepOrphans() {
 		return
 	}
 	var stop []serverProc
+	var recs map[string]*sessionRecord
+	if d.adopt && adoptSupported {
+		recs = d.recordsByDir()
+	}
 	for _, p := range found {
 		// Looked at again right before the signal, so a pid that was reused since the
 		// scan is not signalled.
 		if again, ok := inspectServer(p.pid, d.sessionRoot); ok && again.dir == p.dir && again.port == p.port {
+			// muster #576: a server a record names as its session's is left for the
+			// resume to adopt; if that is refused it is reaped there, by the record.
+			if engineSpared(recs, p) != nil {
+				if d.spared == nil {
+					d.spared = map[string]bool{}
+				}
+				d.spared[p.dir] = true
+				continue
+			}
 			stop = append(stop, p)
 		}
 	}

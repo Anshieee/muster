@@ -134,7 +134,7 @@ func (d *Driver) sweepOrphanStrays() {
 	if d.noStartSweep || d.noStraySweep || d.store == nil {
 		return
 	}
-	stopped, left, err := stopStrays(d.sessionRoot, "")
+	stopped, left, err := stopStraysSkipping(d.sessionRoot, "", d.spared)
 	if err != nil {
 		if !errors.Is(err, ErrScanUnsupported) {
 			d.say("opencode: the start-up sweep could not list running processes: %v", err)

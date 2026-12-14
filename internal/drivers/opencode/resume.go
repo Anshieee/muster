@@ -136,6 +136,29 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 		return false
 	}
 	rec := it.rec
+	base := knownSession{
+		cwd: fleet.AbsolutePath(rec.Cwd), name: rec.Name, agent: rec.Agent, specAgent: rec.SpecAgent, specModel: rec.SpecModel,
+		startedAt: time.UnixMilli(rec.StartedAtMs),
+	}
+	if d.ownsDir(rec.Dir) {
+		base.dir = rec.Dir
+	}
+	// muster #576: a runtime the previous service left running for this session is taken
+	// over when it can be, which also covers a session whose create carried caller-supplied
+	// environment: the running engine still has it. Otherwise it is stopped below, and the
+	// session is relaunched as before.
+	if srv, interrupted, ok := d.adoptEngine(ctx, rec); ok {
+		if rec.ContextRef != "" {
+			base.contextRef = fleet.AbsolutePath(rec.ContextRef)
+			if text, err := d.readContext(base.contextRef); err == nil {
+				base.context = text
+			}
+		}
+		base.srv, base.interrupted = srv, interrupted
+		base.conversation = confirmedAfterRestart(rec.ID)
+		d.markSeen(rec.ID, base)
+		return true
+	}
 	// muster #398: the server the previous service left behind is stopped for
 	// EVERY readable record, before any branch below decides whether the session
 	// is relaunched. A record that is listed unknown (caller-supplied environment,
@@ -145,13 +168,6 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 	// finds no process attached.
 	if reapStale(rec) {
 		d.say("opencode: stopped a server left running by an earlier service (session %s, pid %d, port %d)", rec.ID, rec.Pid, rec.Port)
-	}
-	base := knownSession{
-		cwd: fleet.AbsolutePath(rec.Cwd), name: rec.Name, agent: rec.Agent, specAgent: rec.SpecAgent, specModel: rec.SpecModel,
-		startedAt: time.UnixMilli(rec.StartedAtMs),
-	}
-	if d.ownsDir(rec.Dir) {
-		base.dir = rec.Dir
 	}
 	if why := rec.recreateReason(); why != "" {
 		base.unknown = why
@@ -386,6 +402,27 @@ func (d *Driver) parkedServerFor(rec *sessionRecord) *server {
 	if d.checkRelaunchable(rec) != nil {
 		return nil
 	}
+	srv := d.serverShellFor(rec)
+	if srv == nil {
+		return nil
+	}
+	srv.touch(d.now())
+	srv.park.Store(noteFromRecord(p))
+	return srv
+}
+
+// serverShellFor is the server a session's record describes, without a process: the
+// scoped directory, the sandbox and permission posture a state read reports, and the
+// credential kind, rebuilt from what the record kept and from the machine as it is
+// now. It starts nothing. nil when any of that cannot be rebuilt without a side
+// effect or without the machine agreeing with it still (an environment file gone, the
+// operator's agents file unreadable, a sandbox plan that would have to copy a cache
+// again). The caller has already run checkRelaunchable.
+//
+// Two callers: parkedServerFor, which stops there, and adoptEngine (muster #576),
+// which gives the shell the address, credential and process of a runtime that is
+// still running.
+func (d *Driver) serverShellFor(rec *sessionRecord) *server {
 	spec := rec.spec()
 	env, err := d.sessionEnvFor(spec)
 	if err != nil {
@@ -412,8 +449,6 @@ func (d *Driver) parkedServerFor(rec *sessionRecord) *server {
 		srv.sandbox = plan.state()
 	}
 	srv.persisted.Store(true)
-	srv.touch(d.now())
-	srv.park.Store(noteFromRecord(p))
 	return srv
 }
 
@@ -442,10 +477,7 @@ func (d *Driver) interruptedTurn(ctx context.Context, srv *server, id string) *f
 // stampProcess records which process serves rec's session now.
 func (d *Driver) stampProcess(rec *sessionRecord, srv *server) {
 	rec.Bin = d.bin
-	rec.Pid = 0
-	if srv.proc != nil && srv.proc.cmd != nil && srv.proc.cmd.Process != nil {
-		rec.Pid = srv.proc.cmd.Process.Pid
-	}
+	rec.Pid = srv.proc.pid()
 	if _, port, ok := strings.Cut(strings.TrimPrefix(srv.baseURL, "http://"), ":"); ok {
 		rec.Port, _ = strconv.Atoi(port)
 	}
