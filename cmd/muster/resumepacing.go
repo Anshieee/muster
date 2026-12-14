@@ -49,3 +49,18 @@ func parseResumeParallel(raw string) (n int, note string) {
 	}
 	return v, fmt.Sprintf("opencode restart starts up to %d runtimes at once (#554)", v)
 }
+
+// parseAdoption reads FLEET_OPENCODE_ADOPT (muster #576): whether a clean stop of the
+// service leaves opencode runtimes running and a start adopts them instead of starting
+// each one again. On by default; `0`, `off`, `false` and `no` turn it off, which is the
+// way back to a restart that ends every runtime. Anything else is reported in note and
+// ignored, so a typo leaves the default and does not change what a restart does.
+func parseAdoption(raw string) (on bool, note string) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "on", "true", "yes":
+		return true, ""
+	case "0", "off", "false", "no":
+		return false, "opencode runtimes are not adopted across a restart (FLEET_OPENCODE_ADOPT)"
+	}
+	return true, fmt.Sprintf("ignoring FLEET_OPENCODE_ADOPT=%q (want on, or 0/off)", strings.TrimSpace(raw))
+}

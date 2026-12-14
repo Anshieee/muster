@@ -303,10 +303,10 @@ func isTimeout(err error) bool {
 // the resident memory of its process group, and the CPU `ps` reports for the leader.
 // Best effort, and empty when neither can be read.
 func (d *Driver) resourceNote(srv *server) string {
-	if srv.proc == nil || srv.proc.cmd == nil || srv.proc.cmd.Process == nil {
+	pid := srv.proc.pid()
+	if pid == 0 {
 		return ""
 	}
-	pid := srv.proc.cmd.Process.Pid
 	var parts []string
 	if rss, ok := d.measureRSS(pid); ok {
 		parts = append(parts, fmt.Sprintf("resident memory %.1f GB", float64(rss)/(1<<30)))

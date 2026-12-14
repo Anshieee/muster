@@ -22,3 +22,8 @@ func stopGroups(pids []int) []int { return nil }
 func stopStrays(root, only string) (stopped, left []strayProc, err error) {
 	return nil, nil, ErrScanUnsupported
 }
+
+// stopStraysSkipping stops nothing, for the same reason.
+func stopStraysSkipping(root, only string, skip map[string]bool) (stopped, left []strayProc, err error) {
+	return nil, nil, ErrScanUnsupported
+}

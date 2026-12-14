@@ -57,3 +57,29 @@ func TestParseResumeParallel(t *testing.T) {
 		}
 	}
 }
+
+// muster #576: adoption defaults on; 0/off turns it off; a typo keeps the default.
+func TestParseAdoption(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+		note string
+	}{
+		{"", true, ""},
+		{" On ", true, ""},
+		{"1", true, ""},
+		{"0", false, "not adopted"},
+		{"OFF", false, "not adopted"},
+		{"no", false, "not adopted"},
+		{"maybe", true, "ignoring"},
+	}
+	for _, c := range cases {
+		got, note := parseAdoption(c.raw)
+		if got != c.want {
+			t.Errorf("parseAdoption(%q) = %v, want %v", c.raw, got, c.want)
+		}
+		if (c.note == "") != (note == "") || !strings.Contains(note, c.note) {
+			t.Errorf("parseAdoption(%q) note = %q, want it to contain %q", c.raw, note, c.note)
+		}
+	}
+}

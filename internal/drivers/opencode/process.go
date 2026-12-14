@@ -125,6 +125,25 @@ type process struct {
 	// second is written before done is closed, so a reader that has seen done closed
 	// reads it without a lock; before that it is not to be read (muster #506).
 	started, exitedAt time.Time
+	// adopted is set for a process this service did not start: a runtime an earlier
+	// service left running and this one took over (muster #576; adopt.go). cmd and
+	// group are nil then, there is no exit status to read, and done is closed by a
+	// liveness poll instead of a Wait.
+	adopted *adoption
+}
+
+// pid is the process's id: its own child's, or an adopted runtime's. 0 when there is
+// none to name.
+func (p *process) pid() int {
+	switch {
+	case p == nil:
+		return 0
+	case p.adopted != nil:
+		return p.adopted.pid
+	case p.cmd != nil && p.cmd.Process != nil:
+		return p.cmd.Process.Pid
+	}
+	return 0
 }
 
 // exitSummary says how the process ended and how long it ran, for the one place a
@@ -133,6 +152,9 @@ type process struct {
 // what the process wrote. Valid once exited() is true; "" before, or with no Wait
 // to read.
 func (p *process) exitSummary() string {
+	if p != nil && p.adopted != nil {
+		return p.adopted.exitSummary(p)
+	}
 	if p == nil || p.cmd == nil || p.cmd.ProcessState == nil || !p.exited() {
 		return ""
 	}
@@ -692,6 +714,10 @@ const (
 // already empty is not an error. Where there is no graceful stop (Windows) it
 // goes straight to the kill: the job is terminated and waited until empty.
 func (p *process) stop() {
+	if p != nil && p.adopted != nil {
+		p.adopted.stop(p)
+		return
+	}
 	if p == nil || p.cmd == nil || p.cmd.Process == nil {
 		return
 	}

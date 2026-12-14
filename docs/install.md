@@ -45,7 +45,9 @@ and restarts the service when it exits.
   is never changed.
 - **A restart does not end the sessions.** The units ask the manager to leave
   the multiplexer server the service started alone when the service stops
-  (`KillMode=process`, `AbandonProcessGroup`).
+  (`KillMode=process`, `AbandonProcessGroup`). The opencode runtimes it started are
+  left running too, and the next start adopts them (`FLEET_OPENCODE_ADOPT`, muster
+  #576; see `docs/deploy.md`).
 - **A memory-killed process does not end the service, and a session's memory can be
   bounded (muster #534).** On Linux the unit `muster service install` writes sets
   `OOMPolicy=continue`: systemd's default, `stop`, ends the whole service when any

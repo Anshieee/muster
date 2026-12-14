@@ -426,7 +426,33 @@ re-creation, starts nothing and costs none. An unparsable value is logged and ig
 leaving the default. Sessions are listed, and answer reads from their last record,
 while the start is still working through the rest; with 49 sessions and the defaults the
 last one is up about half a minute after the first. This paces a restart; it does not
-make one unnecessary: a restart still ends every runtime and any turn running in one.
+make one unnecessary unless runtimes are adopted (next paragraph).
+
+`FLEET_OPENCODE_ADOPT` (#576) decides what a restart does to a runtime that is running.
+**On by default**; `0`, `off`, `false` or `no` turns it off, which brings back a restart
+that ends every runtime. With it on, a clean stop of the service leaves the runtime of
+each session that has a record running, and the next start adopts it instead of starting
+a new one: the same process, the same session id, a warm home and cache, and a turn that
+was running goes on. The start reads the runtime's credential back from the runtime's own
+environment, which only the service's own user can do; the credential is held in memory
+as it always was, is never logged and is written nowhere new. A runtime that cannot be
+adopted is stopped and the session is relaunched exactly as above, and the log says why in
+one line without the credential: the process is another user's, its environment cannot be
+read (a platform that hides it), it holds no credential, the runtime refused the
+credential or does not hold the session, or the session's sandbox or environment cannot
+be rebuilt. A runtime no record names is stopped at the start as before. A session created
+with caller-supplied environment, which a restart could only list as needing re-creation,
+is adopted when its runtime is still running. Adoption is paced by the same two settings
+as a relaunch: it counts as a start, so `FLEET_OPENCODE_RESUME_PARALLEL` bounds how many
+runtimes are being taken over at once and `FLEET_OPENCODE_RESUME_GAP` is the wait after
+each. What an adopted runtime does not carry across: its exit status is not observable
+(its end is noticed by looking for the process once a second, and a death by the kernel's
+memory kill reads as any other), the error name its own log would have given is absent
+until it is next started, and the events of the time the service was down are not
+replayed (a reader of the session's record sees everything the runtime kept). Tool servers
+or an agents file the operator changed while the service was down apply when the runtime
+is next started, not at adoption. Where the service crashed or was killed, nothing is
+different from before: the runtimes it left are adopted by the same rules.
 
 `FLEET_STATE_DIR/service-run.json` (#554) is the service's own record of how it began
 and, at a clean stop, how it ended: its pid, its parent's pid and (on Linux) name, the

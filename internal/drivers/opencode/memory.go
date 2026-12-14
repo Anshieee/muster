@@ -42,7 +42,7 @@ type rssMemo struct {
 // where one process serves every session — or the platform cannot measure it.
 func (d *Driver) residentMemory(srv *server) *fleet.ResidentMemory {
 	if d.shared != nil || srv == nil || d.phaseOf(srv) != phaseRunning ||
-		srv.proc == nil || srv.proc.cmd == nil || srv.proc.cmd.Process == nil {
+		srv.proc.pid() == 0 {
 		return nil
 	}
 	m := &srv.rss
@@ -56,7 +56,7 @@ func (d *Driver) residentMemory(srv *server) *fleet.ResidentMemory {
 	m.mu.Unlock()
 
 	// The process group leader's pid is the group id (procgroup sets Setpgid).
-	rss, ok := d.measureRSS(srv.proc.cmd.Process.Pid)
+	rss, ok := d.measureRSS(srv.proc.pid())
 	if !ok {
 		return nil
 	}

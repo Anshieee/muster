@@ -313,10 +313,30 @@ const strayPoll = 100 * time.Millisecond
 // processes with their command lines and environments. left holds what was still
 // matching at the end.
 func stopStrays(root, only string) (stopped, left []strayProc, err error) {
+	return stopStraysSkipping(root, only, nil)
+}
+
+// stopStraysSkipping is stopStrays leaving alone every process of the scoped
+// directories named in skip: the directories of engines the start-up adopts instead of
+// stopping (muster #576), whose own processes belong to a session that is still going.
+func stopStraysSkipping(root, only string, skip map[string]bool) (stopped, left []strayProc, err error) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return nil, nil, ErrScanUnsupported
 	}
+	notSkipped := func(procs []strayProc) []strayProc {
+		if len(skip) == 0 {
+			return procs
+		}
+		var out []strayProc
+		for _, p := range procs {
+			if !skip[p.dir] {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
 	found, err := scanStrays(root, only)
+	found = notSkipped(found)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -326,7 +346,7 @@ func stopStrays(root, only string) (stopped, left []strayProc, err error) {
 	protected := selfAndAncestors()
 	scan := func() ([]strayProc, error) {
 		all, err := scanStrays(root, only)
-		return withoutPids(all, protected), err
+		return withoutPids(notSkipped(all), protected), err
 	}
 	remaining := withoutPids(found, protected)
 	seen := map[int]strayProc{}
