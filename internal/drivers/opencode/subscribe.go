@@ -620,6 +620,15 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 		return
 	}
 	known, ok := s.d.wasSeen(id)
+	if !ok && busEventMovesRecord(ev.Type) {
+		// A sub-task's session is not one this driver holds, and its events name only
+		// it. When a record read has found whose sub-task it is, its growth is the
+		// growth of the record that holds the call (muster #531).
+		if root, moved := s.d.kids.root(id); moved {
+			id = root
+			known, ok = s.d.wasSeen(id)
+		}
+	}
 	if !ok || known.srv != srv || !s.filter.Matches(id, string(known.cwd)) {
 		return
 	}

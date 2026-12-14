@@ -3,6 +3,7 @@
 **Issue:** #443
 **Status:** decided — within the rulings of [`441-a-sessions-full-record-is-read-under-its-own-grant.md`](441-a-sessions-full-record-is-read-under-its-own-grant.md) and [`442-the-record-carries-tool-calls-sub-tasks-summaries-and-images-by-reference.md`](442-the-record-carries-tool-calls-sub-tasks-summaries-and-images-by-reference.md); no new grant, route, audit event or switch
 **Extends:** ADR 442's "what the terminal runtime emits now", for the `opencode` runtime
+**Amended by:** #531 — a sub-task's entries are carried, nested under their call (*Sub-tasks*, below)
 
 ## Context
 
@@ -58,7 +59,9 @@ arriving and is not a call yet. `at` is the runtime's time for the part: the end
 text or reasoning part, else its start, else the message's; for a call, when it began,
 which is the same in every state. A tool's metadata, title and compaction mark are
 never carried, and neither is any part this reader does not name: step, snapshot, patch,
-agent, retry, compaction and subtask parts, or a part that does not decode. A part that
+agent, retry, compaction and subtask parts (the `subtask` PART, the prompt that asks for
+a sub-task, stays out; the sub-task's own session is what is read), or a part that does
+not decode. A part that
 does not decode costs that part, not its neighbours.
 
 **What may be referenced as an image** is as in ADR 442: an inline `data:` URL of one of
@@ -67,8 +70,12 @@ at most 16 MiB decoded. A link, a path, an SVG, a mismatched or short payload is
 referenced; the text beside it is still sent. An image on an assistant message itself is
 not a shape the runtime writes for the agent, so it is not read.
 
-**No sub-tasks.** A delegated sub-task is a session of its own in this runtime, so no
-entry carries `parent`. What the sub-task did is read from that session.
+**Sub-tasks** (amended by #531; this paragraph first said "No sub-tasks": a delegated
+sub-task is a session of its own in this runtime, so no entry carries `parent`, and what
+the sub-task did is read from that session. That did not work for a client, which neither
+creates nor lists the child session and has nothing in the parent's record that names it).
+The record now carries a sub-task's entries, nested under the call that started it. See
+*Sub-tasks* below.
 
 ### A message in flight returns its settled parts, and a running call is sent once and updated by id
 
@@ -120,6 +127,69 @@ not a record cursor, or whose position the record cannot hold (a part beyond the
 message's parts), is refused: `invalid` for the first, `ErrAmbiguousTarget` for the
 second.
 
+### Sub-tasks (#531)
+
+In this runtime the work of a delegated sub-task lives in a **child session**, one whose
+`parentID` is the session that delegated it. When the walk of a session's record reaches
+a `task` call, it reads the child session's messages and emits them as entries with
+`parent` set to the call's id (`tool.id`), in the child's own order, under the same
+allow-list and the same per-part rules as any other entry. Roles are relative to the
+sub-task, as in ADR 442: its "user" is the agent that delegated to it. The result for a
+client is the shape of the terminal runtime's: a sub-task expands to a nested transcript
+under its call and never flattens into the parent's. Five questions settled it.
+
+**Linking a call to its child.** The runtime's `task` tool records the session it started
+in the call's `state.metadata` (`sessionId`), which this record never carries. The reader
+reads that one value internally and emits none of it, so the boundary holds. It is a
+claim and is checked before it is believed: the child is read only when
+`GET /session/{id}` for it answers that its `parentID` is **the session being read**. A
+call with no such value, a child that is gone, or one that belongs to another session
+(so no content of a message can steer a read at a session the caller holds no grant for)
+has no entries under it. That is not an error; a failure to ask is, and the read fails
+rather than moving the cursor past entries it could not read. Matching children by
+`parentID` and time was rejected: two `task` calls running at once cannot be told apart.
+
+**Cursor and paging.** A sub-task's entries sit **at its call**: after the `tool` entry
+for it, before the next part of the message. The cursor (`o1`, unchanged in version)
+gains a position **inside** the sub-task: `x`, the child's own position (its message,
+parts consumed, entries of the next part sent, its own calls owed), which nests the same
+way for a sub-task of a sub-task. The position is in the call's part for a call that went
+out finished, and in the call's entry of the calls owed (`w`) for one that went out
+running. A page that ends in a sub-task resumes there; a read without `since` and the
+backward cursor (#529) walk the same flat list of entries, the sub-task's included, so
+`prev` and `next` agree on what comes before what. A running call goes out running
+**followed at once by what its sub-task has done so far**, so a read of the head of the
+record and a read from a cursor agree on where the record is. As the sub-task writes,
+its new entries follow, the call stays owed, and when the call has its outcome the
+sub-task's remaining entries go out first and the call, complete, after them: the same
+`tool.id`, replacing the running one (the rule of this ADR, unchanged). A call that went
+out finished before it was ever seen running goes out, then its entries. A sub-task's
+unfinished trailing message is read as final once its call has an outcome.
+
+**Live growth.** The event feed names the session an event is about, and a child session
+is not one the service holds. When a read verifies a child it records which session it
+belongs to (in memory, bounded, learned again by the next read if it is lost), and an
+event that moves the record of a child is said as the record growth of the session that
+holds the call. The cursor the event carries is the head read the way every read makes
+it, so a child growing under a running call changes it and the event is sent.
+
+**Grant.** A sub-task is read under the parent's `record` grant, as the terminal
+runtime's sub-task files sit beside the conversation they belong to. No new grant, route,
+audit event or switch; the audit line counts the entries it returned, the sub-task's
+included. Holding `record` on a session means holding what its sub-agents did.
+
+**Nesting depth.** A sub-task that starts its own is read in turn, each level's `parent`
+being its own call, down to **three levels** below the session the caller holds
+(`recordMaxDepth`); a call deeper than that has no entries under it. The cursor carries
+at most 64 running calls across every depth, and refuses a position deeper than three
+levels.
+
+**Images in a sub-task are not referenced.** A media reference names a place in the
+session the caller holds, and the media read does not follow a sub-task, so an image a
+sub-task's user message carries or one a sub-task's tool returned is left out; the text
+beside it is sent. A reference that followed the chain of sub-tasks would need the chain
+in the reference and a re-check of every link at read time; it is not done here.
+
 ### The media read is one message
 
 A reference is `om1`: the session id, its start, the message id, the part and, for a
@@ -164,6 +234,12 @@ correction of what the reader was sent, not new content.
 **Read the whole record for a media reference.** Rejected: the runtime has a route for
 one message, and the reference names it.
 
+**Keep a sub-task's session between reads** (#531). Rejected: a child's session is read in full (`GET /session/{id}/message`) each time a read reaches
+its call, and asked for its parent first: two requests per `task` call in the window a read
+covers, once per read. A cache would have to be dropped on every event that names the
+child, and a finished sub-task is the one place a session can be continued by a person;
+the cost has not been measured to be worth that, so the record reads it live.
+
 ## Consequences
 
 - **A client applies one rule to `tool`: replace by id.** Pages are in the order the
@@ -178,7 +254,14 @@ one message, and the reference names it.
   included, but the payload is neither copied while a page is built nor sent in it; a
   cursor carries at most 64 calls, and a message with more calls at once than that waits
   for them.
+- **A read costs two requests more per `task` call it reaches**, and a window that holds
+  many sub-tasks costs that many times two (#531).
 - **The record is the runtime's, not this service's.** Its part shapes can change in a
   release. The reader fails closed, so drift costs a missing entry, not a leaked
   category. The shapes read here were checked against the runtime's own OpenAPI document
   (version 1.18).
+  The sub-task link (#531) rests on two more: a `task` call's `state.metadata.sessionId`,
+  which the runtime's `task` tool sets (its metadata is documented only as an object, so the
+  key was read from the shipped runtime, 1.19.6), and `parentID` on a session, which the
+  OpenAPI document does name. A release that renames the key costs the sub-task's entries,
+  not a leak: with no id the call has none under it.

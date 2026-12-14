@@ -1039,8 +1039,9 @@ that uses a tool reads as two assistant `text` entries with the `tool` between t
 Left out: an errored message, a message from no model, step, snapshot, patch, agent,
 retry, compaction and subtask parts, a tool's metadata and title, a file that is not an
 inline image of the four types (a link, a path, an SVG), and any part the reader cannot
-classify. A delegated sub-task is a separate session in this runtime, so no entry
-carries `parent`.
+classify. A delegated sub-task is a session of its own in this runtime; its entries
+are read from that session and arrive **nested under the `task` call that started it**,
+each with `parent` set to that call's id (muster #531, see **Sub-tasks** below).
 
 It is read **while a message is still being written**: the settled parts of the message
 in flight are returned as they settle, and nothing past an unsettled part (a text still
@@ -1067,6 +1068,20 @@ tool call that started it (its first message, the prompt it was given, is a `tex
 entry with role `user` and the same `parent`). They arrive in the same pages, merged
 by time with the conversation's. The cursor therefore holds a position per sub-task
 still being read and can be a few hundred bytes; pass it back unchanged.
+
+For `opencode` the same holds, with a different order: a sub-task's entries follow the
+`tool` entry of the call that started it, in the sub-task's own order, never merged by
+time with the parent's and never flattened into them. The runtime records the sub-task's
+session on the call, and the reader believes it only when that session names the session
+being read as its own parent; a call whose session is missing, gone or someone else's has
+no entries under it. While the call runs it goes out `running`, the sub-task's entries
+follow as the sub-task writes them (a viewer sees them live, and the event feed says the
+record grew), and when the call finishes the same call goes out again, complete, after
+what is left of the sub-task: the rule is still *replace by `tool.id`*. A sub-task that
+starts its own is read in turn, each level's `parent` being its own call, to three levels
+below the session you hold; a call deeper than that has no entries. An image inside a
+sub-task is left out (it has no media reference). The sub-task is read under the same
+`record` grant as its parent.
 
 **Authority.** The `record` grant under a principal table — `read` and `send` do
 not stand in for it, and it is in no default set (`muster service install` does not
