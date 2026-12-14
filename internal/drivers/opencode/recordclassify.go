@@ -48,6 +48,11 @@ import (
 //	                   image           an inline image a completed tool returned
 //	compaction summary summary         the text of an assistant message flagged `summary`
 //
+// A sub-task (muster #531, amending ADR 443): a `task` call's child session is read
+// by record.go and its entries are emitted with `parent` set to the call's id, under
+// this same allow-list. The `subtask` PART (the prompt that asks for one, in the
+// parent's message) stays out; what the sub-task did is read from its own session.
+//
 // Out, always: step, snapshot, patch, agent, retry, compaction and subtask parts, a
 // message that errored, an assistant message from no model, a file part that is not
 // an inline image of a type this API names (a link, a path, an SVG), a tool's
@@ -82,6 +87,11 @@ type recordPart struct {
 	resultCut  bool
 	hasResult  bool
 	attachment []fleet.RecordMessage
+
+	// child is the id the runtime's `task` tool recorded for the session of the
+	// sub-task it started (muster #531), or "". It is never emitted: it is what the
+	// walk uses to find the child, which it then verifies before reading anything.
+	child string
 }
 
 // terminal reports whether the runtime has written the call's outcome.
@@ -144,6 +154,11 @@ func (m *recordMessage) finished() bool { return !m.assistant || m.completed > 0
 type recordScope struct {
 	session string
 	created int64 // the session's start, ms
+
+	// noMedia leaves every image out. A sub-task's session is classified with it:
+	// a reference names a place in the session the caller holds a grant for, and
+	// the media read does not follow a sub-task (muster #531, ADR 443).
+	noMedia bool
 }
 
 // wireRecordInfo is the part of a message's "info" the allow-list reads.
@@ -187,6 +202,12 @@ type wireRecordState struct {
 	Error       string            `json:"error"`
 	Time        wireRecordTime    `json:"time"`
 	Attachments []json.RawMessage `json:"attachments"`
+	// Metadata is read for one thing and only on a `task` call: the id of the
+	// session it started. Nothing else of it is decoded, and none of it is emitted.
+	Metadata struct {
+		SessionID  string `json:"sessionId"`
+		SessionID2 string `json:"sessionID"`
+	} `json:"metadata"`
 }
 
 // wireRecordFile is one attachment of a completed tool.
@@ -376,7 +397,7 @@ func classifyUserPart(wp wireRecordPart, idx int, created int64, sc recordScope,
 		return recordPart{kind: partEntry, settled: true, entry: fleet.RecordMessage{
 			At: msAt(created), Kind: fleet.RecordKindText, Role: fleet.RecordRoleUser, Text: text, Truncated: cut}}
 	case "file":
-		if !admitImage(wp.Mime, wp.URL) {
+		if sc.noMedia || !admitImage(wp.Mime, wp.URL) {
 			return recordPart{}
 		}
 		return recordPart{kind: partEntry, settled: true, entry: fleet.RecordMessage{
@@ -446,6 +467,15 @@ func classifyToolPart(wp wireRecordPart, info wireRecordInfo, sc recordScope, id
 			At: msAt(start), Kind: fleet.RecordKindTool, Role: fleet.RecordRoleAssistant, Model: info.ModelID,
 			Truncated: cut, Tool: &fleet.RecordTool{ID: wp.CallID, Name: wp.Tool, Input: input}},
 	}
+	if wp.Tool == "task" {
+		p.child = wp.State.Metadata.SessionID
+		if p.child == "" {
+			p.child = wp.State.Metadata.SessionID2
+		}
+		if len(p.child) > maxCallIDBytes {
+			p.child = ""
+		}
+	}
 	switch wp.State.Status {
 	case "completed":
 		p.result, p.resultCut = cutTurnText(wp.State.Output)
@@ -456,7 +486,7 @@ func classifyToolPart(wp wireRecordPart, info wireRecordInfo, sc recordScope, id
 		}
 		for a, rawFile := range wp.State.Attachments {
 			var f wireRecordFile
-			if json.Unmarshal(rawFile, &f) != nil || f.Type != "file" || !admitImage(f.Mime, f.URL) {
+			if sc.noMedia || json.Unmarshal(rawFile, &f) != nil || f.Type != "file" || !admitImage(f.Mime, f.URL) {
 				continue
 			}
 			p.attachment = append(p.attachment, fleet.RecordMessage{

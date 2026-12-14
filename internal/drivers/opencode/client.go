@@ -27,11 +27,14 @@ type wireTime struct {
 // is left undecoded — encoding/json ignores fields with no matching tag,
 // and this driver has no use for them.
 type wireSession struct {
-	ID        string   `json:"id"`
-	Directory string   `json:"directory"`
-	Title     string   `json:"title"`
-	Agent     string   `json:"agent"`
-	Time      wireTime `json:"time"`
+	ID        string `json:"id"`
+	Directory string `json:"directory"`
+	Title     string `json:"title"`
+	Agent     string `json:"agent"`
+	// ParentID is the session this one was started inside: set on the session of
+	// a delegated sub-task, empty on one a person or a client created (muster #531).
+	ParentID string   `json:"parentID"`
+	Time     wireTime `json:"time"`
 }
 
 // wireStatus is one entry of GET /session/status's response map — the

@@ -61,6 +61,14 @@ import (
 // everywhere else in this record. A trailing unfinished message stays held, which
 // fails closed and needs no status read.
 
+// # Sub-tasks (muster #531)
+//
+// A `task` call's child session is read when the walk reaches the call, and its
+// entries are emitted after the call's own, each with `parent` set to the call's id
+// (recordchild.go says how the child is found and checked). The cursor then holds a
+// position inside the child, `x`, nested the same way for a sub-task of a sub-task.
+// While the call runs it is owed (`w`) and carries that position there.
+
 const (
 	recordCursorVersion = "o1"
 
@@ -171,9 +179,10 @@ func (d *Driver) recordPage(ctx context.Context, srv *server, ref fleet.SessionR
 	if err != nil {
 		return fleet.RecordPage{}, err
 	}
+	res := d.newRecordResolver(ctx, srv)
 
 	if q.Since != "" {
-		msgs, next, err := walkRecord(recs, cur, limit, sc)
+		msgs, next, err := walkRecord(recs, cur, limit, sc, res)
 		if err != nil {
 			return fleet.RecordPage{}, err
 		}
@@ -183,7 +192,10 @@ func (d *Driver) recordPage(ctx context.Context, srv *server, ref fleet.SessionR
 		return fleet.RecordPage{Messages: msgs, Next: next.encode(sc), Format: fleet.RecordFormat}, nil
 	}
 
-	all, next, marks, _ := walkRecordMarked(recs, recordCursor{P: -1}, -1, sc)
+	all, next, marks, err := walkRecordMarked(recs, recordCursor{P: -1}, -1, sc, res)
+	if err != nil {
+		return fleet.RecordPage{}, err
+	}
 	start := 0
 	if len(all) > limit {
 		start = len(all) - limit
@@ -225,7 +237,10 @@ func (d *Driver) recordPageBefore(ctx context.Context, srv *server, sc recordSco
 		whole := window == 0 || len(raw) < window
 
 		if indexOfRecord(recs, cut.M) >= 0 {
-			all, _, marks, _ := walkRecordMarked(recs, recordCursor{P: -1}, -1, sc)
+			all, _, marks, err := walkRecordMarked(recs, recordCursor{P: -1}, -1, sc, d.newRecordResolver(ctx, srv))
+			if err != nil {
+				return fleet.RecordPage{}, err
+			}
 			end, ok := entriesBefore(marks, cut)
 			if !ok {
 				return fleet.RecordPage{}, staleBeforeCursor()
@@ -406,7 +421,9 @@ func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordS
 		case whole:
 			return recs, whole, nil
 		case !fromCursor:
-			if msgs, _, _ := walkRecord(recs, recordCursor{P: -1}, -1, sc); len(msgs) >= limit {
+			// Without the sub-tasks: they only add entries, so a window that holds a
+			// page's worth without them holds one with them.
+			if msgs, _, _ := walkRecord(recs, recordCursor{P: -1}, -1, sc, nil); len(msgs) >= limit {
 				return recs, whole, nil
 			}
 		}
@@ -439,6 +456,10 @@ type recordCursor struct {
 	K int `json:"k,omitempty"`
 	// W is the calls of M that went out `running` and have not gone out complete.
 	W []recordPending `json:"w,omitempty"`
+	// X is the position inside the sub-task of part P, a `task` call whose own entries
+	// are being sent after it (muster #531): the child session's own position, which
+	// nests the same way for a sub-task of a sub-task.
+	X *recordCursor `json:"x,omitempty"`
 }
 
 // recordPending is a call that went out running. K is how many entries of its
@@ -446,6 +467,8 @@ type recordCursor struct {
 type recordPending struct {
 	ID string `json:"i"`
 	K  int    `json:"k,omitempty"`
+	// X is how far the call's sub-task has been sent, while the call runs.
+	X *recordCursor `json:"x,omitempty"`
 }
 
 type recordCursorWire struct {
@@ -475,13 +498,8 @@ func readRecordCursor(cursor string, sc recordScope) (recordCursor, error) {
 		return recordCursor{}, invalid
 	}
 	c := w.recordCursor
-	if c.P < -1 || c.K < 0 || len(c.W) > recordMaxPending || (c.M == "" && (c.P != -1 || c.K != 0 || len(c.W) != 0)) {
+	if !validRecordCursor(&c) || pendingCount(&c) > recordMaxPending || cursorDepth(&c) > recordMaxDepth {
 		return recordCursor{}, invalid
-	}
-	for _, p := range c.W {
-		if p.ID == "" || len(p.ID) > maxCallIDBytes || p.K < 0 {
-			return recordCursor{}, invalid
-		}
 	}
 	if w.S != sc.session || w.C != sc.created {
 		return recordCursor{}, fmt.Errorf(
@@ -489,6 +507,30 @@ func readRecordCursor(cursor string, sc recordScope) (recordCursor, error) {
 			fleet.ErrAmbiguousTarget)
 	}
 	return c, nil
+}
+
+// validRecordCursor reports whether a cursor, and every sub-task position in it, is
+// well-formed. A sub-task position is only ever kept once it is in a message.
+func validRecordCursor(c *recordCursor) bool {
+	if c.P < -1 || c.K < 0 || (c.M == "" && (c.P != -1 || c.K != 0 || len(c.W) != 0 || c.X != nil)) {
+		return false
+	}
+	if c.M != "" && len(c.M) > maxCallIDBytes {
+		return false
+	}
+	if c.X != nil && (c.X.M == "" || !validRecordCursor(c.X)) {
+		return false
+	}
+	for i := range c.W {
+		p := &c.W[i]
+		if p.ID == "" || len(p.ID) > maxCallIDBytes || p.K < 0 {
+			return false
+		}
+		if p.X != nil && (p.X.M == "" || !validRecordCursor(p.X)) {
+			return false
+		}
+	}
+	return len(c.W) <= recordMaxPending
 }
 
 // stale is the error for a position the record does not hold any more.
@@ -501,26 +543,71 @@ func staleRecordCursor() error {
 // walkRecord returns the entries of recs from the position `from`, oldest first, at
 // most max of them (max < 0 means all of them), and the position after the last entry
 // it returned. A message still being written stops the walk after its settled parts.
-func walkRecord(recs []recordMessage, from recordCursor, max int, sc recordScope) ([]fleet.RecordMessage, recordCursor, error) {
-	out, pos, _, err := walkRecordMarked(recs, from, max, sc)
+// res reads the sessions of sub-tasks; nil leaves them out.
+func walkRecord(recs []recordMessage, from recordCursor, max int, sc recordScope, res *recordResolver) ([]fleet.RecordMessage, recordCursor, error) {
+	out, pos, _, err := walkRecordMarked(recs, from, max, sc, res)
 	return out, pos, err
 }
 
 // walkRecordMarked is walkRecord that also says where each message's entries end
 // in what it returned (muster #529), which is how a backward cursor names a place
 // in the flat list of entries without numbering them.
-func walkRecordMarked(recs []recordMessage, from recordCursor, max int, sc recordScope) ([]fleet.RecordMessage, recordCursor, []recordMark, error) {
-	w := recordWalker{max: max}
+func walkRecordMarked(recs []recordMessage, from recordCursor, max int, sc recordScope, res *recordResolver) ([]fleet.RecordMessage, recordCursor, []recordMark, error) {
+	w := recordWalker{max: max, res: res, session: sc.session, total: pendingCount(&from)}
 	var marks []recordMark
 	pos := from
+	if _, _, err := w.messages(recs, &pos, false, &marks); err != nil {
+		return nil, from, nil, err
+	}
+	if w.out == nil {
+		w.out = []fleet.RecordMessage{}
+	}
+	return w.out, pos, marks, nil
+}
 
+// recordWalker accumulates the entries of one page.
+type recordWalker struct {
+	out []fleet.RecordMessage
+	max int
+
+	// res reads a sub-task's session; session is the one being walked and parent the
+	// id of the call whose sub-task it is ("" at the top), which every entry the
+	// walk emits carries; depth is how many sub-tasks deep the walk is (muster #531).
+	res     *recordResolver
+	session string
+	parent  string
+	depth   int
+	// total is how many running calls the cursor being built holds, at every depth.
+	total int
+}
+
+// room reports whether another entry fits.
+func (w *recordWalker) room() bool { return w.max < 0 || len(w.out) < w.max }
+
+// emit appends the entries of group from index k on while there is room and returns
+// the new k.
+func (w *recordWalker) emit(group []fleet.RecordMessage, k int) int {
+	for k < len(group) && w.room() {
+		m := group[k]
+		m.Parent = w.parent
+		w.out = append(w.out, m)
+		k++
+	}
+	return k
+}
+
+// messages walks recs from the position in pos, which it advances. force reads a
+// message the runtime has not finished as final, which is what the messages of a
+// sub-task are once its call has an outcome. done reports that everything there is
+// was consumed; full that the page ran out of room.
+func (w *recordWalker) messages(recs []recordMessage, pos *recordCursor, force bool, marks *[]recordMark) (done, full bool, err error) {
 	start := 0
-	if from.M != "" {
-		i := indexOfRecord(recs, from.M)
+	if pos.M != "" {
+		i := indexOfRecord(recs, pos.M)
 		if i < 0 {
-			return nil, from, nil, staleRecordCursor()
+			return false, false, staleRecordCursor()
 		}
-		if from.P == -1 {
+		if pos.P == -1 {
 			start = i + 1
 		} else {
 			start = i
@@ -540,44 +627,63 @@ func walkRecordMarked(recs []recordMessage, from recordCursor, max int, sc recor
 			continue
 		}
 		if pos.M != m.id {
-			pos = recordCursor{M: m.id}
+			*pos = recordCursor{M: m.id}
 		}
 		// An unfinished assistant message is a remnant when a later assistant message
 		// exists, and in flight when it is the last one.
-		final := m.finished() || i < lastAssistant
-		done, full, err := w.message(m, final, &pos)
+		final := force || m.finished() || i < lastAssistant
+		msgDone, msgFull, err := w.message(m, final, pos)
 		if err != nil {
-			return nil, from, nil, err
+			return false, false, err
 		}
-		marks = append(marks, recordMark{id: m.id, end: len(w.out)})
-		if full || !done {
-			break
+		if marks != nil {
+			*marks = append(*marks, recordMark{id: m.id, end: len(w.out)})
 		}
-		pos = recordCursor{M: m.id, P: -1}
+		if msgFull || !msgDone {
+			return false, msgFull, nil
+		}
+		*pos = recordCursor{M: m.id, P: -1}
 	}
-	if w.out == nil {
-		w.out = []fleet.RecordMessage{}
-	}
-	return w.out, pos, marks, nil
+	return true, false, nil
 }
 
-// recordWalker accumulates the entries of one page.
-type recordWalker struct {
-	out []fleet.RecordMessage
-	max int
+// subtask walks the entries of the session of a `task` call from *x, after the
+// call itself, each carrying the call's id as its `parent`. A call with no session
+// to read has no entries, which is done. force is whether the call has its outcome.
+func (w *recordWalker) subtask(p *recordPart, x **recordCursor, force bool) (done, full bool, err error) {
+	if p.child == "" || w.res == nil {
+		return true, false, nil
+	}
+	recs, err := w.res.children(w.session, p, w.depth)
+	if err != nil {
+		return false, false, err
+	}
+	if recs == nil {
+		return true, false, nil
+	}
+	pos := recordCursor{}
+	if *x != nil {
+		pos = **x
+	}
+	session, parent := w.session, w.parent
+	w.session, w.parent, w.depth = p.child, p.callID, w.depth+1
+	done, full, err = w.messages(recs, &pos, force, nil)
+	w.session, w.parent, w.depth = session, parent, w.depth-1
+	if err != nil {
+		return false, false, err
+	}
+	if pos.M == "" && len(pos.W) == 0 {
+		*x = nil
+	} else {
+		*x = &pos
+	}
+	return done, full, nil
 }
 
-// room reports whether another entry fits.
-func (w *recordWalker) room() bool { return w.max < 0 || len(w.out) < w.max }
-
-// emit appends the entries of group from index k on while there is room and returns
-// the new k.
-func (w *recordWalker) emit(group []fleet.RecordMessage, k int) int {
-	for k < len(group) && w.room() {
-		w.out = append(w.out, group[k])
-		k++
-	}
-	return k
+// dropPending removes the running call at index i and what its sub-task still holds.
+func (w *recordWalker) dropPending(pos *recordCursor, i int) {
+	w.total -= 1 + pendingCount(pos.W[i].X)
+	pos.W = append(pos.W[:i], pos.W[i+1:]...)
 }
 
 // message walks one message from the position in pos, which it advances as it goes.
@@ -589,13 +695,24 @@ func (w *recordWalker) message(m *recordMessage, final bool, pos *recordCursor) 
 	}
 
 	// Calls that went out running and are still owed: where one has finished, it goes
-	// out again, complete, in front of what is new.
+	// out again, complete, in front of what is new. A call with a sub-task sends what
+	// the sub-task has done since, first.
 	for i := 0; i < len(pos.W); {
 		pend := &pos.W[i]
 		part := findCall(m, pend.ID)
 		if part == nil {
-			pos.W = append(pos.W[:i], pos.W[i+1:]...) // the record no longer holds it: let it go
+			w.dropPending(pos, i) // the record no longer holds it: let it go
 			continue
+		}
+		over := part.terminal() || final || !m.admitted
+		if m.admitted {
+			_, subFull, err := w.subtask(part, &pend.X, over)
+			if err != nil {
+				return false, false, err
+			}
+			if subFull {
+				return false, true, nil
+			}
 		}
 		var group []fleet.RecordMessage
 		switch {
@@ -614,7 +731,7 @@ func (w *recordWalker) message(m *recordMessage, final bool, pos *recordCursor) 
 		if pend.K < len(group) {
 			return false, true, nil
 		}
-		pos.W = append(pos.W[:i], pos.W[i+1:]...)
+		w.dropPending(pos, i)
 	}
 
 	if !m.admitted {
@@ -626,7 +743,7 @@ func (w *recordWalker) message(m *recordMessage, final bool, pos *recordCursor) 
 	for pos.P < len(m.parts) {
 		part := &m.parts[pos.P]
 		if part.kind == partSkip {
-			pos.P, pos.K = pos.P+1, 0
+			pos.P, pos.K, pos.X = pos.P+1, 0, nil
 			continue
 		}
 		if !part.settled && !final {
@@ -640,8 +757,14 @@ func (w *recordWalker) message(m *recordMessage, final bool, pos *recordCursor) 
 			w.emit([]fleet.RecordMessage{part.entry}, 0)
 		case partTool:
 			switch {
-			case part.terminal():
-				group := part.group()
+			case part.terminal() || final:
+				// The call, complete (or, for a remnant, closed), then its sub-task.
+				var group []fleet.RecordMessage
+				if part.terminal() {
+					group = part.group()
+				} else {
+					group = []fleet.RecordMessage{part.interrupted()}
+				}
 				if pos.K > len(group) {
 					return false, false, staleRecordCursor()
 				}
@@ -649,19 +772,32 @@ func (w *recordWalker) message(m *recordMessage, final bool, pos *recordCursor) 
 				if pos.K < len(group) {
 					return false, true, nil
 				}
-			case final:
-				w.emit([]fleet.RecordMessage{part.interrupted()}, 0)
+				if _, subFull, err := w.subtask(part, &pos.X, true); err != nil {
+					return false, false, err
+				} else if subFull {
+					return false, true, nil
+				}
 			case part.status == "running":
-				if len(pos.W) >= recordMaxPending {
+				if w.total >= recordMaxPending {
 					return false, false, nil // more calls at once than a cursor can carry: wait
 				}
 				w.emit([]fleet.RecordMessage{part.running()}, 0)
 				pos.W = append(pos.W, recordPending{ID: part.callID})
+				w.total++
+				pos.P, pos.K, pos.X = pos.P+1, 0, nil
+				// What its sub-task has done so far follows at once, so that a read of
+				// the head of the record and a read from a cursor agree on where it is.
+				if _, subFull, err := w.subtask(part, &pos.W[len(pos.W)-1].X, false); err != nil {
+					return false, false, err
+				} else if subFull {
+					return false, true, nil
+				}
+				continue
 			default:
 				return false, false, nil // pending: its input is still arriving
 			}
 		}
-		pos.P, pos.K = pos.P+1, 0
+		pos.P, pos.K, pos.X = pos.P+1, 0, nil
 	}
 	// Every part is consumed. A message the runtime has not finished stays the
 	// position, and so does one with a call still owed.

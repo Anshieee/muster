@@ -293,6 +293,10 @@ type Driver struct {
 	feedMu     sync.Mutex
 	feeds      map[*busFeed]struct{}
 
+	// kids says which session a sub-task's session belongs to, learned when a
+	// record read verified the link (recordchild.go, muster #531).
+	kids kidMap
+
 	// wedgeTimeoutRun, wedgeTimeoutSpan and wedgeAnswerWait decide when a runtime that
 	// accepts requests and never answers is replaced (wedge.go, muster #563): that many
 	// requests in a row timed out, each after waiting at least wedgeAnswerWait, over at
