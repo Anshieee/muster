@@ -61,6 +61,16 @@ type GrantSource interface {
 // per-session directory to put it in. Nil leaves the driver as it was.
 func WithGrant(src GrantSource) Option { return func(d *Driver) { d.grants = src } }
 
+// PlanUsageSource is the last reading of the plan's usage figures (muster #532).
+// *grant.UsagePoller is one. It is read from memory: asking starts no request.
+type PlanUsageSource interface {
+	Usage() grant.Usage
+}
+
+// WithPlanUsage lets the credentials view say how much of the ChatGPT plan the
+// sign-in has used. Nil leaves the sign-in's row reading "not available".
+func WithPlanUsage(src PlanUsageSource) Option { return func(d *Driver) { d.planUsage = src } }
+
 // authPath is the session's auth file: the runtime's own location under the
 // session's XDG_DATA_HOME.
 func authPath(dir string) string {

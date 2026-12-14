@@ -113,7 +113,7 @@ func TestCredentialsOverHTTP_LinkSeeUseUnlinkAndNeverLeakTheValue(t *testing.T) 
 		t.Fatalf("link: %d %s", code, raw)
 	}
 	got := credentialsOf()
-	if want := row("openai", fleet.CredentialAPIKey, fleet.SourceLinked, fleet.CredentialUsable); len(got) != 1 || got[0] != want {
+	if want := row("openai", fleet.CredentialAPIKey, fleet.SourceLinked, fleet.CredentialUsable); len(got) != 1 || bare(got[0]) != want {
 		t.Fatalf("after link: credentials = %+v, want %+v", got, want)
 	}
 	// A session started now uses it.
