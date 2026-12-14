@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"sort"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -83,11 +84,12 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 	out := d.envCredentials()
 	if g, ok := d.grantRow(); ok {
 		out = append(out, fleet.RuntimeCredential{
-			Provider: g.Provider,
-			Kind:     fleet.CredentialSubscription,
-			Source:   fleet.SourceGrant,
-			State:    credentialStateOfGrant(g.State),
-			Reason:   g.Reason,
+			Provider:   g.Provider,
+			Kind:       fleet.CredentialSubscription,
+			Source:     fleet.SourceGrant,
+			State:      credentialStateOfGrant(g.State),
+			Reason:     g.Reason,
+			PlanLimits: d.subscriptionPlanLimits(g),
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -100,6 +102,50 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 }
 
 var _ driver.CredentialReporter = (*Driver)(nil)
+
+// Reasons a credential row carries no plan figures (muster #532). Each is a
+// sentence for a person and names no token, path or provider body.
+const (
+	planReasonAPIKey   = "an API key is billed by use and has no subscription plan window"
+	planReasonNotRead  = "this service does not read the plan's usage on this machine"
+	planReasonSignedIn = "the sign-in is not usable, so the plan's usage cannot be read"
+)
+
+// apiKeyPlanLimits is the plan figures of an API key: none, said plainly.
+func apiKeyPlanLimits() *fleet.PlanLimits {
+	return &fleet.PlanLimits{Reason: planReasonAPIKey}
+}
+
+// subscriptionPlanLimits is the plan figures of the sign-in's row: the last reading
+// the service made on its own interval, never a request made for this call. A
+// sign-in that is not usable, or a machine that reads none, says so and why.
+func (d *Driver) subscriptionPlanLimits(g fleet.RuntimeGrant) *fleet.PlanLimits {
+	if d.planUsage == nil {
+		return &fleet.PlanLimits{Reason: planReasonNotRead}
+	}
+	if g.State != fleet.GrantOK && g.State != fleet.GrantDegraded {
+		return &fleet.PlanLimits{Reason: planReasonSignedIn}
+	}
+	u := d.planUsage.Usage()
+	if !u.Available || len(u.Windows) == 0 {
+		reason := u.Reason
+		if reason == "" {
+			reason = planReasonNotRead
+		}
+		return &fleet.PlanLimits{Reason: reason}
+	}
+	out := &fleet.PlanLimits{Available: true}
+	for _, w := range u.Windows {
+		out.Windows = append(out.Windows, fleet.PlanWindow{
+			Window:      w.Window,
+			UsedPercent: w.UsedPercent,
+			ResetsAt:    w.ResetsAt.UTC(),
+		})
+	}
+	at := u.FetchedAt.UTC().Truncate(time.Second)
+	out.FetchedAt = &at
+	return out
+}
 
 // credentialStateOfGrant is the grant's state in the credential's vocabulary.
 // A state it does not know is not usable, which is how the wire reads one too.
@@ -130,10 +176,11 @@ func (d *Driver) envCredentials() []fleet.RuntimeCredential {
 			continue
 		}
 		row := fleet.RuntimeCredential{
-			Provider: provider,
-			Kind:     fleet.CredentialAPIKey,
-			Source:   fleet.SourceOperatorEnv,
-			State:    fleet.CredentialUsable,
+			Provider:   provider,
+			Kind:       fleet.CredentialAPIKey,
+			Source:     fleet.SourceOperatorEnv,
+			State:      fleet.CredentialUsable,
+			PlanLimits: apiKeyPlanLimits(),
 		}
 		if linked[e.Name] {
 			row.Source = fleet.SourceLinked

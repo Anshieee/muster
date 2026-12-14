@@ -369,6 +369,9 @@ type Driver struct {
 	// subscription; nil when there is none.
 	grants      GrantSource
 	grantCancel func()
+	// planUsage is the last reading of the plan's usage figures (WithPlanUsage,
+	// muster #532); nil when none is read.
+	planUsage PlanUsageSource
 	// credRules is the operator's rule for which credential a session runs on
 	// (WithCredentialRules, muster #458); empty leaves the documented default.
 	credRules credrule.Rules

@@ -47,10 +47,10 @@ func TestLinkKey_ARowAppearsInTheViewAsLinkedAndUsable(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := row("openai", fleet.CredentialAPIKey, fleet.SourceLinked, fleet.CredentialUsable)
-	if got != want {
+	if bare(got) != want {
 		t.Fatalf("LinkKey row = %+v, want %+v", got, want)
 	}
-	if view := d.Credentials(); len(view) != 1 || view[0] != want {
+	if view := d.Credentials(); len(view) != 1 || bare(view[0]) != want {
 		t.Fatalf("the view = %+v, want %+v", view, want)
 	}
 	raw, _ := json.Marshal(d.Credentials())

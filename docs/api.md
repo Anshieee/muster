@@ -445,6 +445,18 @@ an `unavailable` row, every peer's row) and **absent never means none held**; `s
 `source` are open sets, so treat a state you do not know as not usable. `grants` stays as
 it is. See `docs/spec/api-http.md`.
 
+**`planLimits` on each `credentials` row says how much of the subscription plan is used**
+(#532): `{available: true, windows: [{window, usedPercent, resetsAt}], fetchedAt}`, or
+`{available: false, reason}`. `window` is `"5h"`, `"weekly"` or `"<model>-<window>"` and is
+an open set (render one you do not know); `usedPercent` is 0–100; `resetsAt` is ISO-8601 UTC.
+It is per credential, not per session, and every row has it, so a missing figure never reads
+as zero: an API key says it has no plan, a sign-in that is out says so, and a provider that
+cannot be read says so. **Your GET never triggers a read**: the service refreshes the figures
+every five minutes on its own and the listing returns the last one, so check `fetchedAt` for
+age. The figures come from the ChatGPT sign-in the service already holds; nothing secret
+leaves the service. The terminal runtime lists no credential rows and so carries none today.
+See `docs/spec/api-http.md`.
+
 **Link and unlink a runtime's credentials** (#498) over `/v1/runtimes/{runtime}/credentials/{provider}/…`,
 behind the **`credentials`** grant, which nothing implies (not `read`, not the legacy
 all-verbs flags, not what `muster service install` enrols, and a signed machine list that
