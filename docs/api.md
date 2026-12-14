@@ -445,6 +445,18 @@ an `unavailable` row, every peer's row) and **absent never means none held**; `s
 `source` are open sets, so treat a state you do not know as not usable. `grants` stays as
 it is. See `docs/spec/api-http.md`.
 
+**`planLimits` on each `credentials` row says how much of the subscription plan is used**
+(#532): `{available: true, windows: [{window, usedPercent, resetsAt}], fetchedAt}`, or
+`{available: false, reason}`. `window` is `"5h"`, `"weekly"` or `"<model>-<window>"` and is
+an open set (render one you do not know); `usedPercent` is 0–100; `resetsAt` is ISO-8601 UTC.
+It is per credential, not per session, and every row has it, so a missing figure never reads
+as zero: an API key says it has no plan, a sign-in that is out says so, and a provider that
+cannot be read says so. **Your GET never triggers a read**: the service refreshes the figures
+every five minutes on its own and the listing returns the last one, so check `fetchedAt` for
+age. The figures come from the ChatGPT sign-in the service already holds; nothing secret
+leaves the service. The terminal runtime lists no credential rows and so carries none today.
+See `docs/spec/api-http.md`.
+
 **Link and unlink a runtime's credentials** (#498) over `/v1/runtimes/{runtime}/credentials/{provider}/…`,
 behind the **`credentials`** grant, which nothing implies (not `read`, not the legacy
 all-verbs flags, not what `muster service install` enrols, and a signed machine list that
@@ -1039,8 +1051,9 @@ that uses a tool reads as two assistant `text` entries with the `tool` between t
 Left out: an errored message, a message from no model, step, snapshot, patch, agent,
 retry, compaction and subtask parts, a tool's metadata and title, a file that is not an
 inline image of the four types (a link, a path, an SVG), and any part the reader cannot
-classify. A delegated sub-task is a separate session in this runtime, so no entry
-carries `parent`.
+classify. A delegated sub-task is a session of its own in this runtime; its entries
+are read from that session and arrive **nested under the `task` call that started it**,
+each with `parent` set to that call's id (muster #531, see **Sub-tasks** below).
 
 It is read **while a message is still being written**: the settled parts of the message
 in flight are returned as they settle, and nothing past an unsettled part (a text still
@@ -1067,6 +1080,20 @@ tool call that started it (its first message, the prompt it was given, is a `tex
 entry with role `user` and the same `parent`). They arrive in the same pages, merged
 by time with the conversation's. The cursor therefore holds a position per sub-task
 still being read and can be a few hundred bytes; pass it back unchanged.
+
+For `opencode` the same holds, with a different order: a sub-task's entries follow the
+`tool` entry of the call that started it, in the sub-task's own order, never merged by
+time with the parent's and never flattened into them. The runtime records the sub-task's
+session on the call, and the reader believes it only when that session names the session
+being read as its own parent; a call whose session is missing, gone or someone else's has
+no entries under it. While the call runs it goes out `running`, the sub-task's entries
+follow as the sub-task writes them (a viewer sees them live, and the event feed says the
+record grew), and when the call finishes the same call goes out again, complete, after
+what is left of the sub-task: the rule is still *replace by `tool.id`*. A sub-task that
+starts its own is read in turn, each level's `parent` being its own call, to three levels
+below the session you hold; a call deeper than that has no entries. An image inside a
+sub-task is left out (it has no media reference). The sub-task is read under the same
+`record` grant as its parent.
 
 **Authority.** The `record` grant under a principal table — `read` and `send` do
 not stand in for it, and it is in no default set (`muster service install` does not

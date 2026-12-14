@@ -96,10 +96,46 @@ SUM_LOCAL=$(shasum -a 256 "${DEST}/muster" | cut -d' ' -f1)
 }
 
 # 3. The state directory, as a tarball taken on the target.
-run "tar -czf /tmp/fleet-state-${STAMP}.tgz -C ${FLEET_STATE_DIR} ." >/dev/null 2>&1 || {
-	echo "backup: could not archive ${FLEET_STATE_DIR}" >&2; exit 1; }
-fetch "/tmp/fleet-state-${STAMP}.tgz" "${DEST}/state.tgz"
-run "rm -f /tmp/fleet-state-${STAMP}.tgz"
+#
+# The service is running while this is taken, so tar can catch a file mid-write.
+# GNU tar then exits 1 with "file changed as we read it": that is a warning,
+# not a failure — the archive is complete apart from the file it caught. A
+# backup step that refuses on exactly the busy machine is the one that gets
+# skipped (#579), so exit 1 keeps the archive and is reported. Exit 2 and above
+# is still fatal. (BSD tar on the macOS hosts does not use exit 1 for this, but
+# the same rule holds: 1 is not an archive to throw away.)
+TARBALL="/tmp/fleet-state-${STAMP}.tgz"
+TAR_LOG="/tmp/fleet-tar-${STAMP}.err"
+if run "tar -czf ${TARBALL} -C ${FLEET_STATE_DIR} . 2>${TAR_LOG}"; then
+	TAR_RC=0
+else
+	TAR_RC=$?
+fi
+TAR_ERR=$(run "cat ${TAR_LOG} 2>/dev/null") || TAR_ERR=""
+if [ "$TAR_RC" -eq 1 ]; then
+	echo "backup: warning — tar exited 1 archiving ${FLEET_STATE_DIR}; a live file changed as it was read. Keeping the archive." >&2
+	if [ -n "$TAR_ERR" ]; then
+		printf '%s\n' "$TAR_ERR" >&2
+	fi
+elif [ "$TAR_RC" -ne 0 ]; then
+	echo "backup: could not archive ${FLEET_STATE_DIR} (tar exit ${TAR_RC})" >&2
+	if [ -n "$TAR_ERR" ]; then
+		printf '%s\n' "$TAR_ERR" >&2
+	fi
+	run "rm -f ${TARBALL} ${TAR_LOG}"
+	exit 1
+fi
+
+# Read the archive back before trusting it. A tar killed mid-write, or one that
+# ran out of disk, still leaves a file — only listing the stream proves it is
+# intact. This is also what makes accepting exit 1 safe.
+if ! run "tar -tzf ${TARBALL}" >/dev/null 2>&1; then
+	echo "backup: ${TARBALL} does not list back — the archive is truncated or unreadable" >&2
+	run "rm -f ${TARBALL} ${TAR_LOG}"
+	exit 1
+fi
+fetch "${TARBALL}" "${DEST}/state.tgz"
+run "rm -f ${TARBALL} ${TAR_LOG}"
 
 # 4. The manifest — what this backup is, and what putting it back should produce.
 cat > "${DEST}/manifest.json" <<EOF

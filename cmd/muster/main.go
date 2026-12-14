@@ -900,6 +900,9 @@ func main() {
 	// the only party that ever refreshes the sign-in; sessions get an access token.
 	stopGrant := func() {}
 	var grantRefresher *grant.Refresher
+	// muster #532: the plan's usage figures, read on the poller's own interval with
+	// the sign-in's access token; a client's request only returns the last reading.
+	var planUsage *grant.UsagePoller
 	// muster #498: the sign-in's start-and-poll pair for the credentials routes, and the
 	// variables clients link over them. Both live under the state directory, so a
 	// machine with none has neither and those routes answer unsupported.
@@ -913,13 +916,21 @@ func main() {
 		grantLogins = grant.NewLogins(grantCtx, grantStore, grant.NewClient())
 		linkedEnv = sessionenv.NewLinked(stateDir)
 		grantDone := make(chan struct{})
+		usageDone := make(chan struct{})
 		go func() {
 			defer close(grantDone)
 			grantRefresher.Run(grantCtx)
 		}()
+		planUsage = grant.NewUsagePoller(grantRefresher,
+			grant.WithUsageLogf(func(format string, args ...any) { log.Printf("muster: "+format, args...) }))
+		go func() {
+			defer close(usageDone)
+			planUsage.Run(grantCtx)
+		}()
 		stopGrant = func() {
 			grantCancel()
 			<-grantDone
+			<-usageDone
 		}
 	}
 	if getenv("FLEET_RUNTIME_OPENCODE", "") == "1" {
@@ -1044,7 +1055,7 @@ func main() {
 				// muster #451: sessions whose provider policy permits openai get this
 				// machine's ChatGPT sign-in as an access token, and follow its renewals.
 				if grantRefresher != nil {
-					opts = append(opts, opencode.WithGrant(grantRefresher))
+					opts = append(opts, opencode.WithGrant(grantRefresher), opencode.WithPlanUsage(planUsage))
 				}
 				// muster #498: what the credentials routes link and sign in, reaching sessions
 				// beside the declared sessionEnv entries.

@@ -57,6 +57,13 @@ func withPolicy(entries ...string) func(*Driver) {
 	}
 }
 
+// bare is a row without its plan figures, which the tests of #497 do not compare:
+// #532's own tests (planlimits_test.go) say what they hold.
+func bare(c fleet.RuntimeCredential) fleet.RuntimeCredential {
+	c.PlanLimits = nil
+	return c
+}
+
 func row(provider string, kind fleet.CredentialKind, source fleet.CredentialSource, state fleet.CredentialState) fleet.RuntimeCredential {
 	return fleet.RuntimeCredential{Provider: provider, Kind: kind, Source: source, State: state}
 }
@@ -70,7 +77,7 @@ func TestCredentials_AnOperatorKeyIsListedWithoutTheEngineOnAnyPath(t *testing.T
 	d, _ := newIsolatedDriver(t, WithSessionEnv([]sessionenv.Entry{{Name: openaiKeyEnv, FromFile: keyFile(t, "sk-REAL-VALUE")}}))
 	got := d.Credentials()
 	want := []fleet.RuntimeCredential{row("openai", fleet.CredentialAPIKey, fleet.SourceOperatorEnv, fleet.CredentialUsable)}
-	if len(got) != 1 || got[0] != want[0] {
+	if len(got) != 1 || bare(got[0]) != want[0] {
 		t.Fatalf("Credentials = %+v, want %+v", got, want)
 	}
 }
@@ -150,7 +157,7 @@ func TestCredentials_EachSourceAndState(t *testing.T) {
 				t.Fatalf("Credentials = %+v, want %d rows", got, len(tc.want))
 			}
 			for i, w := range tc.want {
-				g := got[i]
+				g := bare(got[i])
 				reason := g.Reason
 				g.Reason = ""
 				if g != w {

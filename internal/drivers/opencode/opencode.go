@@ -37,15 +37,25 @@
 // Close and Shutdown kill the whole process group and remove the session's
 // scoped HOME/TMPDIR/XDG directory, so nothing outlives the session.
 //
-// Three limits are stated here so nobody reads more into it than it does. The
+// Four limits are stated here so nobody reads more into it than it does. The
 // model-provider key a session needs is in its environment, and opencode
 // exposes that environment to its tool shell: isolation scopes every OTHER
 // credential and cannot protect the model key itself, so give each lane its
 // own spend-capped key. The filesystem is not confined unless the create asks
 // for a sandbox (sandbox.go, #281): without one a session can read what the
-// service user can. And the
-// working directory's AGENTS.md and CLAUDE.md reach the runtime (up to 64 KB;
-// @path imports are not followed by one of the harnesses measured).
+// service user can. The working directory's AGENTS.md and CLAUDE.md reach the
+// runtime (up to 64 KB; @path imports are not followed by one of the harnesses
+// measured). The
+// session's own server credential lets its holder add a tool server at runtime
+// through opencode's API (`POST /mcp`), which starts a child process: measured
+// on 1.18.3, reaching that authenticated route still needs the tool shell (its
+// fetch tool sends a fixed GET, with no method, body or auth header), so it
+// grants no authority the shell did not already have, and the child runs in the
+// same sandbox and process group and is reaped with the session. Recheck that
+// on the supported runtime, which has moved past that measurement; an operator
+// tool server that can make arbitrary HTTP requests is equivalent to granting a
+// shell (install.md, "Tool servers the operator gives opencode sessions";
+// muster #514).
 //
 // A consequence operators will meet: a session no longer sees the service
 // user's own opencode login or configuration (HOME is the session's). The
@@ -301,6 +311,10 @@ type Driver struct {
 	feedMu     sync.Mutex
 	feeds      map[*busFeed]struct{}
 
+	// kids says which session a sub-task's session belongs to, learned when a
+	// record read verified the link (recordchild.go, muster #531).
+	kids kidMap
+
 	// wedgeTimeoutRun, wedgeTimeoutSpan and wedgeAnswerWait decide when a runtime that
 	// accepts requests and never answers is replaced (wedge.go, muster #563): that many
 	// requests in a row timed out, each after waiting at least wedgeAnswerWait, over at
@@ -363,6 +377,9 @@ type Driver struct {
 	// subscription; nil when there is none.
 	grants      GrantSource
 	grantCancel func()
+	// planUsage is the last reading of the plan's usage figures (WithPlanUsage,
+	// muster #532); nil when none is read.
+	planUsage PlanUsageSource
 	// credRules is the operator's rule for which credential a session runs on
 	// (WithCredentialRules, muster #458); empty leaves the documented default.
 	credRules credrule.Rules

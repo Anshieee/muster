@@ -232,7 +232,9 @@ GET /v1/runtimes
                      "credentials": [ { "provider": "openai",      ← which provider credentials this machine can give a
                                         "kind": "api-key",            session (#497); absent when the runtime cannot say,
                                         "source": "operator-env",     this machine's own rows only
-                                        "state": "usable" } ] },
+                                        "state": "usable",
+                                        "planLimits": { "available": false,   ← how much of the plan is used (#532);
+                                                        "reason": "..." } } ] },       an API key has no plan
                    { "machine": "...", "runtime": "...",         ← enabled, no working driver
                      "status": "unavailable",
                      "cause": "probe-timeout",
@@ -416,6 +418,20 @@ RuntimeCredential {
   source   : "operator-env" | "grant" | "linked" | "engine-store" // open on read
   state    : "usable" | "signed-out" | "revoked" | "degraded"   // open on read
   reason?  : string                                    // one sentence for a person; present unless state is "usable"
+  planLimits? : PlanLimits                             // how much of the plan is used (#532); see below
+}
+
+PlanLimits {
+  available   : bool            // true only when `windows` holds figures the service read
+  reason?     : string          // one sentence for a person; present when available is false
+  windows?    : PlanWindow[]    // one per usage window; present only when available
+  fetchedAt?  : timestamp       // when the service read the figures; present when available
+}
+
+PlanWindow {
+  window      : string          // "5h" | "weekly" | "<model>-<window>" ... open on read
+  usedPercent : number          // 0-100 (may exceed 100 while the plan is over its limit)
+  resetsAt    : timestamp       // ISO-8601 UTC
 }
 ```
 
@@ -423,7 +439,8 @@ RuntimeCredential {
   service, and neither does a `reason`: it names the variable an operator declared
   (`OPENAI_API_KEY`) and never the file behind it or any of its content.
 - **It is answered from what the service holds, with no request to the runtime or to a
-  provider**, like the rest of the row, so it is the same with the runtime's program off
+  provider** (`planLimits` is the last reading of an interval the service keeps, below),
+  like the rest of the row, so it is the same with the runtime's program off
   every `PATH`. The one read it makes is of each declared key file, to say whether a
   session created now would find a usable value there; it is read fresh, as a create
   reads it, so a repaired or rotated file shows at the next listing.
@@ -447,6 +464,23 @@ RuntimeCredential {
 - `source: "grant"` is the subscription sign-in this service stores and renews (muster
   #451), `kind: "subscription"`. Its `state` is the grant's own, with `ok` read as
   `usable`, and its `reason` is the grant's.
+- **`planLimits` says how much of the credential's subscription plan is used** (muster
+  #532): the 5-hour window, the weekly window, and any window the plan keeps for one
+  model, each with `usedPercent` and `resetsAt`. It is machine-level, one entry set per
+  credential row, never per session. Every row carries it, so a client never reads a
+  missing figure as zero: a row with no figure says `{available: false, reason}` — an API
+  key (billed by use, no plan), a sign-in that is out or refused, a machine that reads no
+  usage, the provider's usage endpoint down or answering in a shape the service does not
+  read, or no reading made yet. A key with no `planLimits` at all comes from a build that
+  predates #532. **`window` is an open set**: render a name you do not know as it is and
+  never drop the entry. **A client's GET never makes the request.** The service reads the
+  figures on an interval of its own (five minutes) from the provider, with the sign-in's
+  access token it already holds and renews, and the listing returns the last reading;
+  `fetchedAt` says how old it is, so treat a `fetchedAt` older than a few intervals as
+  stale. The provider's usage endpoint is undocumented and may change without notice;
+  that reads as `available: false`, never an error. No token, header, path or raw answer
+  is in the field, an event or a log. Today only the `grant` row (the ChatGPT sign-in) can
+  carry figures; the terminal runtime reports no credential rows, so it carries none.
 - `source: "engine-store"` would be the runtime's own credential store, and it is
   **listed only where sessions actually read it** under this service's isolation. The
   opencode runtime's sessions each run with a data directory of their own, so the store

@@ -233,6 +233,41 @@ type RuntimeCredential struct {
 	// Reason is one sentence for a person, present unless State is usable. It names
 	// no path and none of the value.
 	Reason string `json:"reason,omitempty"`
+	// PlanLimits is how much of the plan this credential's subscription has used
+	// (muster #532). Present on every row the service reports: a credential with no
+	// plan windows says so (available false and a reason), so a client never reads
+	// a missing figure as zero. Absent only on a row from a build before #532.
+	PlanLimits *PlanLimits `json:"planLimits,omitempty"`
+}
+
+// PlanWindow is one usage window of a subscription plan.
+type PlanWindow struct {
+	// Window names the window: "5h", "weekly", or "<model>-<window>" for a window
+	// the plan keeps for one model. The set is open on read: a client renders a
+	// name it does not recognise as it is, and never drops the entry.
+	Window string `json:"window"`
+	// UsedPercent is how much of the window is used, 0 to 100 (it may exceed 100
+	// while a plan is over its limit).
+	UsedPercent float64 `json:"usedPercent"`
+	// ResetsAt is when the window starts again, in UTC.
+	ResetsAt Timestamp `json:"resetsAt"`
+}
+
+// PlanLimits is the subscription plan's usage figures for one credential (muster
+// #532). The service reads them on its own bounded interval and never when a client
+// asks, so FetchedAt says how old they are. It carries no token, path or raw
+// provider answer.
+type PlanLimits struct {
+	// Available is true when Windows holds figures the service read.
+	Available bool `json:"available"`
+	// Reason is one sentence for a person when Available is false: an API key has
+	// no plan, the sign-in is out, the provider's answer could not be read.
+	Reason string `json:"reason,omitempty"`
+	// Windows is one entry per usage window; present only when Available.
+	Windows []PlanWindow `json:"windows,omitempty"`
+	// FetchedAt is when the figures were read from the provider, present when
+	// Available. A reading older than a few intervals is stale and says so.
+	FetchedAt *Timestamp `json:"fetchedAt,omitempty"`
 }
 
 // GrantState is where a provider sign-in stands (muster #451). The set is open on
