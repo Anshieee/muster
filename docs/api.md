@@ -1940,6 +1940,14 @@ unchanged: `respond` answers the current tab, with the nonce the same read gave.
   touch … && echo done This command requires approval Do you want to proceed?` —
   and `kind` is `tool-permission`. Show it; do not parse it. Two calls that share a
   leading word have different nonces.
+  When the dialog is taller than the screen and its opening rule is above the
+  capture, its footer still anchors the question from the top of the capture
+  (#581): the hook's reason is kept while it fits in the 32-row bound, and the
+  runtime's `[settings] Edit settings.json to update hooks` row is chrome, not
+  part of the question. `questionLines` carries the same rows with their line
+  breaks (fall back to `question` when absent), and `questionPartial: true` says
+  rows above the capture were cut off — show that the question is partial and
+  offer the raw screen. Neither field is part of `nonce`.
 - **A permission dialog's auto-deny countdown is a field, not text** (#353). Recent
   runtime versions add an unattended-session row to a tool-permission dialog
   ("will automatically deny this request in 1:13", and in later versions

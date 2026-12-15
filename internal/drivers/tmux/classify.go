@@ -179,6 +179,30 @@ func hasAmendFooter(line string) bool {
 	return strings.Contains(strings.ToLower(line), strings.ToLower(amendFooter))
 }
 
+// hasAmendFooterFrom reports whether any row from the given index on carries
+// the tool-permission dialog's footer. It is asked before the menu scan when a
+// dialog's opening rule is above the capture window (muster#581).
+func hasAmendFooterFrom(lines []string, from int) bool {
+	if from < 0 {
+		from = 0
+	}
+	for _, raw := range lines[from:] {
+		if hasAmendFooter(strings.TrimSpace(raw)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHookSettingsHint reports whether a row is the runtime's pointer to where
+// the hook that raised this dialog is configured: "[settings] Edit
+// settings.json to update hooks". It is chrome under the hook's reason, not
+// part of the question (muster#581).
+func isHookSettingsHint(line string) bool {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	return strings.HasPrefix(lower, "[settings]") && strings.Contains(lower, "hooks")
+}
+
 // dialogOverflowRow is the row a dialog paints between its options and its
 // footer when what it asks about is longer than it shows:
 //
@@ -1177,6 +1201,15 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	// dialog or something higher up.
 	stray, footerAdjacent, footerStray := false, false, false
 	ruleSeen := from > 0 && isRule(s.lines[from-1])
+	// A tool-permission dialog whose opening rule is above the capture still
+	// paints its own footer. That footer is enough to know the rows above it
+	// are the dialog's call and question rather than transcript, so read from
+	// the top of the capture instead of only the fixed window (muster#581).
+	topOffScreen := false
+	if !hasPane && from > 0 && !ruleSeen && hasAmendFooterFrom(s.lines, from) {
+		from = 0
+		topOffScreen = true
+	}
 	// autoDeny is the seconds left on the unattended-session countdown, or -1
 	// when the dialog shows none (muster#353).
 	autoDeny := -1
@@ -1243,6 +1276,11 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 			// into AutoDenyAt and the row is dropped, leaving every other
 			// state of the loop as if it had not been drawn (muster#353).
 			autoDeny = secs
+			continue
+		}
+		if len(p.Options) == 0 && isHookSettingsHint(line) {
+			// Where the hook is configured is runtime chrome under its reason,
+			// not part of the ask (muster#581).
 			continue
 		}
 		wasGap := gap
@@ -1502,8 +1540,9 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	// dropped at the header, and a window that starts inside a tall dialog is
 	// widened to its opening rule and no further (dialogTop). So two reads of one
 	// screen report one question and one nonce. A capture that itself cuts the
-	// dialog off above its header finds none, and reads the last few rows as it
-	// always did.
+	// dialog off above its opening rule keeps the last few rows as it always did
+	// — except for a tool-permission dialog, whose own footer anchors the
+	// question from the top of the capture and marks it partial (muster#581).
 	keep := unanchoredQuestionRows
 	if headerRow >= 0 {
 		keep = maxQuestionRows
@@ -1513,11 +1552,24 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		// all the question, and a bound of three cut the command off (muster#323).
 		question = question[min(bodyStart, len(question)):]
 		keep = maxQuestionRows
+	} else if amend && (ruleSeen || topOffScreen) {
+		// A footer that identifies a tool-permission dialog anchors the question
+		// even when its opening rule is above the capture (muster#581): the rows
+		// from the top of the capture down to its options are the call and hook
+		// reason, and a bound of three cut off both.
+		if ruleSeen {
+			question = question[min(bodyStart, len(question)):]
+		}
+		keep = maxQuestionRows
 	}
 	if n := len(question); n > keep {
 		question = question[n-keep:]
 	}
 	p.Question = strings.Join(question, " ")
+	if len(question) > 0 {
+		p.QuestionLines = append([]string(nil), question...)
+	}
+	p.QuestionPartial = topOffScreen && !ruleSeen
 	if autoDeny >= 0 {
 		at := promptNow().Add(time.Duration(autoDeny) * time.Second).Truncate(time.Second)
 		p.AutoDenyAt = &at
@@ -1949,6 +2001,9 @@ func unnumberedMenu(lines []string) *fleet.SessionPrompt {
 		}
 	}
 	p.Question = strings.Join(question, " ")
+	if len(question) > 0 {
+		p.QuestionLines = append([]string(nil), question...)
+	}
 	return p
 }
 
