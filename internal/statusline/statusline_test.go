@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +13,14 @@ import (
 )
 
 var now = time.Unix(1785760000, 0)
+
+// needsSh skips a test whose subject is a status line command run through sh.
+func needsSh(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("runs the person's status line command through sh (windows, #303)")
+	}
+}
 
 func TestWindowName(t *testing.T) {
 	for in, want := range map[string]string{
@@ -130,7 +139,7 @@ func ownLine(t *testing.T, path, tag string) {
 func TestOwnCommandFollowsTheLayersTheSessionReads(t *testing.T) {
 	home := t.TempDir()
 	project := t.TempDir()
-	doc := []byte(`{"cwd":"` + project + `"}`)
+	doc := []byte(`{"cwd":` + strconv.Quote(project) + `}`)
 	opts := Options{Home: home, ConfigDir: filepath.Join(home, ".claude")}
 
 	if got := OwnCommand(doc, opts); got != "" {
@@ -171,6 +180,7 @@ func TestOwnCommandFollowsTheLayersTheSessionReads(t *testing.T) {
 }
 
 func TestRelayRecordsTheFiguresAndThePersonsOwnStatusLineStillRenders(t *testing.T) {
+	needsSh(t)
 	home := t.TempDir()
 	project := t.TempDir()
 	own := filepath.Join(home, ".claude", "settings.json")
@@ -183,7 +193,7 @@ func TestRelayRecordsTheFiguresAndThePersonsOwnStatusLineStillRenders(t *testing
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "s-1")
-	doc := `{"cwd":"` + project + `","rate_limits":{"seven_day":{"used_percentage":94,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}}`
+	doc := `{"cwd":` + strconv.Quote(project) + `,"rate_limits":{"seven_day":{"used_percentage":94,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}}`
 	var out bytes.Buffer
 	err := Relay(context.Background(), strings.NewReader(doc), &out, Options{
 		Dir: dir, Credential: "default", Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now },
@@ -208,7 +218,7 @@ func TestRelayRecordsTheFiguresAndThePersonsOwnStatusLineStillRenders(t *testing
 func TestRelayWithNoStatusLineOfItsOwnPrintsNothingAndStillRecords(t *testing.T) {
 	home := t.TempDir()
 	dir := filepath.Join(t.TempDir(), "s-1")
-	doc := `{"cwd":"` + t.TempDir() + `","rate_limits":{"five_hour":{"used_percentage":1,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}}`
+	doc := `{"cwd":` + strconv.Quote(t.TempDir()) + `,"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}}`
 	var out bytes.Buffer
 	if err := Relay(context.Background(), strings.NewReader(doc), &out, Options{
 		Dir: dir, Credential: "c-1", Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now },
@@ -224,6 +234,7 @@ func TestRelayWithNoStatusLineOfItsOwnPrintsNothingAndStillRecords(t *testing.T)
 }
 
 func TestRelayNeverFailsTheLineForItsOwnReasons(t *testing.T) {
+	needsSh(t)
 	home := t.TempDir()
 	// Its directory cannot be created, the person's command fails and hangs: still no error and no output of its own.
 	ownLineFail := filepath.Join(home, ".claude", "settings.json")

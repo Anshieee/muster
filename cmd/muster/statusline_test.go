@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -53,7 +54,7 @@ func TestRelaySubcommandRecordsFiguresAndAlwaysExitsZero(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
-	doc := `{"cwd":"` + t.TempDir() + `","rate_limits":{"seven_day":{"used_percentage":94,"resets_at":4102444800}}}`
+	doc := `{"cwd":` + strconv.Quote(t.TempDir()) + `,"rate_limits":{"seven_day":{"used_percentage":94,"resets_at":4102444800}}}`
 	var out bytes.Buffer
 	if code := runStatusLineRelay([]string{"--dir", dir, "--credential", "default", "--isolated"}, strings.NewReader(doc), &out); code != 0 {
 		t.Fatalf("exit %d", code)
