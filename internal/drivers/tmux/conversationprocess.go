@@ -102,6 +102,15 @@ type liveConversationSource struct {
 // corroborating. A fleet's listing is dominated by such questions; a session
 // whose runtime wrote no record costs one failed file open and no `ps`.
 func (d *Driver) liveConversationSource(ctx context.Context, pid int, cwd string) liveConversationSource {
+	return d.liveConversationSourceWith(ctx, pid, cwd, d.processStartedAt)
+}
+
+// liveConversationSourceWith is liveConversationSource with the start-time read
+// handed in. A listing passes the one it shares across its sessions so a cold
+// lookup costs one batched `ps` for the whole listing (#593); everything else
+// passes processStartedAt, which asks about one pid.
+func (d *Driver) liveConversationSourceWith(ctx context.Context, pid int, cwd string,
+	startedAt func(context.Context, int) (time.Time, error)) liveConversationSource {
 	if d.processSessionsRoot == "" {
 		return liveConversationSource{}
 	}
@@ -114,7 +123,7 @@ func (d *Driver) liveConversationSource(ctx context.Context, pid int, cwd string
 			if why != "" {
 				return liveConversation{evidence: why}
 			}
-			started, err := d.processStartedAt(ctx, pid)
+			started, err := startedAt(ctx, pid)
 			if err != nil {
 				return liveConversation{evidence: fmt.Sprintf("the start time of the process now running under pid %d could not be read, "+
 					"so the per-process record could not be corroborated", pid)}

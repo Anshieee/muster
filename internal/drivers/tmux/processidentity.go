@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // ProcessIdentity is one OS process, resolved live and never cached across a
@@ -245,4 +248,159 @@ func (d *Driver) processStartedAt(ctx context.Context, pid int) (time.Time, erro
 		return time.Time{}, fmt.Errorf("pid %d: unrecognised ps output %q: %w", pid, line, err)
 	}
 	return t, nil
+}
+
+// startRead is one process's start time as one batched read answered it: the
+// time, or the reason there is none. It carries the same two answers
+// processStartedAt gives for one pid, so a caller cannot tell which read made it.
+type startRead struct {
+	at  time.Time
+	err error
+}
+
+// processStartTimesChunk bounds how many pids one batched `ps` is asked about,
+// so an unusually large fleet cannot build a command line the OS refuses.
+const processStartTimesChunk = 256
+
+// processStartTimes reads the start time of every pid in pids with one `ps` per
+// processStartTimesChunk pids, instead of one per pid (#593). On a machine where
+// a process spawn is the dear part of a lookup, a fleet's cold listing paid that
+// spawn once per session.
+//
+// It is the same question processStartedAt asks, so it keeps that function's
+// contract: the answer is read from the OS now and is never cached here. The
+// caller holds the result for the one listing it was read for and drops it
+// (listingStartTimes); a later listing reads again, which is what keeps #116's
+// "authoritative, not cached" claim true of the batched path too.
+//
+// Each requested pid gets an entry. A pid the OS reported nothing for is "no such
+// process", exactly as processStartedAt says it; a line that does not parse is
+// that pid's own error, not the batch's. The returned error is non-nil only when
+// the read as a whole could not be made (the program did not run, the caller gave
+// up, nothing at all came back from a failed run), and the caller then asks
+// per pid as it always did. A non-zero exit that still printed rows is `ps`
+// saying some pid is gone, which is not a failed read.
+func (d *Driver) processStartTimes(ctx context.Context, pids []int) (map[int]startRead, error) {
+	out := make(map[int]startRead, len(pids))
+	for len(pids) > 0 {
+		n := len(pids)
+		if n > processStartTimesChunk {
+			n = processStartTimesChunk
+		}
+		chunk := pids[:n]
+		pids = pids[n:]
+
+		list := make([]string, len(chunk))
+		for i, pid := range chunk {
+			list[i] = strconv.Itoa(pid)
+		}
+		raw, err := d.psRun(ctx, d.psBin, "-o", "pid=,lstart=", "-p", strings.Join(list, ","))
+		if killedMidRead(err) {
+			// The read was cut short (the caller's deadline, a signal): whatever
+			// was printed may be a part, and a pid missing from a part is not a
+			// pid that is gone.
+			return nil, err
+		}
+		rows := parsePIDStartTimes(string(raw))
+		if err != nil && len(rows) == 0 {
+			return nil, err
+		}
+		for _, pid := range chunk {
+			if r, ok := rows[pid]; ok {
+				out[pid] = r
+			} else {
+				out[pid] = startRead{err: fmt.Errorf("pid %d: no such process", pid)}
+			}
+		}
+	}
+	return out, nil
+}
+
+// killedMidRead reports whether err is the program ending on a signal rather
+// than exiting by itself — which is what a cancelled command looks like. A
+// program that exited with a status, the way `ps` does when a named pid does not
+// exist, is not.
+func killedMidRead(err error) bool {
+	var ee *exec.ExitError
+	return errors.As(err, &ee) && ee.ExitCode() < 0
+}
+
+// parsePIDStartTimes parses `ps -o pid=,lstart=` output, one process a line.
+// The start time is everything after the pid, with its own inner spacing kept:
+// lstart pads a single-digit day, and psStartTimeLayout expects that.
+func parsePIDStartTimes(out string) map[int]startRead {
+	rows := map[int]startRead{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		sp := strings.IndexAny(line, " \t")
+		if sp < 0 {
+			continue
+		}
+		pid, err := strconv.Atoi(line[:sp])
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(line[sp:])
+		t, err := time.ParseInLocation(psStartTimeLayout, text, time.Local)
+		if err != nil {
+			rows[pid] = startRead{err: fmt.Errorf("pid %d: unrecognised ps output %q: %w", pid, text, err)}
+			continue
+		}
+		rows[pid] = startRead{at: t}
+	}
+	return rows
+}
+
+// listingStartTimes serves the start times one listing's cold lookups need from
+// one batched read, taken the first time any of them asks (#593). It lives for
+// exactly one listing — the listing builds it and lets it go — so nothing is
+// carried from one listing to the next.
+//
+// A listing in which every lookup hits the store's memo never asks, and costs no
+// `ps` at all. If the batched read could not be made, each pid is asked for on
+// its own, as before: slower, never wrong.
+type listingStartTimes struct {
+	d    *Driver
+	pids []int
+
+	mu   sync.Mutex
+	read bool
+	rows map[int]startRead
+	took time.Duration
+}
+
+func (d *Driver) newListingStartTimes(pids []int) *listingStartTimes {
+	return &listingStartTimes{d: d, pids: pids}
+}
+
+// startedAt has processStartedAt's signature and answers, so it plugs in where
+// that function did.
+func (l *listingStartTimes) startedAt(ctx context.Context, pid int) (time.Time, error) {
+	l.mu.Lock()
+	if !l.read {
+		l.read = true
+		start := time.Now()
+		l.rows, _ = l.d.processStartTimes(ctx, l.pids)
+		l.took = time.Since(start)
+	}
+	r, ok := l.rows[pid]
+	l.mu.Unlock()
+	if !ok {
+		// The batch could not be made, or this pid was not in it.
+		return l.d.processStartedAt(ctx, pid)
+	}
+	return r.at, r.err
+}
+
+// note records how long the batched read took, when one was made, so a startup
+// line can say how much of a cold listing it was.
+func (l *listingStartTimes) note(ctx context.Context) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.read && l.rows != nil {
+		driver.NotePhase(ctx, "list.conversations.starttimes", time.Now().Add(-l.took))
+	}
 }
