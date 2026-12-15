@@ -232,6 +232,18 @@ type SessionSpec struct {
 	// project level, because an agent defined at user level is not loaded.
 	IsolateConfiguration bool `json:"isolateConfiguration,omitempty"`
 
+	// StatusLinePlanLimits opts the session in or out of the service's relay of the
+	// agent CLI's status line (muster #577). The CLI reports the plan's usage
+	// windows only to its status line command, so a session that is to carry them
+	// is started with the service's own command in that slot; the command passes
+	// the CLI's document through to the person's own status line, which keeps
+	// working. nil is the machine's default, which is off unless the service's
+	// configuration turns it on; true and false override it for this session. With
+	// it off the service changes nothing about the CLI's status line. A driver that
+	// cannot relay refuses an explicit true as unsupported; the settings of a create
+	// that sends true must not name statusLine.
+	StatusLinePlanLimits *bool `json:"statusLinePlanLimits,omitempty"`
+
 	// Sandbox asks for an operating-system sandbox around the session's process
 	// and everything it starts (muster #281): file access, unix-socket connects
 	// and system-service lookups denied outside what is granted. See SandboxSpec.

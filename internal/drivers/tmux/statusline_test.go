@@ -1,0 +1,390 @@
+package tmux
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/statusline"
+)
+
+// muster #577: the opt-in to relaying the engine's status line, and the plan
+// figures that come back through it.
+
+const testRelayExe = "/opt/muster dir/muster"
+
+var statusLineNow = time.Unix(1785760000, 0)
+
+func relayDriver(t *testing.T, f *fakeMux, exe string, defaultOn bool, opts ...Option) (*Driver, string) {
+	t.Helper()
+	return specDriver(t, f, append([]Option{WithStatusLineRelay(exe, defaultOn)}, opts...)...)
+}
+
+// settingsArgs is every value the command line gives the CLI's --settings.
+func settingsArgs(argv []string) []string {
+	var out []string
+	for i := 0; i < len(argv)-1; i++ {
+		if argv[i] == "--settings" {
+			out = append(out, argv[i+1])
+		}
+	}
+	return out
+}
+
+func readRelaySettings(t *testing.T, path string) map[string]json.RawMessage {
+	t.Helper()
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(readAgentFile(t, path)), &doc); err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return doc
+}
+
+func TestStatusLine_OffByDefaultTheServiceChangesNothingAboutTheStatusLine(t *testing.T) {
+	f := twoSessions()
+	d, stateDir := relayDriver(t, f, testRelayExe, false)
+	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "plain", Cwd: "/work/x"}); err != nil {
+		t.Fatal(err)
+	}
+	argv := agentArgv(newSessionArgv(f))
+	if got := settingsArgs(argv); len(got) != 0 {
+		t.Errorf("a session that did not opt in got --settings %v", got)
+	}
+	if strings.Contains(strings.Join(argv, " "), "statusLine") || strings.Contains(strings.Join(argv, " "), "statusline-relay") {
+		t.Errorf("the status line reached the command line: %v", argv)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, statusLineDirName)); !os.IsNotExist(err) {
+		t.Errorf("a session that did not opt in left a relay directory: %v", err)
+	}
+}
+
+func TestStatusLine_OffLeavesTheCreatesOwnSettingsExactlyAsTheyWere(t *testing.T) {
+	f := twoSessions()
+	d, _ := relayDriver(t, f, testRelayExe, false)
+	_, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{
+		Name: "plain", Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass,
+		Settings: json.RawMessage(`{"skipDangerousModePermissionPrompt": true}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := settingsArgs(agentArgv(newSessionArgv(f)))
+	if len(got) != 1 || got[0] != `{"skipDangerousModePermissionPrompt":true}` {
+		t.Errorf("--settings = %v, want the create's own, compacted", got)
+	}
+}
+
+func TestStatusLine_OptInPutsTheRelayInTheOnlySettingsFile(t *testing.T) {
+	f := twoSessions()
+	d, stateDir := relayDriver(t, f, testRelayExe, false)
+	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{
+		Name: "relayed", Cwd: "/work/x", StatusLinePlanLimits: boolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	argv := agentArgv(newSessionArgv(f))
+	got := settingsArgs(argv)
+	if len(got) != 1 {
+		t.Fatalf("--settings given %d times: %v (the CLI applies none of several)", len(got), got)
+	}
+	if !strings.HasPrefix(got[0], filepath.Join(stateDir, statusLineDirName)) {
+		t.Errorf("--settings %q is not a file under the state directory's statusline directory", got[0])
+	}
+	if info, err := os.Stat(got[0]); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("settings file: %v %v, want owner-only", info, err)
+	}
+	doc := readRelaySettings(t, got[0])
+	var line struct{ Type, Command string }
+	if err := json.Unmarshal(doc["statusLine"], &line); err != nil || line.Type != "command" {
+		t.Fatalf("statusLine = %s (%v)", doc["statusLine"], err)
+	}
+	dir := filepath.Dir(got[0])
+	want := "'" + testRelayExe + "' statusline-relay --dir '" + dir + "' --credential 'default'"
+	if line.Command != want {
+		t.Errorf("command =\n  %s\nwant\n  %s", line.Command, want)
+	}
+	if strings.Contains(line.Command, "--isolated") {
+		t.Errorf("an ordinary session's relay was told it is isolated: %s", line.Command)
+	}
+}
+
+func TestStatusLine_TheRelayIsToldWhenTheSessionReadsOnlyTheProjectsSettings(t *testing.T) {
+	f := twoSessions()
+	d, _ := relayDriver(t, f, testRelayExe, true)
+	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{
+		Name: "iso", Cwd: "/work/x", IsolateConfiguration: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	argv := agentArgv(newSessionArgv(f))
+	doc := readRelaySettings(t, settingsArgs(argv)[0])
+	if !strings.Contains(string(doc["statusLine"]), "--isolated") {
+		t.Errorf("statusLine = %s, want --isolated", doc["statusLine"])
+	}
+	if _, ok := flagValue(argv, "--setting-sources"); !ok {
+		t.Errorf("the isolation flags were lost: %v", argv)
+	}
+}
+
+func TestStatusLine_TheCreatesOwnSettingsAndTheRelayAreOneFile(t *testing.T) {
+	f := twoSessions()
+	d, _ := relayDriver(t, f, testRelayExe, false)
+	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{
+		Name: "both", Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass, StatusLinePlanLimits: boolPtr(true),
+		Settings: json.RawMessage(`{"skipDangerousModePermissionPrompt":true}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := settingsArgs(agentArgv(newSessionArgv(f)))
+	if len(got) != 1 {
+		t.Fatalf("--settings given %d times: %v", len(got), got)
+	}
+	doc := readRelaySettings(t, got[0])
+	if string(doc["skipDangerousModePermissionPrompt"]) != "true" || doc["statusLine"] == nil {
+		t.Errorf("the one file = %v, want the create's settings and the status line", doc)
+	}
+}
+
+func TestStatusLine_ASettingsObjectThatNamesStatusLineIsRefusedWhenOptedIn(t *testing.T) {
+	f := twoSessions()
+	d, _ := relayDriver(t, f, testRelayExe, false)
+	_, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{
+		Name: "clash", Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass, StatusLinePlanLimits: boolPtr(true),
+		Settings: json.RawMessage(`{"statusLine":{"type":"command","command":"echo hi"}}`),
+	})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorInvalid || !strings.Contains(fe.Message, "statusLine") {
+		t.Fatalf("err = %v, want invalid naming statusLine", err)
+	}
+	if newSessionArgv(f) != nil {
+		t.Error("a refused create started a session")
+	}
+	// The same settings with the opt-in off are the caller's own business.
+	f2 := twoSessions()
+	d2, _ := relayDriver(t, f2, testRelayExe, false)
+	if _, err := d2.Create(context.Background(), testCaller, "k", fleet.SessionSpec{
+		Name: "clash", Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass,
+		Settings: json.RawMessage(`{"statusLine":{"type":"command","command":"echo hi"}}`),
+	}); err != nil {
+		t.Errorf("a create with its own statusLine and no opt-in was refused: %v", err)
+	}
+}
+
+func TestStatusLine_TheCreateOverridesTheMachineDefaultEitherWay(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		defaultOn bool
+		spec      *bool
+		want      bool
+	}{
+		{"machine on, create silent", true, nil, true},
+		{"machine on, create off", true, boolPtr(false), false},
+		{"machine off, create silent", false, nil, false},
+		{"machine off, create on", false, boolPtr(true), true},
+	} {
+		f := twoSessions()
+		d, _ := relayDriver(t, f, testRelayExe, c.defaultOn)
+		if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "n", Cwd: "/work/x", StatusLinePlanLimits: c.spec}); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := len(settingsArgs(agentArgv(newSessionArgv(f)))) == 1; got != c.want {
+			t.Errorf("%s: relayed = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestStatusLine_ADriverThatCannotRelayRefusesAnExplicitAskAndIgnoresADefault(t *testing.T) {
+	cases := map[string]func() (*Driver, *fakeMux){
+		"no binary path": func() (*Driver, *fakeMux) {
+			f := twoSessions()
+			d, _ := relayDriver(t, f, "", true)
+			return d, f
+		},
+		"a replacement builder": func() (*Driver, *fakeMux) {
+			f := twoSessions()
+			d, _ := relayDriver(t, f, testRelayExe, true, WithCommandBuilder(func(fleet.SessionSpec, string) []string { return []string{"agent"} }))
+			return d, f
+		},
+	}
+	for name, mk := range cases {
+		d, f := mk()
+		_, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "n", Cwd: "/work/x", StatusLinePlanLimits: boolPtr(true)})
+		var fe *fleet.Error
+		if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+			t.Errorf("%s: explicit ask: err = %v, want unsupported", name, err)
+		}
+		if newSessionArgv(f) != nil {
+			t.Errorf("%s: a refused create started a session", name)
+		}
+		d2, f2 := mk()
+		if _, err := d2.Create(context.Background(), testCaller, "k2", fleet.SessionSpec{Name: "n2", Cwd: "/work/x"}); err != nil {
+			t.Errorf("%s: a machine default the driver cannot honour refused a create that said nothing: %v", name, err)
+		}
+		if got := settingsArgs(agentArgv(newSessionArgv(f2))); len(got) != 0 {
+			t.Errorf("%s: --settings %v on a session that cannot be relayed", name, got)
+		}
+	}
+}
+
+func TestStatusLine_ASandboxedSessionMayRunTheRelayAndWriteItsOwnDirectory(t *testing.T) {
+	in := &fleet.SandboxSpec{ReadPaths: []fleet.AbsolutePath{"/srv/a"}}
+	out := withStatusLineGrant(in, "/opt/muster", "/state/statusline/s-1")
+	if len(in.ReadPaths) != 1 || len(in.WritePaths) != 0 {
+		t.Fatalf("the caller's request was changed: %+v", in)
+	}
+	if len(out.ReadPaths) != 2 || out.ReadPaths[1] != "/opt/muster" || len(out.WritePaths) != 1 || out.WritePaths[0] != "/state/statusline/s-1" {
+		t.Errorf("grant = %+v", out)
+	}
+}
+
+func TestStatusLine_ASessionThatNeverStartsLeavesNothingBehind(t *testing.T) {
+	f := twoSessions()
+	f.failCreate = true
+	d, stateDir := relayDriver(t, f, testRelayExe, true)
+	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "doomed", Cwd: "/work/x"}); err == nil {
+		t.Fatal("the create succeeded although the multiplexer refused it")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(stateDir, statusLineDirName)); len(entries) != 0 {
+		t.Errorf("a create that did not start left %v behind", entries)
+	}
+}
+
+func TestStatusLine_CloseRemovesTheSessionsDirectoryAndTheSweepOnlyWhatNobodyOwns(t *testing.T) {
+	f := twoSessions()
+	now := statusLineNow
+	d, stateDir := relayDriver(t, f, testRelayExe, true, withClock(func() time.Time { return now }))
+	root := filepath.Join(stateDir, statusLineDirName)
+	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "closeme", Cwd: "/work/x"}); err != nil {
+		t.Fatal(err)
+	}
+	name := sessionNameOf(newSessionArgv(f))
+	dir := statusLineDirFor(root, name)
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("no directory where the session's name says: %v", err)
+	}
+	d.dropStatusLine(name)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("the directory outlived its session: %v", err)
+	}
+
+	mk := func(session string, age time.Duration) string {
+		p := statusLineDirFor(root, session)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		at := now.Add(-age)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	live, young, orphan := mk("live", time.Hour), mk("young", time.Minute), mk("orphan", time.Hour)
+	d.sweepStatusLines([]paneRow{{session: "live"}})
+	for _, c := range []struct {
+		name string
+		dir  string
+		kept bool
+	}{{"live", live, true}, {"young", young, true}, {"orphan", orphan, false}} {
+		if _, err := os.Stat(c.dir); (err == nil) != c.kept {
+			t.Errorf("%s: kept = %v, want %v", c.name, err == nil, c.kept)
+		}
+	}
+}
+
+// --- the credential row ----------------------------------------------------
+
+func credentialRow(t *testing.T, d *Driver) fleet.RuntimeCredential {
+	t.Helper()
+	rows := d.Credentials()
+	if len(rows) != 1 {
+		t.Fatalf("credentials = %+v, want one row", rows)
+	}
+	r := rows[0]
+	if r.PlanLimits == nil {
+		t.Fatalf("the row carries no planLimits at all: %+v", r)
+	}
+	return r
+}
+
+func recordFigures(t *testing.T, d *Driver, session, credential string, at time.Time, windows ...statusline.Window) {
+	t.Helper()
+	root, _ := d.statusLineRoot()
+	if err := statusline.Write(statusLineDirFor(root, session), credential, windows, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStatusLine_TheRowSaysWhyThereAreNoFiguresAndNamesTheOptIn(t *testing.T) {
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, false)
+	r := credentialRow(t, d)
+	if r.Provider != "anthropic" || r.Kind != fleet.CredentialSubscription || r.State != fleet.CredentialUsable {
+		t.Errorf("row = %+v", r)
+	}
+	if r.PlanLimits.Available || len(r.PlanLimits.Windows) != 0 || !strings.Contains(r.PlanLimits.Reason, "statusLinePlanLimits") {
+		t.Errorf("planLimits = %+v, want unavailable with a reason naming the opt-in", r.PlanLimits)
+	}
+	// Opted in (here by the machine) but nothing reported yet.
+	d2, _ := relayDriver(t, twoSessions(), testRelayExe, true)
+	if pl := credentialRow(t, d2).PlanLimits; pl.Available || !strings.Contains(pl.Reason, "no session") {
+		t.Errorf("planLimits = %+v, want unavailable, nothing reported yet", pl)
+	}
+}
+
+func TestStatusLine_TheRowCarriesTheFiguresASessionReported(t *testing.T) {
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, true)
+	soon := statusLineNow.Add(3 * time.Hour)
+	week := statusLineNow.Add(5 * 24 * time.Hour)
+	recordFigures(t, d, "s1", credentialDefault, statusLineNow.Add(-time.Minute),
+		statusline.Window{Window: "5h", UsedPercent: 12, ResetsAt: soon})
+	recordFigures(t, d, "s2", credentialDefault, statusLineNow.Add(-10*time.Second),
+		statusline.Window{Window: "weekly", UsedPercent: 94, ResetsAt: week},
+		statusline.Window{Window: "5h", UsedPercent: 15, ResetsAt: soon})
+	pl := credentialRow(t, d).PlanLimits
+	if !pl.Available || pl.Reason != "" || pl.FetchedAt == nil {
+		t.Fatalf("planLimits = %+v", pl)
+	}
+	if !pl.FetchedAt.Equal(statusLineNow.Add(-10 * time.Second)) {
+		t.Errorf("fetchedAt = %v, want the newest reading used", pl.FetchedAt)
+	}
+	if len(pl.Windows) != 2 || pl.Windows[0].Window != "5h" || pl.Windows[0].UsedPercent != 15 ||
+		pl.Windows[1].Window != "weekly" || pl.Windows[1].UsedPercent != 94 || !pl.Windows[1].ResetsAt.Equal(week) {
+		t.Errorf("windows = %+v, want 5h from the newest reading and weekly", pl.Windows)
+	}
+}
+
+func TestStatusLine_AWindowThatHasResetIsNotReportedAsUsed(t *testing.T) {
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, false)
+	recordFigures(t, d, "s1", credentialDefault, statusLineNow.Add(-time.Hour),
+		statusline.Window{Window: "5h", UsedPercent: 99, ResetsAt: statusLineNow.Add(-time.Minute)})
+	pl := credentialRow(t, d).PlanLimits
+	if pl.Available || len(pl.Windows) != 0 {
+		t.Errorf("planLimits = %+v, want a window past its reset left out", pl)
+	}
+}
+
+func TestStatusLine_ASessionOnACredentialOfItsOwnDoesNotSpeakForTheMachinesSignIn(t *testing.T) {
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, false)
+	recordFigures(t, d, "s1", "c-abc123", statusLineNow, statusline.Window{Window: "weekly", UsedPercent: 70, ResetsAt: statusLineNow.Add(time.Hour)})
+	pl := credentialRow(t, d).PlanLimits
+	if pl.Available || !strings.Contains(pl.Reason, "credentials of their own") {
+		t.Errorf("planLimits = %+v, want unavailable and why", pl)
+	}
+	recordFigures(t, d, "s2", credentialDefault, statusLineNow, statusline.Window{Window: "weekly", UsedPercent: 10, ResetsAt: statusLineNow.Add(time.Hour)})
+	pl = credentialRow(t, d).PlanLimits
+	if !pl.Available || len(pl.Windows) != 1 || pl.Windows[0].UsedPercent != 10 {
+		t.Errorf("planLimits = %+v, want only the ambient credential's figure", pl)
+	}
+}
+
+func TestStatusLine_NoRowFromADriverWhoseCommandLineIsNotTheDefaultBuilders(t *testing.T) {
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, true, WithCommandBuilder(func(fleet.SessionSpec, string) []string { return []string{"agent"} }))
+	if got := d.Credentials(); got != nil {
+		t.Errorf("credentials = %+v, want none for a builder this driver knows nothing about", got)
+	}
+}

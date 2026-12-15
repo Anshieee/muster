@@ -409,6 +409,12 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == sandbox.LauncherArg {
 		os.Exit(sandbox.LauncherMain(os.Args[2:]))
 	}
+	// The status line relay (muster #577) runs every time the agent CLI redraws its
+	// status line, so it comes before anything that reads configuration or the
+	// environment, and it never starts the service.
+	if len(os.Args) > 1 && os.Args[1] == statusLineRelayArg {
+		os.Exit(runStatusLineRelay(os.Args[2:], os.Stdin, os.Stdout))
+	}
 	// Name this executable as that launcher before any driver is built: the Linux
 	// mechanism is offered only when there is one to start a session through.
 	sandbox.SetLauncher(sandbox.SelfLauncher())
@@ -831,6 +837,9 @@ func main() {
 		if levels := cfgFile.declaredEfforts(tmux.DefaultRuntime); len(levels) > 0 {
 			opts = append(opts, tmux.WithEfforts(levels))
 		}
+		// muster #577: the opt-in to relaying the engine's status line, for the plan
+		// usage on the runtime's credential row. Off unless the config file says so.
+		opts = append(opts, statusLineRelayOptions(cfgFile)...)
 		d := tmux.New(self, opts...)
 		// #180: this machine's own sessionEnv may not name a variable the
 		// delivery module reserves either — the module is the sole setter.

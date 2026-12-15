@@ -708,7 +708,7 @@ to it.
   [tool servers](#tool-servers-the-operator-gives-opencode-sessions) it defines),
   `models` ([the model lists a client may offer](#models-a-client-may-offer-for-a-create)),
   `efforts` (the effort levels a client may switch a running session to, `POST …/effort`),
-  `maxInputBytes`, `gateRemoteControlInput`, `closedRetentionDays`,
+  `maxInputBytes`, `gateRemoteControlInput`, `statusLinePlanLimits`, `closedRetentionDays`,
   `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `humanProof`,
   `humanRelay` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —
@@ -1297,6 +1297,27 @@ that does not gets none. A `packageCache` rule key makes a seed the machine's ow
   each now), and by `muster doctor` as `packagecache.policy`: `fail` when a seed is not a directory that
   exists or lacks a manager's directory, `warn` when a runtime a rule reaches cannot start from it, `pass`
   otherwise; its detail says when no `sandbox` rule exists to give the unconfined creates a profile.
+
+### Plan figures for the terminal runtime: `statusLinePlanLimits`
+
+The agent CLI reports how much of its subscription plan is used only to its **status line command**, so
+`planLimits` on the terminal runtime's credential row (`GET /v1/runtimes`) has figures only for sessions
+whose status line is this service's own relay. That takes the slot a person may have put their own command
+in, so it is **off unless you turn it on**: with the setting absent or `false`, the service changes nothing
+about the CLI's status line and the row says so.
+
+```json
+{ "statusLinePlanLimits": true }
+```
+
+With it `true`, every session this machine starts that does not say otherwise runs
+`muster statusline-relay` as its status line. The relay records the plan's windows (percentages and reset
+times, nothing else) under the state directory and then runs the status line command the person had, over
+the managed, local, project and user settings the session reads, with the same input, and prints what that
+prints, so their line keeps working. A create can decide for itself either way with its own
+`statusLinePlanLimits`. The setting is read at start: an edit that changes it is refused by a reload until
+the service restarts. The relay is the service's own binary, so keep the path stable across upgrades (a
+session started under an older path keeps running its old command until it ends).
 
 ### Models a client may offer for a create
 

@@ -495,8 +495,21 @@ PlanWindow {
   `fetchedAt` says how old it is, so treat a `fetchedAt` older than a few intervals as
   stale. The provider's usage endpoint is undocumented and may change without notice;
   that reads as `available: false`, never an error. No token, header, path or raw answer
-  is in the field, an event or a log. Today only the `grant` row (the ChatGPT sign-in) can
-  carry figures; the terminal runtime reports no credential rows, so it carries none.
+  is in the field, an event or a log. The `grant` row (the ChatGPT sign-in) carries figures
+  from the provider. **The terminal runtime's one row carries them from the engine's status
+  line, and only by opt-in** (muster #577): `provider: "anthropic"`, `kind: "subscription"`,
+  `source: "engine-store"`, `state: "usable"`. The engine puts
+  `rate_limits.<window>.{used_percentage, resets_at}` in the JSON its status line command
+  receives once it has seen a window (`five_hour` → `5h`, `seven_day` → `weekly`,
+  `seven_day_<model>` → `<model>-weekly`), so a session reports them only when it was started
+  with `statusLinePlanLimits` (§3.3) and the service's relay was its status line. The row is
+  the machine's own sign-in: figures reported by sessions that run on a credential of their own
+  are not used. For each window the newest reporting session's reading wins, a window whose
+  `resetsAt` has passed is left out, and `fetchedAt` is the newest reading used. With nothing
+  to report the row says `{available: false, reason}`: the reason names the opt-in when
+  nobody has opted in, says nothing was reported yet when somebody has, and says so when only
+  sessions on credentials of their own did. The listing reads files the relay left in the
+  service's own state directory and makes no request to the engine or a provider.
 - `source: "engine-store"` would be the runtime's own credential store, and it is
   **listed only where sessions actually read it** under this service's isolation. The
   opencode runtime's sessions each run with a data directory of their own, so the store
@@ -1475,6 +1488,7 @@ Idempotency-Key: <caller-supplied, required>
   "effort": "...", "name": "...", "marker": "...", "remoteControl": true,
   "prompt": "...", "contextRef": "/abs/path", "trustCwd": false,
   "env": {"NAME": "value"}, "isolateEnvironment": true, "isolateConfiguration": true,
+  "statusLinePlanLimits": false,                            ← opt in/out of the status line relay (#577)
   "sandbox": {"readPaths": ["/abs"], "writePaths": ["/abs"], "network": "open",
               "packageCache": {"path": "/abs/cache", "mode": "private"}},
   "posture": {"attendance": "unattended", "files": {"writePaths": ["/abs"], "readPaths": ["/abs"]},
@@ -1576,6 +1590,23 @@ sees it. The flag needs only `create`: it narrows what the session gets and gran
 about what a `201` then means — the session holds *only* the variables the create (and this
 machine's `sessionEnv`) named, **including the model-provider key it needs, which isolation cannot
 hide from the session's own tool shell**; give each lane its own spend-capped key.
+
+**`statusLinePlanLimits` opts a session in or out of the status line relay, off by default** (muster
+#577). `true` starts the session with the service's own command as the agent CLI's status line, which
+is the only place the CLI reports the plan's usage windows (§3.2, `planLimits`); `false` starts it
+without; absent follows the machine, which is off unless the service's configuration sets
+`statusLinePlanLimits: true` (read at start; an edit is refused until a restart, like the settings listed
+under reload). **With it off the service changes nothing about the CLI's status line.** With it on the
+person's own status line keeps working: the relay passes the CLI's document on to the status line command
+the CLI would otherwise have run, found in the managed settings, the working directory's local and project
+settings and the user's (a session started with `isolateConfiguration` reads the managed and project layers
+only), and prints what it prints. A status line command's `padding` is not carried. The relay records only
+window names, percentages and reset times, owner-only, and never fails the line for a reason of its own.
+The CLI applies one `--settings`, so the create's `settings` and the relay are written to one file and that
+is the only `--settings` the session gets; `settings` that name `statusLine` are `invalid` when the
+opt-in is on. A driver that cannot relay answers an explicit `true` `unsupported` (a machine default it
+cannot honour is not a refusal). It needs only `create` and is not carried across a resume. A peer on a
+build that predates the field ignores it, which reads as the opt-in off.
 
 **`isolateConfiguration: true` is a requirement, and a driver that cannot meet it answers
 `unsupported`** (muster #392; session-abstraction.md §2.1 and §4.3). The session then loads only the

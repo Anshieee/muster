@@ -1240,6 +1240,13 @@ type createSessionBody struct {
 	// beyond create. See fleet.SessionSpec.IsolateConfiguration.
 	IsolateConfiguration bool `json:"isolateConfiguration"`
 
+	// StatusLinePlanLimits opts this session in or out of relaying the agent
+	// CLI's status line, where the plan's usage figures are (muster #577). It
+	// changes what the session runs as its status line, but only on the
+	// caller's own say, and passes the person's own through, so it needs no
+	// grant beyond create. See fleet.SessionSpec.StatusLinePlanLimits.
+	StatusLinePlanLimits *bool `json:"statusLinePlanLimits"`
+
 	// Sandbox asks for an operating-system sandbox around the session (muster
 	// #281). Like IsolateEnvironment it only NARROWS what the session reaches,
 	// so it needs no grant beyond create. See fleet.SandboxSpec.
@@ -1643,6 +1650,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			TrustCwd: body.TrustCwd, Env: body.Env, Resume: body.Resume,
 			ConversationId: body.ConversationId, IsolateEnvironment: body.IsolateEnvironment,
 			IsolateConfiguration: body.IsolateConfiguration,
+			StatusLinePlanLimits: body.StatusLinePlanLimits,
 			Sandbox:              body.Sandbox,
 			PermissionMode:       body.PermissionMode, Consents: body.Consents,
 			McpConfig: body.McpConfig, Labels: body.Labels,

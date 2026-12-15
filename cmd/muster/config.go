@@ -296,6 +296,15 @@ type fileConfig struct {
 	// session. Changing it needs a restart.
 	GateRemoteControlInput *bool `json:"gateRemoteControlInput,omitempty"`
 
+	// StatusLinePlanLimits is the per-machine opt-in to relaying the agent CLI's
+	// status line (muster #577): a session that does not say for itself
+	// (statusLinePlanLimits on its create) is started with this service's own
+	// command as the CLI's status line, which is where the CLI reports the plan's
+	// usage windows, and the person's own status line is passed through to. Absent
+	// or false is OFF, and then the service changes nothing about the CLI's status
+	// line. Config-file-only and read at start, like the settings around it.
+	StatusLinePlanLimits *bool `json:"statusLinePlanLimits,omitempty"`
+
 	// ClosedRetentionDays is how long this machine keeps its record of each
 	// session that ended (muster #179, GET /v1/sessions/closed). Absent
 	// or zero means the shipped default (service.DefaultClosedRetention, 14

@@ -413,6 +413,10 @@ type Driver struct {
 	sandboxStates   map[string]*fleet.SandboxState
 	sandboxSwept    time.Time
 	agentSpecSwept  time.Time // muster #509: the last sweep of agent definitions, under sandboxMu
+	// statusLine is the opt-in to relaying the engine's status line (muster #577);
+	// statusLineSwept is the last sweep of its directories, under sandboxMu.
+	statusLine      statusLineConfig
+	statusLineSwept time.Time
 	shell           string
 	bareExec        bool
 	run             execFunc
@@ -2348,8 +2352,9 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	driver.NotePhase(ctx, "list.enumerate", phase)
 	phase = time.Now()
 	rows = d.reapDeadRows(ctx, rows, captures)
-	d.sweepSandbox(rows)    // muster #345: private directories nobody owns any more
-	d.sweepAgentSpecs(rows) // muster #509: and agent definitions
+	d.sweepSandbox(rows)     // muster #345: private directories nobody owns any more
+	d.sweepAgentSpecs(rows)  // muster #509: and agent definitions
+	d.sweepStatusLines(rows) // muster #577: and status line figures
 	driver.NotePhase(ctx, "list.reap", phase)
 	phase = time.Now()
 
@@ -5331,7 +5336,8 @@ func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fl
 	d.mods.closeLane(ref.ID)
 	// muster #345: a destroyed session's private directory has no reader left.
 	d.dropSandbox(ref.ID)
-	d.dropAgentSpec(ref.ID) // muster #509: and its agent definition
+	d.dropAgentSpec(ref.ID)  // muster #509: and its agent definition
+	d.dropStatusLine(ref.ID) // muster #577: and its relayed plan usage
 	return fleet.Ack{Accepted: true}, nil
 }
 
@@ -5521,6 +5527,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	if spec.AgentSpec != nil {
 		spec.Agent = fleet.AgentId(spec.AgentSpec.Name)
+	}
+	// muster #577: an opt-in to the engine's status line that this driver cannot
+	// honour, or that collides with the create's own settings, is refused here.
+	if err := d.checkStatusLine(spec); err != nil {
+		return fleet.Session{}, err
 	}
 	// muster #281, #345: this driver starts sessions through the user's
 	// multiplexer, whose server socket is the very thing a sandbox must keep a
@@ -5800,9 +5811,31 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			}
 		}()
 	}
+	// muster #577: with the opt-in on, the create's launch settings and the relay
+	// are one settings file, and that file is the session's only --settings.
+	var statusRelay *statusLinePrep
+	statusRelayKept := false
+	{
+		prep, err := d.prepareStatusLine(spec, name, &built)
+		if err != nil {
+			_ = d.idem.release(key)
+			return fleet.Session{}, err
+		}
+		if prep != nil {
+			statusRelay = prep
+			defer func() {
+				if !statusRelayKept {
+					prep.drop()
+				}
+			}()
+		}
+	}
 	argv := d.build(built, contextFile)
 	if agentPlugin != nil {
 		argv = insertAfterProgram(argv, agentPlugin.args)
+	}
+	if statusRelay != nil {
+		argv = insertAfterProgram(argv, statusRelay.args)
 	}
 	// muster #345: confine the agent. Wrapped BEFORE the login shell, so the
 	// shell (which only reads the startup files, enters the directory and execs)
@@ -5810,9 +5843,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	sandboxOK := false
 	if spec.Sandbox != nil {
 		sandboxed := spec
+		if statusRelay != nil {
+			sandboxed.Sandbox = withStatusLineGrant(sandboxed.Sandbox, d.statusLine.exe, statusRelay.dir)
+		}
 		if agentPlugin != nil {
 			// The plugin directory, and the knowledge home, are readable inside it.
-			sandboxed.Sandbox = withKnowledgeGrant(spec.Sandbox, *spec.AgentSpec, agentPlugin.dir)
+			sandboxed.Sandbox = withKnowledgeGrant(sandboxed.Sandbox, *spec.AgentSpec, agentPlugin.dir)
 		}
 		wrapped, drop, err := d.prepareSandbox(sandboxed, name, sandboxProg, sandboxMech, argv)
 		if err != nil {
@@ -5895,6 +5931,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	sandboxOK = true
 	agentSpecKept = true
+	statusRelayKept = true
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()
