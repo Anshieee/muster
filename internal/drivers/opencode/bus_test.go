@@ -320,3 +320,64 @@ func TestWedge_ARequestThatWaitedLessThanTheBoundIsNoEvidence(t *testing.T) {
 	}
 	neverReplaced(t, d, sess.ID, known.srv)
 }
+
+// muster #583: a runtime that is busy and still writing events is not one that answers
+// nothing, however late its reads come back.
+
+func pushBusEvent(t *testing.T, d *Driver, srv *server, typ string) {
+	t.Helper()
+	d.feedOf(srv).dispatch([]byte(`{"type":"` + typ + `","properties":{}}`))
+}
+
+func TestWedge_ABusyRuntimeThatKeepsWritingEventsIsNotReplaced(t *testing.T) {
+	d, clock, _, _ := newWedgeDriver(t)
+	shortWedge(d)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+
+	// Its HTTP side answers nothing for far longer than the span, round after round;
+	// between rounds it writes on its bus.
+	hangServer(t, known.cwd, known.srv)
+	for i := 0; i < 6; i++ {
+		timedOutRead(t, d, sess.SessionRef)
+		pushBusEvent(t, d, known.srv, "message.part.updated")
+		clock.advance(11 * time.Second)
+	}
+	neverReplaced(t, d, sess.ID, known.srv)
+}
+
+func TestWedge_AnEventDuringARequestsWaitMakesItNoEvidence(t *testing.T) {
+	d, clock, _, _ := newWedgeDriver(t)
+	shortWedge(d)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+
+	hangServer(t, known.cwd, known.srv)
+	timedOutRead(t, d, sess.SessionRef)
+	clock.advance(11 * time.Second)
+	// The second request is in flight when the runtime writes: it runs out of time
+	// with the run two long and past the span, and must still not decide.
+	done := make(chan struct{})
+	go func() { defer close(done); timedOutRead(t, d, sess.SessionRef) }()
+	time.Sleep(100 * time.Millisecond)
+	clock.advance(time.Second)
+	pushBusEvent(t, d, known.srv, "server.heartbeat")
+	<-done
+	neverReplaced(t, d, sess.ID, known.srv)
+}
+
+func TestWedge_ARuntimeThatWentSilentIsStillReplaced(t *testing.T) {
+	d, clock, _, _ := newWedgeDriver(t)
+	shortWedge(d)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+	old := known.srv
+
+	hangServer(t, known.cwd, old)
+	pushBusEvent(t, d, old, "message.part.updated") // it wrote, once, then nothing
+	clock.advance(time.Second)
+	timedOutRead(t, d, sess.SessionRef)
+	clock.advance(11 * time.Second)
+	timedOutRead(t, d, sess.SessionRef)
+	replacedBy(t, d, sess.ID, old)
+}

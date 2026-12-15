@@ -71,6 +71,13 @@ import (
 //     answers is not stuck, however unwell. The event bus's own connection counts on
 //     both sides: accepted and answered ends a run, accepted and never answered adds
 //     to it.
+//   - A runtime that is WRITING is not stuck (muster #583). Any event the runtime
+//     sends on its event bus, a heartbeat or a tool call or a token of output, is
+//     proof its thread is running and its socket works: it ends the run (live), and a
+//     request whose wait overlapped an event is no evidence either, because the
+//     runtime spoke while the request waited. A runtime busy for minutes on one turn
+//     (one core at 100%, a large context) answers a read late and keeps streaming; it
+//     was stopped as wedged by the rule above before this.
 //   - The run decides when it is wedgeTimeoutRun long AND has lasted
 //     wedgeTimeoutSpan on the driver's clock, and the process is alive.
 //
@@ -155,6 +162,17 @@ type wedgeHealth struct {
 	// between them (muster #563).
 	tRun   int
 	tFirst time.Time
+	// lastLive is when the runtime last wrote an event on its bus (muster #583).
+	lastLive time.Time
+}
+
+// live notes that the runtime wrote something on its event bus at now: it is running,
+// so the run of timeouts ends, and a request that began before now and is still
+// waiting has heard from it (see timedOut).
+func (h *wedgeHealth) live(now time.Time) {
+	h.mu.Lock()
+	h.tRun, h.tFirst, h.lastLive = 0, time.Time{}, now
+	h.mu.Unlock()
 }
 
 // answered ends the run of timeouts: the runtime said something.
@@ -164,11 +182,16 @@ func (h *wedgeHealth) answered() {
 	h.mu.Unlock()
 }
 
-// timedOut adds one request that ran out of time at now and reports the run and how
-// long it has lasted.
-func (h *wedgeHealth) timedOut(now time.Time) (run int, span time.Duration) {
+// timedOut adds one request that ran out of time at now, having been sent at sent,
+// and reports the run and how long it has lasted. A request the runtime wrote an
+// event during is not counted: it did not stay silent while it waited.
+func (h *wedgeHealth) timedOut(now, sent time.Time) (run int, span time.Duration) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.lastLive.After(sent) {
+		h.tRun, h.tFirst = 0, time.Time{}
+		return 0, 0
+	}
 	if h.tRun == 0 {
 		h.tFirst = now
 	}
@@ -247,6 +270,14 @@ func (d *Driver) noteAnswered(srv *server) {
 	}
 }
 
+// noteLive is called for every event the runtime writes on its event bus (muster
+// #583): it is running, whatever its HTTP side says.
+func (d *Driver) noteLive(srv *server) {
+	if srv != nil {
+		srv.health.live(d.now())
+	}
+}
+
 // noteTimeout is called with every request to the server that ran out of time with
 // no answer, after waiting elapsed. See "A runtime that accepts and never answers".
 func (d *Driver) noteTimeout(srv *server, elapsed time.Duration) {
@@ -259,7 +290,8 @@ func (d *Driver) noteTimeout(srv *server, elapsed time.Duration) {
 	if srv.proc == nil || srv.proc.exited() {
 		return // a dead process is the exit path's to report, and cannot be replaced for being stuck
 	}
-	run, span := srv.health.timedOut(d.now())
+	now := d.now()
+	run, span := srv.health.timedOut(now, now.Add(-elapsed))
 	if run < d.wedgeTimeoutRun || span < d.wedgeTimeoutSpan {
 		return
 	}

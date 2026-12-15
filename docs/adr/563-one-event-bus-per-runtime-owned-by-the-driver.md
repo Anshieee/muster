@@ -50,6 +50,14 @@ reach it either.
   process alive, replaces the server by the path of ADR 513. The cause says it was
   replaced for not answering and carries the process group's resident memory and the
   CPU `ps` reports, at that moment.
+  **Amended by #583:** a runtime that writes on its event bus is not one that answers
+  nothing. Any event it sends (a heartbeat, a tool call, output) ends the run, and a
+  request whose wait overlapped an event does not join it. The first release of this
+  rule read a runtime busy for minutes on one turn (one core, a large context), whose
+  reads came back late while it kept streaming, as wedged, and stopped such runtimes
+  many times an hour. The rule now fires only on a runtime that is silent on both
+  sides. Its limit: a runtime whose HTTP side is stuck while its bus still writes is
+  not replaced by this rule.
 
 ## Consequences
 
