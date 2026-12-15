@@ -494,6 +494,7 @@ func (f *busFeed) dispatch(data []byte) {
 		return
 	}
 	srv, d := f.srv, f.d
+	d.noteLive(srv) // muster #583: a runtime that writes events is not one that answers nothing
 	// muster #419: first, so reads a follower makes at once see the change.
 	if busEventMovesRecord(ev.Type) {
 		srv.status.recordMoved() // muster #558

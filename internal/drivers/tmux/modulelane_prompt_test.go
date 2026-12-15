@@ -146,7 +146,7 @@ func TestInitialPrompt_LaneUnknownIsNeverRetried(t *testing.T) {
 // back since, and it can only finish what the terminal's stranded record holds.
 func TestInitialPrompt_TerminalStrandRetryStaysOnTheTerminal(t *testing.T) {
 	mux := twoSessions()
-	r := newModRig(t, rigOptions{mux: mux, driverOpts: []Option{withExec(swallowFirstSubmitOnly(mux))}})
+	r := newModRig(t, rigOptions{mux: mux, driverOpts: []Option{withExec(swallowFirstSubmits(mux, 2))}})
 	sess := r.create("lane1", nil)
 	r.waitLive(sess.ID)
 	const prompt = "a launch prompt long enough to strand on a busy machine"

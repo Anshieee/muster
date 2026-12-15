@@ -244,6 +244,10 @@ const (
 	// whose lane read live at the gate and stopped being usable before a byte was
 	// written: refused, not sent to the terminal.
 	//
+	// refused.lane_unresolved counts an `auto` send refused, with nothing written,
+	// because an earlier write to the session's lane was unconfirmed and may still
+	// be starting a turn (modulelane_hold.go, #586).
+	//
 	// The guard counters are the cross-path ledger's (docs/adr/184-route-by-sender.md):
 	// inbox_unconfirmed — a follow-up was answered from an earlier unconfirmed
 	// inbox write instead of being sent again; terminal_unconfirmed — the inbox
@@ -508,9 +512,20 @@ const (
 	// send refused retryable because the session's lane was still coming up
 	// after the bounded wait; counterSendLaneWaited counts a send that did wait
 	// for the lane and found it live.
-	counterSubmitRetried      = "send.submit_retried"
-	counterSendLaneNotReady   = "send.lane_not_ready"
-	counterSendLaneWaitedLive = "send.lane_waited_live"
+	counterSubmitRetried = "send.submit_retried"
+
+	// #585: counterLandRechecked counts a send whose first landed-check window
+	// ran out and that looked for one more window before stranding;
+	// counterLandRecheckLanded counts those the second window found landed.
+	// counterSubmitUnconfirmedRetried counts a submit pressed once more because
+	// the first did not register while the composer still held the text;
+	// counterSubmitUnconfirmedRetryConfirmed counts those the retry confirmed.
+	counterLandRechecked                   = "land_confirm.rechecked"
+	counterLandRecheckLanded               = "land_confirm.recheck_landed"
+	counterSubmitUnconfirmedRetried        = "send.submit_unconfirmed_retried"
+	counterSubmitUnconfirmedRetryConfirmed = "send.submit_unconfirmed_retry_confirmed"
+	counterSendLaneNotReady                = "send.lane_not_ready"
+	counterSendLaneWaitedLive              = "send.lane_waited_live"
 
 	// counterResumeConfirmedByTranscriptOnEmptyComposer counts
 	// resumeIfStranded finding the composer ALREADY EMPTY (not busy) for a

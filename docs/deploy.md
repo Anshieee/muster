@@ -167,6 +167,14 @@ apply to a **named** inbox send.
   `route.refused.lane_live.{terminal,submit_false,resume,replace,stranded_text}`
   — a total that keeps growing means callers still ask for the terminal;
   `route.refused.lane_lost` — sends whose lane stopped being usable in flight;
+  `route.refused.lane_unresolved` — `auto` sends refused because an earlier lane
+  write to the same session was unconfirmed and might still be starting a turn;
+  `land_confirm.rechecked` / `land_confirm.recheck_landed` — terminal sends whose
+  first landed-check window ran out and got one more, and how many of those found
+  the text; `send.submit_unconfirmed_retried` /
+  `send.submit_unconfirmed_retry_confirmed` — submits pressed a second time
+  because the first did not register while the composer still held the text, and
+  how many of those registered;
   `route.decided.auto.module` against `route.decided.auto.terminal` — the share
   of `auto` sends the lane carries (it should approach the share of sessions
   holding a live lane); and `route.auto_fallback`, which no longer exists.

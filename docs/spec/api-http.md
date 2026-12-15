@@ -2289,6 +2289,16 @@ is counted under `route.refused.lane_live` (split by the shape asked for) and
 `route.refused.lane_lost`, so a deployment can be watched for callers still
 asking for the terminal.
 
+An `auto` send that would be carried by the terminal is also `refused`, with
+nothing written, while an earlier write to the same session's lane is still
+unresolved (#586): a lane write the module could not confirm may have just
+started a turn, and typing into that start-up is where a submit is lost. The
+`reason` names the module and when the earlier write was made, and says to send
+again. The hold ends when the module or the session's transcript settles the
+earlier write, or two minutes after it was written, whichever is first; an
+explicit `route: "terminal"` is the caller's own choice and is not held. It is
+counted under `route.refused.lane_unresolved`.
+
 - **`auto` never tries the inbox (#257).** The inbox is used only when a caller
   names it, so an inbox that is unreachable can no longer cost an `auto` send
   anything. The `route.auto_fallback` counter is retired.
@@ -2414,6 +2424,17 @@ reached the composer and could not be confirmed. The service submits it only if
 its own record says that text is what it delivered there; text it did not place
 is never submitted. Send the same text: this finishes one delivery rather than
 starting another.
+
+Before a terminal-path send answers `unknown` it acts on its own two doubts once
+(muster #585), inside the same call and under the session's composer lock. If
+the first look for the text in the composer runs out, it looks for one more
+window; the submit key is pressed only if that look attributes the text to this
+delivery, by the same evidence as the first. If the submit key was pressed and
+did not register while the composer still positively shows this delivery, it is
+pressed once more and confirmed the same way; a submit that registered late
+leaves the composer empty and is never pressed again. A delivery still unsent
+after that answers `unknown` — never a success — naming the composer's digest
+when it could be read, and keeps its record for `resumeIfStranded`.
 
 **`replaceIfStranded` (muster #112) is the door out when the caller wants
 DIFFERENT text instead of finishing the old delivery.** `resumeIfStranded`

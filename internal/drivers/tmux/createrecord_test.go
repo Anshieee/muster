@@ -127,12 +127,13 @@ func TestPromptDeliveryAlwaysResolves(t *testing.T) {
 	t.Run("unknown then queued on the one retry", func(t *testing.T) {
 		// #101: the retry's own submit must be genuinely confirmed now, not
 		// reported blind — so the swallow that manufactures the strand must
-		// be transient (swallowFirstSubmitOnly), matching #44's own measured
+		// be transient (swallowFirstSubmits: the first send's own press and the
+		// one retry #585 gives it, both swallowed), matching #44's own measured
 		// recovery ("receptive again seconds later, nothing changed but
 		// time"), not a permanent swallow that would strand the retry too.
 		f := twoSessions()
 		f.captures["%1"] = idleFixtureFor("alpha")
-		d := New("testbox", withExec(swallowFirstSubmitOnly(f)), withNonce(func() string { return testNonce }),
+		d := New("testbox", withExec(swallowFirstSubmits(f, 2)), withNonce(func() string { return testNonce }),
 			withClock(func() time.Time { return time.Unix(1785760000, 0) }))
 		const text = "the work it was created for, long enough to strand"
 		seedRecord(d, text)

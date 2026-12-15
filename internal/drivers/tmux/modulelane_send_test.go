@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -255,11 +256,111 @@ func TestModuleSend_SilentUnknownNoSecondWrite(t *testing.T) {
 		t.Errorf("a retry wrote again: module sends = %d, pastes = %d", r.sends(), r.pastes())
 	}
 
-	// Different text is not held: the degraded lane sends it through the
-	// built-in path.
+	// Different text is not held by the same-text ledger, but the unresolved
+	// lane write may be starting a turn, so the built-in path does not type into
+	// the session either (#586): refused, nothing written.
 	other := r.send(id, "a different message", driver.SendOptions{})
-	if other.RouteOf() != fleet.RouteTerminal || r.pastes() != 1 {
-		t.Errorf("a different message: receipt = %+v, pastes = %d", other, r.pastes())
+	if other.Outcome != fleet.OutcomeRefused || r.pastes() != 0 || r.sends() != 1 {
+		t.Errorf("a different message: receipt = %+v, pastes = %d, sends = %d", other, r.pastes(), r.sends())
+	}
+	if r.counter(counterRouteRefusedLaneUnresolved) != 1 {
+		t.Errorf("counters: %v", r.d.Counters())
+	}
+
+	// Once the write is old enough that no turn can still be starting, the
+	// degraded lane lets the built-in path carry a different text.
+	r.ageLaneEntries(id, 2*laneUnresolvedHold)
+	late := r.send(id, "a different message", driver.SendOptions{})
+	if late.RouteOf() != fleet.RouteTerminal || r.pastes() != 1 {
+		t.Errorf("after the hold: receipt = %+v, pastes = %d", late, r.pastes())
+	}
+}
+
+// ageLaneEntries moves every ledger entry of the session back in time, so a test
+// can step over laneUnresolvedHold without sleeping.
+func (r *modRig) ageLaneEntries(id string, by time.Duration) {
+	r.t.Helper()
+	r.d.mu.Lock()
+	defer r.d.mu.Unlock()
+	for i := range r.d.unconfirmed[id] {
+		r.d.unconfirmed[id][i].At = r.d.unconfirmed[id][i].At.Add(-by)
+	}
+}
+
+// #586: a lane send whose confirm goes unanswered, then an `auto` send of other
+// text a moment later. The terminal must not type into the pane, and the receipt
+// and the send log say which earlier send is unresolved.
+func TestModuleSend_UnresolvedLaneSendHoldsTheNextAutoSend(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	var logs strings.Builder
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(prev)
+
+	ctx, cancel := short(t)
+	defer cancel()
+	first := r.sendCtx(ctx, id, "first, unconfirmed", driver.SendOptions{})
+	if first.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("first = %+v", first)
+	}
+
+	got := r.send(id, "second, other text", driver.SendOptions{})
+	if got.Outcome != fleet.OutcomeRefused {
+		t.Fatalf("second = %+v, want refused", got)
+	}
+	if !strings.Contains(got.Reason, "Nothing was written") || !strings.Contains(got.Reason, "could not be confirmed") {
+		t.Errorf("reason = %q", got.Reason)
+	}
+	if r.pastes() != 0 || r.sends() != 1 {
+		t.Errorf("the second send wrote: pastes = %d, module sends = %d", r.pastes(), r.sends())
+	}
+	if line := logs.String(); !strings.Contains(line, "outcome=refused") || !strings.Contains(line, "earlier lane send to this session is unresolved") {
+		t.Errorf("the send log does not name the unresolved send: %q", line)
+	}
+
+	// An explicit terminal is the caller's own choice and is not held.
+	// (Same-text sends are answered by the ledger, so a different text is used.)
+	term := r.send(id, "third, explicit terminal", driver.SendOptions{Route: fleet.RouteTerminal})
+	if term.RouteOf() != fleet.RouteTerminal {
+		t.Errorf("explicit terminal = %+v", term)
+	}
+}
+
+// #586: when the module later says the earlier write arrived, the session is no
+// longer held — the answer comes from the same ask the ledger makes.
+func TestModuleSend_UnresolvedHoldLiftsWhenTheModuleSettlesIt(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{})
+	var mu sync.Mutex
+	rejected := false
+	r.fake.SetHandler(func(req modtest.Request) (any, *modtest.WireError, time.Duration) {
+		if req.Op != "confirm" {
+			return nil, nil, 0
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if rejected {
+			return map[string]any{"verdict": "rejected", "enqueued": false, "elapsedMs": 9, "final": true}, nil, 0
+		}
+		return json.RawMessage(silent), nil, 50 * time.Millisecond
+	})
+	ctx, cancel := short(t)
+	defer cancel()
+	if first := r.sendCtx(ctx, id, "first, unconfirmed", driver.SendOptions{}); first.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("first = %+v", first)
+	}
+	if held := r.send(id, "second, other text", driver.SendOptions{}); held.Outcome != fleet.OutcomeRefused || r.pastes() != 0 {
+		t.Fatalf("held = %+v, pastes = %d", held, r.pastes())
+	}
+	mu.Lock()
+	rejected = true
+	mu.Unlock()
+	got := r.send(id, "second, other text", driver.SendOptions{})
+	if got.RouteOf() != fleet.RouteTerminal || r.pastes() != 1 {
+		t.Fatalf("after the module settled it: %+v, pastes = %d", got, r.pastes())
 	}
 }
 
@@ -623,7 +724,12 @@ func TestModuleSend_StalledLaneIsDegraded(t *testing.T) {
 		t.Errorf("counters: %v", r.d.Counters())
 	}
 
-	// The next send reaches the session by the built-in path.
+	// The stalled sends are unresolved lane writes, so the next send waits (#586)
+	// until they are old enough, then reaches the session by the built-in path.
+	if held := r.send(id, "third", driver.SendOptions{}); held.Outcome != fleet.OutcomeRefused || r.pastes() != 0 {
+		t.Fatalf("held = %+v, pastes = %d; want a refusal with nothing typed", held, r.pastes())
+	}
+	r.ageLaneEntries(id, 2*laneUnresolvedHold)
 	before := r.sends()
 	third := r.send(id, "third", driver.SendOptions{})
 	if third.RouteOf() == fleet.RouteModule || r.pastes() == 0 {
