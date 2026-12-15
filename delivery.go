@@ -87,12 +87,27 @@ const (
 	// OutcomeDropped means the target's own inbox discarded the message
 	// for a reason it attributed to neither denial nor expiry.
 	OutcomeDropped Outcome = "dropped"
+
+	// OutcomeDeferred means the service accepted the text and is HOLDING it: the
+	// session cannot take it right now for a cause that clears by itself (unsent
+	// text in the composer, a lane send still unresolved, a session not ready
+	// yet, or an earlier hold ahead of it), so the service keeps it in the
+	// session's queue and delivers it when the session can. HoldID names the hold
+	// and Reason the cause. Nothing has been written to the session.
+	//
+	// It is deliberately not OutcomeHeld. `held` is the target's own inbox keeping
+	// a message for a human-approval step (ADR 119), a decision made on the
+	// receiving side; `deferred` is this service's own store-and-release step, and
+	// it is a promise: the sender must not resend (a repeat while the hold is open
+	// is answered with the same hold). A client that predates the value reads it
+	// as accepted, and the dedupe covers the one that resends anyway.
+	OutcomeDeferred Outcome = "deferred"
 )
 
 func (o Outcome) valid() bool {
 	switch o {
 	case OutcomeSubmitted, OutcomeQueued, OutcomeRefused, OutcomeUnknown, OutcomeStalled, OutcomeEnded,
-		OutcomeDelivered, OutcomeHeld, OutcomeDenied, OutcomeExpired, OutcomeDropped:
+		OutcomeDelivered, OutcomeHeld, OutcomeDenied, OutcomeExpired, OutcomeDropped, OutcomeDeferred:
 		return true
 	default:
 		return false
@@ -145,6 +160,25 @@ type DeliveryReceipt struct {
 	// Reason. Absent on every other receipt, including the refusal for an id
 	// that matches nothing at all.
 	SessionIds []string `json:"sessionIds,omitempty"`
+
+	// HoldID names the hold on an OutcomeDeferred receipt (muster #588): the
+	// handle `GET …/holds` lists and `DELETE …/holds/{holdId}` cancels. Absent on
+	// every other receipt.
+	HoldID string `json:"holdId,omitempty"`
+
+	// ClearsByItself is a DRIVER's statement to its own service, never to a
+	// caller: this refusal's only cause is a session state that clears without
+	// anyone acting on this send, so the service may hold the text and deliver it
+	// later (muster #588). It is not on the wire: a receipt that crossed a peer
+	// hop reads as an ordinary refusal here, because the machine that owns the
+	// session is the one that holds.
+	ClearsByItself bool `json:"-"`
+}
+
+// Clearing returns r marked as a refusal whose cause clears by itself.
+func (r DeliveryReceipt) Clearing() DeliveryReceipt {
+	r.ClearsByItself = true
+	return r
 }
 
 // Route names a delivery path, and — on the request side — the caller's choice
@@ -233,6 +267,7 @@ func (r *DeliveryReceipt) UnmarshalJSON(b []byte) error {
 	type wire struct {
 		Outcome  Outcome `json:"outcome"`
 		Reason   string  `json:"reason,omitempty"`
+		HoldID   string  `json:"holdId,omitempty"`
 		Delivery *struct {
 			Route  Route  `json:"route"`
 			Module string `json:"module,omitempty"`
@@ -242,7 +277,7 @@ func (r *DeliveryReceipt) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason}
+	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, HoldID: w.HoldID}
 	if w.Delivery != nil && w.Delivery.Route.IsPath() {
 		switch {
 		case w.Delivery.Route == RouteModule && w.Delivery.Module != "":

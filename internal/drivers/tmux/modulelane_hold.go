@@ -92,7 +92,7 @@ func (d *Driver) unresolvedLaneSend(ctx context.Context, req fleet.Request, ref 
 		if note != nil {
 			note.fallback = false
 		}
-		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: why}.WithModule(e.Module), true
+		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: why}.Clearing().WithModule(e.Module), true
 	}
 	return fleet.DeliveryReceipt{}, false
 }

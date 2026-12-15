@@ -314,6 +314,9 @@ func TestModuleSend_UnresolvedLaneSendHoldsTheNextAutoSend(t *testing.T) {
 	if !strings.Contains(got.Reason, "Nothing was written") || !strings.Contains(got.Reason, "could not be confirmed") {
 		t.Errorf("reason = %q", got.Reason)
 	}
+	if !got.ClearsByItself {
+		t.Error("an unresolved lane write settles or lapses by itself: the refusal must say so (#588)")
+	}
 	if r.pastes() != 0 || r.sends() != 1 {
 		t.Errorf("the second send wrote: pastes = %d, module sends = %d", r.pastes(), r.sends())
 	}

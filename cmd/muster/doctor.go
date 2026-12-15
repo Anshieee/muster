@@ -893,6 +893,9 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	if cfg.ClosedRetentionDays < 0 {
 		return fmt.Errorf("closedRetentionDays must be positive, got %d", cfg.ClosedRetentionDays)
 	}
+	if cfg.DeferredExpiryHours < 0 {
+		return fmt.Errorf("deferredExpiryHours must be positive, got %d", cfg.DeferredExpiryHours)
+	}
 	if cfg.InputAuditRetentionDays < 0 {
 		return fmt.Errorf("inputAuditRetentionDays must be positive, got %d", cfg.InputAuditRetentionDays)
 	}

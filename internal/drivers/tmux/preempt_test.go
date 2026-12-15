@@ -108,4 +108,7 @@ func TestLockTimeoutIsRecognisablyRetryable(t *testing.T) {
 	if n := d.Counters()["delivery.tmux.refused.busy"]; n != 1 {
 		t.Fatalf("delivery.tmux.refused.busy = %d, want 1", n)
 	}
+	if !got.ClearsByItself {
+		t.Error("a composer another delivery held is released when it finishes: the refusal must say it clears by itself (#588)")
+	}
 }
