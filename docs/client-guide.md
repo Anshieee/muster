@@ -705,6 +705,29 @@ without submitting must now send `"submit": false`. And a caller that asks for
 the terminal, `submit: false`, or a resume or replace on a session with a live
 lane is now refused.
 
+**If `send` answers `deferred`, you are done: the service has the text and will deliver it (#588).**
+It answers `deferred` — with a `holdId` and the cause in `reason` — instead of
+`refused` when the session cannot take the text *only because of a state that
+clears by itself*: unsent text in the composer (yours or a person's), an earlier
+send to the session's delivery lane still unresolved, a session whose lane is not
+up yet, or an earlier held send ahead of this one. **Nothing was written yet, and
+you must not send it again**; keep no outbox of your own. A repeat while the hold
+is open (same sender, session and text, or the same `Idempotency-Key`) is answered
+with the same hold, so a client that resends anyway queues nothing twice. The
+service releases held sends one at a time, in the order they came, each when the
+session can take it, and a session you sent to after an open hold goes behind it
+even if it looks idle. Show `deferred` to your user as "waiting"; the answer
+arrives on the session's event stream — `delivery.released` (its `outcome` is the
+receipt the delivery got: `queued`, `submitted`, …), or `delivery.ended` when the
+session closed, the hold expired (24 hours by default) or someone cancelled it.
+`GET …/sessions/{id}/holds` lists your open holds and `DELETE …/holds/{holdId}`
+cancels one that is not being delivered at that moment. A client that predates the
+value reads it as accepted, which is right, and must not resend. It is not `held`
+(an inbox keeping a message for a human's approval): `deferred` is the service's
+own queue and it is a promise. A send whose meaning is bound to the composer as it
+is now (`submit: false`, `resumeIfStranded`, `replaceIfStranded`, `expect`) is
+never deferred; it still answers `refused`.
+
 **If `send` answers `ended`, stop: the session is gone and there is nothing to
 retry (#411).** Its process exited while the delivery was being confirmed — most
 often a `/quit` that did exactly what it was sent to do. The `reason` gives the

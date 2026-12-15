@@ -926,6 +926,19 @@ type ComposerReader interface {
 	Composer(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.ComposerRead, error)
 }
 
+// HoldRelayer is an OPTIONAL capability (muster #588): a driver that reaches the
+// machine that owns a session, and so can list that machine's held sends for it
+// and cancel one. A local driver does not implement it: the service holds the
+// sends of its own machine's sessions itself, and a peer's holds live on the peer.
+//
+// A relaying driver forwards the call; the owning machine's service applies its
+// own authorization to the asserted caller (§13), and "own holds only" is judged
+// there, against the principal it was told.
+type HoldRelayer interface {
+	Holds(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.HoldList, error)
+	CancelHold(ctx context.Context, req fleet.Request, ref fleet.SessionRef, holdID string) (fleet.Hold, error)
+}
+
 // ReservedEnvReporter is an OPTIONAL capability: a driver whose delivery
 // module needs to be the sole setter of some environment variables for a
 // session's agent process (#180). Session create refuses caller-supplied env

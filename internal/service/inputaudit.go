@@ -155,6 +155,12 @@ type InputRecord struct {
 	// carried one that did not verify (#565). The input was delivered labelled, as
 	// without a proof; the caller was never told the code.
 	ProofRefused string `json:"proofRefused,omitempty"`
+	// HoldID names the hold (muster #588) this record belongs to: on the record
+	// of the call that was answered `deferred`, and again on the record the
+	// service writes when it releases that hold, with Direction "released". The
+	// two read, in order, deferred → queued (or whatever the release got), and
+	// share every fact about who sent the text.
+	HoldID string `json:"holdId,omitempty"`
 }
 
 // The values of InputRecord.Via (muster #566). They name the path that made a
@@ -398,6 +404,19 @@ func (a *inputAuditStore) begin(rec InputRecord) string {
 	a.appendLocked(rec, true, now)
 	a.pruneLocked(now)
 	return rec.ID
+}
+
+// finishHeld gives a call the outcome `deferred` and names the hold that now
+// carries its text (muster #588).
+func (a *inputAuditStore) finishHeld(id, outcome, holdID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.byID[id]
+	if !ok {
+		return
+	}
+	r.Outcome, r.HoldID = outcome, holdID
+	a.appendLocked(*r, false, a.now())
 }
 
 // finish gives a call its outcome.

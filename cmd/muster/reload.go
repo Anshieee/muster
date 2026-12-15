@@ -337,6 +337,7 @@ func restartOnly(running, next *fileConfig) []string {
 	check("gateRemoteControlInput", running.gatesRemoteControlInput(), next.gatesRemoteControlInput())
 	check("closedRetentionDays", running.ClosedRetentionDays, next.ClosedRetentionDays)
 	check("inputAuditRetentionDays", running.InputAuditRetentionDays, next.InputAuditRetentionDays)
+	check("deferredExpiryHours", running.DeferredExpiryHours, next.DeferredExpiryHours)
 	// The list of key files (#565) is handed to the service once, at start; the
 	// files themselves are re-read, but which files is not.
 	check("humanProof", running.HumanProof, next.HumanProof)

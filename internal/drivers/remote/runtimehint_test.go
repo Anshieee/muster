@@ -92,6 +92,14 @@ var sessionOps = []struct {
 		_, err := d.RecordMedia(context.Background(), req, fleet.SessionRef{ID: "s1"}, "m1")
 		return err
 	}},
+	{"Holds", func(d *Driver, req fleet.Request) error {
+		_, err := d.Holds(context.Background(), req, fleet.SessionRef{ID: "s1"})
+		return err
+	}},
+	{"CancelHold", func(d *Driver, req fleet.Request) error {
+		_, err := d.CancelHold(context.Background(), req, fleet.SessionRef{ID: "s1"}, "hold_1")
+		return err
+	}},
 }
 
 // Each operation, with a hint: the peer sees runtime=X, nothing else about the

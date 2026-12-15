@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -310,5 +311,33 @@ func TestDeliveryReceipt_ModuleRouteWithoutNameRefused(t *testing.T) {
 	// module is a receipt value, never a route a caller may request.
 	if RouteModule.Valid() {
 		t.Error("RouteModule.Valid() = true; a caller requests a module by ITS name")
+	}
+}
+
+// muster #588: `deferred` is its own outcome, distinct from the inbox's `held`,
+// and its hold id crosses the wire. ClearsByItself is a driver's word to its own
+// service and must not: a refusal that crossed a peer hop stays a refusal.
+func TestDeferredReceiptWire(t *testing.T) {
+	in := DeliveryReceipt{Outcome: OutcomeDeferred, Reason: "composer holds unsent input", HoldID: "hold_1", ClearsByItself: true}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "learsByItself") {
+		t.Errorf("the driver-side mark reached the wire: %s", raw)
+	}
+	var out DeliveryReceipt
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Outcome != OutcomeDeferred || out.HoldID != "hold_1" || out.Reason != in.Reason || out.ClearsByItself {
+		t.Errorf("round trip = %+v", out)
+	}
+	if OutcomeDeferred == OutcomeHeld {
+		t.Error("deferred and held must stay two values (ADR 119)")
+	}
+	refused := DeliveryReceipt{Outcome: OutcomeRefused, Reason: "x"}.Clearing()
+	if !refused.ClearsByItself || refused.Outcome != OutcomeRefused {
+		t.Errorf("Clearing() = %+v", refused)
 	}
 }

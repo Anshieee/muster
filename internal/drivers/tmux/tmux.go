@@ -2993,7 +2993,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 		return d.observeEarly(delivery.RefusedBusy, fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
 			Reason:  composerBusyReason(""),
-		}), nil
+		}.Clearing()), nil
 	}
 	defer unlockComposer()
 
@@ -3374,10 +3374,16 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		// than invented, so the two places that hit this shape stay
 		// consistent rather than developing their own private judgment calls.
 		young := d.now().Sub(target.created) < startingWindow
-		return fleet.DeliveryReceipt{
+		receipt := fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
 			Reason:  noComposerReason(young),
-		}, nil
+		}
+		if young {
+			// A session still starting paints a composer by itself (#588); an old
+			// one with no composer may be showing a screen nobody will clear.
+			receipt = receipt.Clearing()
+		}
+		return receipt, nil
 	}
 
 	// Re-read the screen AFTER the readiness gate. The enumeration above was
@@ -3781,7 +3787,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 						"replaceIfStranded discards it and delivers this text instead; or " +
 						"discard the composer directly first (discard?expect=" +
 						composerTextDigest(pending) + ")",
-				}, nil
+				}.Clearing(), nil
 			}
 		} else if opts.ReplaceIfStranded || opts.ResumeIfStranded {
 			// No live record for this composer. The draft rule (#180): clear
@@ -3850,7 +3856,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 						"service's own text, not a person's draft (strandedDelivery on the session's " +
 						"state). Send the same text again with resumeIfStranded to finish it, or " +
 						"replaceIfStranded to discard it and deliver this text instead; nothing was written",
-				}, nil
+				}.Clearing(), nil
 			}
 			d.noteUnexplainedLabelled(ref.ID, target.cwd, pending)
 			return fleet.DeliveryReceipt{
@@ -3861,7 +3867,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 					"send again with replaceIfStranded and expect=" + composerTextDigest(pending) +
 					" — the composer's current digest — or discard it directly first " +
 					"(discard?expect=" + composerTextDigest(pending) + ")",
-			}, nil
+			}.Clearing(), nil
 		}
 	}
 

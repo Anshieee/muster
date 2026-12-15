@@ -882,11 +882,16 @@ for — `person` or `personDropped` (below).
   `false` means it was labelled as an agent's. Nothing the caller sends can set
   it, and under `"proof-only"` only the proof path is left.
 - **`direction`**: `local` (this machine owns the session), `relayed-out` (this
-  machine forwarded the call to a peer) or `relayed-in` (a configured peer
-  forwarded it here). A relayed call is recorded on both machines; ask the
+  machine forwarded the call to a peer), `relayed-in` (a configured peer
+  forwarded it here) or `released` (#588: the service delivered a deferred send
+  it had held; the record repeats the original call's facts). A relayed call is recorded on both machines; ask the
   machine it entered for the original principal.
+- **`holdId`** (#588) is on the record of a call answered `deferred`, and on the
+  record the service writes when it releases that hold (`direction: "released"`,
+  with the outcome the delivery got), so a held send reads `deferred` → `queued`.
+  Both carry the same facts about who sent the text.
 - **`outcome`** is the receipt's (`submitted`, `queued`, `refused`, `unknown`,
-  `stalled`, …), `error` when the driver failed after the call was attempted (the text may
+  `stalled`, `deferred`, …), `error` when the driver failed after the call was attempted (the text may
   have arrived), or `unknown` for a call the process died in the middle of.
   A request refused for its own shape (empty text, unknown field) never reached
   a driver and leaves no record.
@@ -1794,6 +1799,7 @@ service's.
 | `refused` | The driver actively declined; `reason` says why | Read the reason — this is information, not a fault |
 | `stalled` | The session reads `working` and has drawn nothing for the whole stall bound (`state.stalled`, #391). **Nothing was written.** Not a `refused`: it does not clear by waiting | Do not send again — recover the session (client guide, *A session that stops drawing*) |
 | `ended` | The session's own process exited while the delivery was being confirmed (#411) — typically a `/quit` that worked. `reason` carries the exit status when known; it does not say the text was read. Nothing is kept for the session | **Do not retry** — there is no session to retry on. The structured exit is in `/v1/sessions/closed` |
+| `deferred` | The service **accepted** the text and holds it (#588): the session cannot take it now for a cause that clears by itself, so it is queued under `holdId` and written when the session can. **Nothing was written yet** | **Do not resend.** A repeat while the hold is open gets the same hold. Watch `delivery.released` / `delivery.ended` on the session's events, `GET …/holds` lists yours, `DELETE …/holds/{holdId}` cancels one |
 | `unknown` | Sent, outcome unverifiable. On `delivery.route: "terminal"` **the text may be sitting unsent** | On the terminal: retry with `resumeIfStranded: true`. On **`inbox`: do not** — the message may have arrived; see below |
 | `delivered` | The receiver's own transcript recorded the message as a peer message — reachable only on `delivery.route: "inbox"` | Done |
 
