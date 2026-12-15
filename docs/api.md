@@ -440,8 +440,8 @@ the runtime's own `auth list` from its own `PATH`, and checks a choice (a model,
 provider) against it when it creates a session. It is answered with no request to the
 runtime, so it is the same with the runtime's program on no `PATH`. The provider policy
 applies as it does to `grants`: a provider the machine does not allow has no row, and a
-sign-in does not allow it. The key is absent where nobody reported (the terminal runtime,
-an `unavailable` row, every peer's row) and **absent never means none held**; `state` and
+sign-in does not allow it. The key is absent where nobody reported (an `unavailable` row,
+a peer's row on a build that predates it, a terminal runtime driven by a replacement command builder) and **absent never means none held**; `state` and
 `source` are open sets, so treat a state you do not know as not usable. `grants` stays as
 it is. See `docs/spec/api-http.md`.
 
@@ -453,9 +453,15 @@ It is per credential, not per session, and every row has it, so a missing figure
 as zero: an API key says it has no plan, a sign-in that is out says so, and a provider that
 cannot be read says so. **Your GET never triggers a read**: the service refreshes the figures
 every five minutes on its own and the listing returns the last one, so check `fetchedAt` for
-age. The figures come from the ChatGPT sign-in the service already holds; nothing secret
-leaves the service. The terminal runtime lists no credential rows and so carries none today.
-See `docs/spec/api-http.md`.
+age. The figures of the `grant` row come from the ChatGPT sign-in the service already holds;
+nothing secret leaves the service. **The terminal runtime has one row, `provider: "anthropic"`,
+`kind: "subscription"`, `source: "engine-store"`, and its figures are opt-in (#577):** the engine
+reports the plan's windows only to its status line command, so they exist only for a session that
+was started with `statusLinePlanLimits` (below). With nobody opted in the row says
+`{available: false, reason}` and the reason names the opt-in. It is the machine's own sign-in:
+sessions that were handed a credential of their own do not speak for it. A window whose reset time
+has passed is left out until the engine reports it again, and `fetchedAt` is the newest reading
+used. See `docs/spec/api-http.md`.
 
 **`packageCachePolicy` says which default package-cache seeds reach the runtime** (#499): a list of
 `{seed, managers, allowFullCopy, appliesTo?, enforceable}`, one per rule of the machine's `createPolicy`
@@ -1448,6 +1454,24 @@ that names no `posture.configuration` carries `given` forward from the conversat
 the owner's servers; `posture.configuration: "inherit"` is the explicit way back, and a runtime that
 cannot give it refuses the resume. It narrows what the session *loads*, not what the loaded session can
 reach: that is `sandbox`.
+
+**`statusLinePlanLimits`** (#577) opts the session in or out of the plan figures on the terminal
+runtime's `planLimits` (`GET /v1/runtimes`). The agent CLI reports its usage windows only to its
+**status line command**, and a status line is one slot, so a session that is to carry them is started
+with the service's own command in it. **That replaces the person's own status line unless the service
+passes it through, which it does:** the command hands the CLI's document to the status line command the
+CLI would otherwise have run (found across the managed, local, project and user settings the session
+reads) and prints what that prints, so the person's line keeps working. Only a percentage, a window
+name and a reset time are kept, in a file in the service's state directory; no secret is read.
+**It is off unless someone says so.** Set it `true` on a create to opt that session in, or `false` to
+opt it out; leave it out to follow the machine, which is off unless `"statusLinePlanLimits": true` is in
+the service's config file (read at start, so an edit needs a restart). With it off the service changes
+nothing about the engine's status line. Needs only `create`. Two refusals: `settings` that already name
+`statusLine` are `invalid` when the opt-in is on (the one slot has two claimants), and a driver that
+cannot relay (a replacement command builder, no state directory) answers `unsupported` to an explicit
+`true` and simply does not relay for a machine default. The CLI takes one `--settings`, so the service
+merges your `settings` and the relay into a single file. A peer on a build that predates the field
+ignores it, which reads as off. A resumed session is not carried forward: send it again.
 
 **`sandbox`** (#281) wraps the session's process, and so every tool it starts, in an
 operating-system sandbox: reads and writes denied outside the working directory and the

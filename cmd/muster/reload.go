@@ -335,6 +335,8 @@ func restartOnly(running, next *fileConfig) []string {
 	// explicit true are the same gate (#275), so adding or dropping the key must
 	// not read as a change that needs a restart.
 	check("gateRemoteControlInput", running.gatesRemoteControlInput(), next.gatesRemoteControlInput())
+	// The status line opt-in (#577) is handed to the driver once, at start.
+	check("statusLinePlanLimits", running.statusLinePlanLimitsOn(), next.statusLinePlanLimitsOn())
 	check("closedRetentionDays", running.ClosedRetentionDays, next.ClosedRetentionDays)
 	check("inputAuditRetentionDays", running.InputAuditRetentionDays, next.InputAuditRetentionDays)
 	check("deferredExpiryHours", running.DeferredExpiryHours, next.DeferredExpiryHours)
