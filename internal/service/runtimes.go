@@ -390,7 +390,7 @@ func (s *Service) localRuntimeRows(ctx context.Context) []fleet.RuntimeInfo {
 		ps := fleet.PostureSupportFrom(caps)
 		up = append(up, fleet.RuntimeInfo{Machine: s.self, Runtime: rt, Capabilities: caps, Status: fleet.RuntimeAvailable, Posture: &ps,
 			Models: modelsOf(d), Grants: grantsOf(d), Credentials: credentialsOf(d),
-			SandboxPolicy: s.sandboxPolicyOf(rt, caps)})
+			SandboxPolicy: s.sandboxPolicyOf(rt, caps), PackageCachePolicy: s.packageCachePolicyOf(rt, caps)})
 	}
 	return append(append(up, down...), noDriver...)
 }

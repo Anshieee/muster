@@ -468,6 +468,16 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 		c.add(checkSandboxPolicy(cfg.createPolicy(), enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"),
 			strings.ToLower(getenv("FLEET_TMUX_SANDBOX")) == "off", measureHost))
 	}
+	// The operator's default package cache (#499): usable seed, and a runtime that can
+	// start from it. A machine with no packageCache rule measures nothing.
+	switch {
+	case c.skipped("packagecache.policy"):
+		c.add(doctorRow{ID: "packagecache.policy"})
+	case cfgFailed:
+		c.add(doctorRow{ID: "packagecache.policy", Status: statusSkip, Summary: "undecidable until config.load passes", Refs: []int{499}})
+	default:
+		c.add(checkPackageCachePolicy(cfg.createPolicy(), enabledRuntimes(runtime, getenv("FLEET_RUNTIME_OPENCODE") == "1"), measureHost))
+	}
 
 	// --- the service manager's own record (Windows only) -----------------------
 	// muster installs no service manager; where the supported one is a scheduled

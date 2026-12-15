@@ -245,7 +245,12 @@ GET /v1/runtimes
                                           "readPaths": ["/abs"],              absent when none; appliesTo
                                           "writePaths": ["/abs"],             absent for a rule on every create
                                           "network": "closed",
-                                          "enforceable": true } ] },
+                                          "enforceable": true } ],
+                     "packageCachePolicy": [ { "seed": "/abs",  ← the operator's default package-cache seeds
+                                               "managers": ["go"],   that reach this runtime, in the order
+                                               "allowFullCopy": false,   tried (#499); absent when none
+                                               "appliesTo": { "agents": ["…"] },
+                                               "enforceable": true } ] },
                    { "machine": "...", "runtime": "...",         ← enabled, no working driver
                      "status": "unavailable",
                      "cause": "probe-timeout",
@@ -1613,7 +1618,7 @@ of `private` — the default, a per-session copy — or `shared`, and the `manag
 `npm` the session uses, each handed the variable it reads, pointing into the session's copy; and
 `allowFullCopy` (muster #448, default `false`), without which a seed on another volume than the
 session's directory is refused `invalid` before it is copied; naming a
-seed implies a confined session, like `unattended`; see api.md). Every field present is a requirement. The service lowers
+seed implies a confined session, like `unattended`; `none: true` instead asks for no package cache, even where this machine's operator gives one by default (muster #499), grants nothing, confines nothing and excludes the other four; see api.md). Every field present is a requirement. The service lowers
 it onto the per-runtime fields using only what the resolved runtime declares in `/v1/runtimes`
 (`posture` on each row says which parts it can enforce), and **refuses with `unsupported`,
 `reason: "posture-unenforceable"`, before anything is started** when it cannot enforce all of
@@ -1799,6 +1804,16 @@ anything is started, and a `default` it cannot enforce is not applied. Each runt
 reports the rules that reach it (`sandboxPolicy`, §3.1). A create relayed to a peer is not judged here:
 the machine that runs the session applies its own policy. The policy is read at start; changing it needs
 a restart.
+
+**A machine's operator may also give a confined create a package-cache seed by default** (muster #499):
+a `packageCache` key `{seed, managers, allowFullCopy?}` on the same rules, with the same scope and the same
+first-match-per-key reading, and **no `mode`: the default is always `private`**. After the sandbox policy
+above, a create that has a sandbox, names no `sandbox.packageCache` and has not said none
+(`sandbox.noPackageCache`, or a posture's `packageCache.none`) is given a private cache of the seed. It
+never confines a create, never widens a `required` profile (the seed is the operator's, the session sees its
+copy) and is never the reason for a refusal: a runtime that cannot start from a private copy serving those
+managers does not get it applied. Each runtime row reports the rules that reach it (`packageCachePolicy`,
+§3.1). The policy is read at start.
 
 **`permissionMode` requests the permission posture the session starts in** (muster #329).
 The create set is `default`, `acceptEdits`, `plan`, `auto`, `bypass` and `dontAsk` — the six modes

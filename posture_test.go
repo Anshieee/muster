@@ -428,3 +428,36 @@ func TestPosturePackageCacheWireNames(t *testing.T) {
 		t.Errorf("wire form = %s, want %s", b, want)
 	}
 }
+
+// muster #499: a posture's "none" asks for no package cache and confines nothing.
+func TestPosture_PackageCacheNone(t *testing.T) {
+	none := Posture{PackageCache: &PosturePackageCache{None: true}}
+	if err := none.Validate(); err != nil {
+		t.Fatalf("none alone was refused: %v", err)
+	}
+	if none.Confines() {
+		t.Error("none confined a session: it grants nothing, so it has nothing to confine")
+	}
+	for name, pc := range map[string]*PosturePackageCache{
+		"with a seed":    {None: true, Seed: "/srv/s"},
+		"with managers":  {None: true, Managers: []PackageManager{PackageManagerGo}},
+		"with a mode":    {None: true, Mode: PackageCachePrivate},
+		"with full copy": {None: true, AllowFullCopy: true},
+	} {
+		if err := (Posture{PackageCache: pc}).Validate(); err == nil {
+			t.Errorf("none %s: accepted", name)
+		}
+	}
+
+	// Lowered: alone it leaves no sandbox and says none on the mapping; beside a
+	// posture that confines it rides on the sandbox as well.
+	m, err := none.Lower(DriverCapabilities{Source: CapabilitiesAssumed})
+	if err != nil || m.Sandbox != nil || !m.NoPackageCache {
+		t.Errorf("Lower(none) = %+v, %v; want no sandbox and NoPackageCache", m, err)
+	}
+	conf := Posture{Files: &PostureFiles{}, PackageCache: &PosturePackageCache{None: true}}
+	m, err = conf.Lower(DriverCapabilities{Source: CapabilitiesAssumed})
+	if err != nil || m.Sandbox == nil || !m.Sandbox.NoPackageCache || m.Sandbox.PackageCache != nil || !m.NoPackageCache {
+		t.Errorf("Lower(files + none) = %+v, %v; want a sandbox that says none", m, err)
+	}
+}

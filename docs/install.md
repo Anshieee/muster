@@ -1162,7 +1162,8 @@ that. So the operator chooses, in the file `FLEET_CONFIG` names:
 
 A create is judged on a machine by what **that machine** can enforce, which the client cannot know,
 so the operator decides, in the file `FLEET_CONFIG` names, with a list of rules. A rule sets one or
-both of two keys: an `access` for a portable agent definition, and a `sandbox` for the create.
+more of three keys: an `access` for a portable agent definition, a `sandbox` for the create, and a
+default `packageCache` for a confined one.
 
 ```json
 {
@@ -1250,6 +1251,52 @@ the machine's own decision:
   it now), and by `muster doctor` as `sandbox.policy`: `pass` when every enabled runtime a rule reaches can
   enforce it, `warn` when only a `default` cannot be applied somewhere, `fail` when a `required` one cannot
   (every create in its scope is then refused). The startup log line names each rule.
+
+#### `packageCache`: a default package-cache seed for the sessions a machine starts
+
+Every isolated opencode session has a private home, so each one downloads and unpacks its own language
+caches and toolchains: tens of sessions are tens of gigabytes and the same downloads again. A client can
+start a session from a package-cache **seed** (`docs/api.md`, #432) by naming one in its create; a client
+that does not gets none. A `packageCache` rule key makes a seed the machine's own default:
+
+```json
+{ "packageCache": { "seed": "/srv/package-seed", "managers": ["cargo", "go", "npm"] } }
+```
+
+- **`seed`** is an absolute directory on this machine, **`managers`** (at least one of `cargo`, `go`,
+  `npm`) the package managers it serves, each with its own directory in the seed (`cargo/`, `go/`,
+  `npm/`), and **`allowFullCopy`** (default `false`) accepts a full-size copy when the seed is on another
+  volume than the sessions' directory (#448). They mean exactly what they mean in a create. Refreshing the
+  seed is yours, and whatever does it must not be a session (#432).
+- **It is private, and only private.** There is no `mode` to write (the file is refused with the key named
+  if you try): a session starts from its own copy of the seed, so what it installs reaches no other
+  session and not the seed. `shared`, one writable cache that removes the wall between sessions, stays an
+  explicit per-create choice that no configuration makes for a caller.
+- **It is a default and nothing more.** A create that names its own package cache (`sandbox.packageCache`
+  or `posture.packageCache`) keeps it. A create that wants none says so: `sandbox.noPackageCache: true`, or
+  `posture.packageCache: { "none": true }`, which grants nothing and confines nothing. Nothing is given to
+  a caller who asked for something.
+- **It confines nothing by itself.** A package cache is a grant to a sandboxed session, and sandboxing a
+  session that ran unconfined takes access away that its caller may rely on, which is the `sandbox` key's
+  decision and not a side effect of a cache. The default reaches a create that **ends up confined**: its
+  own `sandbox`, a `posture` that confines, or a profile the machine's `sandbox` rule gave it (the cache
+  rule is applied after that one, so write both to cover every create). A create with no sandbox is left
+  as it was. Under a `required` sandbox the seed is not held to the profile's paths: it is the operator's
+  own, and the session only ever sees its private copy.
+- **Scope and order are the rule's.** `appliesTo` and the first-match-per-key rule are those of the other
+  keys; a `packageCache` written after one that already decides every create it could match is refused at
+  start. The key is read at start, so it is restart-only.
+- **Where it cannot be used it is not applied, never a refusal.** A runtime that cannot start a session
+  from a private copy (the terminal runtime offers no package cache; opencode needs the host's sandbox) or
+  cannot point one of the managers at it does not get the default, and a create that asked for nothing is
+  not refused for lacking it. A seed that cannot be used (missing, not a directory, a manager's directory
+  absent) is the driver's refusal, as for an explicit one: `muster doctor` says so first.
+- **A relayed create** is not judged here: the machine that runs the session applies its own policy.
+- **It is reported** on `GET /v1/runtimes`, as `packageCachePolicy` on each runtime row it reaches (the
+  rules whose scope names the runtime or none, in the order tried, with whether the runtime can start from
+  each now), and by `muster doctor` as `packagecache.policy`: `fail` when a seed is not a directory that
+  exists or lacks a manager's directory, `warn` when a runtime a rule reaches cannot start from it, `pass`
+  otherwise; its detail says when no `sandbox` rule exists to give the unconfined creates a profile.
 
 ### Models a client may offer for a create
 

@@ -137,3 +137,58 @@ func TestReload_ASandboxRuleEditNeedsARestart(t *testing.T) {
 	}
 	t.Fatal("restartOnly does not name createPolicy for a sandbox rule: the policy is handed to the service once, at start")
 }
+
+// muster #499: the packageCache key of a rule — how the file is read, and that no
+// spelling of it can make the default shared.
+func TestCreatePolicy_APackageCacheRuleIsRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a seed is a POSIX path, and no sandbox mechanism exists there (windows, #303)")
+	}
+	cfg, env := policyCfg(t, []any{
+		map[string]any{"appliesTo": map[string]any{"agents": []any{"builder"}}, "packageCache": map[string]any{
+			"seed": "/srv/seed", "managers": []any{"cargo", "go"}, "allowFullCopy": true}},
+		map[string]any{"packageCache": map[string]any{"seed": "/srv/other", "managers": []any{"npm"}}},
+	})
+	if err := validateConfigExtras(cfg, envOf(env)); err != nil {
+		t.Fatalf("a valid policy was refused: %v", err)
+	}
+	p := cfg.createPolicy()
+	got, ok := p.PackageCacheFor("opencode", fleet.SessionSpec{Agent: "builder"})
+	if !ok || got.Seed != "/srv/seed" || !got.AllowFullCopy || len(got.Managers) != 2 || got.Managers[0] != fleet.PackageManagerCargo {
+		t.Fatalf("PackageCacheFor(builder) = %+v, %v", got, ok)
+	}
+	if got, ok := p.PackageCacheFor("opencode", fleet.SessionSpec{Agent: "x"}); !ok || got.Seed != "/srv/other" || got.AllowFullCopy {
+		t.Fatalf("PackageCacheFor(x) = %+v, %v; want the catch-all", got, ok)
+	}
+}
+
+func TestCreatePolicy_TheDefaultPackageCacheCannotBeShared(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fleet.json")
+	putCfg(t, path, startupDoc(map[string]any{"createPolicy": []any{
+		map[string]any{"packageCache": map[string]any{"seed": "/srv/seed", "managers": []any{"go"}, "mode": "shared"}},
+	}}))
+	if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "mode") {
+		t.Fatalf("loadConfig = %v, want the unknown key `mode` named: the default is private and has no mode to write", err)
+	}
+}
+
+func TestCreatePolicy_APackageCacheMistakeStopsTheStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a seed is a POSIX path, and no sandbox mechanism exists there (windows, #303)")
+	}
+	for name, tc := range map[string]struct {
+		rule map[string]any
+		want string
+	}{
+		"relative seed": {map[string]any{"seed": "seed", "managers": []any{"go"}}, "absolute"},
+		"no managers":   {map[string]any{"seed": "/srv/seed"}, "at least one"},
+		"unknown":       {map[string]any{"seed": "/srv/seed", "managers": []any{"pip"}}, "pip"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, env := policyCfg(t, []any{map[string]any{"packageCache": tc.rule}})
+			if err := validateConfigExtras(cfg, envOf(env)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("start = %v, want a refusal saying %q", err, tc.want)
+			}
+		})
+	}
+}

@@ -208,3 +208,83 @@ func TestValidate_ASandboxPolicyThatCanApplyPasses(t *testing.T) {
 		t.Errorf("Describe = %q", got)
 	}
 }
+
+// muster #499: the packageCache key — decided per key like the other two, private by
+// construction, and checked once at start.
+func cacheRuleOf(scope sessionenv.Scope, seed fleet.AbsolutePath, ms ...fleet.PackageManager) Rule {
+	return Rule{AppliesTo: scope, PackageCache: &PackageCacheRule{Seed: seed, Managers: ms}}
+}
+
+func TestPackageCacheFor_TheFirstMatchingRuleDecidesAndItIsPrivate(t *testing.T) {
+	p := Policy{
+		cacheRuleOf(sessionenv.Scope{Agents: []string{"builder"}}, "/srv/a", fleet.PackageManagerCargo),
+		{Access: fleet.AgentAccessAsk}, // another key's rule does not hide a later cache rule
+		cacheRuleOf(sessionenv.Scope{Runtimes: []string{"opencode"}}, "/srv/b", fleet.PackageManagerGo),
+	}
+	if err := Validate(p, known); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	got, ok := p.PackageCacheFor("opencode", specNamed("builder"))
+	if !ok || got.Seed != "/srv/a" {
+		t.Fatalf("builder = %+v, %v; want the first rule", got, ok)
+	}
+	if other, ok := p.PackageCacheFor("opencode", specNamed("other")); !ok || other.Seed != "/srv/b" {
+		t.Fatalf("other = %+v, %v; want the runtime rule", other, ok)
+	}
+	if _, ok := p.PackageCacheFor("tmux", specNamed("other")); ok {
+		t.Fatal("a rule scoped to another runtime decided")
+	}
+	c := got.Cache()
+	if c.Mode != fleet.PackageCachePrivate || c.Path != "/srv/a" {
+		t.Fatalf("Cache() = %+v, want a private seed", c)
+	}
+	c.Managers[0] = fleet.PackageManagerNpm
+	if got.Managers[0] != fleet.PackageManagerCargo {
+		t.Fatal("Cache() aliased the rule's managers")
+	}
+	if rs := p.PackageCacheRulesFor("opencode"); len(rs) != 2 {
+		t.Fatalf("PackageCacheRulesFor(opencode) = %d rules, want both (an agent-scoped rule reaches the runtime)", len(rs))
+	}
+	if rs := p.PackageCacheRulesFor("tmux"); len(rs) != 1 {
+		t.Fatalf("PackageCacheRulesFor(tmux) = %d rules, want the agent-scoped one only", len(rs))
+	}
+}
+
+func TestValidate_PackageCacheRefusals(t *testing.T) {
+	cases := []struct {
+		name string
+		p    Policy
+		want string
+	}{
+		{"a relative seed", Policy{cacheRuleOf(sessionenv.Scope{}, "seed", fleet.PackageManagerGo)}, "absolute"},
+		{"no seed", Policy{cacheRuleOf(sessionenv.Scope{}, "", fleet.PackageManagerGo)}, "createPolicy[0].packageCache.seed"},
+		{"no managers", Policy{cacheRuleOf(sessionenv.Scope{}, "/srv/s")}, "at least one"},
+		{"an unknown manager", Policy{cacheRuleOf(sessionenv.Scope{}, "/srv/s", "pip")}, "pip"},
+		{"a cache after one that decides every create's", Policy{
+			cacheRuleOf(sessionenv.Scope{}, "/srv/a", fleet.PackageManagerGo),
+			cacheRuleOf(sessionenv.Scope{Agents: []string{"a"}}, "/srv/b", fleet.PackageManagerGo),
+		}, "can never apply its packageCache"},
+	}
+	for _, tc := range cases {
+		if err := Validate(tc.p, known); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Validate = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	// The key of an access rule that an earlier one decides does not condemn a
+	// cache key written after it: each key is judged on its own.
+	if err := Validate(Policy{
+		{Access: fleet.AgentAccessAsk},
+		{AppliesTo: sessionenv.Scope{Agents: []string{"a"}}, PackageCache: &PackageCacheRule{Seed: "/srv/s", Managers: []fleet.PackageManager{fleet.PackageManagerGo}}},
+	}, known); err != nil {
+		t.Errorf("a live cache key after an access-only rule was refused: %v", err)
+	}
+}
+
+func TestDescribe_NamesTheDefaultPackageCache(t *testing.T) {
+	d := Policy{cacheRuleOf(sessionenv.Scope{}, "/srv/seed", fleet.PackageManagerGo, fleet.PackageManagerNpm)}.Describe()
+	for _, want := range []string{"default package cache", "/srv/seed", "go, npm", "every create"} {
+		if !strings.Contains(d, want) {
+			t.Errorf("Describe() = %q, lacks %q", d, want)
+		}
+	}
+}

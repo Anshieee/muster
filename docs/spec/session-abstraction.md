@@ -187,6 +187,13 @@ does not — it may narrow, never widen, which is a profile comparison and so is
 enforced is not applied, because a create that asked for nothing is not refused for lacking it. The policy
 is a statement about THIS machine's sessions: a create relayed to a peer is judged by the peer's.
 
+**A machine may start a confined session from a package-cache seed by default** (muster #499). The same
+`createPolicy` may carry a `packageCache` key: a seed and the managers it serves, `private` by construction
+(a default can never be `shared`, so no configuration removes the wall between sessions for a caller who did
+not ask). It is given to a create that is already confined and names no package cache, and a create may say
+none (`SandboxSpec.noPackageCache`, a posture's `packageCache.none`). It confines nothing by itself and, like
+a `default` sandbox, is not applied where the runtime cannot enforce it rather than refused.
+
 **`isolateEnvironment` is a requirement, not a hint** (muster #280). It asks that the
 session's process carry ONLY a built environment — a small documented base, this machine's
 `sessionEnv` entries that apply (#94), and the create's own `env` — and nothing inherited from the
@@ -229,6 +236,7 @@ SandboxSpec {
   network?      : "open" | "closed"  // default open; closed = loopback only (stricter on Linux, below)
   packageCache? : { path: AbsolutePath, mode?: "shared" | "private",   // default private
                     allowFullCopy?: boolean }                         // default false
+  noPackageCache?: boolean         // no cache even where the machine gives one by default (#499); excludes packageCache
 }
 ```
 

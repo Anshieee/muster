@@ -121,6 +121,11 @@ type PosturePackageCache struct {
 	// copied, naming the two volumes. Default false. It changes nothing for a seed
 	// that can be cloned, nor for "shared", which copies nothing.
 	AllowFullCopy bool `json:"allowFullCopy,omitempty"`
+	// None asks for no package cache, even where this machine's createPolicy gives
+	// one by default (muster #499). It is the posture's spelling of
+	// SandboxSpec.NoPackageCache, and like it grants nothing and confines nothing:
+	// the seed, mode, managers and allowFullCopy must be left out with it.
+	None bool `json:"none,omitempty"`
 }
 
 // Posture is the optional `posture` field of a create (muster #344). Every field
@@ -167,7 +172,11 @@ func (p Posture) Validate() error {
 	default:
 		return fmt.Errorf("posture.configuration %q is not one of %q, %q", string(p.Configuration), ConfigurationInherit, ConfigurationGiven)
 	}
-	if pc := p.PackageCache; pc != nil {
+	if pc := p.PackageCache; pc != nil && pc.None {
+		if pc.Seed != "" || pc.Mode != "" || len(pc.Managers) > 0 || pc.AllowFullCopy {
+			return fmt.Errorf("posture.packageCache.none excludes seed, mode, managers and allowFullCopy: name a cache or say none, not both")
+		}
+	} else if pc != nil {
 		if err := checkSandboxPath("posture.packageCache.seed", pc.Seed); err != nil {
 			return err
 		}
@@ -213,7 +222,7 @@ func (p Posture) Given() bool { return p.Configuration == ConfigurationGiven }
 // access or a closed network, it is unattended (which implies confinement), or it
 // names a package-cache seed (whose protection from the session is the sandbox's).
 func (p Posture) Confines() bool {
-	return p.Files != nil || p.Network == SandboxNetworkClosed || p.Unattended() || p.PackageCache != nil
+	return p.Files != nil || p.Network == SandboxNetworkClosed || p.Unattended() || (p.PackageCache != nil && !p.PackageCache.None)
 }
 
 // PostureSupport is what a runtime can enforce of a posture, derived from its
@@ -277,6 +286,10 @@ type PostureMapping struct {
 	IsolateEnvironment bool `json:"isolateEnvironment,omitempty"`
 	// IsolateConfiguration mirrors Posture.Configuration == "given" (muster #392).
 	IsolateConfiguration bool `json:"isolateConfiguration,omitempty"`
+	// NoPackageCache mirrors Posture.PackageCache.None (muster #499). It is kept
+	// here and not only on Sandbox because a posture that says none need not
+	// confine, and the machine's policy may still give the create a sandbox.
+	NoPackageCache bool `json:"noPackageCache,omitempty"`
 }
 
 // Lower maps the posture onto the per-runtime create fields and decides whether
@@ -300,7 +313,12 @@ func (p Posture) Lower(caps DriverCapabilities) (PostureMapping, error) {
 			m.Sandbox.WritePaths = append([]AbsolutePath(nil), p.Files.WritePaths...)
 		}
 	}
-	if pc := p.PackageCache; pc != nil {
+	if pc := p.PackageCache; pc != nil && pc.None {
+		m.NoPackageCache = true
+		if m.Sandbox != nil {
+			m.Sandbox.NoPackageCache = true
+		}
+	} else if pc != nil {
 		mode := pc.Mode
 		if mode == "" {
 			mode = PackageCachePrivate

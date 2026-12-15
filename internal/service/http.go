@@ -1249,6 +1249,12 @@ type createSessionBody struct {
 	// those three fields in the same body. See fleet.Posture.
 	Posture *fleet.Posture `json:"posture"`
 
+	// noPackageCache is a posture's "no package cache" (posture.packageCache.none,
+	// muster #499) once lowered. It is not on the wire: it carries the posture's
+	// answer past the lowering to where the machine's default cache is decided,
+	// because a posture that says none need not leave a sandbox to hold it.
+	noPackageCache bool
+
 	// ConversationId asks the runtime to start a NEW conversation under a
 	// caller-chosen UUID (muster #224) — mutually exclusive with Resume,
 	// which continues one. See fleet.SessionSpec.ConversationId.
@@ -1567,6 +1573,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			}
 			body.PermissionMode, body.Sandbox, body.IsolateEnvironment = mapped.PermissionMode, mapped.Sandbox, mapped.IsolateEnvironment
 			body.IsolateConfiguration = mapped.IsolateConfiguration
+			body.noPackageCache = mapped.NoPackageCache
 		}
 
 		// muster #438: the operator's sandbox policy. After the lowering above, so a
@@ -1578,6 +1585,9 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				writeError(w, ferr)
 				return
 			}
+			// muster #499: the machine's default package cache, after the sandbox
+			// policy above so a sandbox it gave counts as the create's own.
+			svc.applyPackageCachePolicy(resolvedRuntime, d.Capabilities(), &body)
 		}
 
 		// #180: refuse env naming a variable this machine's delivery module

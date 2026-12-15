@@ -191,6 +191,14 @@ type fileConfig struct {
 	// sandbox may narrow it and never widen it, and a runtime that cannot enforce it
 	// refuses the create `unsupported` instead of starting weaker.
 	//
+	// `packageCache` (muster #499) is {"seed", "managers", "allowFullCopy"}: a default
+	// package-cache seed. A create that is confined and names no package cache starts
+	// from a private copy of that directory, where the runtime can do that. It has no
+	// "mode": the default is always private, and "shared" is an explicit per-create
+	// choice that no configuration makes for a caller. It confines nothing by itself
+	// (pair it with a `sandbox` rule to reach every create), a create's own cache wins,
+	// and a create may say none.
+	//
 	// For each key the FIRST rule that sets it and whose scope matches a create
 	// decides, in file order; a rule, or one key of it, that an earlier rule already
 	// decides for everything it could match is refused at start. A value this machine
@@ -205,6 +213,11 @@ type fileConfig struct {
 			WritePaths []string `json:"writePaths,omitempty"`
 			Network    string   `json:"network,omitempty"`
 		} `json:"sandbox,omitempty"`
+		PackageCache *struct {
+			Seed          string   `json:"seed"`
+			Managers      []string `json:"managers"`
+			AllowFullCopy bool     `json:"allowFullCopy,omitempty"`
+		} `json:"packageCache,omitempty"`
 		AppliesTo *struct {
 			Runtimes []string `json:"runtimes,omitempty"`
 			Agents   []string `json:"agents,omitempty"`
@@ -651,6 +664,13 @@ func (c *fileConfig) createPolicy() createpolicy.Policy {
 				sb.Spec.WritePaths = append(sb.Spec.WritePaths, fleet.AbsolutePath(p))
 			}
 			r.Sandbox = &sb
+		}
+		if e.PackageCache != nil {
+			pc := createpolicy.PackageCacheRule{Seed: fleet.AbsolutePath(e.PackageCache.Seed), AllowFullCopy: e.PackageCache.AllowFullCopy}
+			for _, m := range e.PackageCache.Managers {
+				pc.Managers = append(pc.Managers, fleet.PackageManager(m))
+			}
+			r.PackageCache = &pc
 		}
 		if e.AppliesTo != nil {
 			r.AppliesTo = sessionenv.Scope{Runtimes: e.AppliesTo.Runtimes, Agents: e.AppliesTo.Agents, Markers: e.AppliesTo.Markers}

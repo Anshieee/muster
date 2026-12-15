@@ -188,6 +188,32 @@ type RuntimeInfo struct {
 	// build that predates the field — and a create is then confined only when it
 	// asks to be.
 	SandboxPolicy []RuntimeSandboxPolicy `json:"sandboxPolicy,omitempty"`
+	// PackageCachePolicy is the operator's default package-cache seed as it reaches
+	// this runtime (muster #499): every rule of the machine's `createPolicy` that sets
+	// a `packageCache` and whose scope names this runtime or none, in the order they
+	// are tried. Present only on a runtime that has at least one such rule and only on
+	// this machine's own rows; absent says no rule reaches it — or a build that
+	// predates the field — and a create is given no cache it did not ask for.
+	PackageCachePolicy []RuntimePackageCachePolicy `json:"packageCachePolicy,omitempty"`
+}
+
+// RuntimePackageCachePolicy is one entry of RuntimeInfo.PackageCachePolicy (muster #499).
+type RuntimePackageCachePolicy struct {
+	// AppliesTo narrows the rule to creates naming one of these agents or markers.
+	// Absent: it applies to every create on this runtime.
+	AppliesTo *RuntimePolicyScope `json:"appliesTo,omitempty"`
+	// Seed is the operator's seed directory. The session gets a private copy of it,
+	// never the directory itself.
+	Seed AbsolutePath `json:"seed"`
+	// Managers are the package managers the seed serves.
+	Managers []PackageManager `json:"managers"`
+	// AllowFullCopy says a seed on another volume than the session's directory is
+	// accepted as a full-size copy rather than refused.
+	AllowFullCopy bool `json:"allowFullCopy"`
+	// Enforceable says whether this runtime can start a session from a private copy
+	// serving these managers now. A rule that is not enforceable is not applied: a
+	// create in scope runs without the cache, as it did before the rule.
+	Enforceable bool `json:"enforceable"`
 }
 
 // RuntimeSandboxPolicy is one entry of RuntimeInfo.SandboxPolicy (muster #438).

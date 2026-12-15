@@ -2,7 +2,7 @@
 // create may be given, decided by the machine's owner rather than by the caller
 // (muster #509).
 //
-// It decides two things, each under its own key of one rule:
+// It decides three things, each under its own key of one rule:
 //
 //   - `access` (muster #509): the access of a portable agent definition. A client
 //     sends `agentSpec.access` as what it would like; the operator, who knows what
@@ -14,6 +14,11 @@
 //     a profile the DEFAULT for a create that names none, or REQUIRE one — a
 //     create that names its own is then held to it, and a runtime that cannot
 //     enforce it refuses the create rather than start it weaker.
+//   - `packageCache` (muster #499): a seed directory a create that is already
+//     confined and names no package cache starts a private copy of. It is a
+//     default and nothing more: it is private by construction (there is no mode
+//     to write), it confines nothing by itself, and a create may name its own
+//     cache or say none.
 //
 // A value that neither the operator nor the create can honour is refused with the
 // reason by the service; this package never weakens one and never decides whether
@@ -62,7 +67,34 @@ type SandboxRule struct {
 	Spec fleet.SandboxSpec
 }
 
-// Rule is one operator-declared decision. It sets `Access`, `Sandbox` or both.
+// PackageCacheRule is the `packageCache` key of a rule: the seed a session is
+// started from when its create names no package cache (muster #499). The managers
+// decide the variables the session is handed, as for an explicit cache. There is no
+// mode: the default is a private copy, and `shared` cannot be written here, so no
+// configuration can remove the wall between sessions by default.
+type PackageCacheRule struct {
+	// Seed is the operator-owned directory on this machine; it holds one directory
+	// per manager (`cargo/`, `go/`, `npm/`). Whatever refreshes it must not be a
+	// session (docs/api.md, #432).
+	Seed fleet.AbsolutePath
+	// Managers is at least one manager the seed serves.
+	Managers []fleet.PackageManager
+	// AllowFullCopy accepts a full-size plain copy when the seed is on another
+	// volume than the session's directory (#448); false refuses such a create.
+	AllowFullCopy bool
+}
+
+// Cache is the package cache a create is given by this rule: private, a fresh
+// copy of the slices so nothing the policy holds is aliased into a create.
+func (r PackageCacheRule) Cache() *fleet.SandboxPackageCache {
+	return &fleet.SandboxPackageCache{
+		Path: r.Seed, Mode: fleet.PackageCachePrivate,
+		Managers: append([]fleet.PackageManager(nil), r.Managers...), AllowFullCopy: r.AllowFullCopy,
+	}
+}
+
+// Rule is one operator-declared decision. It sets `Access`, `Sandbox`,
+// `PackageCache` or any of them.
 type Rule struct {
 	// AppliesTo scopes the rule; a scope naming no axis matches every create. The
 	// Agents axis matches an agentSpec's name as well as a named agent.
@@ -74,6 +106,9 @@ type Rule struct {
 	// opinion on it. A rule that sets neither key is refused rather than left looking
 	// like it does something.
 	Sandbox *SandboxRule
+	// PackageCache is the default package-cache seed of sessions in scope. Nil: the
+	// rule has no opinion on it.
+	PackageCache *PackageCacheRule
 }
 
 // Policy is an ordered list. For each key, the first rule that sets it and whose
@@ -93,8 +128,8 @@ type Policy []Rule
 func Validate(p Policy, knownRuntimes []fleet.RuntimeId) error {
 	for i, r := range p {
 		at := fmt.Sprintf("createPolicy[%d]", i)
-		if r.Access == "" && r.Sandbox == nil {
-			return fmt.Errorf("%s sets nothing: name an access, a sandbox or both", at)
+		if r.Access == "" && r.Sandbox == nil && r.PackageCache == nil {
+			return fmt.Errorf("%s sets nothing: name an access, a sandbox, a packageCache or any of them", at)
 		}
 		switch r.Access {
 		case "", fleet.AgentAccessAsk, fleet.AgentAccessAllow, fleet.AgentAccessSandboxed:
@@ -104,6 +139,11 @@ func Validate(p Policy, knownRuntimes []fleet.RuntimeId) error {
 		}
 		if r.Sandbox != nil {
 			if err := validateSandbox(at, *r.Sandbox); err != nil {
+				return err
+			}
+		}
+		if r.PackageCache != nil {
+			if err := fleet.CheckDefaultPackageCache(at+".packageCache", r.PackageCache.Seed, r.PackageCache.Managers); err != nil {
 				return err
 			}
 		}
@@ -129,6 +169,9 @@ func Validate(p Policy, knownRuntimes []fleet.RuntimeId) error {
 			}
 			if r.Sandbox != nil && p[j].Sandbox != nil && covers(p[j].AppliesTo, r.AppliesTo) {
 				return fmt.Errorf("%s can never apply its sandbox: createPolicy[%d] already decides the sandbox of every create it would match", at, j)
+			}
+			if r.PackageCache != nil && p[j].PackageCache != nil && covers(p[j].AppliesTo, r.AppliesTo) {
+				return fmt.Errorf("%s can never apply its packageCache: createPolicy[%d] already decides the default package cache of every create it would match", at, j)
 			}
 		}
 	}
@@ -180,6 +223,30 @@ func (p Policy) SandboxFor(runtime fleet.RuntimeId, spec fleet.SessionSpec) (San
 	return SandboxRule{}, false
 }
 
+// PackageCacheFor returns the default package-cache rule the operator's policy
+// names for a create on runtime with spec, and whether any rule did. Without one a
+// create is given no cache it did not ask for.
+func (p Policy) PackageCacheFor(runtime fleet.RuntimeId, spec fleet.SessionSpec) (PackageCacheRule, bool) {
+	for _, r := range p {
+		if r.PackageCache != nil && r.AppliesTo.Matches(runtime, spec) {
+			return *r.PackageCache, true
+		}
+	}
+	return PackageCacheRule{}, false
+}
+
+// PackageCacheRulesFor lists, in the order they are tried, the package-cache rules
+// that can reach a create on runtime, with the same scope reading as SandboxRulesFor.
+func (p Policy) PackageCacheRulesFor(runtime fleet.RuntimeId) []Rule {
+	var out []Rule
+	for _, r := range p {
+		if r.PackageCache != nil && r.AppliesTo.ReachesRuntime(runtime) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // SandboxRulesFor lists, in the order they are tried, the sandbox rules that can
 // reach a create on runtime: those whose scope names the runtime or names none. A
 // rule scoped by agent or marker is in the list with its scope, because whether it
@@ -205,8 +272,20 @@ func (p Policy) Describe() string {
 		if r.Sandbox != nil {
 			parts = append(parts, fmt.Sprintf("sandbox %s (network %s) for %s", r.Sandbox.Mode, r.Sandbox.Spec.EffectiveNetwork(), describeScope(r.AppliesTo)))
 		}
+		if r.PackageCache != nil {
+			parts = append(parts, fmt.Sprintf("default package cache %s (%s) for %s", r.PackageCache.Seed,
+				describeManagers(r.PackageCache.Managers), describeScope(r.AppliesTo)))
+		}
 	}
 	return strings.Join(parts, "; ")
+}
+
+func describeManagers(ms []fleet.PackageManager) string {
+	s := make([]string, len(ms))
+	for i, m := range ms {
+		s[i] = string(m)
+	}
+	return strings.Join(s, ", ")
 }
 
 func describeScope(s sessionenv.Scope) string {

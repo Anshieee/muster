@@ -196,3 +196,38 @@ func TestSandboxSpecEffectiveNetwork(t *testing.T) {
 		t.Errorf("EffectiveNetwork = %q", got)
 	}
 }
+
+// muster #499: a create may say it wants no package cache, and a machine's default
+// seed is held to the shape of a granted path.
+func TestSandboxSpecValidate_NoPackageCacheExcludesACache(t *testing.T) {
+	ok := SandboxSpec{NoPackageCache: true}
+	if err := ok.Validate(); err != nil {
+		t.Errorf("none alone was refused: %v", err)
+	}
+	both := SandboxSpec{NoPackageCache: true, PackageCache: &SandboxPackageCache{Path: "/srv/c"}}
+	if err := both.Validate(); err == nil || !strings.Contains(err.Error(), "noPackageCache") {
+		t.Errorf("none with a cache: err = %v, want a refusal naming noPackageCache", err)
+	}
+}
+
+func TestCheckDefaultPackageCache(t *testing.T) {
+	good := []PackageManager{PackageManagerGo}
+	if err := CheckDefaultPackageCache("c", "/srv/seed", good); err != nil {
+		t.Errorf("a valid default was refused: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		seed AbsolutePath
+		ms   []PackageManager
+		want string
+	}{
+		"relative seed": {"seed", good, "absolute"},
+		"root":          {"/", good, "root"},
+		"no managers":   {"/srv/seed", nil, "at least one"},
+		"unknown":       {"/srv/seed", []PackageManager{"pip"}, "pip"},
+		"named twice":   {"/srv/seed", []PackageManager{"go", "go"}, "twice"},
+	} {
+		if err := CheckDefaultPackageCache("c", tc.seed, tc.ms); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+}

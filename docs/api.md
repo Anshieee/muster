@@ -457,6 +457,15 @@ age. The figures come from the ChatGPT sign-in the service already holds; nothin
 leaves the service. The terminal runtime lists no credential rows and so carries none today.
 See `docs/spec/api-http.md`.
 
+**`packageCachePolicy` says which default package-cache seeds reach the runtime** (#499): a list of
+`{seed, managers, allowFullCopy, appliesTo?, enforceable}`, one per rule of the machine's `createPolicy`
+that sets a `packageCache` and whose scope names this runtime or none, **in the order they are tried**.
+A create that is confined and names no package cache starts from a private copy of the first matching
+rule's `seed`; `enforceable` says whether **this runtime can start a session from it now**, and a rule
+that is not is not applied (the create runs without the cache, never refused for it). The key is absent
+where no rule reaches the runtime, which means a create gets a cache only when it names one. The
+operator's declaration, so restart-only. See `docs/install.md`, *What a create may be given*.
+
 **`sandboxPolicy` says which of the operator's sandbox rules reach the runtime** (#438): a list of
 `{mode, appliesTo?, readPaths, writePaths, network, enforceable}`, one per rule of the machine's
 `createPolicy` that sets a `sandbox` and whose scope names this runtime or none, **in the order they
@@ -1457,6 +1466,16 @@ required profile answers `501` `unsupported` with the same reason, and never sta
 Read what applies before you create: the `sandboxPolicy` list on each row of `GET /v1/runtimes`
 (below) says, per runtime, which rules reach it, in the order they are tried, and whether the runtime can
 enforce each now. `state.sandbox` still reports the profile actually in force, whoever chose it.
+
+**A machine may start a confined session from a package-cache seed by default** (muster #499). If the
+operator's `createPolicy` names a default `packageCache`, a create that is confined (its own `sandbox`, a
+confining `posture`, or a profile the machine gave it) and names no package cache is started from a
+**private** copy of that seed, as if it had named it with `mode: "private"`; `state.sandbox.packageCache`
+reports it like any other. A create that names its own cache keeps it. To start with **no** cache where a
+default would apply, say so: `sandbox.noPackageCache: true`, or `posture.packageCache: { "none": true }`
+(with no `seed`, `mode`, `managers` or `allowFullCopy`; it grants nothing and confines nothing, and it is
+`400` beside a cache of your own). The default never confines a create that was not already confined, and
+the machine's `packageCachePolicy` on `GET /v1/runtimes` says whether it reaches a runtime.
 
 *The mechanism is named in the capability* (`sandbox.mechanism`): `macos-sandbox-exec` on macOS,
 and `linux-landlock-seccomp` on Linux (muster #439, [ADR 439](adr/439-the-linux-sandbox-is-landlock-and-seccomp-launched-by-the-service-binary.md)).

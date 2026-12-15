@@ -203,6 +203,12 @@ type SandboxSpec struct {
 	Network SandboxNetwork `json:"network,omitempty"`
 	// PackageCache, when set, grants a package cache; see SandboxPackageCache.
 	PackageCache *SandboxPackageCache `json:"packageCache,omitempty"`
+	// NoPackageCache says the create wants no package cache even where the
+	// machine's createPolicy would give it one by default (muster #499): the
+	// explicit "none", which a missing PackageCache cannot be, because a missing
+	// one is exactly what a default is given to. It grants nothing and confines
+	// nothing; it excludes PackageCache in the same spec.
+	NoPackageCache bool `json:"noPackageCache,omitempty"`
 }
 
 // ReasonSandboxRequired is the machine-readable reason on a refusal that comes
@@ -398,6 +404,9 @@ func (s SandboxSpec) Validate() error {
 				"(the system's temporary directories); each session has its own private temporary directory", string(p))
 		}
 	}
+	if s.NoPackageCache && s.PackageCache != nil {
+		return fmt.Errorf("sandbox.noPackageCache excludes sandbox.packageCache: name a cache or say none, not both")
+	}
 	if pc := s.PackageCache; pc != nil {
 		if err := checkSandboxPath("sandbox.packageCache.path", pc.Path); err != nil {
 			return err
@@ -413,6 +422,22 @@ func (s SandboxSpec) Validate() error {
 		}
 	}
 	return nil
+}
+
+// CheckDefaultPackageCache is the shape rule for the package cache a machine's
+// createPolicy gives by default (muster #499): an absolute seed path under the same
+// rules as a granted path, and at least one known manager, because the managers are
+// what decide which variables the session is handed. field names the config key in
+// an error. It is private by construction: the default has no mode to spell.
+func CheckDefaultPackageCache(field string, seed AbsolutePath, managers []PackageManager) error {
+	if err := checkSandboxPath(field+".seed", seed); err != nil {
+		return err
+	}
+	if len(managers) == 0 {
+		return fmt.Errorf("%s.managers: name at least one of %q, %q, %q — the managers are what decide which variables the session is given",
+			field, PackageManagerCargo, PackageManagerGo, PackageManagerNpm)
+	}
+	return checkPackageManagers(field+".managers", managers)
 }
 
 // checkSandboxPath enforces what every granted path must satisfy on every
