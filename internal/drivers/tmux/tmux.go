@@ -3229,6 +3229,16 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 		note.path(d.moduleSkipReason(route, opts))
 	}
 
+	// #586: the built-in path types into the session. While an earlier write to
+	// the session's lane is unresolved it may be starting a turn, and typing into
+	// that start-up is where a submit is lost: an `auto` send waits for the
+	// caller to retry rather than race it (modulelane_hold.go).
+	if route == fleet.RouteAuto {
+		if receipt, held := d.unresolvedLaneSend(ctx, req, ref, note); held {
+			return receipt, nil
+		}
+	}
+
 	// #180: everything above decides about the REQUEST; how the text reaches
 	// the session is the delivery module's (internal/delivery). Callers see
 	// the module's receipt verbatim, plus the path it took.

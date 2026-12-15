@@ -167,6 +167,8 @@ apply to a **named** inbox send.
   `route.refused.lane_live.{terminal,submit_false,resume,replace,stranded_text}`
   — a total that keeps growing means callers still ask for the terminal;
   `route.refused.lane_lost` — sends whose lane stopped being usable in flight;
+  `route.refused.lane_unresolved` — `auto` sends refused because an earlier lane
+  write to the same session was unconfirmed and might still be starting a turn;
   `route.decided.auto.module` against `route.decided.auto.terminal` — the share
   of `auto` sends the lane carries (it should approach the share of sessions
   holding a live lane); and `route.auto_fallback`, which no longer exists.

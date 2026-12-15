@@ -2289,6 +2289,16 @@ is counted under `route.refused.lane_live` (split by the shape asked for) and
 `route.refused.lane_lost`, so a deployment can be watched for callers still
 asking for the terminal.
 
+An `auto` send that would be carried by the terminal is also `refused`, with
+nothing written, while an earlier write to the same session's lane is still
+unresolved (#586): a lane write the module could not confirm may have just
+started a turn, and typing into that start-up is where a submit is lost. The
+`reason` names the module and when the earlier write was made, and says to send
+again. The hold ends when the module or the session's transcript settles the
+earlier write, or two minutes after it was written, whichever is first; an
+explicit `route: "terminal"` is the caller's own choice and is not held. It is
+counted under `route.refused.lane_unresolved`.
+
 - **`auto` never tries the inbox (#257).** The inbox is used only when a caller
   names it, so an inbox that is unreachable can no longer cost an `auto` send
   anything. The `route.auto_fallback` counter is retired.
