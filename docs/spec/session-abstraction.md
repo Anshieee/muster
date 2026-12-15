@@ -424,6 +424,7 @@ SessionState {
   since?     : Timestamp | null
   prompt?         : SessionPrompt // the question this session is blocked on (§2.7)
   waitingOn?      : WaitingReason // WHY status is waiting_input
+  ambiguity?      : Ambiguity     // WHY status is unknown, when the driver can say (#582); a closed enum so a client never parses `evidence`; absent for every other status, a driver that does not classify its unknowns, and a peer built before it existed
   composerDigest? : string        // fingerprint of unsent composer text
   strandedDelivery? : boolean     // true only with waitingOn unsent-input: the unsent text is a message THIS driver delivered and reported queued, handed back by the runtime (#240)
   screenDigest?   : string        // fingerprint of the screen read — corroborates `keys` (§3); only from a driver declaring deliversRawKeys (§4.3)

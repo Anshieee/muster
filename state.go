@@ -201,6 +201,66 @@ const (
 	WaitingStarting WaitingReason = "starting"
 )
 
+// Ambiguity is the closed vocabulary for WHY a driver reported `unknown` when
+// the cause is one it can name (muster #582). It is present only while Status
+// is `unknown` and is absent otherwise: a resolution that later promotes the
+// reading to `idle` or `waiting_input` clears it with the status it explained.
+//
+// # Why a field and not the evidence
+//
+// `unknown` has several causes that need opposite handling from a client:
+// "held on something I cannot read" and "probably idle, a turn may have just
+// begun" are both `unknown`, and the only thing telling them apart was a
+// sentence in Evidence. Evidence is prose, the driver rewords it freely, and
+// a client that matched it broke the first time it did. This is the stable
+// form; the prose stays free to change.
+//
+// The set is grouped by what a client does about it, not copied from any
+// driver's internal types: a driver may have more internal causes than values
+// here, and several of them can share one value.
+//
+// # Absent means unclassified, not "no reason"
+//
+// §5.7 again. A driver that does not classify its unknowns (the opencode
+// driver reports `unknown` from the runtime's own answer, so there is no
+// screen ambiguity to name), and a peer built before the field existed, leave
+// it empty. A caller treats empty as "go read the evidence", never as any
+// particular cause. The set is not closed: a client meeting a value it does
+// not know treats it as empty.
+type Ambiguity string
+
+const (
+	// AmbiguityNoSpinnerComposerEmpty: no spinner line and the composer is
+	// painted and empty. Usually an idle session; also what a turn that has
+	// just begun looks like before its spinner paints. A second look at an
+	// unchanged screen resolves it to `idle`.
+	AmbiguityNoSpinnerComposerEmpty Ambiguity = "no-spinner-composer-empty"
+	// AmbiguityNoSpinnerComposerPending: no spinner line and the composer
+	// holds unsent text. A second look at an unchanged screen resolves it to
+	// `waiting_input` with waitingOn `unsent-input`.
+	AmbiguityNoSpinnerComposerPending Ambiguity = "no-spinner-composer-pending"
+	// AmbiguityComposerClipped: a composer is there but the capture does not
+	// show all of it, so the driver cannot say whether it is empty.
+	AmbiguityComposerClipped Ambiguity = "composer-clipped"
+	// AmbiguityNoComposer: no composer was found on a pane that is not young
+	// enough to still be starting — a full-screen interface of the runtime
+	// with none of its own, or a pane not running the runtime — or the turn
+	// finished and the composer is gone.
+	AmbiguityNoComposer Ambiguity = "no-composer"
+	// AmbiguityFeedbackCard: the runtime's feedback card or panel covers the
+	// composer, so nothing can be delivered until a person answers it.
+	AmbiguityFeedbackCard Ambiguity = "feedback-card"
+	// AmbiguityUnrecognisedPrompt: a selection prompt whose kind the driver
+	// does not recognise and nothing corroborates; held as unknown until the
+	// same screen is seen unchanged.
+	AmbiguityUnrecognisedPrompt Ambiguity = "unrecognised-prompt"
+	// AmbiguityEmptyCapture: the pane captured empty.
+	AmbiguityEmptyCapture Ambiguity = "empty-capture"
+	// AmbiguityCaptureFailed: the driver failed to capture the screen. A
+	// driver malfunction, not an observation about the session.
+	AmbiguityCaptureFailed Ambiguity = "capture-failed"
+)
+
 // QuotaBlock describes an account-level refusal that outlives the screen that
 // announced it.
 //
@@ -440,6 +500,12 @@ type SessionState struct {
 	Confidence Confidence `json:"confidence"`
 	Evidence   string     `json:"evidence"`
 	Since      *Timestamp `json:"since,omitempty"`
+
+	// Ambiguity names why Status is `unknown`, when the driver can say (see
+	// Ambiguity). Absent for every other status and for a driver or peer that
+	// does not classify its unknowns; a caller never branches on Evidence for
+	// this.
+	Ambiguity Ambiguity `json:"ambiguity,omitempty"`
 
 	// Prompt is the question this session is blocked on, when it is blocked
 	// on one (§2.3, answered via §3's respond). Nil otherwise.
@@ -753,6 +819,14 @@ func UnknownState(confidence Confidence, evidence string) SessionState {
 	return SessionState{Status: StatusUnknown, Confidence: confidence, Evidence: evidence}
 }
 
+// UnknownBecause is UnknownState with the structured reason a client branches
+// on (muster #582). The evidence stays prose for humans.
+func UnknownBecause(confidence Confidence, why Ambiguity, evidence string) SessionState {
+	st := UnknownState(confidence, evidence)
+	st.Ambiguity = why
+	return st
+}
+
 // MateriallyDiffers reports whether two readings of the same session differ in
 // a way a subscriber must be told about (§7.3, api-http.md §4).
 //
@@ -801,6 +875,11 @@ func UnknownState(confidence Confidence, evidence string) SessionState {
 // per-keystroke event, so it cannot produce a storm the way ScreenDigest
 // would.
 //
+// Ambiguity (#582) is material by that rule: a client branches on it to tell a
+// session held on something unreadable from one probably idle, and the cause
+// can change while Status stays `unknown`. It moves with the classification,
+// not with every repaint of the same screen, so it cannot storm.
+//
 // Scratch (#419) is deliberately NOT material: it moves with every file the
 // session or its tools write, so a feed that fired on it would storm. A poller
 // reads it off the state; a subscriber's mirror of it is as fresh as the last
@@ -822,6 +901,7 @@ func (s SessionState) MateriallyDiffers(other SessionState) bool {
 	case s.Status != other.Status,
 		s.Confidence != other.Confidence,
 		s.WaitingOn != other.WaitingOn,
+		s.Ambiguity != other.Ambiguity,
 		s.ComposerDigest != other.ComposerDigest,
 		s.StrandedDelivery != other.StrandedDelivery,
 		s.PermissionMode != other.PermissionMode:

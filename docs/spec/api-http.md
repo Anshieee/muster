@@ -3785,7 +3785,7 @@ rather than inferring it from data that stopped arriving. Inferring absence
 from silence is the failure mode this whole specification is organised against.
 
 **`session.state` fires on any material change**, which is every structured
-field a caller branches on: `status`, `confidence`, `waitingOn`,
+field a caller branches on: `status`, `confidence`, `waitingOn`, `ambiguity` (muster #582),
 `composerDigest`, `strandedDelivery`, the prompt (its options, highlight and **nonce**), `quota`,
 `lastTurn`, `stalled` (muster #391; by `since`, so a stall that continues is silent), `turns`, `usage` (muster #285; once per completed request, and its `asOf` alone is not a change), `credentialGeneration`. It began firing on `status` alone, and
 everything else then moved underneath a silent feed — including the nonce,

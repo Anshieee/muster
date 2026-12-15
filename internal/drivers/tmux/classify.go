@@ -2694,7 +2694,7 @@ func classifyCaptureRemembering(c paneCapture, captured, alive, young bool, prio
 		// fingerprint of a screen we did not read would make the next
 		// comparison agree with nothing, or worse, agree with an earlier
 		// failure and call two failures a stable screen.
-		return fleet.UnknownState(fleet.ConfidenceInferred,
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityCaptureFailed,
 			"driver failed to capture this pane's screen; this is a driver "+
 				"malfunction, not an observation about the session"), ""
 	}
@@ -2705,7 +2705,7 @@ func classifyCaptureRemembering(c paneCapture, captured, alive, young bool, prio
 
 func classifyPane(raw string, captured, alive bool) fleet.SessionState {
 	if !captured {
-		return fleet.UnknownState(fleet.ConfidenceInferred,
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityCaptureFailed,
 			"driver failed to capture this pane's screen; this is a driver "+
 				"malfunction, not an observation about the session")
 	}
@@ -2874,6 +2874,7 @@ func resolveAmbiguity(st fleet.SessionState, amb ambiguity, prior paneMemory, di
 	switch amb {
 	case ambNoSpinnerEmpty:
 		st.Status = fleet.StatusIdle
+		st.Ambiguity = "" // the reading is no longer unknown (#582)
 		st.Confidence = fleet.ConfidenceInferred
 		st.Evidence = "no spinner, and the screen is unchanged after " + age +
 			" — a turn that had just begun would have painted one by now"
@@ -2885,6 +2886,7 @@ func resolveAmbiguity(st fleet.SessionState, amb ambiguity, prior paneMemory, di
 		// discriminator between an operator mid-thought and a pane nobody
 		// is coming back to.
 		st.Status = fleet.StatusWaitingInput
+		st.Ambiguity = "" // the reading is no longer unknown (#582)
 		st.Confidence = fleet.ConfidenceInferred
 		st.Evidence = "composer holds unsent input; screen unchanged after " + age
 		st.WaitingOn = fleet.WaitingUnsentInput
@@ -2934,7 +2936,7 @@ func resolveUnrecognisedPrompt(st fleet.SessionState, prior paneMemory, digest s
 	if prior.known && prior.digest == digest && now.Sub(prior.at) >= spinnerPaintGrace {
 		return st
 	}
-	return fleet.UnknownState(fleet.ConfidenceInferred,
+	return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityUnrecognisedPrompt,
 		"screen shows what looks like a selection prompt, but its kind was not "+
 			"recognised and no runtime footer corroborates it; treated as "+
 			"unrecognised evidence (#58) rather than a confident prompt until it "+
@@ -3007,7 +3009,7 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 	}()
 
 	if len(s.lines) == 0 {
-		return fleet.UnknownState(fleet.ConfidenceInferred, "pane captured empty"), ambNone
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityEmptyCapture, "pane captured empty"), ambNone
 	}
 
 	// readPrompt, not selectionPrompt + parsePrompt: the prompt the state
@@ -3085,14 +3087,14 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 	// empty" for a composer this driver did not find, which is the false idle the
 	// card produced.
 	if c, ok := liveFeedbackCard(s); ok && !c.composerFound && !c.answerable() {
-		return fleet.UnknownState(fleet.ConfidenceInferred, c.evidence()), ambNone
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityFeedbackCard, c.evidence()), ambNone
 	}
 
 	// muster#217: the runtime's feedback panel replaces the composer. The
 	// spinner line above it still reads as a finished turn, and the branch below
 	// would call the screen idle with an empty composer that is not there.
 	if _, ok := liveFeedbackPanel(s); ok {
-		return fleet.UnknownState(fleet.ConfidenceInferred, feedbackPanelEvidence), ambNone
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityFeedbackCard, feedbackPanelEvidence), ambNone
 	}
 
 	running, foundSpinner := spinner(s)
@@ -3131,7 +3133,7 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 		// composer-empty branch just below must not fire for this screen:
 		// asserting "empty" here is the exact false negative that lets
 		// Discard report an untouched composer already clear.
-		return fleet.UnknownState(fleet.ConfidenceInferred,
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityComposerClipped,
 			"turn finished; composer "+composerClippedCause(s)+", cannot confirm it is empty"), ambNone
 
 	case foundSpinner && !running && !hasComposer:
@@ -3141,7 +3143,7 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 		// it, so a screen the send gate refuses ("no composer has been painted")
 		// read `idle`, the one status that means "send it work". Nothing on
 		// screen says the session will take input, so nothing says idle.
-		return fleet.UnknownState(fleet.ConfidenceInferred,
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityNoComposer,
 			"turn finished; no composer found in the pane, cannot confirm the session will "+
 				"take input (a full-screen interface has none of its own to paint)"), ambNone
 
@@ -3161,7 +3163,7 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 		// Same reasoning as the spinner-finished clipped case above, for the
 		// no-spinner branches below: none of them may assert composer-empty
 		// or composer-absent for a screen this driver could not fully read.
-		return fleet.UnknownState(fleet.ConfidenceInferred,
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityComposerClipped,
 			"no spinner line; composer "+composerClippedCause(s)+", cannot confirm it is empty"), ambNone
 
 	case !foundSpinner && hasComposer && pending == "" && young:
@@ -3182,11 +3184,11 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 		// sitting at a fresh prompt. "Most likely" is not good enough to
 		// claim idle over working — a turn that has just begun may not
 		// have painted a spinner yet.
-		return fleet.UnknownState(fleet.ConfidenceInferred,
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityNoSpinnerComposerEmpty,
 			"no spinner line; composer present and empty"), ambNoSpinnerEmpty
 
 	case !foundSpinner && hasComposer && pending != "":
-		pendingState := fleet.UnknownState(fleet.ConfidenceInferred,
+		pendingState := fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityNoSpinnerComposerPending,
 			"no spinner line; composer holds unsent input")
 		// Computed HERE, where the composer text exists. The resolution path
 		// below has only the screen digest, and publishing that instead made
@@ -3222,7 +3224,7 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 		// the wrong thing from here. Composer absence is the only fact this
 		// branch has established; naming just one cause as if it were the
 		// finding is what #64 measured going wrong.
-		return fleet.UnknownState(fleet.ConfidenceInferred,
+		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityNoComposer,
 			"no TUI composer found in pane; this may be a full-screen interface "+
 				"with no composer of its own (a dialog, for one), or the pane may "+
 				"not be running the expected runtime — composer absence alone "+

@@ -2417,6 +2417,7 @@ whose own record holds it, even when that runtime cannot be read.
     "since": "…",
     "prompt": { "question": "…", "options": ["…"], "selected": 1, "kind": "tool-permission", "nonce": "…" },
     "waitingOn": "prompt",
+    "ambiguity": "no-spinner-composer-empty",
     "composerDigest": "…", "screenDigest": "…",
     "quota": { "credential": "…", "since": "…", "resetHint": "…" },
     "lastTurn": { "outcome": "failed", "reason": "…", "retryable": true },
@@ -2603,6 +2604,29 @@ no bound, or a lower one, the restart starts the session as it starts every othe
 
 **`waitingOn`** — `prompt` (a dialog is attached) or `unsent-input` (the
 composer holds text nobody submitted; do not send to it).
+
+**`ambiguity`** (#582) — why `status` is `unknown`, as a closed value a client
+branches on instead of matching the `evidence` sentence. Present only with
+`status: "unknown"`:
+
+| value | the screen shows |
+|---|---|
+| `no-spinner-composer-empty` | no spinner and an empty composer: usually idle, but also what a turn that has just begun looks like before its spinner paints. The same screen seen unchanged a few seconds later reads `idle` |
+| `no-spinner-composer-pending` | no spinner and unsent text in the composer. The same screen seen unchanged later reads `waiting_input` / `unsent-input` |
+| `composer-clipped` | a composer the capture does not show in full (a tall one, or one cut by the pane's bottom edge); whether it is empty cannot be said |
+| `no-composer` | no composer found: a full-screen interface of the runtime, a pane not running it, or a finished turn with the composer gone |
+| `feedback-card` | the runtime's feedback card or panel covers the composer |
+| `unrecognised-prompt` | a selection prompt of a kind the driver does not know, held until the same screen is seen unchanged |
+| `empty-capture` | the pane captured empty |
+| `capture-failed` | the driver could not capture the screen (a driver malfunction, not a fact about the session) |
+
+`status` semantics are unchanged; the field is additive. **Absent means
+"unclassified", never "no reason":** a session on a runtime whose `unknown`
+comes from the runtime's own answer rather than a screen (the opencode driver),
+a peer built before the field existed, and every status but `unknown` have no
+`ambiguity` key. The vocabulary may grow: a client meeting a value it does not know treats it as
+absent and reads `evidence`. A change of reason while `status` stays `unknown` is a
+`session.state` event.
 
 **`delivery`** (#185) — which delivery lane the session's input takes when an
 optional external module is enabled on the machine that owns it: `lane` is the

@@ -174,6 +174,7 @@ func TestMateriallyDiffers_CatchesEveryFieldACallerBranchesOn(t *testing.T) {
 		"status":         func(s *SessionState) { s.Status = StatusIdle },
 		"confidence":     func(s *SessionState) { s.Confidence = ConfidenceObserved },
 		"waitingOn":      func(s *SessionState) { s.WaitingOn = WaitingUnsentInput },
+		"ambiguity":      func(s *SessionState) { s.Ambiguity = AmbiguityComposerClipped },
 		"composerDigest": func(s *SessionState) { s.ComposerDigest = "def" },
 		"prompt nonce": func(s *SessionState) {
 			s.Prompt = &SessionPrompt{Options: []string{"Yes", "No, exit"}, Selected: 2, Nonce: "n2"}
