@@ -2425,6 +2425,17 @@ its own record says that text is what it delivered there; text it did not place
 is never submitted. Send the same text: this finishes one delivery rather than
 starting another.
 
+Before a terminal-path send answers `unknown` it acts on its own two doubts once
+(muster #585), inside the same call and under the session's composer lock. If
+the first look for the text in the composer runs out, it looks for one more
+window; the submit key is pressed only if that look attributes the text to this
+delivery, by the same evidence as the first. If the submit key was pressed and
+did not register while the composer still positively shows this delivery, it is
+pressed once more and confirmed the same way; a submit that registered late
+leaves the composer empty and is never pressed again. A delivery still unsent
+after that answers `unknown` — never a success — naming the composer's digest
+when it could be read, and keeps its record for `resumeIfStranded`.
+
 **`replaceIfStranded` (muster #112) is the door out when the caller wants
 DIFFERENT text instead of finishing the old delivery.** `resumeIfStranded`
 only ever completes the delivery already sitting in the composer — a caller

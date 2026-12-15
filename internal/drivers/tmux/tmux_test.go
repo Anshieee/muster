@@ -48,6 +48,9 @@ type fakeMux struct {
 	// delivered and rendered, the submit keystroke goes nowhere, and the
 	// composer is left holding the line.
 	swallowSubmit bool
+	// swallowSubmits swallows that many submit keystrokes and then lets the
+	// next one through (#585: a dropped first submit that a second takes).
+	swallowSubmits int
 	// composerLines models a composer holding several LOGICAL lines, so
 	// send-keys can model what C-u (unix-line-discard) actually does against
 	// one: clear the line the cursor sits on and leave the rest standing,
@@ -739,7 +742,12 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 		// the confirmation could not fail, so a test asserting on it would
 		// have passed without exercising anything.
 		if newline && pane != "" {
-			if f.swallowSubmit {
+			swallowThis := f.swallowSubmit
+			if !swallowThis && f.swallowSubmits > 0 {
+				f.swallowSubmits--
+				swallowThis = true
+			}
+			if swallowThis {
 				// The failure this models: the keystroke goes nowhere and the
 				// delivered text is left sitting in the composer.
 				//
@@ -5936,7 +5944,7 @@ func TestTrustConsentIsSpentOnce(t *testing.T) {
 func TestSettleNewSessionRecoversFromASwallowedInitialPromptSubmit(t *testing.T) {
 	f := twoSessions()
 	f.captures["%1"] = idleFixtureFor("alpha") // ready immediately, no boot question
-	d := New("testbox", withExec(swallowFirstSubmitOnly(f)), withNonce(func() string { return testNonce }),
+	d := New("testbox", withExec(swallowFirstSubmits(f, 2)), withNonce(func() string { return testNonce }),
 		withClock(func() time.Time { return time.Unix(1785760000, 0) }))
 	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
 	const text = "the work it was created for, long enough to strand"
@@ -5982,8 +5990,14 @@ func TestSettleNewSessionRecoversFromASwallowedInitialPromptSubmit(t *testing.T)
 // forever, not a recoverable one — so a test wanting to see a resume
 // actually recover needs the swallow to be transient, matching the
 // incident it is named for.
-func swallowFirstSubmitOnly(f *fakeMux) execFunc {
-	seen := false
+func swallowFirstSubmitOnly(f *fakeMux) execFunc { return swallowFirstSubmits(f, 1) }
+
+// swallowFirstSubmits is swallowFirstSubmitOnly for the first n submits. #585:
+// a send now presses its submit a second time itself when the first did not
+// register and the composer still holds the text, so a fixture that wants the
+// SEND to give up (and a later retry to recover) must swallow both.
+func swallowFirstSubmits(f *fakeMux, n int) execFunc {
+	seen := 0
 	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		isSubmit := false
 		if len(args) > 0 && args[0] == "send-keys" {
@@ -5994,10 +6008,10 @@ func swallowFirstSubmitOnly(f *fakeMux) execFunc {
 			}
 		}
 		f.mu.Lock()
-		f.swallowSubmit = isSubmit && !seen
+		f.swallowSubmit = isSubmit && seen < n
 		f.mu.Unlock()
 		if isSubmit {
-			seen = true
+			seen++
 		}
 		return f.exec(ctx, name, args...)
 	}

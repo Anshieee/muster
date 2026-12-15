@@ -3941,6 +3941,20 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// only one of them has been seen to work when the other did not.
 	freshCheck := landCheck{before: before, sessionID: ref.ID}
 	land := d.landV2(ctx, target.paneID, text, freshCheck)
+	if !land.ok && !land.preempted && !land.dialog {
+		// #585: a window that ran out is not yet "never rendered" — a runtime
+		// starting a turn paints its composer late (measured: the strand that
+		// opened this issue). Look once more, for one more window, before
+		// giving up. Nothing about the rule changes: submit is pressed only if
+		// THIS look attributes the text to this delivery, by the same evidence
+		// as the first. A preempt or a dialog is not a timeout and is not
+		// looked at again.
+		d.counters.incr(counterLandRechecked)
+		land = d.landV2(ctx, target.paneID, text, freshCheck)
+		if land.ok {
+			d.counters.incr(counterLandRecheckLanded)
+		}
+	}
 	key, atCount, landed := land.key, land.atCount, land.ok
 	if !landed {
 		// The text is in the composer and was not submitted. Say so plainly:
@@ -4086,6 +4100,30 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	submitConfirmed, submitEvidence, submitSignal, submitTurnProven := d.confirmSubmittedFromSourceTurn(ctx, target, text, key, atCount, src, srcOK)
 	tr.confirmedBy = submitSignal
 	if !submitConfirmed {
+		// #585: a submit that did not register while the composer still
+		// positively holds this delivery is pressed ONCE more, then confirmed
+		// the same way. The last look is the same one that guards the first
+		// press (a dialog, a respond, a foreground that is not the runtime, a
+		// composer that no longer shows this text all refuse it), so a submit
+		// that registered late — composer already empty — is never doubled.
+		// A second miss is not retried again: the receipt says unknown and
+		// carries the composer's digest.
+		if d.preSubmitCheck(ctx, target, text, freshCheck) == preSubmitOK {
+			d.counters.incr(counterSubmitUnconfirmedRetried)
+			if _, err := d.submitKeys(ctx, target.paneID); err == nil {
+				first := submitEvidence
+				submitConfirmed, submitEvidence, submitSignal, submitTurnProven = d.confirmSubmittedFromSourceTurn(ctx, target, text, key, atCount, src, srcOK)
+				tr.confirmedBy = submitSignal
+				if submitConfirmed {
+					d.counters.incr(counterSubmitUnconfirmedRetryConfirmed)
+					submitEvidence += "; the first submit did not register while the composer still held this text, so it was pressed once more"
+				} else {
+					submitEvidence = first + "; a second submit was pressed and did not register either (" + submitEvidence + ")"
+				}
+			}
+		}
+	}
+	if !submitConfirmed {
 		// #411: a confirmation that failed because the session's own process
 		// exited (a /quit, say) is not "the submit did not register". Asked
 		// BEFORE the stranded record is written, so none is kept for a session
@@ -4095,7 +4133,8 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			d.forgetStranded(ref.ID)
 			return r, nil
 		}
-		d.noteStrandedLanding(ref.ID, target.cwd, text, d.currentComposerDigest(ctx, target.paneID), src, srcOK, land, false)
+		unsentDigest := d.currentComposerDigest(ctx, target.paneID)
+		d.noteStrandedLanding(ref.ID, target.cwd, text, unsentDigest, src, srcOK, land, false)
 		if strings.HasPrefix(submitEvidence, differentTurnComposerEmptied) {
 			return fleet.DeliveryReceipt{
 				Outcome: fleet.OutcomeUnknown,
@@ -4108,8 +4147,8 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			Reason: d.withRestartNoteReason(ref.ID, "the text landed and was attributed to "+
 				"this delivery, and a submit was issued, but this delivery's own block did "+
 				"not clear and the composer did not empty — the submit did not register for "+
-				"it ("+submitEvidence+"). It is sitting there unsent; retry the same send with "+
-				"resumeIfStranded to submit it"),
+				"it ("+submitEvidence+"). It is sitting there unsent"+composerDigestNote(unsentDigest)+
+				"; retry the same send with resumeIfStranded to submit it"),
 		}, nil
 	}
 
@@ -4143,6 +4182,17 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		// where nothing was submitted at all.
 		Reason: reason,
 	}, nil
+}
+
+// composerDigestNote words the digest of the composer a send left holding its
+// text, for a receipt that says unknown: the caller can quote it to discard
+// (discard?expect=) or compare it with the session's composerDigest. Empty when
+// no definite composer could be read.
+func composerDigestNote(digest string) string {
+	if digest == "" {
+		return ""
+	}
+	return " (composer digest " + digest + ")"
 }
 
 // Interrupt asks a session to stop what it is doing (§3). It expresses
