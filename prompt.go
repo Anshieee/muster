@@ -284,6 +284,24 @@ type SessionPrompt struct {
 	// one may be reported from part-way through.
 	Question string `json:"question,omitempty"`
 
+	// QuestionLines is Question split back into the rows the screen drew it on,
+	// in order, when the driver read it row by row (muster#581). Question joins
+	// those rows with spaces so its value — and so Nonce — is unchanged for
+	// clients that predate this field; this keeps the line breaks, so a reader
+	// can tell the ask line from the call above it. Fails to absent on a terse
+	// prompt, on a driver that does not read rows, and on a peer built before
+	// the field existed. It is NOT part of Nonce.
+	QuestionLines []string `json:"questionLines,omitempty"`
+
+	// QuestionPartial reports that Question is only the tail of the dialog's
+	// question: its top was above the capture, so earlier rows are missing
+	// (muster#581). It is set only on a shape the driver can still anchor — a
+	// tool-permission dialog whose footer identifies it even with its opening
+	// rule off-screen — so a reader can say the question is partial and offer
+	// the raw screen. Absent means the driver did not report the question as
+	// cut off at the top; it does not promise the driver saw every row.
+	QuestionPartial bool `json:"questionPartial,omitempty"`
+
 	// Options in the order shown, 1-based when referenced by Response.Choice.
 	Options []string `json:"options"`
 

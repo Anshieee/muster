@@ -3428,6 +3428,16 @@ the dialog's opening rule. `question` is the question's own words — the rule t
 runtime draws down the left edge of a question too long for one row is not part of
 it.
 
+`state.prompt.question` joins its rows with spaces, so its value and `nonce` are
+unchanged; `questionLines` carries the same rows with their line breaks (muster
+#581) and is absent on a driver that predates it. A tool-permission dialog whose
+opening rule is above the capture is still anchored by its footer: `question`
+keeps the rows from the top of the capture down to the options, bounded by the
+driver's question row limit from the options' side, with the runtime's hook
+settings hint row omitted. `questionPartial: true` reports that the top was cut
+off; absent means the driver did not report it as partial. Neither field is in
+`nonce`.
+
 Answer it with `{"choices": [...], "nonce": "..."}`: exactly the options that
 must end up ticked, every other checkbox clear. The driver flips only the boxes
 that differ from the screen, reading each flip back, and then moves the dialog
