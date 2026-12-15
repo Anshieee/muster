@@ -148,6 +148,8 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/record/media/{ref}", withAuth(svc, cfg, recordGate(handleRecordMedia(svc, cfg.RefuseRecord))))
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/composer", withAuth(svc, cfg, reading(handleComposer(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/input", withAuth(svc, cfg, mutating(svc, cfg, handleSendInput(svc))))
+	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/holds", withAuth(svc, cfg, reading(handleListHolds(svc))))
+	mux.HandleFunc("DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}", withAuth(svc, cfg, mutating(svc, cfg, handleCancelHold(svc))))
 	mux.HandleFunc("GET /v1/machines/{machine}/input-audit", withAuth(svc, cfg, reading(handleInputAudit(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/respond", withAuth(svc, cfg, mutating(svc, cfg, handleRespond(svc))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/interrupt", withAuth(svc, cfg, mutating(svc, cfg, handleInterrupt(svc))))
@@ -2043,10 +2045,29 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
 
+		// #588: a send that waits for a session state that clears by itself is held
+		// by the machine that owns the session, so a relayed send is never held
+		// here. A send whose meaning is bound to the composer as it is right now
+		// (a resume, a replace, an expect digest, staging without a submit) or that
+		// names the inbox is answered as it always was.
+		deferrable := via != resolvedPeer && submit && !body.ResumeIfStranded && !body.ReplaceIfStranded &&
+			body.Expect == "" && route != fleet.RouteInbox
+		holdPrincipal := svc.auditPrincipal(r)
+		holdKey := r.Header.Get("Idempotency-Key")
+		if deferrable {
+			// A repeat while its hold is open is the same send: it gets that hold's
+			// receipt and nothing is queued twice.
+			if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey); ok {
+				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID})
+				return
+			}
+		}
+
 		// #330: the call is written down BEFORE the driver is asked to deliver,
 		// and given its outcome after — see inputaudit.go for why two phases.
-		auditID := svc.inputAudit.begin(InputRecord{
-			Principal:  svc.auditPrincipal(r),
+		auditRec := InputRecord{
+			Principal:  holdPrincipal,
 			Machine:    machine,
 			Session:    id,
 			SHA256:     textSHA256(body.Text),
@@ -2055,12 +2076,40 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			Via:        humanRelayVia,
 			Route:      body.Route,
 			Direction:  svc.directionOf(r, machine),
-		}.withActing(actingOf(r)).withProof(proof))
+		}.withActing(actingOf(r)).withProof(proof)
+		auditID := svc.inputAudit.begin(auditRec)
 		forwardProof := ""
 		if proof.Forward {
 			forwardProof = proof.Header
 		}
-		receipt, err := d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+		hold := func(reason string) fleet.DeliveryReceipt {
+			h := svc.holds.add(holdRecord{
+				Runtime: resolvedRuntime, Session: id, Principal: holdPrincipal, Key: holdKey,
+				Text: body.Text, SHA256: auditRec.SHA256, Bytes: auditRec.Bytes,
+				From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
+				RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
+			})
+			svc.inputAudit.finishHeld(auditID, string(fleet.OutcomeDeferred), h.ID)
+			svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
+			svc.kickHolds()
+			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID}
+		}
+		var receipt fleet.DeliveryReceipt
+		var err error
+		if deferrable && svc.holds.openFor(id) {
+			// FIFO: an earlier send of this session is waiting, so this one goes
+			// behind it even if the session could take it now.
+			receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
+		} else {
+			receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+			switch {
+			case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
+				receipt = hold(receipt.Reason)
+			case deferrable && errors.Is(err, driver.ErrSessionNotReady):
+				receipt, err = hold("the session is not ready to take input yet: its delivery lane is still coming up"), nil
+			}
+		}
 		if err != nil {
 			svc.inputAudit.finish(auditID, inputOutcomeError)
 			// A refusal from the driver is not this branch — Send returns
@@ -2070,7 +2119,9 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			writeDriverError(w, machine, deadline, err)
 			return
 		}
-		svc.inputAudit.finish(auditID, string(receipt.Outcome))
+		if receipt.Outcome != fleet.OutcomeDeferred || receipt.HoldID == "" || via == resolvedPeer {
+			svc.inputAudit.finish(auditID, string(receipt.Outcome))
+		}
 		// #551: §3.3 requires a refusal to answer 200, so the mutation audit's
 		// status-derived outcome would read `performed` for text that never
 		// reached the composer. The receipt is the fact; say so in the audit.
@@ -2280,6 +2331,7 @@ func handleClose(svc *Service) http.HandlerFunc {
 				svc.history.stashFinal(resolvedRuntime, fr.DrainFinalUsage())
 			}
 			svc.history.closedByRequest(resolvedRuntime, id)
+			svc.endSessionHolds(id)
 		}
 		writeJSON(w, http.StatusAccepted, ack)
 	}

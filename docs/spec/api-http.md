@@ -2912,7 +2912,8 @@ falls through to the peer's own answer for it.
 POST /v1/machines/{machine}/sessions/{id}/input?runtime=
 { "text": "..." }                      (submit defaults to true: §3.3)
 
-→ 200 { "outcome": "submitted" | "queued" | "refused" | "unknown" | "stalled" | "ended",
+→ 200 { "outcome": "submitted" | "queued" | "refused" | "unknown" | "stalled" | "ended" | "deferred",
+        "holdId"?: "<hold id>",                  (deferred only)
         "reason": "prompt holds unsent input",
         "delivery": { "route": "terminal" | "inbox" | "module",
                       "module"?: "<name>" },
@@ -2947,6 +2948,51 @@ included: nothing is kept for the session, and the next send to it is answered
 `refused`. Read the session's closed record
 (`/v1/sessions/closed`) for the structured exit. A client that does not know the
 value must treat it as "not delivered", as for `stalled`.
+
+**`deferred` (muster #588) says the service accepted the text and is holding it.**
+A send a session cannot take *only because of a state that clears by itself* —
+unsent text in the composer, a send to the session's delivery lane still
+unresolved, a session whose lane is not up yet, or an earlier held send ahead of
+it in the same session's queue — is answered `deferred` with a `holdId`, never
+`refused`. It is an ordinary `200`. **Nothing was written, and the caller must not
+send it again.** What time will not fix stays `refused`: a `400`, a missing grant,
+`route: "inbox"` on a session that cannot take it, a draft-rule or `expect`
+mismatch, a prompt answer whose screen changed — and so does a send whose meaning
+is bound to the composer as it is now (`submit: false`, `resumeIfStranded`,
+`replaceIfStranded`, `expect`).
+
+Each session has **one FIFO queue**, and a send to a session with an open hold
+goes behind it even when the session could take it now. The service releases the
+head through the ordinary `auto` path, one at a time, each only when the session
+can take it, and the next is tried only after the previous one resolved. A hold
+ends as the receipt it would have got (`queued`, `submitted`, `delivered`, or
+`unknown` — an `unknown` is never sent again), or as `ended` (the session closed),
+`expired` (24 hours by default; `deferredExpiryHours`, per machine),
+`refused` (the driver refused the held text for a cause that does not clear) or
+`cancelled`. Holds are persisted: a restart keeps the queue, and a hold whose
+delivery was in flight when the service stopped reads `unknown` and is not sent
+again. **At most once**: a repeat while a hold is open — the same principal,
+session and text, or the same `Idempotency-Key` header — is answered with that
+hold's receipt and queues nothing. Across a peer relay the machine that owns the
+session holds the send and answers `deferred` to the relaying machine.
+
+```
+GET    /v1/machines/{machine}/sessions/{id}/holds
+→ 200 { "holds": [ { "holdId", "ref", "state": "open", "reason"?, "position", "sha256",
+                     "bytes", "createdAt", "expiresAt" } ] }   (head first; never the text)
+
+DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}
+→ 200 { …the hold, "state": "cancelled" }        404 for a hold that is not the caller's
+                                                  409 while it is being delivered
+```
+
+Both need the `send` grant and show a principal only its own holds. Events on the
+session's stream (§4): `delivery.deferred` when a hold is made, `delivery.released`
+when its text reached the session (the payload's `outcome` is the receipt it got),
+`delivery.ended` when it ended without being delivered (`ended`, `expired`,
+`refused`, `cancelled`). A held send's input-audit record carries its `holdId`, and
+the release writes a second record with the same `holdId` and `direction:
+"released"`, so the audit reads `deferred` → `queued` for each.
 
 **`delivery.route` (muster #184) names the path that made the receipt.** It
 is `inbox` for anything the inbox path decided — a delivery, an `unknown`, or a
@@ -3781,6 +3827,7 @@ resumption needs no client code. The server honours that header when no
 | `session.renamed` | `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — a session's **id** changed (session-abstraction.md §3's `rename`); a subscriber filtering by id must re-key on `to` or it silently stops matching a session that is still alive |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
 | `session.record` | `{ "ref", "startedAt"?, "cursor" }` — a session's **record** grew (muster #444). A reference and the cursor `GET …/record` would answer as `next` at that moment; **never content**, and these are the only keys |
+| `delivery.deferred`, `delivery.released`, `delivery.ended` | `{ "ref", "holdId", "state", "outcome"?, "reason"?, "sha256"? }` — a deferred send was held, delivered, or ended without delivery (muster #588, §3.3). **Never the text** |
 | `source.status` | a machine's reachability changed |
 | `machine.quota` | `{ "machine", "credential", "blocked": bool, "quota"?, "quotas": [...] }` — one **credential** on this machine started or stopped refusing work (muster #490); `quota` is that credential's block while it is blocked, and `quotas` is every credential blocked once this change is applied (empty, never absent, when none is) |
 | `machine.account` | `{ "machine", "generation" }` — this machine's local **credential material** changed |

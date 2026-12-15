@@ -1246,6 +1246,11 @@ func TestSendRefusesWhenComposerHoldsUnsentInput(t *testing.T) {
 	if got.Reason == "" {
 		t.Error("a refusal must explain itself (§2.4)")
 	}
+	// #588: unsent text clears when a person submits it, so the service may hold
+	// the send; it is the driver's statement and travels nowhere else.
+	if !got.ClearsByItself {
+		t.Error("a refusal for unsent text in the composer must say it clears by itself (#588)")
+	}
 }
 
 // muster#134: before this fix, a composer taller than the capture
@@ -1267,6 +1272,9 @@ func TestSendRefusesDeliveryIntoAClippedComposer(t *testing.T) {
 	}
 	if !strings.Contains(got.Reason, "capture window") {
 		t.Errorf("reason should say why this driver could not confirm it is safe to send: %q", got.Reason)
+	}
+	if got.ClearsByItself {
+		t.Error("a clipped composer is not a state that clears by itself (#588)")
 	}
 	for _, c := range f.callsSnapshot() {
 		for _, a := range c {
@@ -5340,6 +5348,9 @@ func TestSendRefusesASessionThatCannotReceiveYet(t *testing.T) {
 	if got.Outcome != fleet.OutcomeRefused {
 		t.Fatalf("outcome = %q (%s), want refused — delivering here strands the text",
 			got.Outcome, got.Reason)
+	}
+	if got.ClearsByItself {
+		t.Error("an old session with no composer is not one that clears by itself (#588)")
 	}
 	if !strings.Contains(got.Reason, "idle") {
 		t.Errorf("reason = %q; it must tell the caller what to wait for", got.Reason)

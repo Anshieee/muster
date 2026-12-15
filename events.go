@@ -76,6 +76,17 @@ const (
 	// process's own announcement about itself. See MachineAccountPayload.
 	EventMachineAccount EventKind = "machine.account"
 	EventControlResync  EventKind = "control.resync"
+
+	// EventDeliveryDeferred says the service accepted a send it cannot deliver
+	// yet and is holding it (muster #588): one event per hold, on the session's
+	// stream. EventDeliveryReleased says a hold's text reached the session (the
+	// payload's outcome is the receipt it got: queued, submitted, delivered, or
+	// whatever else the driver answered). EventDeliveryEnded says a hold ended
+	// WITHOUT being delivered: the session ended, the hold expired, or it was
+	// cancelled. Neither carries the text.
+	EventDeliveryDeferred EventKind = "delivery.deferred"
+	EventDeliveryReleased EventKind = "delivery.released"
+	EventDeliveryEnded    EventKind = "delivery.ended"
 )
 
 // ResyncReason is control.resync's payload discriminant (api-http.md §4,
@@ -226,6 +237,8 @@ type MachineAccountPayload struct {
 //   - EventMachineQuota -> MachineQuotaPayload
 //   - EventMachineAccount -> MachineAccountPayload
 //   - EventControlResync -> ControlResyncPayload
+//   - EventDeliveryDeferred, EventDeliveryReleased, EventDeliveryEnded ->
+//     DeliveryHoldPayload
 //
 // The spec does not pin down the exact SSE line framing — whether Kind
 // travels as the SSE "event:" field, a JSON "kind" property inside "data:",

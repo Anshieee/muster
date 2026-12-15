@@ -311,6 +311,13 @@ type fileConfig struct {
 	// negative value is refused at startup.
 	InputAuditRetentionDays int `json:"inputAuditRetentionDays,omitempty"`
 
+	// DeferredExpiryHours is how long this machine keeps a send it deferred for a
+	// session that could not take it yet (muster #588) before the hold ends
+	// `expired`. Absent or zero means the shipped default
+	// (service.DefaultHoldExpiry, 24 hours). Config-file-only and per machine,
+	// like InputAuditRetentionDays. A negative value is refused at startup.
+	DeferredExpiryHours int `json:"deferredExpiryHours,omitempty"`
+
 	// ProfilingEndpoint switches on the profiling endpoint, GET /v1/debug/pprof/…
 	// (muster #450). Absent or false means off, which is the default: a machine
 	// nobody is investigating offers nothing to profile. It is the second of two

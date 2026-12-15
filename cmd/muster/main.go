@@ -1144,6 +1144,11 @@ func main() {
 		log.Printf("muster: input audit records kept %d days (#330)", cfgFile.InputAuditRetentionDays)
 	}
 
+	if cfgFile != nil && cfgFile.DeferredExpiryHours != 0 {
+		svc.SetHoldExpiry(time.Duration(cfgFile.DeferredExpiryHours) * time.Hour)
+		log.Printf("muster: deferred sends kept %d hours (#588)", cfgFile.DeferredExpiryHours)
+	}
+
 	// #565: the key lists whose signed human proofs make an input the user's own
 	// turn. Each file is re-read when it changes, so only the list of files is
 	// fixed here.

@@ -483,6 +483,10 @@ func grantForVerb(r *http.Request) Grant {
 		// here so every route a principal needs a grant for answers the same question in
 		// one place (muster #498).
 		return GrantCredentials
+	case r.Method == http.MethodDelete && isHoldPath(path):
+		// Cancelling a deferred send is withdrawing a send: the send grant, the
+		// same one that made it (muster #588).
+		return GrantSend
 	case r.Method == http.MethodDelete:
 		return GrantClose
 	}

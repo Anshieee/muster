@@ -2343,6 +2343,46 @@ func (d *Driver) Composer(ctx context.Context, req fleet.Request, ref fleet.Sess
 
 var _ driver.ComposerReader = (*Driver)(nil)
 
+// Holds lists the sends the peer holds for a session of its own (muster #588,
+// driver.HoldRelayer). The peer decides whose holds the caller may see.
+func (d *Driver) Holds(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.HoldList, error) {
+	ctx, cancel := d.bounded(ctx)
+	defer cancel()
+
+	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/holds",
+		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID))
+	var out fleet.HoldList
+	path = withRuntimeHint(req, path)
+	if err := d.do(ctx, req, http.MethodGet, path, nil, &out); err != nil {
+		if routeMissing(err) {
+			return fleet.HoldList{}, &fleet.Error{
+				Kind:    fleet.ErrorUnsupported,
+				Message: fmt.Sprintf("peer %s has no holds route (older build)", d.machine),
+				Machine: d.machine,
+			}
+		}
+		return fleet.HoldList{}, err
+	}
+	return out, nil
+}
+
+// CancelHold cancels one of the peer's holds (driver.HoldRelayer).
+func (d *Driver) CancelHold(ctx context.Context, req fleet.Request, ref fleet.SessionRef, holdID string) (fleet.Hold, error) {
+	ctx, cancel := d.bounded(ctx)
+	defer cancel()
+
+	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/holds/%s",
+		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID), url.PathEscape(holdID))
+	var out fleet.Hold
+	path = withRuntimeHint(req, path)
+	if err := d.do(ctx, req, http.MethodDelete, path, nil, &out); err != nil {
+		return fleet.Hold{}, err
+	}
+	return out, nil
+}
+
+var _ driver.HoldRelayer = (*Driver)(nil)
+
 // Respond answers a prompt on a session belonging to the peer (§3).
 //
 // Like Send, a refusal comes back as an ordinary 200 carrying an outcome and

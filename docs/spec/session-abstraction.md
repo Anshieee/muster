@@ -977,7 +977,9 @@ for capabilities; it holds field by field.
 DeliveryReceipt {
   outcome : "submitted" | "queued" | "refused" | "unknown" | "stalled" | "ended"
           | "delivered" | "held" | "denied" | "expired" | "dropped"
+          | "deferred"
   reason? : string
+  holdId? : string           // deferred only: the hold the service keeps the text under (api-http.md §3.3)
   delivery? : DeliveryPath
   sessionIds? : string[]     // refused only: the address was a conversation id, and these are the live sessions holding it (api-http.md §2)
 }
@@ -1016,6 +1018,22 @@ Input delivery is **not** fire-and-forget, and not a boolean.
   exit status is in `reason` only; the structured status is the closed-session
   record's. A client that predates the value treats it as "not delivered", as
   for `stalled`.
+
+- `deferred` — the service **accepted** the text and is holding it (muster #588):
+  the session cannot take it right now for a cause that clears by itself (unsent
+  text in the composer, a send to the session's delivery lane still unresolved,
+  a session not ready yet, or an earlier held send ahead of it), so the text
+  waits in the session's queue and the service writes it when the session can
+  take it. **Nothing has been written yet, and the caller must not send it
+  again**: a repeat while the hold is open (the same principal, session and text,
+  or the same `Idempotency-Key`) is answered with the same hold. `holdId` names
+  it; `reason` is the cause. The hold ends as the receipt it would have got
+  (`queued`, `submitted`, `delivered`, …) or as `ended`, `expired` or
+  `cancelled`, each announced on the session's event stream (api-http.md §3.3,
+  §4). It is not `held`: that is a target's own inbox keeping a message for a
+  human-approval step (ADR 119); `deferred` is this service's own store-and-release
+  step and it is a promise. A client that predates the value reads an outcome it
+  does not know as accepted and must not resend.
 
 `delivery` names the path that made the receipt (#184): `terminal` (the
 session's composer — the text arrives as the user's own turn) or `inbox` (the

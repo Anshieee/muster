@@ -125,6 +125,10 @@ type Service struct {
 	// #330) — see inputaudit.go.
 	inputAudit *inputAuditStore
 
+	// holds keeps the sends a session could not take yet, and the loop that
+	// delivers them (muster #588) — see holds.go.
+	holds *holdStore
+
 	// humanProof verifies the Fleet-Human-Proof header on /input (muster #565).
 	// Nil means no key list is trusted here, so no proof verifies.
 	humanProof *humanproof.Verifier
@@ -324,6 +328,19 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if err := svc.peerKeys.load(st); err != nil {
 		return nil, err
 	}
+	interrupted, err := svc.holds.load(st)
+	if err != nil {
+		return nil, err
+	}
+	// A hold whose release was in flight when the last process stopped may have
+	// written its text; it is told so and never sent again (muster #588).
+	for _, h := range interrupted {
+		svc.finishHold(h, fleet.HoldReleased, fleet.OutcomeUnknown,
+			"the service stopped while this text was being delivered; it may have reached the session and is not sent again")
+	}
+	if len(svc.holds.recs) > 0 {
+		svc.kickHolds()
+	}
 
 	var seq eventSequence
 	found, err := st.Load("events", &seq)
@@ -373,6 +390,7 @@ func newService(self fleet.MachineId) *Service {
 		labels:     newLabelStore(),
 		history:    newHistoryStore(self),
 		inputAudit: newInputAuditStore(),
+		holds:      newHoldStore(),
 		lists:      newListSnapshots(),
 		metrics:    telemetry.Default(),
 		peerKeys:   newPeerKeyStore(),
@@ -394,6 +412,7 @@ func newService(self fleet.MachineId) *Service {
 // is crash-shaped and every subscriber resyncs, which is announced and
 // recoverable. It is returned so the caller can say so, not so it can retry.
 func (s *Service) Close() error {
+	s.stopHolds()
 	if s.state == nil {
 		return nil
 	}
