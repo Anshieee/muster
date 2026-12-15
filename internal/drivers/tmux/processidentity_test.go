@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,20 +25,39 @@ func (f *fakePS) exec(_ context.Context, _ string, args ...string) ([]byte, erro
 	if f.fail {
 		return nil, errors.New("fakePS: ps binary failed to run")
 	}
-	pid := -1
+	list, withPID := "", false
 	for i := 0; i < len(args); i++ {
 		if args[i] == "-p" && i+1 < len(args) {
-			pid, _ = strconv.Atoi(args[i+1])
+			list = args[i+1]
+		}
+		if args[i] == "pid=,lstart=" {
+			withPID = true
 		}
 	}
-	line, ok := f.lines[pid]
-	if !ok {
-		// The real ps prints nothing on stdout and exits non-zero when the
-		// pid does not exist — modelled here as runReal's own caller
-		// (exec.Cmd.Output) would report it: an error, no bytes.
-		return nil, errors.New("fakePS: ps: No matching processes were found")
+	var out []byte
+	missing := false
+	for _, field := range strings.Split(list, ",") {
+		pid, err := strconv.Atoi(field)
+		if err != nil {
+			pid = -1
+		}
+		line, ok := f.lines[pid]
+		if !ok {
+			missing = true
+			continue
+		}
+		if withPID {
+			line = strconv.Itoa(pid) + " " + line
+		}
+		out = append(out, []byte(line+"\n")...)
 	}
-	return []byte(line + "\n"), nil
+	if missing {
+		// The real ps exits non-zero when any named pid does not exist, and
+		// still prints the rows it found: modelled as exec.Cmd.Output would
+		// report it, an error beside whatever bytes were read.
+		return out, errors.New("fakePS: ps: No matching processes were found")
+	}
+	return out, nil
 }
 
 func (f *fakePS) set(pid int, startedAt time.Time) {

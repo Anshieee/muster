@@ -2584,9 +2584,20 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	// (conversation.go says why that matters), and it is also the only one
 	// that can answer "I looked and could not tell" — which is a different
 	// answer from the absent field a driver with no store leaves behind.
+	// One start-time read serves every cold lookup in this listing (#593): the
+	// first lookup that has to corroborate a record asks the OS about all the
+	// pending sessions at once, instead of each starting its own `ps`. It is this
+	// listing's alone and is dropped with it.
+	pids := make([]int, 0, len(pending))
+	for _, p := range pending {
+		if p.pid > 0 {
+			pids = append(pids, p.pid)
+		}
+	}
+	starts := d.newListingStartTimes(pids)
 	for _, p := range pending {
 		conv := d.conversations.lookup(p.key, p.cwd, p.name, p.started, processGeneration{pid: p.pid},
-			d.liveConversationSource(ctx, p.pid, p.cwd))
+			d.liveConversationSourceWith(ctx, p.pid, p.cwd, starts.startedAt))
 		sessions[p.index].Conversation = conv
 		// #72: a session whose CREATE asked to resume a conversation gets
 		// that intent compared against what actually resolved, so a resume
@@ -2615,6 +2626,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	// anything the screen flagged: only a session this driver has actually
 	// delivered into ever opens its record for this, so a fleet with
 	// nothing dispatched through Send pays nothing extra here.
+	starts.note(ctx)
 	driver.NotePhase(ctx, "list.conversations", phase)
 	phase = time.Now()
 	for i := range sessions {

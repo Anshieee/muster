@@ -3730,12 +3730,22 @@ matter of ordering that has to be kept on purpose:
   header (api-http.md §2) until the reconcile's result is applied. A change made
   in that window would write the record the reconcile is still classifying
   against. Reads are answered throughout, though a first listing on a cold start
-  is as slow as the reconcile's own. A call relayed to a peer is not held.
+  is as slow as the reconcile's own: it is not held behind the reconcile, it
+  runs its own listing, and that listing does the same cold lookups. What makes that cold lookup dear is the OS start time each
+  session's record is corroborated against. A listing reads all of them with one
+  program run (`ps -o pid=,lstart= -p <pids>`), taken when the first cold lookup
+  needs one and dropped with the listing — never held across listings, so a
+  recycled pid is still caught — and falls back to one read per session only if
+  that read cannot be made. A listing in which every session is already
+  remembered runs no program for this at all. A call relayed to a peer is not
+  held.
 - The reconcile is **not abandoned at a deadline.** A result thrown away at a
   bound would skip the delivery-lane pass and the save, so it runs to completion;
   each of its reads has the driver's own bound, and the startup line says how long
   the whole took and which step used the time (`took=` and one `phase.<step>=` per
-  step, in milliseconds).
+  step, in milliseconds). Inside the listing, `phase.list.conversations.starttimes=`
+  is the part of `phase.list.conversations=` spent on the batched start-time
+  read; the rest is the record reads and name derivation.
 
 ---
 
