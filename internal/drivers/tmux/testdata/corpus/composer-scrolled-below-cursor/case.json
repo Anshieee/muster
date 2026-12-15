@@ -1,0 +1,10 @@
+{
+  "name": "composer-scrolled-below-cursor",
+  "for": "The same over-tall composer with the cursor moved up: the prompt row is back in the box and the CLOSING rule carries '↓ N more' for the rows now hidden below. The scan already found this composer; the case pins that it keeps reading as unsent input beside its '↑ N more' twin, and that the label does not stop the closing rule being a rule.",
+  "source": "#584",
+  "redactedFrom": "real capture, redacted by corpus-redact from a Claude Code 2.1.347 session on a scratch multiplexer server (80x24), the same composer with the cursor moved up past the top of the window",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "waiting_input" }
+  ]
+}

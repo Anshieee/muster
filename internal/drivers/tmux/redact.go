@@ -346,6 +346,13 @@ const otherBoxDrawing = "╭╮╰╯│"
 // left exactly as it was before this function existed — see its comment
 // for why that shape is not the one this exists to guard.
 func redactRuleLine(stripped string) string {
+	// The runtime's scroll label on a composer's fence (muster#584) is its own
+	// fixed vocabulary and a row count, no more: kept, because it is what a
+	// replay reads to tell a composer scrolled past its first rows from a rule
+	// with nothing between.
+	if _, _, ok := composerScrollLabel(stripped); ok {
+		return stripped
+	}
 	if strings.ContainsAny(stripped, otherBoxDrawing) {
 		return stripped
 	}

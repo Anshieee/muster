@@ -1,0 +1,24 @@
+
+ [redacted]
+[redacted]
+ [redacted]
+
+
+❯ <input>
+
+[redacted]
+
+✻ Sautéed for 1s · done 4:16 PM
+
+
+────────────────────────────────────────────────────────────────────────────────
+❯ <input>
+  [redacted]
+  [redacted]
+  [redacted]
+  [redacted]
+  [redacted]
+  [redacted]
+─── ↓ 6 more ───────────────────────────────────────────────────────────────────
+  ▸ Haiku 5.5 · <project>
+  ⏵⏵ auto mode on (shift+tab to cycle)

@@ -1,0 +1,10 @@
+{
+  "name": "composer-scrolled-past-its-first-rows",
+  "for": "A finished turn whose composer holds more unsent text than its box has rows for. The runtime draws a window of the text, and the opening rule becomes a labelled rule reading '↑ N more': the prompt row is one of the rows scrolled out of view. composerSpan walked up from the closing rule, met that rule before any prompt row and returned composerAbsent, so the state read 'turn finished; no composer found in the pane' (unknown) — shown to a person as a held session — and every send, resume and replace was refused with 'no composer has been painted', for a composer that was there. This case pins that the screen is a composer holding input: waiting_input, unsent-input, from the first look.",
+  "source": "#584",
+  "redactedFrom": "real capture, redacted by corpus-redact from a Claude Code 2.1.347 session on a scratch multiplexer server (80x24), a turn finished and about fifteen wrapped rows pasted into the composer, cursor at the end",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "waiting_input" }
+  ]
+}

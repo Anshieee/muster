@@ -553,6 +553,20 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 	for i := last - 1; i >= 0; i-- {
 		if isRule(s.lines[i]) {
 			if shell < 0 {
+				// The runtime's own scroll label (muster#584): a composer taller
+				// than its box draws only a window of its rows, and the opening
+				// rule then reads "─── ↑ N more ───" with the ❯ row among the
+				// rows scrolled out of view. Rows sit between this rule and the
+				// closing one, so it is the opening fence of a composer whose
+				// first rows are hidden, not the bottom of something above one.
+				if dir, _, ok := composerScrollLabel(s.lines[i]); ok && dir == scrollUp && i+1 < last {
+					// The same visible-pane rule the end of this function applies
+					// (muster#169): a fence in the history margin is not read.
+					if i < s.visibleTop {
+						return 0, 0, composerClipped
+					}
+					return i + 1, last, composerFound
+				}
 				return 0, 0, composerAbsent // opening rule reached with no composer between
 			}
 			break
@@ -634,6 +648,63 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 		return 0, 0, composerClipped
 	}
 	return prompt, last, composerFound
+}
+
+// scrollDir is which edge of the composer's box a scroll label sits on.
+type scrollDir int
+
+const (
+	scrollUp   scrollDir = iota + 1 // "↑ N more" on the opening rule: N rows above the window
+	scrollDown                      // "↓ N more" on the closing rule: N rows below the window
+)
+
+// composerScrollLabel reads the runtime's scroll label off a composer's fence
+// (muster#584). A composer holding more text than its box has rows for draws a
+// window of it and says, on the rule at the edge where rows are hidden, how
+// many: "─── ↑ 7 more ───────". Measured on a live runtime (2.1.347): the
+// opening rule carries "↑ N more" once the text has scrolled past the top of the
+// box (and the ❯ row is one of the rows gone), the closing rule carries
+// "↓ N more" when the cursor has been moved up and rows are hidden below.
+//
+// The label is the whole of the rule's content: nothing but rule runes, spaces
+// and these three words, so a line of prose that happens to say "more" is not
+// one.
+func composerScrollLabel(line string) (dir scrollDir, hidden int, ok bool) {
+	body := strings.Trim(strings.TrimSpace(line), string(ruleRune)+" ")
+	f := strings.Fields(body)
+	if len(f) != 3 || f[2] != "more" {
+		return 0, 0, false
+	}
+	n, err := strconv.Atoi(f[1])
+	if err != nil || n < 1 {
+		return 0, 0, false
+	}
+	switch f[0] {
+	case "↑":
+		return scrollUp, n, true
+	case "↓":
+		return scrollDown, n, true
+	}
+	return 0, 0, false
+}
+
+// composerHiddenRows is how many of a composer's rows are scrolled out of its
+// box right now, from both labels (muster#584). Zero when none says so.
+func composerHiddenRows(s screen) int {
+	prompt, last, scan := composerSpan(s)
+	if scan != composerFound {
+		return 0
+	}
+	hidden := 0
+	for _, i := range []int{prompt - 1, last} {
+		if i < 0 || i >= len(s.lines) {
+			continue
+		}
+		if _, n, ok := composerScrollLabel(s.lines[i]); ok {
+			hidden += n
+		}
+	}
+	return hidden
 }
 
 // bottomCutComposer reports whether the screen ends on a composer's opening
@@ -870,7 +941,8 @@ func composerVisualLines(s screen) (int, composerScan) {
 	if scan != composerFound {
 		return 0, scan
 	}
-	return last - prompt, composerFound
+	// Rows scrolled out of the box still take a press each to clear (muster#584).
+	return last - prompt + composerHiddenRows(s), composerFound
 }
 
 // composerCursorRowBlank reports whether the composer's BOTTOM content row —
