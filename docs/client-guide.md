@@ -738,7 +738,11 @@ command failed, and do not retry with `resumeIfStranded`: that advice below is f
 read it as "not delivered", never as `queued`.
 
 **If `send` answers `unknown` on `delivery.route: "terminal"` (or with no
-route), retry it with `resumeIfStranded: true`** (on a session with no live lane; a live lane refuses it, above). That
+route), you need do nothing: the service finishes the delivery itself** (#589) once the
+session is idle and the composer still holds exactly the text it delivered, with no retry and
+no second delivery. It never submits a person's draft. A retry with `resumeIfStranded: true`
+still works (on a session with no live lane; a live lane refuses it, above), for a sender that
+wants the answer in its own call. That
 outcome means the text reached the composer but could not be confirmed in time,
 so it is sitting there unsent — and a plain retry is refused, correctly, by the
 rule that stops anything appending to a busy composer. When the service can
@@ -752,9 +756,10 @@ to the composer unsent (a queued message returned after the running turn was
 interrupted or failed). The receipt's `reason` says when this applies. The session
 then reads `waiting_input` with `waitingOn: "unsent-input"` and
 `strandedDelivery: true` — the service's own record says that text is a message it
-delivered, not a person's draft. Finish it the same way as an `unknown`: send the
-same text, with the same `from`, and `resumeIfStranded: true`. A sender that wants
-to be sure of an important message watches for that state after a `queued`.
+delivered, not a person's draft. The service finishes it the same way as an `unknown`, as soon as the session is
+idle (#589); a sender may also send the same text, with the same `from`, and
+`resumeIfStranded: true`. A sender that wants to be sure of an important message
+watches for that state after a `queued`.
 
 **If it answers `unknown` on `delivery.route: "inbox"`, do not retry — wait and
 read the transcript.** Nothing is sitting in a composer: the message was written

@@ -128,6 +128,8 @@ type Service struct {
 	// holds keeps the sends a session could not take yet, and the loop that
 	// delivers them (muster #588) — see holds.go.
 	holds *holdStore
+	// strands finishes this service's own stranded deliveries (muster #589) — see strands.go.
+	strands *strandStore
 
 	// humanProof verifies the Fleet-Human-Proof header on /input (muster #565).
 	// Nil means no key list is trusted here, so no proof verifies.
@@ -391,6 +393,7 @@ func newService(self fleet.MachineId) *Service {
 		history:    newHistoryStore(self),
 		inputAudit: newInputAuditStore(),
 		holds:      newHoldStore(),
+		strands:    newStrandStore(),
 		lists:      newListSnapshots(),
 		metrics:    telemetry.Default(),
 		peerKeys:   newPeerKeyStore(),
@@ -413,6 +416,7 @@ func newService(self fleet.MachineId) *Service {
 // recoverable. It is returned so the caller can say so, not so it can retry.
 func (s *Service) Close() error {
 	s.stopHolds()
+	s.stopStrands()
 	if s.state == nil {
 		return nil
 	}
@@ -513,6 +517,9 @@ func (s *Service) RegisterLocalDriver(runtime fleet.RuntimeId, d driver.Driver) 
 	s.mu.Unlock()
 	// After the unlock, never under it: see joinLocalLane for the lock order.
 	s.joinLocalLane(runtime, d)
+	if _, ok := d.(driver.StrandFinisher); ok {
+		s.startStrands()
+	}
 	return nil
 }
 

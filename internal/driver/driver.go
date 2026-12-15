@@ -939,6 +939,26 @@ type HoldRelayer interface {
 	CancelHold(ctx context.Context, req fleet.Request, ref fleet.SessionRef, holdID string) (fleet.Hold, error)
 }
 
+// StrandFinisher is an OPTIONAL capability (muster #589): a driver that keeps
+// its own memory of the deliveries it left in a session's composer, and can
+// finish one without the sender asking again.
+//
+// StrandedSessions is the sessions that memory covers (a live record or a
+// tombstone of one). It reads memory only and may be called often. FinishStranded
+// acts only when the session is idle with text in its composer that the driver's
+// own memory proves is its own delivery — the proof the draft rule (#180)
+// already accepts, and the one SessionState.StrandedDelivery reports — and then
+// submits it exactly as a resumeIfStranded retry would. handled is false when
+// there was nothing to finish right now (not idle, nothing proven, a person's
+// text): nothing was written. A driver never finishes text it cannot prove.
+//
+// A relaying driver does not implement it: the machine that owns the session
+// finishes its own strand.
+type StrandFinisher interface {
+	StrandedSessions() []string
+	FinishStranded(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (receipt fleet.DeliveryReceipt, handled bool, err error)
+}
+
 // ReservedEnvReporter is an OPTIONAL capability: a driver whose delivery
 // module needs to be the sole setter of some environment variables for a
 // session's agent process (#180). Session create refuses caller-supplied env

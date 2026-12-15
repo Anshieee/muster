@@ -1350,6 +1350,9 @@ controls any label in the text.
   otherwise (muster #565, #566).
 - `direction` is `local`, `relayed-out` or `relayed-in`. A relayed call is
   recorded on both ends; the machine it entered holds the original principal.
+  `finished` (muster #589) marks the record of a stranded delivery the service
+  submitted on its own: it has no request behind it, so no principal and no
+  text hash, only the session and the outcome the submit got.
 - A record is appended **before** the driver is asked to deliver and completed
   after. A call the process died in the middle of reads `outcome: "unknown"`; a
   driver failure after the attempt reads `error`. A request refused for its own
@@ -2425,6 +2428,21 @@ its own record says that text is what it delivered there; text it did not place
 is never submitted. Send the same text: this finishes one delivery rather than
 starting another.
 
+**The service finishes it itself (muster #589).** A sender no longer has to
+retry. While the session reads `waiting_input` with `waitingOn: unsent-input`
+and `strandedDelivery: true` — the composer holds text the service's own record
+proves it delivered, whether the live record, the longer-kept record of a lapsed
+strand, or the provisional record of a `queued` delivery the runtime handed back
+(#240) — the service submits it, once, as the same guarded action a
+`resumeIfStranded` retry performs, and writes an input-audit record with
+`direction: "finished"`. It finishes that one delivery and starts none: a
+person's text of any length, text the record does not prove, a session that is
+working, and a session that cannot be read are left untouched, and the session
+keeps reading `unsent-input`. A finish that does not resolve is repeated a few
+times and then left, with the record kept, so a sender's `resumeIfStranded`
+still works. Sends held behind the text (#588) are released once the composer
+clears. Only the machine that owns the session finishes it.
+
 Before a terminal-path send answers `unknown` it acts on its own two doubts once
 (muster #585), inside the same call and under the session's composer lock. If
 the first look for the text in the composer runs out, it looks for one more
@@ -2477,6 +2495,9 @@ have cleared. Otherwise it refuses and the text stays. Concretely:
   record matches the composer — by the digest it took at strand time, by the
   text itself read back row by row, or, for a paste the runtime collapsed to a
   `[Pasted text #N +L lines]` summary, by the marker it saw that paste land as.
+- The service submits such a delivery on its own, with no `resumeIfStranded`
+  (muster #589), under exactly these proofs and only while the session is idle
+  with the text in its composer; it never needs, and never uses, `expect`.
 - A record that lapsed (after `strandedRetention`, 30 minutes) or was
   replaced by a newer strand is kept longer as proof only: when the composer
   still holds exactly that text, either flag clears it and delivers this

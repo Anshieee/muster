@@ -369,6 +369,13 @@ const (
 	counterStrandedProvisionalHandedBack    = "stranded.provisional_handed_back"
 	counterStrandedUnexplainedLabelledInput = "stranded.unexplained_labelled_composer"
 
+	// #589: the service finishing this driver's own proven stranded delivery
+	// without a sender retry. attempted counts each time an idle session holding
+	// its own proven text was submitted; finished counts those the submit
+	// registered.
+	counterStrandFinishAttempted = "strand_finish.attempted"
+	counterStrandFinished        = "strand_finish.finished"
+
 	// counterBracketPasteFlagUnknown/Off count pasteBracketed's two refusal
 	// reasons separately (terminalpath2.go) — the query itself failing is a
 	// different fact from the query answering "no", and round-1 measured

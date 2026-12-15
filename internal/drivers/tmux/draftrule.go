@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"sort"
 	"time"
 )
 
@@ -109,6 +110,13 @@ func (d *Driver) tombstoneProvesKind(id, cwd, pending string, sc screen) (proved
 // tombstoneProvesKindLocked is tombstoneProvesKind for a caller already
 // holding d.mu (List and State read state under it).
 func (d *Driver) tombstoneProvesKindLocked(id, cwd, pending string, sc screen) (proved, provisional bool) {
+	t, ok := d.provingTombstoneLocked(id, cwd, pending, sc)
+	return ok, ok && t.Provisional
+}
+
+// provingTombstoneLocked is the tombstone that proves the composer's content is
+// this driver's own text, when one does. d.mu must be held.
+func (d *Driver) provingTombstoneLocked(id, cwd, pending string, sc screen) (strandedTombstone, bool) {
 	d.sweepTombstonesLocked()
 	for _, t := range d.tombstones[id] {
 		if t.Cwd != cwd {
@@ -126,9 +134,51 @@ func (d *Driver) tombstoneProvesKindLocked(id, cwd, pending string, sc screen) (
 			// words typed or recalled again, and nothing here says whose.
 			continue
 		}
-		return true, t.Provisional
+		return t, true
 	}
-	return false, false
+	return strandedTombstone{}, false
+}
+
+// ownStrandedText is the text this driver's own memory proves the composer
+// holds (#589): the live stranded record's, else the tombstone's. It is the
+// same proof ownDeliveryLocked gives SessionState.StrandedDelivery, so the
+// session says strandedDelivery exactly when this finds a text. The text is the
+// one recorded at the delivery — already carrying its sender label — so sending
+// it again changes nothing about what the composer holds.
+func (d *Driver) ownStrandedText(id, cwd, pending string, sc screen) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.sweepStrandedLocked()
+	if rec, ok := d.stranded[id]; ok && rec.Cwd == cwd && recordProves(rec, pending, sc) {
+		return rec.Text, true
+	}
+	if t, ok := d.provingTombstoneLocked(id, cwd, pending, sc); ok {
+		return t.Text, true
+	}
+	return "", false
+}
+
+// strandedSessionIDs lists the sessions this driver holds a delivery memory for:
+// a live stranded record or a tombstone. In-memory and cheap, so a caller may
+// ask it often.
+func (d *Driver) strandedSessionIDs() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.sweepStrandedLocked()
+	d.sweepTombstonesLocked()
+	seen := map[string]bool{}
+	var out []string
+	for id := range d.stranded {
+		seen[id] = true
+		out = append(out, id)
+	}
+	for id := range d.tombstones {
+		if !seen[id] {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ownDeliveryLocked reports whether this driver's own memory proves the text

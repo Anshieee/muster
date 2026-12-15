@@ -2367,8 +2367,9 @@ such a confirmation the driver keeps a provisional record of the delivery — th
 same kind the draft rule keeps for a lapsed strand, and proof only while the
 runtime's own transcript does not show a turn started on the text. If the text
 returns, the session reports `waiting_input` with `waitingOn: unsent-input` and
-`strandedDelivery: true`, and the sender's own `resumeIfStranded` (same text,
-same `from`) finishes it. See `docs/adr/240-a-queued-delivery-is-not-gone.md`.
+`strandedDelivery: true`, and the service finishes it itself, as soon as the
+session is idle, with no retry (#589); the sender's own `resumeIfStranded` (same
+text, same `from`) finishes it too. See `docs/adr/240-a-queued-delivery-is-not-gone.md`.
 
 This record belongs to the terminal path. A delivery module answers `unknown`
 for a bare enqueue and `queued` only for a turn the runtime accepted, so no
