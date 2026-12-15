@@ -244,6 +244,10 @@ const (
 	// whose lane read live at the gate and stopped being usable before a byte was
 	// written: refused, not sent to the terminal.
 	//
+	// refused.lane_unresolved counts an `auto` send refused, with nothing written,
+	// because an earlier write to the session's lane was unconfirmed and may still
+	// be starting a turn (modulelane_hold.go, #586).
+	//
 	// The guard counters are the cross-path ledger's (docs/adr/184-route-by-sender.md):
 	// inbox_unconfirmed — a follow-up was answered from an earlier unconfirmed
 	// inbox write instead of being sent again; terminal_unconfirmed — the inbox
