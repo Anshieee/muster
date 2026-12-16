@@ -729,6 +729,12 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			// is refused against an older build rather than forwarded and
 			// silently dropped there.
 			"supportsLaunchSettings": true,
+			// Whether the create endpoint understands `statusLinePlanLimits` (muster
+			// #577, #594): a relaying peer asks before forwarding an explicit true, because
+			// a build that predates the field would drop it and start the session with no
+			// relay, which reads as the opt-in being off. Whether THIS machine's driver can
+			// relay is a different fact, and is the driver's own refusal.
+			"supportsStatusLinePlanLimits": true,
 			// The keys a session NOT in bypass mode may carry in `settings`
 			// (muster #254). Absent on a peer that carries only #247, whose
 			// `settings` is bypass-only, so a relaying peer reads absence as

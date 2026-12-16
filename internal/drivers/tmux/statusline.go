@@ -108,10 +108,14 @@ func (d *Driver) canRelayStatusLine() bool {
 }
 
 // statusLineWanted is the opt-in as it applies to spec: the create's own say, else
-// the machine's.
+// the conversation it resumes if that ran with the relay (muster #594), else the
+// machine's.
 func (d *Driver) statusLineWanted(spec fleet.SessionSpec) bool {
 	if spec.StatusLinePlanLimits != nil {
 		return *spec.StatusLinePlanLimits
+	}
+	if d.resumedStatusLineOptIn(spec) {
+		return true
 	}
 	return d.statusLine.defaultOn
 }

@@ -1317,7 +1317,8 @@ the managed, local, project and user settings the session reads, with the same i
 prints, so their line keeps working. A create can decide for itself either way with its own
 `statusLinePlanLimits`. The setting is read at start: an edit that changes it is refused by a reload until
 the service restarts. The relay is the service's own binary, so keep the path stable across upgrades (a
-session started under an older path keeps running its old command until it ends).
+session started under an older path keeps running its old command until it ends). A resume of a conversation
+that ran with the relay keeps it unless the resuming create says otherwise (#594).
 
 ### Models a client may offer for a create
 

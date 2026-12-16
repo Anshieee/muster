@@ -144,6 +144,7 @@ GET /v1/health
         "supportsIsolateConfiguration": true,
         "supportsSandbox": true,
         "supportsLaunchSettings": true,
+        "supportsStatusLinePlanLimits": true,
         "launchSettingsOutsideBypass": ["crossSessionInbound"],
         "drivers": [ { "machine": "...", "runtime": "...",
                        "status": "available",
@@ -1605,8 +1606,20 @@ window names, percentages and reset times, owner-only, and never fails the line 
 The CLI applies one `--settings`, so the create's `settings` and the relay are written to one file and that
 is the only `--settings` the session gets; `settings` that name `statusLine` are `invalid` when the
 opt-in is on. A driver that cannot relay answers an explicit `true` `unsupported` (a machine default it
-cannot honour is not a refusal). It needs only `create` and is not carried across a resume. A peer on a
-build that predates the field ignores it, which reads as the opt-in off.
+cannot honour is not a refusal). It needs only `create`.
+
+**A resume keeps the opt-in** (muster #594). A create that resumes a conversation whose session was started
+with the relay, and does not say `statusLinePlanLimits`, starts with the relay. Precedence: the create's
+explicit value, then the remembered opt-in, then the machine's setting. The remembered opt-in is "when you
+can", as the machine's is: it is never a refusal, and it does not apply when the create's own `settings`
+name `statusLine`. Only an opt-in is remembered (kept 90 days from the last time a session on the
+conversation was seen); a conversation that ran without it follows the machine at the resume.
+
+**`supportsStatusLinePlanLimits` in `/v1/health`** is present and `true` on a build whose create endpoint
+understands `statusLinePlanLimits`. A relay to a peer whose `/v1/health` lacks it, for a create that says
+`statusLinePlanLimits: true`, is refused `unsupported` on this side, naming the field, before the peer sees
+it; an older peer would drop the field and start the session without the relay. A create that says `false`
+or nothing is forwarded.
 
 **`isolateConfiguration: true` is a requirement, and a driver that cannot meet it answers
 `unsupported`** (muster #392; session-abstraction.md §2.1 and §4.3). The session then loads only the

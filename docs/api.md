@@ -1470,8 +1470,18 @@ nothing about the engine's status line. Needs only `create`. Two refusals: `sett
 `statusLine` are `invalid` when the opt-in is on (the one slot has two claimants), and a driver that
 cannot relay (a replacement command builder, no state directory) answers `unsupported` to an explicit
 `true` and simply does not relay for a machine default. The CLI takes one `--settings`, so the service
-merges your `settings` and the relay into a single file. A peer on a build that predates the field
-ignores it, which reads as off. A resumed session is not carried forward: send it again.
+merges your `settings` and the relay into a single file. **A resume keeps it (#594):** a create that
+resumes a conversation whose session ran with the relay, and says nothing about `statusLinePlanLimits`,
+starts with the relay again. An explicit `true` or `false` on the resuming create wins; a remembered
+opt-in is "when you can", like a machine default, so it never refuses a create, and it is not applied when
+the resume's own `settings` name `statusLine`. Only an opt-in is remembered, for 90 days after a session on
+the conversation was last seen (a conversation that ran without it follows the machine's setting at the time
+of the resume), and a session that ended before any listing resolved its conversation is not remembered.
+**Across a federation hop:** `GET /v1/health` reports `supportsStatusLinePlanLimits: true` on a build that
+carries the field, and a create with `statusLinePlanLimits: true` relayed to a peer that does not report it
+is refused `unsupported` on this side, with a message that names the field, before the peer sees it. An
+older peer would otherwise drop the field and start a session with no figures. A `false` or an absent
+field is forwarded as before.
 
 **`sandbox`** (#281) wraps the session's process, and so every tool it starts, in an
 operating-system sandbox: reads and writes denied outside the working directory and the
