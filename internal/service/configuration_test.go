@@ -292,3 +292,21 @@ func TestLaunchRecordKeepsIsolateConfiguration(t *testing.T) {
 		t.Errorf("record still carries isolateConfiguration after a launch without it: %+v", rec)
 	}
 }
+
+// muster #594: the opt-in to the status line's plan figures is advertised, so a
+// relaying peer can refuse a create that this build would not carry.
+func TestHealth_ReportsSupportsStatusLinePlanLimits(t *testing.T) {
+	_, srv := newTestServer(t)
+	resp, err := http.DefaultClient.Do(authedRequest(t, http.MethodGet, srv.URL+"/v1/health", nil))
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer resp.Body.Close()
+	var body map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got, ok := body["supportsStatusLinePlanLimits"].(bool); !ok || !got {
+		t.Errorf("supportsStatusLinePlanLimits = %v (present=%v), want true", body["supportsStatusLinePlanLimits"], ok)
+	}
+}

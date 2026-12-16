@@ -226,6 +226,10 @@ type Driver struct {
 	// `settings` create field (muster #247), cached and re-asked exactly as
 	// supportsConversationId is — see requireLaunchSettings.
 	supportsLaunchSettings *bool
+	// supportsStatusLinePlanLimits is what the peer's /v1/health said about the
+	// `statusLinePlanLimits` create field (muster #594), learned and trusted exactly
+	// like supportsSandbox — see requireStatusLinePlanLimits.
+	supportsStatusLinePlanLimits *bool
 	// launchSettingsOutsideBypass is the key list the peer's /v1/health
 	// advertised for `settings` on a session NOT in bypass mode (muster #254).
 	// Nil means the peer has not answered or predates #254 — whose `settings`
@@ -578,15 +582,7 @@ func (d *Driver) RefreshCapabilities(ctx context.Context, req fleet.Request) err
 	// for an informational one.
 	if h, err := d.peerHealth(ctx, req); err == nil {
 		d.mu.Lock()
-		d.build = h.Build
-		d.maxInputBytes = h.MaxInputBytes
-		d.labelLimits = h.Labels
-		d.supportsConversationId = h.SupportsConversationId
-		d.supportsIsolateEnvironment = h.SupportsIsolateEnvironment
-		d.supportsIsolateConfiguration = h.SupportsIsolateConfiguration
-		d.supportsSandbox = h.SupportsSandbox
-		d.supportsLaunchSettings = h.SupportsLaunchSettings
-		d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
+		d.learnHealthLocked(h)
 		d.mu.Unlock()
 	}
 	return nil
@@ -691,6 +687,26 @@ type peerHealthBody struct {
 	// carries only #247, where `settings` outside bypass is a 400 — or on a
 	// peer older still, where it is dropped.
 	LaunchSettingsOutsideBypass []string `json:"launchSettingsOutsideBypass"`
+	// SupportsStatusLinePlanLimits is absent on a peer that predates the
+	// statusLinePlanLimits create field (muster #577, #594): the same bare-flag
+	// shape, for the same reason.
+	SupportsStatusLinePlanLimits *bool `json:"supportsStatusLinePlanLimits"`
+}
+
+// learnHealthLocked stores everything a health answer says that this driver
+// caches. The caller holds d.mu. One place, so a capability added later cannot be
+// learned at the startup probe and missed by a refusal's re-ask (muster #594).
+func (d *Driver) learnHealthLocked(h peerHealthBody) {
+	d.build = h.Build
+	d.maxInputBytes = h.MaxInputBytes
+	d.labelLimits = h.Labels
+	d.supportsConversationId = h.SupportsConversationId
+	d.supportsIsolateEnvironment = h.SupportsIsolateEnvironment
+	d.supportsIsolateConfiguration = h.SupportsIsolateConfiguration
+	d.supportsSandbox = h.SupportsSandbox
+	d.supportsLaunchSettings = h.SupportsLaunchSettings
+	d.supportsStatusLinePlanLimits = h.SupportsStatusLinePlanLimits
+	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
 }
 
 // requireLabels refuses a labelled write to a peer that would drop the labels
@@ -752,15 +768,7 @@ func (d *Driver) requireConversationId(ctx context.Context, req fleet.Request) e
 		return fmt.Errorf("remote: could not confirm %s carries conversationId, so the create was not sent: %w", d.machine, err)
 	}
 	d.mu.Lock()
-	d.build = h.Build
-	d.maxInputBytes = h.MaxInputBytes
-	d.labelLimits = h.Labels
-	d.supportsConversationId = h.SupportsConversationId
-	d.supportsIsolateEnvironment = h.SupportsIsolateEnvironment
-	d.supportsIsolateConfiguration = h.SupportsIsolateConfiguration
-	d.supportsSandbox = h.SupportsSandbox
-	d.supportsLaunchSettings = h.SupportsLaunchSettings
-	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
+	d.learnHealthLocked(h)
 	d.mu.Unlock()
 	if h.SupportsConversationId == nil || !*h.SupportsConversationId {
 		return &fleet.Error{
@@ -797,15 +805,7 @@ func (d *Driver) requireIsolateEnvironment(ctx context.Context, req fleet.Reques
 		return fmt.Errorf("remote: could not confirm %s carries isolateEnvironment, so the create was not sent: %w", d.machine, err)
 	}
 	d.mu.Lock()
-	d.build = h.Build
-	d.maxInputBytes = h.MaxInputBytes
-	d.labelLimits = h.Labels
-	d.supportsConversationId = h.SupportsConversationId
-	d.supportsIsolateEnvironment = h.SupportsIsolateEnvironment
-	d.supportsIsolateConfiguration = h.SupportsIsolateConfiguration
-	d.supportsSandbox = h.SupportsSandbox
-	d.supportsLaunchSettings = h.SupportsLaunchSettings
-	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
+	d.learnHealthLocked(h)
 	d.mu.Unlock()
 	if h.SupportsIsolateEnvironment == nil || !*h.SupportsIsolateEnvironment {
 		return &fleet.Error{
@@ -838,15 +838,7 @@ func (d *Driver) requireIsolateConfiguration(ctx context.Context, req fleet.Requ
 		return fmt.Errorf("remote: could not confirm %s carries isolateConfiguration, so the create was not sent: %w", d.machine, err)
 	}
 	d.mu.Lock()
-	d.build = h.Build
-	d.maxInputBytes = h.MaxInputBytes
-	d.labelLimits = h.Labels
-	d.supportsConversationId = h.SupportsConversationId
-	d.supportsIsolateEnvironment = h.SupportsIsolateEnvironment
-	d.supportsIsolateConfiguration = h.SupportsIsolateConfiguration
-	d.supportsSandbox = h.SupportsSandbox
-	d.supportsLaunchSettings = h.SupportsLaunchSettings
-	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
+	d.learnHealthLocked(h)
 	d.mu.Unlock()
 	if h.SupportsIsolateConfiguration == nil || !*h.SupportsIsolateConfiguration {
 		return &fleet.Error{
@@ -878,21 +870,47 @@ func (d *Driver) requireSandbox(ctx context.Context, req fleet.Request) error {
 		return fmt.Errorf("remote: could not confirm %s carries sandbox, so the create was not sent: %w", d.machine, err)
 	}
 	d.mu.Lock()
-	d.build = h.Build
-	d.maxInputBytes = h.MaxInputBytes
-	d.labelLimits = h.Labels
-	d.supportsConversationId = h.SupportsConversationId
-	d.supportsIsolateEnvironment = h.SupportsIsolateEnvironment
-	d.supportsIsolateConfiguration = h.SupportsIsolateConfiguration
-	d.supportsSandbox = h.SupportsSandbox
-	d.supportsLaunchSettings = h.SupportsLaunchSettings
-	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
+	d.learnHealthLocked(h)
 	d.mu.Unlock()
 	if h.SupportsSandbox == nil || !*h.SupportsSandbox {
 		return &fleet.Error{
 			Kind: fleet.ErrorUnsupported,
 			Message: fmt.Sprintf("peer %s does not carry sandbox (older build); the create was not sent, "+
 				"because that peer would accept it and silently start a session with no sandbox at all", d.machine),
+			Machine: d.machine,
+		}
+	}
+	return nil
+}
+
+// requireStatusLinePlanLimits refuses forwarding a create that asks for the
+// status-line plan-limits relay to a peer that would drop the request (muster #594)
+// — requireSandbox's pattern: a peer on an older build ignores the field it does
+// not know, answers 201, and starts the session with no relay, which reads as the
+// opt-in being off to a caller who asked for figures. Only a positive cached answer
+// is trusted; anything else is asked again. Only an explicit `true` is checked: a
+// `false` or an absent field asks for what an older peer does anyway. The peer then
+// applies its own driver's refusal if that driver cannot relay.
+func (d *Driver) requireStatusLinePlanLimits(ctx context.Context, req fleet.Request) error {
+	d.mu.RLock()
+	supported := d.supportsStatusLinePlanLimits
+	d.mu.RUnlock()
+	if supported != nil && *supported {
+		return nil
+	}
+	h, err := d.peerHealth(ctx, req)
+	if err != nil {
+		return fmt.Errorf("remote: could not confirm %s carries statusLinePlanLimits, so the create was not sent: %w", d.machine, err)
+	}
+	d.mu.Lock()
+	d.learnHealthLocked(h)
+	d.mu.Unlock()
+	if h.SupportsStatusLinePlanLimits == nil || !*h.SupportsStatusLinePlanLimits {
+		return &fleet.Error{
+			Kind: fleet.ErrorUnsupported,
+			Message: fmt.Sprintf("peer %s does not carry statusLinePlanLimits (older build); the create was not sent, "+
+				"because that peer would accept it and silently start a session that reports no plan figures; "+
+				"leave out statusLinePlanLimits, or send it to a peer that carries it", d.machine),
 			Machine: d.machine,
 		}
 	}
@@ -948,15 +966,7 @@ func (d *Driver) requireLaunchSettings(ctx context.Context, req fleet.Request, s
 		return fmt.Errorf("remote: could not confirm %s carries launch settings, so the create was not sent: %w", d.machine, err)
 	}
 	d.mu.Lock()
-	d.build = h.Build
-	d.maxInputBytes = h.MaxInputBytes
-	d.labelLimits = h.Labels
-	d.supportsConversationId = h.SupportsConversationId
-	d.supportsIsolateEnvironment = h.SupportsIsolateEnvironment
-	d.supportsIsolateConfiguration = h.SupportsIsolateConfiguration
-	d.supportsSandbox = h.SupportsSandbox
-	d.supportsLaunchSettings = h.SupportsLaunchSettings
-	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
+	d.learnHealthLocked(h)
 	d.mu.Unlock()
 	if ok(h.SupportsLaunchSettings, h.LaunchSettingsOutsideBypass) {
 		return nil
@@ -1627,6 +1637,13 @@ type createBody struct {
 	// see requireLaunchSettings.
 	Settings json.RawMessage `json:"settings,omitempty"`
 
+	// StatusLinePlanLimits travels with the create (muster #594), a *bool for the
+	// reason RemoteControl is: absent follows the peer's own machine setting, and
+	// an explicit false is a different request. Create refuses a peer that has not
+	// confirmed it carries the field when the caller asked for true — see
+	// requireStatusLinePlanLimits.
+	StatusLinePlanLimits *bool `json:"statusLinePlanLimits,omitempty"`
+
 	// AgentSpec travels with the create untouched (muster #509): the machine that
 	// runs the session translates it and applies its own operator policy to its
 	// access. Create refuses a peer runtime that has not declared it translates one
@@ -1698,6 +1715,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		ConversationId: spec.ConversationId, IsolateEnvironment: spec.IsolateEnvironment,
 		IsolateConfiguration: spec.IsolateConfiguration,
 		Sandbox:              spec.Sandbox,
+		StatusLinePlanLimits: spec.StatusLinePlanLimits,
 	}
 	if len(spec.Labels) > 0 {
 		if err := d.requireLabels(ctx, req); err != nil {
@@ -1726,6 +1744,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	if len(spec.Settings) > 0 {
 		if err := d.requireLaunchSettings(ctx, req, spec); err != nil {
+			return fleet.Session{}, err
+		}
+	}
+	if spec.StatusLinePlanLimits != nil && *spec.StatusLinePlanLimits {
+		if err := d.requireStatusLinePlanLimits(ctx, req); err != nil {
 			return fleet.Session{}, err
 		}
 	}

@@ -87,7 +87,7 @@ SessionSpec {
   env?       : map<string,string> // out of band only, never argv (§5.3)
   isolateEnvironment?: boolean    // the session's process carries ONLY a built environment, never the service's own; a driver that cannot refuses `unsupported` (§4.3)
   isolateConfiguration?: boolean  // the session loads ONLY the configuration this create names — no user-level settings, no tool server the create did not list; a driver that cannot refuses `unsupported` (§4.3, muster #392)
-  statusLinePlanLimits?: boolean  // opt this session in or out of the service's relay of the agent CLI's status line, where the plan's usage windows are reported (api-http.md §3.2 `planLimits`, muster #577); absent follows the machine's setting, which is off; with it off the service changes nothing about the status line; a driver that cannot relay refuses an explicit `true` `unsupported`
+  statusLinePlanLimits?: boolean  // opt this session in or out of the service's relay of the agent CLI's status line, where the plan's usage windows are reported (api-http.md §3.2 `planLimits`, muster #577); absent follows the machine's setting, which is off; with it off the service changes nothing about the status line; a driver that cannot relay refuses an explicit `true` `unsupported`; a resume that says nothing keeps the opt-in its conversation ran with (#594)
   sandbox?   : SandboxSpec        // an OS sandbox around the session's process: files, unix sockets and system services denied outside what is granted; a driver that cannot enforce it refuses `unsupported` (§4.3)
   resume?    : string             // a prior conversation this session continues
   conversationId?: string         // a caller-chosen UUID this session starts a NEW conversation under; mutually exclusive with resume

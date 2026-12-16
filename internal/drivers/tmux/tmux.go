@@ -548,6 +548,10 @@ type Driver struct {
 	// conversationintent.go.
 	conversationIntents map[string]conversationIntentRecord
 
+	// statusLineOptIns remembers which conversations ran with the status line
+	// relay, so a resume keeps the opt-in (muster #594). See statuslineoptin.go.
+	statusLineOptIns map[string]statusLineOptInRecord
+
 	// createRecords remembers, per session, what a create asked to pin, ask
 	// for a runtime surface, and carry as a prompt — the durable notes #84,
 	// #85 and #86 need to answer what was APPLIED rather than only what was
@@ -1066,6 +1070,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.loadDelivery()
 	d.loadResumeIntents()
 	d.loadConversationIntents()
+	d.loadStatusLineOptIns()
 	d.loadCreateRecords()
 	d.initModules()
 	return d
@@ -2599,6 +2604,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		conv := d.conversations.lookup(p.key, p.cwd, p.name, p.started, processGeneration{pid: p.pid},
 			d.liveConversationSourceWith(ctx, p.pid, p.cwd, starts.startedAt))
 		sessions[p.index].Conversation = conv
+		d.noteStatusLineOptIn(p.name, conv) // muster #594: a resume of this conversation keeps the relay
 		// #72: a session whose CREATE asked to resume a conversation gets
 		// that intent compared against what actually resolved, so a resume
 		// silently downgraded to a fresh conversation is reported rather
