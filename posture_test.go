@@ -461,3 +461,20 @@ func TestPosture_PackageCacheNone(t *testing.T) {
 		t.Errorf("Lower(files + none) = %+v, %v; want a sandbox that says none", m, err)
 	}
 }
+
+// muster #597: only an unattended posture resolves to a permission mode.
+func TestPostureResolvedPermissionMode(t *testing.T) {
+	for _, tc := range []struct {
+		p    Posture
+		want string
+	}{
+		{Posture{}, ""},
+		{Posture{Attendance: AttendanceAttended}, ""},
+		{Posture{Network: SandboxNetworkClosed, Files: &PostureFiles{}}, ""},
+		{Posture{Attendance: AttendanceUnattended}, PermissionModeBypass},
+	} {
+		if got := tc.p.ResolvedPermissionMode(); got != tc.want {
+			t.Errorf("%+v: got %q, want %q", tc.p, got, tc.want)
+		}
+	}
+}

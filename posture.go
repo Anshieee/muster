@@ -154,6 +154,19 @@ type Posture struct {
 // Unattended reports whether the posture asks for a prompt-free session.
 func (p Posture) Unattended() bool { return p.Attendance == AttendanceUnattended }
 
+// ResolvedPermissionMode is the permissionMode this posture lowers to: "bypass"
+// for an unattended posture, otherwise empty (muster #597). Lower uses it, and so
+// does anything that must judge a create BEFORE the posture is lowered — the
+// launch-settings allow-list (#254) reads the resolved mode, because a posture
+// that resolves to bypass is bypass and the literal permissionMode field is empty
+// whenever a posture is given.
+func (p Posture) ResolvedPermissionMode() string {
+	if p.Unattended() {
+		return PermissionModeBypass
+	}
+	return ""
+}
+
 // Validate checks the shape of a posture, with the same path rules a sandbox's
 // granted paths follow. It does not decide whether any runtime can enforce it.
 func (p Posture) Validate() error {
@@ -303,9 +316,7 @@ type PostureMapping struct {
 // against the peer — makes the call, exactly as for the per-runtime fields.
 func (p Posture) Lower(caps DriverCapabilities) (PostureMapping, error) {
 	var m PostureMapping
-	if p.Unattended() {
-		m.PermissionMode = PermissionModeBypass
-	}
+	m.PermissionMode = p.ResolvedPermissionMode()
 	if p.Confines() {
 		m.Sandbox = &SandboxSpec{Network: p.Network}
 		if p.Files != nil {
