@@ -1421,7 +1421,11 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// muster #247/#254: shape and the mode/key pairing, refused here with a
 		// reason before a driver — or a peer — is involved. A driver checks
 		// again (Create is a public method), so this is the cheap early answer.
-		if _, err := fleet.ValidateLaunchSettings(body.PermissionMode, body.Settings); err != nil {
+		//
+		// muster #597: judged against the RESOLVED mode. A posture is a second
+		// spelling of permissionMode and leaves the literal field empty, so reading
+		// only body.PermissionMode refused a posture that resolves to bypass.
+		if _, err := fleet.ValidateLaunchSettings(createPermissionMode(body), body.Settings); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#247)", Machine: machine})
 			return
 		}
@@ -2981,4 +2985,15 @@ type eventEnvelope struct {
 func isConversationIdError(err error) bool {
 	var ce *fleet.ConversationIdError
 	return errors.As(err, &ce)
+}
+
+// createPermissionMode is the permission mode a create asks for once its posture
+// is resolved (muster #597): the literal permissionMode when one is sent, else
+// what the posture lowers to. Posture and permissionMode are refused together, so
+// at most one of them speaks.
+func createPermissionMode(body createSessionBody) string {
+	if body.PermissionMode == "" && body.Posture != nil {
+		return body.Posture.ResolvedPermissionMode()
+	}
+	return body.PermissionMode
 }

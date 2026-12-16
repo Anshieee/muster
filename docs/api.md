@@ -1290,7 +1290,10 @@ bypass-mode session that must accept inbound cross-session messages:
 Rules:
 
 - **Any key in bypass; an allow-list outside it** (#254). With
-  `permissionMode: "bypass"` every key is carried. Without it only
+  `permissionMode: "bypass"` every key is carried, and so are they with a
+  `posture` that resolves to it (`attendance: "unattended"`, #597): the rule is
+  applied to the mode the create RESOLVES to, not to the literal field, which
+  a posture leaves empty. Without bypass only
   `crossSessionInbound` is; any other key is `400`, naming the first offender,
   so a session that still asks before acting cannot be widened by accident. The
   list is allow, not deny, because this service holds no opinion about which of

@@ -231,3 +231,45 @@ func TestPostureDryRun_RefusesAMalformedRequest(t *testing.T) {
 		}
 	}
 }
+
+// muster #597: the #254 allow-list is applied to the RESOLVED permission mode. A
+// posture leaves the literal permissionMode empty, so reading only that field
+// refused a posture that resolves to bypass together with settings that only a
+// bypass session may carry.
+func TestCreatePosture_SettingsAreJudgedAgainstTheResolvedMode(t *testing.T) {
+	const perms = `"settings":{"permissions":{"allow":["Read"]}}`
+	for _, tc := range []struct {
+		name, body string
+		wantCode   int
+		wantInMsg  string
+	}{
+		{"unattended posture resolves to bypass",
+			`{"runtime":"confined","cwd":"/w","posture":{"attendance":"unattended"},` + perms + `}`, http.StatusCreated, ""},
+		{"attended posture does not",
+			`{"runtime":"confined","cwd":"/w","posture":{"attendance":"attended"},` + perms + `}`, http.StatusBadRequest, `key \"permissions\"`},
+		{"posture that names nothing does not",
+			`{"runtime":"confined","cwd":"/w","posture":{"files":{}},` + perms + `}`, http.StatusBadRequest, `key \"permissions\"`},
+		{"literal bypass is unchanged",
+			`{"runtime":"confined","cwd":"/w","permissionMode":"bypass",` + perms + `}`, http.StatusCreated, ""},
+		{"no mode at all is unchanged",
+			`{"runtime":"confined","cwd":"/w",` + perms + `}`, http.StatusBadRequest, `key \"permissions\"`},
+		{"allow-listed key still passes outside bypass",
+			`{"runtime":"confined","cwd":"/w","posture":{"attendance":"attended"},"settings":{"crossSessionInbound":"accept"}}`, http.StatusCreated, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf, _, srv := postureServer(t, nil)
+			code, _, raw := carryCreate(t, srv, testToken, "ps-"+tc.name, tc.body)
+			if code != tc.wantCode || !strings.Contains(raw, tc.wantInMsg) {
+				t.Fatalf("status = %d: %s, want %d naming %q", code, raw, tc.wantCode, tc.wantInMsg)
+			}
+			if tc.wantCode == http.StatusCreated {
+				spec := conf.last()
+				if len(spec.Settings) == 0 {
+					t.Errorf("the settings did not reach the driver: %+v", spec)
+				}
+			} else if len(conf.specs) != 0 {
+				t.Errorf("the driver was asked to create after the refusal: %+v", conf.specs)
+			}
+		})
+	}
+}
