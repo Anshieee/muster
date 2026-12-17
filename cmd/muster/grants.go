@@ -114,6 +114,7 @@ func applyGrantEdit(e grantEdit, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", e.cfgPath, err)
 	}
+	line := reloadAppliedLine(os.Getenv("FLEET_STATE_DIR"), raw)
 	// UseNumber: this rewrites the whole file, and a number that round-trips
 	// through float64 can change (1e+06, lost precision) in a setting the
 	// operator never asked to touch.
@@ -282,7 +283,7 @@ func applyGrantEdit(e grantEdit, out io.Writer) error {
 			"so their input is labelled again\n", e.name, len(refs), service.GrantActingPerson)
 	}
 	printGrantSet(out, e.name, next)
-	fmt.Fprintln(out, "a running service applies this within seconds, without a restart; `muster doctor` (row config.reload) says whether it did")
+	fmt.Fprint(out, line)
 	return nil
 }
 

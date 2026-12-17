@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,6 +158,59 @@ func TestEnrolRefusesAConfigThatIsNotJSONAndLeavesItAlone(t *testing.T) {
 	}
 	if m, _ := filepath.Glob(filepath.Join(dir, "*.token")); len(m) != 0 {
 		t.Errorf("a token file was written for a config that would not parse: %v", m)
+	}
+}
+
+// captureStdout runs fn with os.Stdout redirected and returns what it printed.
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	ferr := fn()
+	w.Close()
+	os.Stdout = old
+	got, _ := io.ReadAll(r)
+	r.Close()
+	return string(got), ferr
+}
+
+// #590 (ruled B): principal add says the running service will not apply the
+// edit when the file on disk is the one it refused.
+func TestEnrolAddSaysWhenTheRunningServiceRefusedTheFile(t *testing.T) {
+	dir := t.TempDir()
+	cfg := enrolFixtureAt(t, dir)
+	const reason = "the file changes sessionEnv, which only a restart applies; nothing from this edit was applied"
+	if err := writeJSONAtomic(filepath.Join(dir, reloadStatusFile), reloadStatus{
+		RefusedHash: contentHash([]byte(enrolFixture)), RefusedAt: "2026-12-16T00:00:00Z", Error: reason,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_STATE_DIR", dir)
+
+	out, err := captureStdout(t, func() error { return addPrincipal(cfg, "client", "read", "") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "will not apply this edit either") || !strings.Contains(out, reason) {
+		t.Errorf("principal add output does not say the service will refuse the edit:\n%s", out)
+	}
+}
+
+func TestEnrolAddSaysTheServiceAppliesWhenNothingWasRefused(t *testing.T) {
+	dir := t.TempDir()
+	cfg := enrolFixtureAt(t, dir)
+	t.Setenv("FLEET_STATE_DIR", dir)
+
+	out, err := captureStdout(t, func() error { return addPrincipal(cfg, "client", "read", "") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "applies this within seconds") {
+		t.Errorf("principal add output = %q, want the applies-within-seconds line", out)
 	}
 }
 

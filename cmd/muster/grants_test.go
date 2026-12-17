@@ -117,6 +117,51 @@ func TestGrantWritesADatedBackupOfTheOriginal(t *testing.T) {
 	}
 }
 
+// #590 (ruled B): when the file on disk is the one the running service refused
+// (a staged restart-only change), grant/revoke still write but say the service
+// will not apply the edit either, repeating the refusal's reason.
+func TestGrantSaysWhenTheRunningServiceRefusedTheFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(p, []byte(grantsFixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const reason = "the file changes sessionEnv, which only a restart applies; nothing from this edit was applied"
+	if err := writeJSONAtomic(filepath.Join(dir, reloadStatusFile), reloadStatus{
+		RefusedHash: contentHash([]byte(grantsFixture)), RefusedAt: "2026-12-16T00:00:00Z", Error: reason,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_STATE_DIR", dir)
+
+	out, err := edit(t, p, false, "other", []string{"send"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "will not apply this edit either") || !strings.Contains(out, reason) {
+		t.Errorf("grant output does not say the running service will refuse the edit:\n%s", out)
+	}
+	if got := strings.Join(grantsOf(t, p, "other"), ","); got != "read,send" {
+		t.Errorf("grant was not written: %s", got)
+	}
+}
+
+func TestGrantSaysTheServiceAppliesWhenNothingWasRefused(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(p, []byte(grantsFixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_STATE_DIR", dir)
+	out, err := edit(t, p, false, "other", []string{"send"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "applies this within seconds") {
+		t.Errorf("grant output = %q, want the applies-within-seconds line", out)
+	}
+}
+
 func TestGrantRefusesAnUnknownNameAndWritesNothing(t *testing.T) {
 	p := writeGrantsFixture(t, grantsFixture)
 	_, err := edit(t, p, false, "supervisor", []string{"send", "nope"}, false)

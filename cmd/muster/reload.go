@@ -99,6 +99,33 @@ func contentHash(raw []byte) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// reloadAppliedLine is the line a principal subcommand prints about a running
+// service after rewriting the config (muster #590). The service refuses a file
+// whole when a restart-only key differs, so while the file on disk is the one it
+// refused, this edit will be refused too and the live tables stay frozen. That
+// is said at the edit, with the refusal's own reason (which names the
+// restart-only keys), not only in `muster doctor`. rawBefore is the config as it
+// was before the edit; stateDir is FLEET_STATE_DIR.
+func reloadAppliedLine(stateDir string, rawBefore []byte) string {
+	const applies = "a running service applies this within seconds, without a restart; `muster doctor` (row config.reload) says whether it did\n"
+	if stateDir == "" {
+		return applies
+	}
+	rawStatus, err := os.ReadFile(filepath.Join(stateDir, reloadStatusFile))
+	if err != nil {
+		return applies
+	}
+	var st reloadStatus
+	if err := json.Unmarshal(rawStatus, &st); err != nil {
+		return applies
+	}
+	if st.Error == "" || st.RefusedHash == "" || contentHash(rawBefore) != st.RefusedHash {
+		return applies
+	}
+	return "warning: the running service refused the config file on disk and will not apply this edit either; " +
+		"principal and peer edits stay frozen until the file is fixed or the service restarts: " + st.Error + "\n"
+}
+
 // peerBuilder makes the driver for one peer. It is the startup code that used to
 // sit inline in main, moved so a reload builds peers exactly the way a start does.
 type peerBuilder struct {
@@ -795,7 +822,8 @@ func checkReloadStatus(stateDir, cfgPath string) doctorRow {
 		row.Summary = "the running service is using the config as it is on disk (applied " + st.AppliedAt + ")"
 	case st.Error != "" && on == st.RefusedHash:
 		row.Status = statusWarn
-		row.Summary = "the running service refused the config on disk and keeps the last good principals and peers"
+		row.Summary = "the running service refused the config on disk and keeps the last good principals and peers; " +
+			"principal and peer edits are frozen until the file is fixed or the service restarts"
 		row.Detail = st.Error + " (refused " + st.RefusedAt + "; last applied " + st.AppliedAt + ")"
 	default:
 		row.Status = statusWarn

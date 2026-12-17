@@ -667,6 +667,54 @@ func TestReloadStatus_DoctorSkipsWithoutStateDir(t *testing.T) {
 	}
 }
 
+// #590 (ruled B): a valid file refused for a staged restart-only change keeps
+// the whole-file refusal, and while it sits on disk principal and peer edits
+// are frozen. Doctor's row says that, with the blocking key.
+func TestReload_RefusedFileFreezesEditsAndDoctorSaysSo(t *testing.T) {
+	r := newReloadRig(t, rlDoc(rlPrincipal("old", "tok-old", "read")))
+	putCfg(t, r.path, sessionEnvDoc(map[string]any{"name": "GH_TOKEN", "fromSession": "id"}))
+	r.rl.check("test")
+
+	row := checkReloadStatus(r.dir, r.path)
+	if row.Status != statusWarn {
+		t.Fatalf("doctor row = %+v, want warn", row)
+	}
+	for _, want := range []string{"frozen", "restart", "sessionEnv"} {
+		where := row.Summary + " " + row.Detail
+		if !strings.Contains(where, want) {
+			t.Errorf("doctor row %+v does not say %q", row, want)
+		}
+	}
+}
+
+// #590 (ruled B): the line a principal subcommand prints after an edit matches
+// the service's refusal only when the file before the edit is the content the
+// service refused; otherwise it says the service applies it within seconds.
+func TestReloadAppliedLine_NamesARefusalMatchingTheEditedFile(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	raw := []byte(enrolFixture)
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const reason = "the file changes sessionEnv, which only a restart applies; nothing from this edit was applied"
+	if err := writeJSONAtomic(filepath.Join(dir, reloadStatusFile), reloadStatus{
+		RefusedHash: contentHash(raw), RefusedAt: "2026-12-16T00:00:00Z", Error: reason,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := reloadAppliedLine(dir, raw); !strings.Contains(got, "will not apply this edit either") || !strings.Contains(got, reason) {
+		t.Errorf("matching refusal line = %q, want the refusal's reason", got)
+	}
+	if got := reloadAppliedLine(dir, []byte("something else")); !strings.Contains(got, "applies this within seconds") {
+		t.Errorf("non-matching line = %q, want the normal applies line", got)
+	}
+	if got := reloadAppliedLine("", raw); !strings.Contains(got, "applies this within seconds") {
+		t.Errorf("no-state-dir line = %q, want the normal applies line", got)
+	}
+}
+
 // --- the owner-signed machine list on a running service (muster #354) ---------
 
 type liveList struct {

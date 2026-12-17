@@ -701,7 +701,13 @@ to it.
   an unknown grant, lists this machine as its own peer, or fails any other check
   the start applies, the service keeps the last good table, logs the reason, and
   records it for `muster doctor` (row `config.reload`: `warn`, with the reason).
-  Fix the file and the next check applies it.
+  Fix the file and the next check applies it. While a refused file sits on disk
+  the last good table stays in force and later edits are refused with it:
+  `muster principal add`, `grant` and `revoke` still write the file, but print
+  that the running service will not apply the edit either and repeat the
+  refusal's reason — so a frozen table is visible at the edit, not only in
+  doctor — and `config.reload` says that principal and peer edits are frozen
+  until the file is fixed or the service restarts.
 - Only the two tables move. `trustRoots`, `defaultRuntime`, `sessionEnv`, `providerCredentials`, `createPolicy`,
   `opencode` (which file holds [the machine's opencode agents](#agents-every-opencode-session-on-this-machine-receives), and which files are
   [its instruction files](#instruction-files-every-opencode-session-on-this-machine-receives), and which
@@ -712,7 +718,11 @@ to it.
   `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `humanProof`,
   `humanRelay` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —
-  principals and peers included — is applied until the service restarts. The
+  principals and peers included — is applied until the service restarts. This is
+  the same whole-file refusal an invalid file gets, for a different reason: the
+  invalid file would not start, while this file is valid and passes start-up
+  validation but differs in a key only a restart reads; either way the running
+  table is frozen until the file is fixed or the service restarts (muster #590). The
   refusal also says whether the restart it points to would work: it runs the same
   file checks as `muster doctor`'s `config.load` row and as the start itself (the
   principal table, trust roots, `sessionEnv`, `providerCredentials`, `createPolicy`, `opencode.agents`, `opencode.instructions`, `opencode.mcp`, `models`, a `defaultRuntime` the machine does

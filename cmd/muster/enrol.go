@@ -166,13 +166,17 @@ func listPrincipals(cfgPath string) error {
 }
 
 func addPrincipal(cfgPath, name, grantList, tokenFile string) error {
+	// Read the status before the write: it names the content the service refused,
+	// and the edit about to be written changes that content.
+	rawBefore, _ := os.ReadFile(cfgPath)
+	line := reloadAppliedLine(os.Getenv("FLEET_STATE_DIR"), rawBefore)
 	grants, tokenFile, err := enrolPrincipal(cfgPath, name, grantList, tokenFile)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("added principal %q with grants %s\n", name, strings.Join(grants, ","))
 	fmt.Printf("token written to %s (%s)\n", tokenFile, privfs.Label)
-	fmt.Printf("a running service applies this within seconds, without a restart; `muster doctor` (row config.reload) says whether it did\n")
+	fmt.Print(line)
 	return nil
 }
 
@@ -274,6 +278,7 @@ func addKeyPrincipal(cfgPath, name, grantList, publicKey string) error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", cfgPath, err)
 	}
+	line := reloadAppliedLine(os.Getenv("FLEET_STATE_DIR"), raw)
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("%s is not valid JSON, refusing to rewrite it: %w", cfgPath, err)
@@ -291,7 +296,7 @@ func addKeyPrincipal(cfgPath, name, grantList, publicKey string) error {
 		return fmt.Errorf("writing %s: %w", cfgPath, err)
 	}
 	fmt.Printf("added principal %q (key %s) with grants %s\n", name, peerkey.Fingerprint(key), strings.Join(grants, ","))
-	fmt.Printf("a running service applies this within seconds, without a restart; `muster doctor` (row config.reload) says whether it did\n")
+	fmt.Print(line)
 	return nil
 }
 
