@@ -323,6 +323,10 @@ type Driver struct {
 	wedgeTimeoutRun  int
 	wedgeTimeoutSpan time.Duration
 	wedgeAnswerWait  time.Duration
+	// wedgeBusySpan is how long such a runtime may stay silent when it is using CPU
+	// (wedgebusy.go, muster #596), and cpuOf reads a process's CPU time: a seam.
+	wedgeBusySpan time.Duration
+	cpuOf         func(pid int) (time.Duration, bool)
 
 	// catalogSettle and catalogPoll bound the re-read of the runtime's model list
 	// before a model is refused as unlisted (muster #384). Fields, not constants,
@@ -895,6 +899,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 	d.catalogSettle, d.catalogPoll = defaultCatalogSettle, defaultCatalogPoll
 	d.busKeep, d.busConnect = defaultBusKeep, busConnectTimeout
 	d.wedgeTimeoutRun, d.wedgeTimeoutSpan, d.wedgeAnswerWait = wedgeTimeoutRun, wedgeTimeoutSpan, wedgeAnswerWait
+	d.wedgeBusySpan = wedgeBusySpan
 	d.statusTTL = statusTTLs{bus: statusTTLBus, bare: statusTTLBare}
 	for _, o := range opts {
 		o(d)

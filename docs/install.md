@@ -626,7 +626,10 @@ order of this page and the order of its output are the same.
      closing the session is what removes its record and directory, and that stays with
      the caller that created it (a session created with caller-supplied environment can
      instead be brought back by that caller with `POST …/revive`, which hands the
-     environment over again and keeps the conversation); row
+     environment over again and keeps the conversation) — and the same row always says how many
+     times the driver stopped an opencode runtime as wedged in the last hour and the last 24
+     hours, counted from the sessions still held (a closed session takes its record, and its
+     stops, with it), so a regression shows without reading the service log; row
      `runtime.opencode.providers` shows which providers, and which models of them,
      `FLEET_OPENCODE_PROVIDERS` lets a session use, and fails on an entry the service
      will refuse to start on; row `runtime.opencode.grant` reports a ChatGPT sign-in

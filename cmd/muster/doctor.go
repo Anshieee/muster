@@ -1980,6 +1980,7 @@ func checkOpencodeSessions(enabled bool, stateDir string, now time.Time, scan fu
 	case len(rep.Sessions) == 0 && rep.Unreadable == 0:
 		row.Status = statusPass
 		row.Summary = "no opencode session without a server is waiting for its caller to re-create or close it"
+		row.Detail = wedgeStopsLine(rep)
 		return row
 	}
 	row.Status = statusWarn
@@ -2046,8 +2047,19 @@ func checkOpencodeSessions(enabled bool, stateDir string, now time.Time, scan fu
 			"(run the doctor as the service user)", rep.Uninspected))
 	}
 	detail = append(detail, "a session of a stopped service that no start has failed to relaunch is not counted here: a restart relaunches it")
+	detail = append(detail, wedgeStopsLine(rep))
 	row.Detail = strings.Join(detail, ". ")
 	return row
+}
+
+// wedgeStopsLine is how often the driver stopped an opencode runtime as wedged (muster
+// #596): the figure a regression of the busy-runtime fix shows in without reading the
+// service log. It is read from the records of the sessions still held, so it is a
+// floor — a session closed since took its record, and its stops, with it.
+func wedgeStopsLine(rep opencode.UnknownReport) string {
+	return fmt.Sprintf("runtimes stopped as wedged: %d in the last hour, %d in the last 24 hours "+
+		"(counted from the sessions still held, so a closed session's stops are not in it)",
+		rep.WedgeStopsHour, rep.WedgeStopsDay)
 }
 
 // checkSandboxHost is the sandbox.host row (muster #457): what this host can offer

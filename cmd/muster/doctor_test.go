@@ -1245,3 +1245,31 @@ func TestCheckOpencodeProviders(t *testing.T) {
 		t.Errorf("through runChecks: %+v", row)
 	}
 }
+
+// muster #596: how often the driver stopped a runtime as wedged is on the row, whether
+// or not any session is left unknown, so a regression shows without the service log.
+func TestCheckOpencodeSessionsSaysHowOftenRuntimesWereStoppedAsWedged(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	scan := func(rep opencode.UnknownReport) func(string) (opencode.UnknownReport, error) {
+		return func(string) (opencode.UnknownReport, error) { return rep, nil }
+	}
+	const want = "runtimes stopped as wedged: 2 in the last hour, 5 in the last 24 hours"
+
+	row := checkOpencodeSessions(true, "/state", now, scan(opencode.UnknownReport{WedgeStopsHour: 2, WedgeStopsDay: 5}))
+	if row.Status != statusPass || !strings.Contains(row.Detail, want) {
+		t.Errorf("with no session left unknown: %+v; want a pass that says %q", row, want)
+	}
+
+	row = checkOpencodeSessions(true, "/state", now, scan(opencode.UnknownReport{
+		WedgeStopsHour: 2, WedgeStopsDay: 5,
+		Sessions: []opencode.UnknownSession{{ID: "ses_a", StartedAt: now.Add(-time.Hour), Measured: true}},
+	}))
+	if row.Status != statusWarn || !strings.Contains(row.Detail, want) {
+		t.Errorf("with a session left unknown: %+v; want a warning that says %q", row, want)
+	}
+
+	row = checkOpencodeSessions(true, "/state", now, scan(opencode.UnknownReport{}))
+	if !strings.Contains(row.Detail, "runtimes stopped as wedged: 0 in the last hour, 0 in the last 24 hours") {
+		t.Errorf("no stop at all must still be said, as zero: %+v", row)
+	}
+}
