@@ -5707,8 +5707,21 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #247/#254: launch-time settings must be a JSON object, and outside
 	// bypass may carry only the allow-listed keys. Checked here as well as in the HTTP handler — Create is a public
 	// method and must not trust that another layer already validated.
-	if _, err := fleet.ValidateLaunchSettings(spec.PermissionMode, spec.Settings); err != nil {
+	settings, err := fleet.ValidateLaunchSettings(spec.PermissionMode, spec.Settings)
+	if err != nil {
 		return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: " + err.Error(), Machine: d.machine}
+	}
+	// muster #601: every bypass launch gets skipDangerousModePermissionPrompt:
+	// true in its own launch settings so the runtime's one-time acceptance
+	// screen cannot stop an unattended session before its first prompt. Done
+	// here, before prepareStatusLine reads spec.Settings, so the relay's settings
+	// file carries the key too and remains the session's only --settings.
+	if spec.PermissionMode == fleet.PermissionModeBypass {
+		suppressed, err := withBypassConsentSuppressed(settings)
+		if err != nil {
+			return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: " + err.Error(), Machine: d.machine}
+		}
+		spec.Settings = suppressed
 	}
 	if spec.Resume != "" && !safeArgvValue(spec.Resume) {
 		return fleet.Session{}, fmt.Errorf(

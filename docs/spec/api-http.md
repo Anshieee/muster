@@ -1633,8 +1633,10 @@ lacks `supportsIsolateConfiguration` is refused on this side, before the peer se
 `create`: it narrows what the session loads and grants nothing. Three things to plan for. An `agent`
 the create names must be defined in the working directory's `.claude/agents`; one defined only at
 user level is not loaded and the terminal runtime's agent refuses to start (visible, not a degraded
-session). `unattended` lowers to `bypass`, whose acceptance screen the user setting that suppresses
-it no longer reaches, so a client that combines the two sends `consents: ["bypass-permissions"]`. And
+session). `unattended` lowers to `bypass`, and isolation stops loading the user-level setting that
+suppresses the acceptance screen; the driver merges `skipDangerousModePermissionPrompt: true` into the
+session's own launch settings (#601) so the screen is suppressed without a consent (`consents:
+["bypass-permissions"]` remains accepted for a runtime build that shows it anyway). And
 a `resume` that names no `posture.configuration` carries `given` forward from the conversation's
 previous session (a resume must not come back loading the owner's tool servers); `posture.configuration:
 "inherit"` is the explicit way back, and a runtime that cannot give it refuses the resume instead.
@@ -1796,6 +1798,13 @@ Its scope is unchanged: this one question, on the one session being created,
 nothing standing. A consent names a question, so `["folder-trust"]` leaves this
 one standing and the reverse. A create carrying only a consent, with no `prompt`
 and no `trustCwd`, is answered too.
+
+`bypass-permissions` remains consentable only when the same request launches in
+bypass mode, but the terminal runtime's driver now writes
+`skipDangerousModePermissionPrompt: true` into every bypass launch's own settings
+(#601), so its sessions reach the composer without the acceptance screen and a
+client normally needs no such consent. It stays accepted for a runtime build
+that ignores the setting or shows the screen anyway.
 
 **`env` is delivered out of band, never on a command line.** Values are staged in
 a 0600 file the session reads and unlinks; nothing reaches an argv, because the
@@ -1977,6 +1986,14 @@ named by `mcpConfig`. A runtime with no CLI to hand it to answers `unsupported`,
 and so does a peer that predates the field (§3.1's `supportsLaunchSettings`) —
 or, for a non-bypass create, one whose `launchSettingsOutsideBypass` does not
 list every key sent — before anything is started there.
+
+When the create resolves to `permissionMode: "bypass"`, the terminal runtime's
+driver also merges `"skipDangerousModePermissionPrompt": true` into these launch
+settings (#601), preserving every other key and overriding a caller's `false`.
+This suppresses the runtime's one-time acceptance screen even when
+`isolateConfiguration` keeps the user-level setting out; other modes are
+unchanged. If the merged document exceeds 4096 bytes compacted, the create is
+`invalid` rather than launched without `--settings`.
 
 Caller-supplied values that land in the agent's argv (`agent`, `model`, `effort`,
 `resume`, `mcpConfig`) may not begin with `-`: the CLI would read them as flags,

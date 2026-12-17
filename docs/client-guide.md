@@ -1249,9 +1249,14 @@ back from the confirmation, and dismisses the card or the error, and the receipt
 says which. Escape on the card removes only the card; the draft is not discarded.
 
 The other consentable question is `bypass-permissions`, the
-acceptance screen a non-default `permissionMode` raises — and it comes with a
+acceptance screen a bypass `permissionMode` can raise — and it comes with a
 condition worth understanding, because it explains something you will otherwise
-find puzzling in `state.prompt`.
+find puzzling in `state.prompt`. Muster's terminal driver now avoids that screen
+for its own sessions: every bypass launch carries
+`skipDangerousModePermissionPrompt: true` in the session's launch settings
+(#601), including one with `isolateConfiguration`, so the consent is normally
+unneeded and remains accepted only for a runtime build that shows the screen
+anyway.
 
 **That screen never carries a `kind`, and the consent still works.** Read out of
 the runtime's own binary, its options are `Yes, I accept` and `No, exit`; the

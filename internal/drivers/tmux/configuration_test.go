@@ -60,11 +60,32 @@ func TestIsolateConfigurationKeepsTheCreatesOwnSettingsAndAgent(t *testing.T) {
 		Settings: []byte(`{"crossSessionInbound":"accept"}`),
 	})
 	agent := agentArgv(argv)
-	if got, ok := flagValue(agent, "--settings"); !ok || got != `{"crossSessionInbound":"accept"}` {
+	if got, ok := flagValue(agent, "--settings"); !ok || got != `{"crossSessionInbound":"accept","skipDangerousModePermissionPrompt":true}` {
 		t.Errorf("--settings = %q (present=%v): %v", got, ok, agent)
 	}
 	if got, ok := flagValue(agent, "--agent"); !ok || got != "triage" {
 		t.Errorf("--agent = %q (present=%v): %v", got, ok, agent)
+	}
+}
+
+// muster #601: an isolated bypass launch keeps the permission-mode narrowing
+// flags and still carries the switch that suppresses the acceptance screen,
+// even though isolation drops the user-level setting that held it before.
+func TestIsolatedBypassSessionSuppressesTheAcceptanceScreen(t *testing.T) {
+	f := twoSessions()
+	_, argv := createWith(t, f, fleet.SessionSpec{
+		Name: "isolated-bypass", Cwd: "/work/x", IsolateConfiguration: true,
+		PermissionMode: fleet.PermissionModeBypass,
+	})
+	agent := agentArgv(argv)
+	if got, ok := flagValue(agent, "--setting-sources"); !ok || got != "project" {
+		t.Errorf("--setting-sources = %q (present=%v), want project: %v", got, ok, agent)
+	}
+	if !containsArg(agent, "--strict-mcp-config") {
+		t.Errorf("--strict-mcp-config missing: %v", agent)
+	}
+	if got, ok := flagValue(agent, "--settings"); !ok || got != `{"skipDangerousModePermissionPrompt":true}` {
+		t.Errorf("--settings = %q (present=%v), want the consent suppression key: %v", got, ok, agent)
 	}
 }
 

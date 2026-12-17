@@ -1303,6 +1303,14 @@ Rules:
   `{"resume": "<conversation id>", "settings": {"crossSessionInbound": "accept"}}`.
   A non-bypass session with `settings` is still not a bypass session — no
   `--dangerously-skip-permissions` is added.
+- **Every bypass launch suppresses the acceptance screen** (#601). When the
+  mode the create resolves to is `bypass`, the driver merges
+  `"skipDangerousModePermissionPrompt": true` into the launch settings passed
+  to the CLI, preserving every other key and overriding a `false` sent by the
+  caller. This includes an isolated configuration, whose launch does not load
+  the user-level setting that previously suppressed the screen; other modes
+  are unchanged. A merged document over the size limit is `400`, not a launch
+  without `--settings`.
 - **A JSON object, at most 4096 bytes once compacted.** Invalid JSON, an array,
   a scalar, or an oversize value is `400` naming which. `null` is the same as
   absent. Keys are not interpreted: the CLI owns what its settings may switch on.
@@ -1353,9 +1361,12 @@ outlives the session: it is kept for the closed-session retention period.
   not launch has no such record, so a caller without `send` resuming it is `401`
   naming the grant and `permissionMode: "default"` as the way to proceed — never a
   silently ordinary session.
-- **Consents are not carried.** A bypass launch raises the runtime's acceptance
-  screen on a machine that has not accepted it yet; answering it is still the
-  `consents` field's job, on every create that needs it.
+- **Consents are not carried.** A bypass launch now carries
+  `skipDangerousModePermissionPrompt: true` in its own launch settings (#601),
+  so the terminal runtime's acceptance screen is suppressed without a
+  `consents` entry. `consents: ["bypass-permissions"]` remains accepted for a
+  runtime build that shows the screen anyway, on every create that asks for
+  it.
 - **Relayed creates** are carried by the machine that holds the conversation: the
   peer applies the same rule and its response comes back unchanged. `"default"`
   reaches a peer that predates this as an unknown mode, refused before anything is
@@ -1450,8 +1461,10 @@ owner adds later, while this leaves it unreachable. A runtime that cannot do tha
 (`isolatesConfiguration: false` in `GET /v1/runtimes`) answers `unsupported` before anything is started.
 Needs only `create`. Plan for three consequences. An `agent` you name must be defined in the working
 directory's `.claude/agents`: one defined only at user level is not loaded, and the agent CLI refuses to
-start rather than substitute another. `unattended` is `bypass`, whose acceptance screen the user setting
-that suppresses it no longer reaches, so send `consents: ["bypass-permissions"]` with it. And a `resume`
+start rather than substitute another. `unattended` is `bypass`, and isolation stops loading the user-level
+`skipDangerousModePermissionPrompt` setting — the driver writes that key into the session's own launch
+settings (#601), so the acceptance screen is suppressed without a consent (`consents:
+["bypass-permissions"]` is still accepted if a runtime build shows the screen anyway). And a `resume`
 that names no `posture.configuration` carries `given` forward from the conversation's last session
 (the response's `carried.isolateConfiguration` says so) — a resumed session must not come back loading
 the owner's servers; `posture.configuration: "inherit"` is the explicit way back, and a runtime that

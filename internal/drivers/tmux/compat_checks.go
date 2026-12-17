@@ -185,20 +185,14 @@ func (h *compatHarness) addBootChecks(s *compat.Suite) {
 		}},
 
 		compat.Check{ID: "B5", Probes: []string{"boot.b"}, Eval: func() compat.Verdict {
-			if h.ev.bypassSettingErr != nil {
-				return compat.Errored("could not read the user settings to check the premise: " + h.ev.bypassSettingErr.Error())
-			}
-			if h.ev.bypassSetting != "true" {
-				return compat.Errored(fmt.Sprintf("the premise is missing: the user setting skipDangerousModePermissionPrompt is %s, so a bypass session is expected to meet its acceptance screen and this check cannot judge the candidate", h.ev.bypassSetting))
-			}
 			b := h.ev.b
 			switch p, _ := b.shot.prompt(); {
 			case p != nil:
-				return compat.Failed("a bypass session met a prompt although the setting that suppresses it is on: " + describePrompt(p))
+				return compat.Failed("a bypass session met a prompt although the driver writes skipDangerousModePermissionPrompt: true into its launch settings: " + describePrompt(p))
 			case !b.ready:
 				return compat.Failed(fmt.Sprintf("a bypass session never showed a composer within %s (status %q)", compatDialogWait, b.shot.state.Status))
 			}
-			return compat.Passed(fmt.Sprintf("a bypass session reached its composer in %s with no acceptance screen", b.bootTime.Round(100*time.Millisecond)))
+			return compat.Passed(fmt.Sprintf("a bypass session reached its composer in %s with no acceptance screen (the driver's own launch settings suppress it)", b.bootTime.Round(100*time.Millisecond)))
 		}},
 
 		compat.Check{ID: "F-BYPASS", Probes: []string{"boot.c", "static.markers"}, Eval: func() compat.Verdict {

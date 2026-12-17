@@ -151,6 +151,27 @@ func TestStatusLine_TheCreatesOwnSettingsAndTheRelayAreOneFile(t *testing.T) {
 	}
 }
 
+// muster #601: the consent suppression key rides into the relay settings file,
+// which is the session's only --settings, so the relay cannot hide it.
+func TestStatusLine_BypassRelayFileSuppressesTheAcceptanceScreen(t *testing.T) {
+	f := twoSessions()
+	d, _ := relayDriver(t, f, testRelayExe, false)
+	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{
+		Name: "relayed-bypass", Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass,
+		StatusLinePlanLimits: boolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := settingsArgs(agentArgv(newSessionArgv(f)))
+	if len(got) != 1 {
+		t.Fatalf("--settings given %d times: %v", len(got), got)
+	}
+	doc := readRelaySettings(t, got[0])
+	if string(doc["skipDangerousModePermissionPrompt"]) != "true" || doc["statusLine"] == nil {
+		t.Errorf("the one file = %v, want the consent suppression key and the status line", doc)
+	}
+}
+
 func TestStatusLine_ASettingsObjectThatNamesStatusLineIsRefusedWhenOptedIn(t *testing.T) {
 	f := twoSessions()
 	d, _ := relayDriver(t, f, testRelayExe, false)

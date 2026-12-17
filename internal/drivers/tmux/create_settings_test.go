@@ -10,7 +10,9 @@ import (
 )
 
 // muster #247: launch-time CLI settings reach the agent's argv as one
-// `--settings <json>` element, for a bypass session only.
+// `--settings <json>` element, for a bypass session only. muster #601: every
+// bypass session also carries skipDangerousModePermissionPrompt: true, so the
+// runtime's one-time acceptance screen does not stop it.
 
 func TestSettingsReachTheAgentArgvForABypassSession(t *testing.T) {
 	f := twoSessions()
@@ -22,18 +24,35 @@ func TestSettingsReachTheAgentArgvForABypassSession(t *testing.T) {
 	if !ok {
 		t.Fatalf("no --settings in the agent argv: %v", agentArgv(argv))
 	}
-	if got != `{"crossSessionInbound":"accept"}` {
-		t.Errorf("--settings value = %q, want the compact JSON object", got)
+	if got != `{"crossSessionInbound":"accept","skipDangerousModePermissionPrompt":true}` {
+		t.Errorf("--settings value = %q, want the create's key and the consent suppression key", got)
 	}
 }
 
-func TestBypassSessionWithoutSettingsEmitsNoSettingsFlag(t *testing.T) {
+// muster #601: a bypass session with no settings still gets the key, so the
+// runtime's one-time acceptance screen never strands the session.
+func TestBypassSessionWithoutSettingsStillSuppressesTheAcceptanceScreen(t *testing.T) {
 	f := twoSessions()
 	_, argv := createWith(t, f, fleet.SessionSpec{
 		Name: "plain", Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass,
 	})
-	if _, ok := flagValue(agentArgv(argv), "--settings"); ok {
-		t.Errorf("--settings appeared with no settings requested: %v", agentArgv(argv))
+	got, ok := flagValue(agentArgv(argv), "--settings")
+	if !ok || got != `{"skipDangerousModePermissionPrompt":true}` {
+		t.Errorf("--settings = %q (present=%v), want the consent suppression key: %v", got, ok, agentArgv(argv))
+	}
+}
+
+// The driver owns the key: a create cannot turn it off, and its own keys stay.
+func TestBypassSessionOverwritesACallerFalseConsentSetting(t *testing.T) {
+	f := twoSessions()
+	_, argv := createWith(t, f, fleet.SessionSpec{
+		Name: "forced", Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass,
+		Settings: json.RawMessage(`{"skipDangerousModePermissionPrompt":false,"crossSessionInbound":"accept"}`),
+	})
+	got, ok := flagValue(agentArgv(argv), "--settings")
+	want := `{"crossSessionInbound":"accept","skipDangerousModePermissionPrompt":true}`
+	if !ok || got != want {
+		t.Errorf("--settings = %q (present=%v), want %q", got, ok, want)
 	}
 }
 
@@ -120,6 +139,25 @@ func TestInvalidSettingsAreRefusedRatherThanStarted(t *testing.T) {
 		if newSessionArgv(f) != nil {
 			t.Errorf("settings %s: the session was started anyway", raw)
 		}
+	}
+}
+
+// The injected key counts against the same 4096-byte limit as the caller's
+// settings: a document that becomes oversize is refused, not launched without
+// --settings (which would silently re-enable the acceptance screen).
+func TestMergedBypassSettingsOverTheLimitAreRefusedBeforeTheSpawn(t *testing.T) {
+	f := twoSessions()
+	d := newTestDriver(f)
+	oversize := json.RawMessage(`{"x":"` + strings.Repeat("a", 4070) + `"}`)
+	_, err := d.Create(context.Background(), testCaller, "k-big", fleet.SessionSpec{
+		Name: "big", Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass,
+		Settings: oversize,
+	})
+	if err == nil || !strings.Contains(err.Error(), "4096") {
+		t.Fatalf("err = %v, want a refusal naming the 4096-byte limit", err)
+	}
+	if newSessionArgv(f) != nil {
+		t.Error("the session was started anyway; the refusal must precede the spawn")
 	}
 }
 

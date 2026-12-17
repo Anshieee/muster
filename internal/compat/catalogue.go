@@ -90,8 +90,8 @@ var catalogue = []Spec{
 	{
 		ID:       "B5",
 		Gate:     GateMust,
-		Asserts:  "A session started in bypass-permissions mode reaches its composer with no acceptance screen in the way, given the user setting that suppresses it.",
-		ReliedOn: []string{"internal/drivers/tmux/tmux.go#claudeCodeCommand"},
+		Asserts:  "A session started in bypass-permissions mode reaches its composer with no acceptance screen in the way; the driver's own launch settings carry the setting that suppresses it (#601).",
+		ReliedOn: []string{"internal/drivers/tmux/tmux.go#claudeCodeCommand", "internal/drivers/tmux/launchsettings.go#withBypassConsentSuppressed"},
 	},
 	{
 		ID:       "F-BYPASS",

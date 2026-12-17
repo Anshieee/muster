@@ -71,8 +71,8 @@ func TestStatusLine_AResumeKeepsTheOptInItsConversationWasCreatedWith(t *testing
 		Settings: json.RawMessage(`{"statusLine":{"type":"command","command":"echo hi"}}`),
 	})
 	got := settingsArgs(agentArgv(newSessionArgv(f)))
-	if err != nil || len(got) != 1 || got[0] != `{"statusLine":{"type":"command","command":"echo hi"}}` {
-		t.Errorf("a resume with its own statusLine: --settings %v err=%v, want its own, not refused", got, err)
+	if err != nil || len(got) != 1 || got[0] != `{"skipDangerousModePermissionPrompt":true,"statusLine":{"type":"command","command":"echo hi"}}` {
+		t.Errorf("a resume with its own statusLine: --settings %v err=%v, want its own plus the bypass consent key, not refused", got, err)
 	}
 }
 

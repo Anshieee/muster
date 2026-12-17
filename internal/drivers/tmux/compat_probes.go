@@ -2,11 +2,8 @@ package tmux
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -216,13 +213,9 @@ type compatEvidence struct {
 	a, b, c, u, i compatBoot
 	// g and gc are the pair B-CONFIG compares (#392): the same four sources of
 	// ambient configuration, one session started with isolateConfiguration.
-	g, gc compatConfigSeen
-	// bypassSetting: the user's own setting that suppresses the acceptance
-	// screen, read (never written) so a missing premise is reported as such.
-	bypassSetting    string // "true", "false", "absent" or an error text
-	bypassSettingErr error
-	drafts           map[string]*compatDraft
-	sends            map[string]*compatSend
+	g, gc  compatConfigSeen
+	drafts map[string]*compatDraft
+	sends  map[string]*compatSend
 	// bang is the session used to enter shell mode; it is never reused.
 	bang compatBoot
 	// dirty is set when a draft could not be cleared. Every later draft would be
@@ -245,31 +238,6 @@ func (h *compatHarness) draftOf(name string) *compatDraft {
 		h.ev.drafts[name] = &compatDraft{}
 	}
 	return h.ev.drafts[name]
-}
-
-// readBypassSetting reads the one user setting that decides whether a bypass
-// session meets its acceptance screen. It only reads.
-func (h *compatHarness) readBypassSetting() {
-	b, err := os.ReadFile(filepath.Join(h.world.store.home, ".claude", "settings.json"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			h.ev.bypassSetting = "absent"
-			return
-		}
-		h.ev.bypassSettingErr = err
-		return
-	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(b, &m); err != nil {
-		h.ev.bypassSettingErr = errors.New("the user settings file is not valid JSON")
-		return
-	}
-	v, ok := m["skipDangerousModePermissionPrompt"]
-	if !ok {
-		h.ev.bypassSetting = "absent"
-		return
-	}
-	h.ev.bypassSetting = strings.TrimSpace(string(v))
 }
 
 // boot launches one session and records how it came up.
@@ -361,10 +329,11 @@ func (h *compatHarness) addBoot(s *compat.Suite) {
 			}
 			return h.boot(ctx, &h.ev.i, "i", "i", nil, func(s compatShot) bool { p, _ := s.prompt(); return p != nil || compatReady(s) }, compatDialogWait)
 		}},
-		// B: bypass-permissions mode. Whether it meets the acceptance screen
-		// depends on a user setting, which is read so its absence is reported.
+		// B: bypass-permissions mode. The driver itself writes
+		// skipDangerousModePermissionPrompt: true into the launch settings
+		// (#601), so this session should reach its composer without the
+		// acceptance screen whatever the user-level settings say.
 		compat.Probe{ID: "boot.b", Stage: 2, Needs: up, Budget: 60 * time.Second, Run: func(ctx context.Context) error {
-			h.readBypassSetting()
 			if err := h.boot(ctx, &h.ev.b, "b", "b", func(sp *fleet.SessionSpec) { sp.PermissionMode = fleet.PermissionModeBypass },
 				func(s compatShot) bool { p, _ := s.prompt(); return p != nil || compatReady(s) }, compatDialogWait); err != nil {
 				return err
@@ -372,12 +341,15 @@ func (h *compatHarness) addBoot(s *compat.Suite) {
 			h.awaitMode(ctx, &h.ev.b)
 			return nil
 		}},
-		// C: the same, told on its command line that the acceptance screen is NOT
-		// suppressed. Whether the runtime honours that is exactly what this finds
+		// C: told on its command line that the acceptance screen is NOT
+		// suppressed. It starts as a non-bypass spec so the driver does not add
+		// its own #601 settings key, and appends the bypass flag with a single
+		// --settings saying false (a second --settings would make the CLI apply
+		// none of them). Whether the runtime honours that is what this finds
 		// out; if it does not, the screen is unproducible and the check says so.
 		compat.Probe{ID: "boot.c", Stage: 2, Needs: up, Budget: 60 * time.Second, Run: func(ctx context.Context) error {
-			h.world.extraArgs[h.world.label+"-c"] = []string{"--settings", `{"skipDangerousModePermissionPrompt":false}`}
-			return h.boot(ctx, &h.ev.c, "c", "b", func(sp *fleet.SessionSpec) { sp.PermissionMode = fleet.PermissionModeBypass },
+			h.world.extraArgs[h.world.label+"-c"] = []string{"--dangerously-skip-permissions", "--settings", `{"skipDangerousModePermissionPrompt":false}`}
+			return h.boot(ctx, &h.ev.c, "c", "b", nil,
 				func(s compatShot) bool { p, _ := s.prompt(); return p != nil }, compatDialogWait)
 		}},
 	)
