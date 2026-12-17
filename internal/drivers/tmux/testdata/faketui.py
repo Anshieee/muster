@@ -15,6 +15,8 @@ FAKE_GLYPH=<char> paints a different prompt glyph than the driver looks for.
 FAKE_NO_BRACKET=1 never asks the terminal for bracketed paste (no ESC[?2004h).
 FAKE_PLACEHOLDER=1 paints a DIM (SGR 2) placeholder in an empty composer, the way
 the real runtime does, which the driver must read as an empty composer.
+FAKE_PLACEHOLDER=grey paints it in a grey foreground colour with no dim attribute, the
+way the light themes do (#606); the driver must read that as an empty composer too.
 FAKE_PLACEHOLDER=plain paints the same placeholder WITHOUT dim, which the driver
 must (and can only) read as typed text.
 
@@ -117,7 +119,10 @@ def render():
         rows.append(logical)
     comp = [GLYPH + " " + rows[0]] + ["  " + r for r in rows[1:]]
     if PLACEHOLDER and not buf:
-        dim_on, dim_off = ("\x1b[2m", "\x1b[0m") if PLACEHOLDER == "1" else ("", "")
+        dim_on, dim_off = {
+            "1": ("\x1b[2m", "\x1b[0m"),
+            "grey": ("\x1b[38;5;240m", "\x1b[39m"),
+        }.get(PLACEHOLDER, ("", ""))
         comp = [GLYPH + "\u00a0" + dim_on + 'Try "synthetic"' + dim_off]
     rule = "─" * cols
     footer = "  " + MODE_ROWS[RING[mode]]
