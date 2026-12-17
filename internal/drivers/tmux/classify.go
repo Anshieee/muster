@@ -399,41 +399,88 @@ func oscEnd(s string, from int) (int, bool) {
 // so including it makes every placeholder look partly real. That detail cost a
 // test, and would have cost the fix.
 //
-// Returns false for a fragment with no escape sequences: plain text is normal
-// intensity, which is what real input looks like.
+// Intensity is read from the sequences' meaning, not from their bytes (#606).
+// A multiplexer does not always write "dim on" as the bare ESC[2m: a cell that
+// follows bold or coloured cells opens with ESC[0;2m, and a styled hint can
+// carry other parameters beside it (ESC[2;38;5;248m). Matching only the bare
+// bytes took every such placeholder for a draft, and a session whose first
+// prompt then waited behind "unsent input" that nobody had typed. So every SGR
+// sequence is parsed: 0 and an empty list reset, 2 sets dim, 22 clears it, and
+// the arguments of an extended colour (38/48/58 ; 5 ; n or ; 2 ; r ; g ; b) are
+// skipped, because the 2 in a truecolour value is not intensity.
+//
+// Returns false for a fragment with no visible character, and for one with
+// none of them dim: plain text is normal intensity, which is what real input
+// looks like.
 func allDim(raw string) bool {
-	if !strings.Contains(raw, sgrDimOn) {
-		return false
-	}
 	var visible, dim int
-	depth := 0
+	isDim := false
 	rs := []rune(raw)
 	for i := 0; i < len(rs); {
-		if rs[i] == sgrEscape && i+1 < len(rs) && rs[i+1] == '[' {
-			j := i + 2
-			for j < len(rs) && rs[j] != 'm' {
-				j++
-			}
-			if j < len(rs) {
-				switch string(rs[i : j+1]) {
-				case sgrDimOn:
-					depth++
-				case sgrReset:
-					depth = 0
+		if rs[i] == sgrEscape && i+1 < len(rs) {
+			switch rs[i+1] {
+			case '[':
+				// CSI: parameter bytes, intermediate bytes, one final byte.
+				j := i + 2
+				for j < len(rs) && rs[j] >= 0x20 && rs[j] <= 0x3f {
+					j++
 				}
-				i = j + 1
-				continue
+				if j < len(rs) {
+					if rs[j] == 'm' {
+						isDim = applySGR(string(rs[i+2:j]), isDim)
+					}
+					i = j + 1
+					continue
+				}
+			case ']':
+				if end, ok := oscEnd(string(rs[i:]), 2); ok {
+					i += len([]rune(string(rs[i:])[:end]))
+					continue
+				}
 			}
 		}
 		if !unicode.IsSpace(rs[i]) {
 			visible++
-			if depth > 0 {
+			if isDim {
 				dim++
 			}
 		}
 		i++
 	}
 	return visible > 0 && dim == visible
+}
+
+// applySGR returns the dim state after one SGR sequence's parameter list.
+func applySGR(params string, dim bool) bool {
+	if params == "" {
+		return false
+	}
+	args := strings.FieldsFunc(params, func(r rune) bool { return r == ';' || r == ':' })
+	if len(args) == 0 {
+		// Only separators: every parameter is empty, and an empty one means 0.
+		return false
+	}
+	for k := 0; k < len(args); k++ {
+		switch args[k] {
+		case "", "0":
+			dim = false
+		case "2":
+			dim = true
+		case "22":
+			dim = false
+		case "38", "48", "58":
+			// 5;n or 2;r;g;b follow: colour values, not attributes.
+			if k+1 < len(args) {
+				switch args[k+1] {
+				case "5":
+					k += 2
+				case "2":
+					k += 4
+				}
+			}
+		}
+	}
+	return dim
 }
 
 // afterMarker returns the raw fragment following the composer prompt glyph,
