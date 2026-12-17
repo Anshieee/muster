@@ -103,6 +103,11 @@ type UnknownReport struct {
 	// Uninspected is the number of processes that look like servers but could not be
 	// inspected: with it non-zero a counted session may in fact be running.
 	Uninspected int
+	// WedgeStopsHour and WedgeStopsDay are how many times the driver stopped a runtime
+	// as wedged in the last hour and the last 24 hours, of the sessions whose records
+	// are still held, counted or not (muster #596). A closed session's record is gone
+	// and so are its stops: this is a floor, not the log's tally.
+	WedgeStopsHour, WedgeStopsDay int
 }
 
 // RelaunchFailedCount is how many of the sessions are ones whose relaunch failed at the
@@ -162,13 +167,25 @@ func unknownSessionReport(storeDir, root string, scan func(string) ([]serverProc
 		held[p.dir] = true
 	}
 	rep := UnknownReport{Uninspected: uninspected}
-	deadline := time.Now().Add(budget)
+	now := time.Now()
+	deadline := now.Add(budget)
 
 	var counted []*sessionRecord
 	for _, it := range (&recordStore{dir: storeDir}).loadAll() {
 		if it.rec == nil {
 			rep.Unreadable++
 			continue
+		}
+		if w := it.rec.Wedge; w != nil {
+			for _, ms := range w.StopsMs {
+				at := time.UnixMilli(ms)
+				if now.Sub(at) < wedgeStopsKept {
+					rep.WedgeStopsDay++
+				}
+				if now.Sub(at) < time.Hour {
+					rep.WedgeStopsHour++
+				}
+			}
 		}
 		callerEnv := it.rec.recreateReason() != ""
 		failed := !callerEnv && it.rec.RelaunchFailedAtMs > 0

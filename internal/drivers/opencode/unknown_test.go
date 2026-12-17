@@ -336,3 +336,29 @@ func TestUnknownSessions_AfterARealRestart(t *testing.T) {
 		t.Errorf("the record of the counted session changed or went missing (%v)", err)
 	}
 }
+
+// muster #596: the stops the driver decided are counted from every record still held,
+// not only from the sessions left unknown.
+func TestUnknownSessions_CountsRuntimeStopsFromEveryRecordHeld(t *testing.T) {
+	f := newScopedFixture(t)
+	ms := func(ago time.Duration) int64 { return time.Now().Add(-ago).UnixMilli() }
+	// A session replaced twice in the last hour and once yesterday; one not stopped; one
+	// stopped, and left unknown, 25 hours ago (past what is kept, so past what is counted).
+	f.recordWith(sessionRecord{ID: "ses_a", StartedAtMs: ms(30 * time.Hour),
+		Wedge: &wedgeRecord{StopsMs: []int64{ms(5 * time.Minute), ms(20 * time.Minute), ms(5 * time.Hour)}}})
+	f.recordWith(sessionRecord{ID: "ses_b", StartedAtMs: ms(2 * time.Hour)})
+	f.recordWith(sessionRecord{ID: "ses_c", StartedAtMs: ms(48 * time.Hour), EnvNames: []string{"K"},
+		Dir:   f.dir("muster-opencode-1", time.Hour, map[string]string{"tmp/a": "1"}),
+		Wedge: &wedgeRecord{StopsMs: []int64{ms(25 * time.Hour), ms(50 * time.Minute)}}})
+
+	rep, err := unknownSessionReport(f.storeDir, f.root, noServers, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.WedgeStopsHour != 3 || rep.WedgeStopsDay != 4 {
+		t.Errorf("stops = %d in the last hour, %d in the last day; want 3 and 4", rep.WedgeStopsHour, rep.WedgeStopsDay)
+	}
+	if ids(rep) != "ses_c" {
+		t.Errorf("sessions = %q; want only ses_c, the one left unknown", ids(rep))
+	}
+}

@@ -82,8 +82,22 @@ import (
 //     wedgeTimeoutSpan on the driver's clock, and the process is alive.
 //
 // What follows is the restart below, with a cause that says it was replaced for not
-// answering and carries the process group's resident memory and CPU at that moment,
-// which is what the next capture needs to tell a runaway from a slow turn.
+// answering and carries the process group's resident memory and the runtime's CPU over
+// the silence, which is what the next capture needs to tell a runaway from a slow turn.
+//
+// # A runtime that is busy (muster #596)
+//
+// Silence alone still stopped runtimes that were working: a long synchronous step
+// holds the runtime's thread, so it answers nothing and writes no event, for minutes.
+// The decision therefore also looks at what the process did while it was silent (its
+// CPU over the run, sampled when the run began and at each later timeout; see
+// wedgebusy.go). One that used a fifth of a core or more is busy and gets
+// wedgeBusySpan instead of wedgeTimeoutSpan; one that used none is replaced at the
+// old threshold. No runtime is waited on for ever.
+//
+// Each stop is also written on the record (wedgeRecord.StopsMs), whatever the way,
+// and the doctor's row for sessions left unknown counts them over the last hour and
+// day, so a regression shows without reading the log.
 //
 // # What a restart does
 //
@@ -146,6 +160,10 @@ type wedgeNote struct {
 // when it last gave up, with the cause. Times only, in milliseconds.
 type wedgeRecord struct {
 	RestartsMs []int64 `json:"restartsMs,omitempty"`
+	// StopsMs is when the driver decided to stop this session's runtime as wedged, for
+	// any of the ways below (replaced, left unknown for its caller's environment, given
+	// up on), the last wedgeStopsKept of them (muster #596). The doctor counts them.
+	StopsMs    []int64 `json:"stopsMs,omitempty"`
 	Cause      string  `json:"cause,omitempty"`
 	GaveUpAtMs int64   `json:"gaveUpAtMs,omitempty"`
 }
@@ -164,6 +182,10 @@ type wedgeHealth struct {
 	tFirst time.Time
 	// lastLive is when the runtime last wrote an event on its bus (muster #583).
 	lastLive time.Time
+	// cpu are the runtime's CPU samples over the run of timeouts, and busyNoted says the
+	// log has already named a busy runtime this run (muster #596, wedgebusy.go).
+	cpu       []cpuSample
+	busyNoted bool
 }
 
 // live notes that the runtime wrote something on its event bus at now: it is running,
@@ -172,6 +194,7 @@ type wedgeHealth struct {
 func (h *wedgeHealth) live(now time.Time) {
 	h.mu.Lock()
 	h.tRun, h.tFirst, h.lastLive = 0, time.Time{}, now
+	h.resetBusy()
 	h.mu.Unlock()
 }
 
@@ -179,6 +202,7 @@ func (h *wedgeHealth) live(now time.Time) {
 func (h *wedgeHealth) answered() {
 	h.mu.Lock()
 	h.tRun, h.tFirst = 0, time.Time{}
+	h.resetBusy()
 	h.mu.Unlock()
 }
 
@@ -190,6 +214,7 @@ func (h *wedgeHealth) timedOut(now, sent time.Time) (run int, span time.Duration
 	defer h.mu.Unlock()
 	if h.lastLive.After(sent) {
 		h.tRun, h.tFirst = 0, time.Time{}
+		h.resetBusy()
 		return 0, 0
 	}
 	if h.tRun == 0 {
@@ -292,7 +317,17 @@ func (d *Driver) noteTimeout(srv *server, elapsed time.Duration) {
 	}
 	now := d.now()
 	run, span := srv.health.timedOut(now, now.Add(-elapsed))
+	if run == 1 {
+		d.sampleCPU(srv, now) // where the silence began: what the runtime used since is what it did while silent
+	}
 	if run < d.wedgeTimeoutRun || span < d.wedgeTimeoutSpan {
+		return
+	}
+	// A silent runtime that is using CPU is busy, not stuck (muster #596): it is given
+	// wedgeBusySpan, not wedgeTimeoutSpan, to say anything at all.
+	busy, cpuNote := d.busyNow(srv, now)
+	if busy && span < d.wedgeBusySpan {
+		d.noteBusy(srv, cpuNote, span)
 		return
 	}
 	if d.cwdMoved(srv) != "" {
@@ -300,8 +335,24 @@ func (d *Driver) noteTimeout(srv *server, elapsed time.Duration) {
 	}
 	d.startReplace(srv, func() string {
 		return fmt.Sprintf("runtime did not answer: %d requests in a row timed out over %s%s",
-			run, span.Round(time.Second), d.resourceNote(srv))
+			run, span.Round(time.Second), d.resourceNote(srv, cpuNote))
 	})
+}
+
+// noteBusy says once per run, in the driver's log, that a runtime answering nothing is
+// being left alone because it is using CPU, so a reader of the log sees why no stop
+// followed a run of timeouts.
+func (d *Driver) noteBusy(srv *server, cpuNote string, span time.Duration) {
+	srv.health.mu.Lock()
+	first := !srv.health.busyNoted
+	srv.health.busyNoted = true
+	srv.health.mu.Unlock()
+	if !first {
+		return
+	}
+	id, _ := d.sessionOf(srv)
+	d.say("opencode: the runtime of session %s answers nothing for %s but is busy (%s); not replacing it unless it stays silent for %s",
+		id, span.Round(time.Second), cpuNote, d.wedgeBusySpan)
 }
 
 // startReplace starts the one restart of srv, if none is under way. cause is called
@@ -332,9 +383,11 @@ func isTimeout(err error) bool {
 }
 
 // resourceNote is what the process behind srv holds, for the cause of a replacement:
-// the resident memory of its process group, and the CPU `ps` reports for the leader.
-// Best effort, and empty when neither can be read.
-func (d *Driver) resourceNote(srv *server) string {
+// the resident memory of its process group, and its CPU over the silence just judged
+// (cpuNote, from busyNow) — or, where that could not be measured, the average `ps`
+// reports for the leader, which on Linux is over the process's whole life and says so.
+// Best effort, and empty when none can be read.
+func (d *Driver) resourceNote(srv *server, cpuNote string) string {
 	pid := srv.proc.pid()
 	if pid == 0 {
 		return ""
@@ -343,17 +396,21 @@ func (d *Driver) resourceNote(srv *server) string {
 	if rss, ok := d.measureRSS(pid); ok {
 		parts = append(parts, fmt.Sprintf("resident memory %.1f GB", float64(rss)/(1<<30)))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "ps", "-o", "pcpu=", "-p", strconv.Itoa(pid)).Output(); err == nil {
-		if cpu := strings.TrimSpace(string(out)); cpu != "" {
-			parts = append(parts, "cpu "+cpu+"%")
+	if cpuNote != "" {
+		parts = append(parts, cpuNote)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, "ps", "-o", "pcpu=", "-p", strconv.Itoa(pid)).Output(); err == nil {
+			if cpu := strings.TrimSpace(string(out)); cpu != "" {
+				parts = append(parts, "cpu "+cpu+"% averaged over its whole life")
+			}
 		}
 	}
 	if len(parts) == 0 {
 		return ""
 	}
-	return " (" + strings.Join(parts, ", ") + " at that moment)"
+	return " (" + strings.Join(parts, ", ") + ")"
 }
 
 // sessionOf is the session srv serves: in the isolated mode one server is one session.
@@ -371,6 +428,22 @@ func (d *Driver) sessionOf(srv *server) (string, bool) {
 // recentRestarts is the restarts that still count against the budget at now.
 func recentRestarts(ms []int64, now time.Time) []int64 {
 	cut := now.Add(-wedgeBudgetWindow).UnixMilli()
+	var out []int64
+	for _, m := range ms {
+		if m > cut {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// wedgeStopsKept is how long a stop stays on the record to be counted. A session's
+// record goes with the session, so the count is of the sessions still held.
+const wedgeStopsKept = 24 * time.Hour
+
+// recentStops is the stops that are still kept at now.
+func recentStops(ms []int64, now time.Time) []int64 {
+	cut := now.Add(-wedgeStopsKept).UnixMilli()
 	var out []int64
 	for _, m := range ms {
 		if m > cut {
@@ -410,6 +483,7 @@ func (d *Driver) restartWedged(srv *server, cause string) {
 		wr = &wedgeRecord{}
 	}
 	wr.RestartsMs = recentRestarts(wr.RestartsMs, now)
+	wr.StopsMs = append(recentStops(wr.StopsMs, now), now.UnixMilli())
 	wr.Cause = cause
 	rec.Wedge = wr
 

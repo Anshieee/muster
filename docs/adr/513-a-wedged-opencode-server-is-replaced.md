@@ -86,3 +86,28 @@ reattaches the session — at most three times within an hour per session — an
   bare failed read, and a caller can close it or, with its environment, revive it.
 - A server that fails only some store paths is replaced too; one whose store keeps
   answering is not.
+
+## Addendum — a busy runtime is waited for (#596)
+
+A runtime that answers nothing for a minute is not always stuck: a long synchronous
+step holds its one thread, so it neither answers a read nor writes an event, and it
+is using a core while it does. The first measurement after #583 still stopped such
+runtimes, the CPU figure in the cause (`ps`'s `pcpu`, a lifetime average on Linux)
+could not tell them from idle ones, and nothing used it before the stop.
+
+- **Busy is measured over the silence.** The runtime's CPU time is sampled when a run
+  of timeouts begins and at each later timeout that could decide it; a share of a
+  fifth of a core or more over the last half-minute (or the whole run, if shorter) is
+  busy. Linux reads `/proc/<pid>/stat`; elsewhere `ps -o time`. A sample that cannot be
+  taken says nothing, and the run is judged as before.
+- **Busy waits, not for ever.** A busy runtime that stays silent is replaced after a
+  quarter of an hour instead of a minute. A quiet one is replaced at the old threshold.
+  A runaway loop is silent and busy, and is what the replacement is still for.
+- **The cause says what was measured:** `cpu N% over the last 30s`, not a lifetime
+  average.
+- **Every stop is counted.** The session's wedge record carries the times of its stops
+  (replaced, left unknown for its caller's environment, given up on), kept for a day,
+  and the `runtime.opencode.sessions` doctor row reports the count for the last hour
+  and day. It is read from the sessions still held, so it is a floor.
+- **Still not done:** keeping the caller-supplied environment so a stop could be
+  restarted in place (#282 stands).
