@@ -235,39 +235,13 @@
 //	                       how often the above re-scans for a worktree
 //	                       created since the last pass. Defaults to 2m;
 //	                       Go duration syntax.
-//	FLEET_INBOX_INDEX      directory an operator points at muster #119's
-//	                       delivery path (tmux.WithInboxResolver). Absent
-//	                       means the feature does nothing — #122 found it
-//	                       shipped and deployed with nothing ever calling
-//	                       this option, so every delivery fell through to
-//	                       the pane path silently. The directory holds one
-//	                       JSON file per numeric process id
-//	                       ("<pid>.json": network, socket, token_path,
-//	                       started_at, mode_class) — a shape this repository
-//	                       defines for itself, never the real third-party
-//	                       address convention (see
-//	                       cmd/muster/inboxresolver.go). GET
-//	                       /v1/runtimes reports whether this wiring is live
-//	                       as deliversToInbox, so an operator never has to
-//	                       infer it from a receipt's wording.
-//	                       muster #148: mode_class names the permission-
-//	                       mode class the target session RUNS IN, and without
-//	                       it a send cannot be attested and falls back to the
-//	                       pane path — so an index whose writer does not yet
-//	                       emit it leaves deliversToInbox reading true while
-//	                       nothing actually uses the inbox. That is the
-//	                       intended day-one state, not a fault; an
-//	                       unrecognised value is rejected outright rather
-//	                       than guessed at, because the receiving runtime
-//	                       holds a wrong class as firmly as a missing one.
-//	                       muster #163: setting this also adds the
-//	                       resolver's inbox_index.* counters to the terminal
-//	                       runtime's counters in GET /v1/health.
-//	                       muster #196: setting this REQUIRES a principal
-//	                       table (FLEET_CONFIG) on the tmux runtime — the
-//	                       service refuses to start otherwise, because who
-//	                       relays a person's messages must be a grant, not a
-//	                       header (cmd/muster/inboxgate.go).
+//	FLEET_INBOX_INDEX      deprecated and ignored since muster #599: the
+//	                       inbox route is retired and explicit route:"inbox"
+//	                       requests are refused. When set, startup logs one
+//	                       warning naming the deprecation and doctor reports a
+//	                       warn row ("set but unused — remove it"). Unset it and
+//	                       stop the index writer (docs/deploy.md). No resolver
+//	                       or counter source is wired.
 //	FLEET_DELIVERY_MODULES ordered, comma-separated names of OPTIONAL external
 //	                       delivery modules to enable (muster #185), in order
 //	                       of preference. Empty or unset means none, and this
@@ -612,6 +586,13 @@ func main() {
 	if err := checkRuntimeName(hostOS(), runtimeName); err != nil {
 		log.Fatalf("muster: %v", err)
 	}
+	// muster #599: FLEET_INBOX_INDEX is deprecated and ignored on every
+	// runtime. The inbox route is refused by the service before any driver is
+	// called, so no resolver or counter source is wired and there is no fatal
+	// or principal-table requirement. One warning, never echoing the path.
+	if dir := os.Getenv("FLEET_INBOX_INDEX"); dir != "" {
+		log.Print(inboxIndexWarning(dir))
+	}
 	switch runtimeName {
 	case runtimeTmux:
 		// FLEET_TMUX_BIN exists because a non-interactive ssh session gets a
@@ -734,34 +715,6 @@ func main() {
 		if len(sessionEnvEntries) > 0 {
 			opts = append(opts, tmux.WithSessionEnv(sessionEnvEntries))
 			log.Printf("muster: sessionEnv configured for %d entry(ies) (#94)", len(sessionEnvEntries))
-		}
-		// muster #122: #119's inbox delivery path only engages once a
-		// resolver is actually wired — verified live after #119's own
-		// deploy that nothing did this. Off by default like every option
-		// above it: an absent FLEET_INBOX_INDEX means WithInboxResolver is
-		// never called and this driver behaves exactly as it did before
-		// #119 existed. See inboxresolver.go for what the directory holds
-		// and why its shape is not the real runtime's own convention.
-		if dir := os.Getenv("FLEET_INBOX_INDEX"); dir != "" {
-			// muster #196 (ruled on #195): the inbox route is refused
-			// without a principal table, because who relays a person's
-			// messages has to be a grant and not a header. A refusal to start,
-			// like the token gate above — see inboxgate.go. Placed before the
-			// resolver is wired so nothing half-configured is left behind.
-			if err := requireTableForInbox(dir, cfgFile != nil); err != nil {
-				log.Fatalf("muster: %v", err)
-			}
-			opts = append(opts, tmux.WithInboxResolver(newFileInboxResolver(dir)))
-			// muster #163: the resolver's own index counters join the
-			// terminal driver's counters in GET /v1/health. Wired only here,
-			// beside the resolver, so a machine with no index reports no
-			// inbox_index.* name at all rather than a zero it never measured.
-			opts = append(opts, tmux.WithCounterSource(inboxResolverCounters))
-			// The path itself is not logged — same discipline FLEET_TRUST_ROOTS
-			// and FLEET_CREDENTIAL_PATH already follow above: this process's
-			// own stdout is not the place machine-local filesystem layout
-			// belongs, committed repo or not.
-			log.Print("muster: inbox delivery configured (#119, #122)")
 		}
 		// muster #148: the capture window had no caller, so its default
 		// was hard-coded in practice. A pane whose composer has been pushed

@@ -89,8 +89,8 @@ func TestDoctorHumanRelayCountsAListedPerson(t *testing.T) {
 		"FLEET_CONFIG": writeTestConfig(t, t.TempDir(), ps, nil),
 	})
 	rows := runChecks(context.Background(), env)
-	if row := rowByID(t, rows, "principals.human-relay"); row.Status != statusPass || !strings.Contains(row.Summary, "webui") {
-		t.Errorf("principals.human-relay = %+v", row)
+	if row := rowByID(t, rows, "principals.human-relay"); row.Status != statusSkip {
+		t.Errorf("principals.human-relay = %+v, want skip: the inbox route is retired (#599)", row)
 	}
 	if row := rowByID(t, rows, "principals.human-relay-for"); row.Status != statusPass {
 		t.Errorf("principals.human-relay-for = %+v", row)
@@ -103,8 +103,8 @@ func TestDoctorHumanRelayCountsAListedPerson(t *testing.T) {
 		"FLEET_CONFIG": writeTestConfig(t, t.TempDir(), ps, nil),
 	})
 	rows = runChecks(context.Background(), env)
-	if row := rowByID(t, rows, "principals.human-relay"); row.Status != statusWarn {
-		t.Errorf("a list that can never match counted as a relayer: %+v", row)
+	if row := rowByID(t, rows, "principals.human-relay"); row.Status != statusSkip {
+		t.Errorf("principals.human-relay = %+v, want skip: the inbox route is retired (#599)", row)
 	}
 	if row := rowByID(t, rows, "principals.human-relay-for"); row.Status != statusWarn || !strings.Contains(row.Summary, "acting-person") {
 		t.Errorf("principals.human-relay-for = %+v", row)

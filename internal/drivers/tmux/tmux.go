@@ -1278,14 +1278,10 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		IsolatesConfiguration: d.buildsClaudeArgv,
 		ConfirmsDelivery:      false,
 		SupportsResume:        true,
-		// #122: true only once a composition root has actually wired
-		// WithInboxResolver — set once at construction, never mutated
-		// after, so reading it here needs no lock, the same as
-		// d.deadline just below. A nil resolver (every test in this
-		// package that does not pass one, and any consumer that has not
-		// wired one) reports false, matching sendViaInbox's own
-		// first-line check (inbox.go) exactly rather than approximating it.
-		DeliversToInbox: d.inboxResolver != nil,
+		// #599: the inbox route is deprecated and refused on every runtime;
+		// even a resolver wired by a test must not advertise it as live.
+		// The field is retained for wire compatibility and removed next release.
+		DeliversToInbox: false,
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
 			Effort: true,
@@ -3094,7 +3090,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	if !route.Valid() && !d.deliveryModuleEnabled(string(route)) {
 		return d.observeEarly(delivery.Refused, fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
-			Reason:  fmt.Sprintf("route %q is not one this driver accepts (auto, terminal or inbox)", string(route)),
+			Reason:  fmt.Sprintf("route %q is not one this driver accepts (auto or terminal)", string(route)),
 		}), nil
 	}
 	if d.deliveryModuleEnabled(string(route)) && (!opts.Submit || opts.ResumeIfStranded || opts.ReplaceIfStranded) {

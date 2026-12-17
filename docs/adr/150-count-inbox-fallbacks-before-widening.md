@@ -1,5 +1,9 @@
 # 150 — count the inbox path's fallbacks before widening the attestation rule
 
+> Superseded by [599](599-retire-the-inbox-route.md): the inbox route is
+> refused, `FLEET_INBOX_INDEX` is deprecated and ignored, and the attestation
+> rule no longer has a route to guard.
+
 ## Context
 
 #148 made the inbox send path attest the target's permission-mode class, and

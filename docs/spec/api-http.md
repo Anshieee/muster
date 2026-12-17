@@ -678,27 +678,12 @@ the usual reason launchd refuses the load into the Background domain with an I/O
 refuses, before it writes anything or replaces the installed binary, to update a unit
 in `gui/<uid>` that it cannot move.
 
-**`deliversToInbox` is how an operator confirms muster #119's inbox
-delivery path is actually live on a machine, without inferring it from a
-delivery receipt's wording** (muster #122). `false` means every send on
-that runtime falls through to the pane path unconditionally; `true` means a
-resolver is configured, and *some* targets may take the inbox path — which
-ones is still decided per call and is not this field's job to say. A merged-
-but-unconfigured deployment reads `false` here exactly like a machine that
-never adopted #119 at all — the honest answer, since from a caller's side
-those two states behave identically.
-
-⚠️ **`true` is a statement about wiring, never a prediction about a given
-send, and muster #148 widened that gap deliberately.** A send now also
-needs the target's permission-mode class, supplied per target by the same
-machine-local index the address comes from; without it the send cannot be
-attested, so a named inbox send is refused (`auto` never tries the inbox since #257). So a machine whose index writer
-does not yet emit that class reads `true` here while using the inbox for
-nothing at all. That is the intended state — sending unattested is what #148
-measured as 206 sends reported delivered and in fact held by the receiver and
-dropped — but a reader treating this flag as "the inbox will be used" will
-misread it. The field's contract is unchanged; only the number of ways a send
-can decline the path has grown.
+**`deliversToInbox` is always `false` since muster #599, and deprecated
+(removed in the following release).** The inbox route is retired: a named
+`route: "inbox"` is refused with `400 invalid` naming the live lane and
+`deferred`, and `FLEET_INBOX_INDEX` is ignored. The field stays on the wire
+for compatibility so readers of an older peer or a stored capability record
+still decode it; no current runtime reports `true`.
 
 They must also consult `source`. `assumed` means nobody has confirmed these
 values and they are a conservative floor — reading them as the runtime's answer
@@ -2299,8 +2284,11 @@ POST /v1/machines/{machine}/sessions/{id}/input
 { "text": "...", "submit": true, "resumeIfStranded": false, "replaceIfStranded": false,
   "expect": "<composerDigest>",
   "from": { "agent": "...", "session": "...", "relayOfHuman": false },
-  "route": "auto" | "terminal" | "inbox" | "<module>" }
+  "route": "auto" | "terminal" | "<module>" }
 ```
+
+An explicit `"inbox"` is accepted for parsing only to answer with the refusal
+below (muster #599).
 
 **The body's shape is checked before any driver is resolved (muster #320).**
 `text` is required and must not be empty (a missing or `null` `text` reads as
@@ -2317,12 +2305,16 @@ means the text is submitted; only an explicit `false` stages it in the
 composer without submitting. Before #257 an absent `submit` read as `false`.
 
 **`route` (muster #184) is optional and chooses the delivery path.**
-Absent, `""` and `"auto"` mean the same thing. A value outside the closed set
+Absent, `""` and `"auto"` mean the same thing. A value outside the accepted set
 is `invalid` (400) naming every accepted value, before any driver is resolved.
-The set is `"auto"`, `"terminal"`, `"inbox"` and — since #185 — the name of each
-optional external delivery module this machine has **enabled** (`<module>`
-above). With no module enabled the set, and the message, are exactly what they
-were.
+The accepted set is `"auto"` (or omitted), `"terminal"` and — since #185 — the
+name of each optional external delivery module this machine has **enabled**
+(`<module>` above). Explicit `"inbox"` is refused as its own deprecated case
+(muster #599), never delivered: the refusal is `400 invalid` and names the
+replacement — omit `route` or use `"auto"`; the live lane delivers, and a send
+the session cannot take now is answered `deferred` with a `holdId`. Nothing is
+sent. Across a peer relay the request is forwarded to the machine that owns the
+session, which answers the same refusal.
 
 **A live lane is the session's only input path (muster #257).** A session
 holds a *live lane* when `delivery.clientConnected` reads `true` on a session
@@ -2337,7 +2329,7 @@ unchanged: dialogs and recovery still go through this service.
 | `auto` | a principal whose honoured **acting person** is listed in its `humanRelayFor` (#524), or a trusted relay's assertion of it | that module — **unlabelled** | the terminal, **unlabelled** |
 | `auto` | anyone else | that module, **with the sender label** | the terminal, **with the sender label** |
 | `terminal` | any caller | **refused**, nothing written | the terminal (labelled unless the caller is a human relay) |
-| `inbox` | any caller | the inbox — or a **refusal**, never a downgrade | the inbox — or a **refusal**, never a downgrade |
+| `inbox` | any caller | `400 invalid` — retired (#599), nothing sent | `400 invalid` — retired (#599), nothing sent |
 | `<module>` | any caller | that module — or a **refusal**, never a downgrade | **refused**, nothing written |
 
 On a session with a live lane these shapes are `refused` with nothing written
@@ -2363,9 +2355,10 @@ earlier write, or two minutes after it was written, whichever is first; an
 explicit `route: "terminal"` is the caller's own choice and is not held. It is
 counted under `route.refused.lane_unresolved`.
 
-- **`auto` never tries the inbox (#257).** The inbox is used only when a caller
-  names it, so an inbox that is unreachable can no longer cost an `auto` send
-  anything. The `route.auto_fallback` counter is retired.
+- **`auto` never tries the inbox (#257), and the inbox is retired (#599).**
+  An `auto` send takes the live lane or the terminal; `route: "inbox"` is a
+  `400` naming `auto`, the live lane and `deferred`. The `route.auto_fallback`
+  counter is retired.
 - **The label is mandatory for everyone but a human relay, on every route.** A
   caller that does not name itself is labelled with the one fact the service
   holds — the authenticated principal (on a trusted relay, the principal the
@@ -2405,14 +2398,12 @@ counted under `route.refused.lane_unresolved`.
   unchanged, and the `remote-control` grant still unlocks `/rc` and
   `/remote-control` through `input`. The mode is read at start; changing it
   needs a restart.
-- **An explicit `inbox` is refused when the session cannot take it, and nothing
-  is written.** The receipt is `refused`, names `delivery.route: "inbox"`, and
-  its `reason` says what stopped it: no inbox configured, no index entry, no
-  permission-mode class, a body that cannot be carried intact, no transcript to
-  confirm a delivery against, an unreachable socket, or a write that failed
-  before any byte was sent. `route: "inbox"` with `submit: false`,
-  `resumeIfStranded` or `replaceIfStranded` is `invalid` (400): those name a
-  composer the inbox does not have.
+- **An explicit `inbox` is a `400 invalid`, and nothing is sent (muster #599).**
+  The inbox route is retired; the message names the replacement — omit `route`
+  or use `auto`; the live lane delivers, and a send the session cannot take now
+  is answered `deferred` with a `holdId`. The refusal is non-retryable and
+  comes before any driver runs, locally or on the machine that owns a relayed
+  session.
 - **A decline before any byte is written never becomes a different path.** Once
   any byte has reached the inbox the message may be in the receiver's hands, and
   it is **never sent down the other path**: see the receipt below.
@@ -2432,8 +2423,8 @@ counted under `route.refused.lane_unresolved`.
   before #257 receives the same `auto` plus the assertion; an entering machine
   built before #257 still sends `terminal`, which a new owner refuses on a live
   lane, so upgrade peers together. A peer built before #184 answers an explicit
-  `"inbox"` with its own `invalid`; the caller gets that answer, never a
-  downgrade.
+  `"inbox"` with its own `invalid`; a peer built before #599 may still deliver
+  it or answer its old refusal. The caller gets that answer, never a downgrade.
 - **A module route (muster #185)**: `submit: false`, `resumeIfStranded` or
   `replaceIfStranded` is `invalid` (400), because a module has no composer; and
   a forced module the session cannot use right now — not live for this session,
@@ -3037,11 +3028,11 @@ unsent text in the composer, a send to the session's delivery lane still
 unresolved, a session whose lane is not up yet, or an earlier held send ahead of
 it in the same session's queue — is answered `deferred` with a `holdId`, never
 `refused`. It is an ordinary `200`. **Nothing was written, and the caller must not
-send it again.** What time will not fix stays `refused`: a `400`, a missing grant,
-`route: "inbox"` on a session that cannot take it, a draft-rule or `expect`
+send it again.** What time will not fix stays `refused`: a `400`, a missing grant, a draft-rule or `expect`
 mismatch, a prompt answer whose screen changed — and so does a send whose meaning
 is bound to the composer as it is now (`submit: false`, `resumeIfStranded`,
-`replaceIfStranded`, `expect`).
+`replaceIfStranded`, `expect`). `route: "inbox"` is retired and answers `400
+invalid` before holds (muster #599).
 
 Each session has **one FIFO queue**, and a send to a session with an open hold
 goes behind it even when the session could take it now. The service releases the
@@ -3077,15 +3068,15 @@ the release writes a second record with the same `holdId` and `direction:
 "released"`, so the audit reads `deferred` → `queued` for each.
 
 **`delivery.route` (muster #184) names the path that made the receipt.** It
-is `inbox` for anything the inbox path decided — a delivery, an `unknown`, or a
-refusal an explicit `route: "inbox"` earned — and `terminal` for everything the
-terminal module produced. It is **absent** when the receipt names no path: a
-refusal made before any path was chosen (a busy composer lock, the runtime-syntax
-guard, contradictory flags), a driver with a single path, or a peer built before
-the field. Absent means "not stated", never either value, and a value this build
-does not recognise is read as absent: the outcome is the part that matters. It
-is a `DeliveryReceipt` field (session-abstraction.md §2.4) and travels through a
-peer relay untouched.
+is `terminal` for everything the terminal module produced, `module` for a live
+lane, and `inbox` only on a receipt from an older peer or a historical record
+(muster #599 retired the path for new sends). It is **absent** when the receipt
+names no path: a refusal made before any path was chosen (a busy composer lock,
+the runtime-syntax guard, contradictory flags), a driver with a single path, or
+a peer built before the field. Absent means "not stated", never either value,
+and a value this build does not recognise is read as absent: the outcome is the
+part that matters. It is a `DeliveryReceipt` field (session-abstraction.md §2.4)
+and travels through a peer relay untouched.
 
 **`delivery.route: "module"` (muster #185) says an optional external
 delivery module carried the send, and `delivery.module` names which.** It is
@@ -3105,13 +3096,11 @@ write holds the text in no entry. A resend then goes out as a first send. Any do
 keeps the hold, and a restart of the service forgets the text it would look for. A
 receipt naming `module` with no module name reads as absent.
 
-**A driver that delivers over a target session's own inbox instead of the
-terminal surface (muster #119) can additionally answer `delivered` |
-`held` | `denied` | `expired` | `dropped`** — session-abstraction.md §2.4 has
-the full vocabulary and why those five are not folded into the four above.
-Since #184 which path a send takes is also the caller's to ask for (`route`,
-above); when it does not, the service chooses per sender and per target, and
-`delivery.route` says what happened.
+**The retired inbox path (muster #119) and its `delivered` | `held` | `denied` |
+`expired` | `dropped` vocabulary remain in session-abstraction.md §2.4 for
+historical receipts and older peers.** Since muster #599 no new send can take
+that path: `route: "inbox"` is a `400 invalid`, and `deliversToInbox` is reported
+`false`.
 
 ⚠️ **Of those five, only `delivered` is reachable, and since #184 it is a
 statement about the receiver rather than about a socket** (muster #120,
@@ -3135,11 +3124,10 @@ the receiver's own transcript**, the same evidence the terminal path uses:
   is a different message and is not held. `resumeIfStranded` is a terminal
   operation and is **not** the way to retry an inbox `unknown`: read the
   session's transcript, and wait.
-- A machine whose index names no permission-mode class for a session, whose
-  session has no locatable transcript, or whose text cannot be attested never
-  reaches the inbox for it: a named `route: "inbox"` is refused with nothing
-  written (#257: `auto` never tries the inbox, so there is no fallback to carry
-  it).
+- Since muster #599 the inbox route is retired: a named `route: "inbox"` is a
+  `400 invalid` naming the live lane and `deferred`, before any of the above is
+  reached. `auto` never tries the inbox (#257), so there is no fallback to carry
+  it either.
 
 **`text` is capped by the same effective limit `prompt` carries on create**
 (muster #114, #130). Over that, the call is rejected outright —

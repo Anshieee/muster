@@ -2495,7 +2495,7 @@ DriverCapabilities {
   sandboxUnavailable? : string      // why `sandbox` is absent on a driver that could offer one (muster #345): no mechanism on the host, the service already inside a profile, or the runtime's CLI did not start and authenticate under the profile when measured here; informational, the refusal is decided by `sandbox` alone
   confirmsDelivery: boolean   // can distinguish submitted from queued
   supportsResume  : boolean   // sessions survive a service restart
-  deliversToInbox : boolean   // has an inbox delivery path wired for at least some targets
+  deliversToInbox : boolean   // deprecated (muster #599): always false; removed next release
   supportsPin     : { model: boolean, effort: boolean, agent: boolean }
   validatesModel  : boolean   // checks `model` against the runtime's own list at create and refuses an unknown id `invalid` (§4.3, muster #287)
   remoteControl?  : { toggle: boolean, off: boolean }   // can turn a RUNNING session's remote control on (and off); absent = cannot (muster #269)
@@ -2844,19 +2844,12 @@ table above, **absent meaning "as its runtime says"**.
   want of it. Declared no: every such create is refused `unsupported`, reason `agent-spec-unsupported`,
   and the client falls back to `agent` by name. Absent is not declared, which is not "cannot" (muster #509).
 
-**`deliversToInbox` answers "is the inbox path even wired here", never "will
-this call use it"** (muster #119, #122). Send's own per-target capability
-detection (`InboxResolver`, unchanged by this field) still decides that,
-target by target, on every call. This field exists because #119 shipped and
-deployed with no resolver ever configured, and the only way anyone could tell
-was reading a delivery receipt's wording and recognising which surface it
-named — every test passed, every constraint held, and the new path never
-engaged. `false` means every delivery on this driver falls through to the
-pane path unconditionally, the same as before #119 existed. `true` means a
-resolver is configured, and at least some targets can take the inbox path;
-it says nothing about which ones. Same argument as `build` (#121) — "a
-caller should be able to ask" — applied to a different question, and
-answered the same way: extend an existing read instead of adding a route.
+**`deliversToInbox` is always `false` and deprecated since muster #599.** The
+inbox route is retired: `route: "inbox"` is refused with `400 invalid` naming
+the live lane and `deferred`, and `FLEET_INBOX_INDEX` is ignored. The field
+remains on the wire for compatibility with readers of an older peer and is
+removed in the following release. Historical receipts may still carry
+`delivery.route: "inbox"`; no current send produces one.
 
 **A declaration carries its own provenance.** `observed` means the driver these
 describe reported them — a local driver is always this, since it is describing

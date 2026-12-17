@@ -76,7 +76,7 @@ func TestSendInput_ModuleRouteValues(t *testing.T) {
 
 // The 400 for an unrecognised route names every accepted value, module names
 // included, in the operator's configured order; with no module enabled the
-// message is exactly what it was before #185.
+// message names auto and terminal, and never advertises the retired inbox.
 func TestSendInput_UnrecognisedRouteNamesTheEnabledModules(t *testing.T) {
 	_, srv := moduleOwner(t, "relay-a", "relay-b")
 	resp := postInput(t, srv, "agent-token", nil, map[string]any{"text": "x", "submit": true, "route": "carrier-pigeon"})
@@ -84,7 +84,7 @@ func TestSendInput_UnrecognisedRouteNamesTheEnabledModules(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	msg := decodeError(t, resp).Error.Message
-	for _, want := range []string{`"carrier-pigeon"`, `"auto"`, `"terminal"`, `"inbox"`, `"relay-a", "relay-b"`} {
+	for _, want := range []string{`"carrier-pigeon"`, `"auto"`, `"terminal"`, `"relay-a", "relay-b"`} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message %q lacks %s", msg, want)
 		}
@@ -93,8 +93,11 @@ func TestSendInput_UnrecognisedRouteNamesTheEnabledModules(t *testing.T) {
 	_, plain := routeOwner(t)
 	resp = postInput(t, plain, "agent-token", nil, map[string]any{"text": "x", "submit": true, "route": "carrier-pigeon"})
 	msg = decodeError(t, resp).Error.Message
-	if !strings.HasSuffix(msg, `the accepted values are "auto" (or omitted), "terminal" and "inbox"`) {
-		t.Errorf("with no module enabled the message must be unchanged, got %q", msg)
+	if !strings.HasSuffix(msg, `the accepted values are "auto" (or omitted) and "terminal"`) {
+		t.Errorf("with no module enabled the message names auto and terminal, got %q", msg)
+	}
+	if strings.Contains(msg, `"inbox"`) {
+		t.Errorf("the retired inbox route must not be advertised as accepted, got %q", msg)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/drivers/stub"
 	"github.com/futurelastic/muster/internal/inboxclient"
 )
@@ -100,9 +101,9 @@ func TestSendInput_RouteValues(t *testing.T) {
 		{"empty", map[string]any{"text": "x", "submit": true, "route": ""}, 200, fleet.RouteAuto, ""},
 		{"auto", map[string]any{"text": "x", "submit": true, "route": "auto"}, 200, fleet.RouteAuto, ""},
 		{"terminal with a label", map[string]any{"text": "x", "submit": true, "route": "terminal", "from": map[string]any{"agent": "a"}}, 200, fleet.RouteTerminal, ""},
-		{"inbox", map[string]any{"text": "x", "submit": true, "route": "inbox"}, 200, fleet.RouteInbox, ""},
+		{"inbox", map[string]any{"text": "x", "submit": true, "route": "inbox"}, 400, "", `"inbox"`},
 		{"a value nobody defined", map[string]any{"text": "x", "submit": true, "route": "carrier-pigeon"}, 400, "", `"auto"`},
-		{"the wrong case", map[string]any{"text": "x", "submit": true, "route": "Inbox"}, 400, "", `"inbox"`},
+		{"the wrong case", map[string]any{"text": "x", "submit": true, "route": "Inbox"}, 400, "", `"Inbox"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := d.sends()
@@ -112,8 +113,16 @@ func TestSendInput_RouteValues(t *testing.T) {
 			}
 			if tc.want == 400 {
 				msg := decodeError(t, resp).Error.Message
-				if !strings.Contains(msg, tc.message) || !strings.Contains(msg, `"terminal"`) {
+				if !strings.Contains(msg, tc.message) {
+					t.Errorf("message = %q, want it to mention %q", msg, tc.message)
+				}
+				if tc.name != "inbox" && (!strings.Contains(msg, `"auto"`) || !strings.Contains(msg, `"terminal"`)) {
 					t.Errorf("message = %q, want it to name every accepted value", msg)
+				}
+				if tc.name == "inbox" && (!strings.Contains(msg, "deprecated") || !strings.Contains(msg, "omit") ||
+					!strings.Contains(msg, `"auto"`) || !strings.Contains(msg, "live lane") ||
+					!strings.Contains(msg, "deferred") || !strings.Contains(msg, "holdId")) {
+					t.Errorf("inbox refusal = %q, want the deprecation and replacement", msg)
 				}
 				if d.sends() != before {
 					t.Error("a rejected route reached the driver")
@@ -127,10 +136,10 @@ func TestSendInput_RouteValues(t *testing.T) {
 	}
 }
 
-// The inbox has no composer: a text that is not submitted, or a resume/replace
-// of a delivery stranded in one, cannot be an inbox delivery — refused as the
-// request's own shape, before any session is looked up.
-func TestSendInput_RouteInboxShapeIs400(t *testing.T) {
+// #599: route:"inbox" is deprecated and refused in every request shape, with a
+// non-retryable 400 invalid naming omit/auto, the live lane, and deferred/holdId.
+// Nothing reaches the driver.
+func TestSendInput_RouteInboxIsRefusedAsDeprecated(t *testing.T) {
 	d, srv := routeOwner(t)
 	for name, body := range map[string]map[string]any{
 		"submit false": {"text": "x", "submit": false, "route": "inbox"},
@@ -142,8 +151,11 @@ func TestSendInput_RouteInboxShapeIs400(t *testing.T) {
 			if resp.StatusCode != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400", resp.StatusCode)
 			}
-			if msg := decodeError(t, resp).Error.Message; !strings.Contains(msg, "inbox") {
-				t.Errorf("message = %q, want it to name the inbox", msg)
+			if msg := decodeError(t, resp).Error.Message; !strings.Contains(msg, "deprecated") ||
+				!strings.Contains(msg, "omit") || !strings.Contains(msg, `"auto"`) ||
+				!strings.Contains(msg, "live lane") || !strings.Contains(msg, "deferred") ||
+				!strings.Contains(msg, "holdId") {
+				t.Errorf("message = %q, want the deprecation and replacement", msg)
 			}
 		})
 	}
@@ -198,13 +210,63 @@ func TestSendInput_HumanRelayCrossesAPeerAndStaysAuto(t *testing.T) {
 	}
 }
 
-// A human relay may still ask for the inbox explicitly; the request is honoured
-// as asked, not overridden by the relay policy.
-func TestSendInput_HumanRelayExplicitInboxIsHonoured(t *testing.T) {
+// A human relay asking for the inbox explicitly gets the same #599 refusal:
+// the route is retired for every caller, and nothing reaches the driver.
+func TestSendInput_HumanRelayExplicitInboxIsRefused(t *testing.T) {
 	d, srv := routeOwner(t)
-	mustOK(t, postInput(t, srv, "human-token", nil, map[string]any{"text": "x", "submit": true, "route": "inbox"}))
-	if got := d.last(t); got.Route != fleet.RouteInbox || !got.HumanRelay {
-		t.Fatalf("driver got route %q humanRelay=%v, want inbox from a human relay", got.Route, got.HumanRelay)
+	before := d.sends()
+	resp := postInput(t, srv, "human-token", nil, map[string]any{"text": "x", "submit": true, "route": "inbox"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+	if msg := decodeError(t, resp).Error.Message; !strings.Contains(msg, "deprecated") {
+		t.Errorf("message = %q, want it to name the deprecation", msg)
+	}
+	if d.sends() != before {
+		t.Error("a refused inbox request reached the driver")
+	}
+}
+
+// #599: a route:"inbox" crossing a peer relay is forwarded as asked so the
+// machine that owns the target answers with the one 400 invalid refusal, and
+// nothing reaches the owning driver.
+func TestSendInput_RouteInboxAcrossPeerIsRefusedByOwner(t *testing.T) {
+	ownerSvc := New("owner")
+	od := &routeDriver{Driver: stub.Driver{DeadlineMs: 500}}
+	if err := ownerSvc.RegisterLocalDriver("stub", od); err != nil {
+		t.Fatal(err)
+	}
+	owner := httptest.NewServer(NewMux(ownerSvc, Config{AllowLocalMutations: true, Principals: []Principal{
+		{Name: "entrybox", Token: "peer-token", Grants: []Grant{GrantSend}},
+	}}))
+	t.Cleanup(owner.Close)
+
+	entrySvc := New("entrybox")
+	if err := entrySvc.RegisterLocalDriver("stub", &stub.Driver{DeadlineMs: 500}); err != nil {
+		t.Fatal(err)
+	}
+	if err := entrySvc.RegisterPeerDriver("owner",
+		remote.New("owner", owner.URL, remote.WithIdentity("peer-token"), remote.WithSelf("entrybox"))); err != nil {
+		t.Fatal(err)
+	}
+	entry := httptest.NewServer(NewMux(entrySvc, Config{AllowLocalMutations: true, Principals: []Principal{
+		{Name: "agent", Token: "agent-token", Grants: []Grant{GrantSend}},
+	}}))
+	t.Cleanup(entry.Close)
+
+	resp := postInputTo(t, entry, "owner", "agent-token", nil,
+		map[string]any{"text": "x", "submit": true, "route": "inbox"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 answered by the owning machine", resp.StatusCode)
+	}
+	msg := decodeError(t, resp).Error.Message
+	for _, want := range []string{"deprecated", "omit", `"auto"`, "live lane", "deferred", "holdId"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal = %q, want %q", msg, want)
+		}
+	}
+	if od.sends() != 0 {
+		t.Error("the owning driver received a refused inbox request")
 	}
 }
 
@@ -327,11 +389,10 @@ func TestSendInput_CallerSetClaimsNeverMakeAHumanRelay(t *testing.T) {
 // as they always were — and that is what lets a single-token machine relay a
 // person unlabelled at all. #196 (ruled on #195, option 2) did NOT change this
 // request-time behaviour; it removed what made it dangerous. The header can only
-// ever pick the terminal path here, because such a machine cannot turn the inbox
-// route on: muster refuses to start with FLEET_INBOX_INDEX and no table
-// (cmd/muster/inboxgate.go, pinned by TestRequireTableForInbox), so a
-// person's message is never diverted into a peer message, whether it carried the
-// header or not (and since #257 no auto send reaches the inbox at all). If this test starts failing because the headers stopped being
+// ever pick the terminal path here, because since #599 the inbox route is
+// retired for every caller anyway (cmd/muster/inboxgate.go), so a person's
+// message is never diverted into a peer message, whether it carried the header
+// or not. If this test starts failing because the headers stopped being
 // honoured, that is a different decision from #196's and it strands unlabelled
 // relay on single-token machines: read #195 before flipping it.
 func TestSendInput_WithoutAPrincipalTableRelayHeadersAreHonoured(t *testing.T) {

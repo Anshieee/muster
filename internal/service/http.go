@@ -1985,19 +1985,9 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			// human-typed input holds because the label prints.
 			route = fleet.RouteTerminal
 		case fleet.RouteInbox:
-			// The inbox has no composer: a text that is not submitted, or a
-			// resume/replace of a delivery stranded in one, names a composer
-			// concept it cannot honour. Refused as the request's own shape, not
-			// discovered per session — an explicit route is never quietly
-			// downgraded, and this is the same fact stated up front.
-			if !submit || body.ResumeIfStranded || body.ReplaceIfStranded {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
-					Message: "route \"inbox\" delivers a message as a turn: it cannot be combined with " +
-						"submit:false, resumeIfStranded or replaceIfStranded, which name a composer " +
-						"the inbox does not have",
-					Machine: machine})
-				return
-			}
+			// #599: the inbox route is deprecated and refused. Keep it parsed
+			// through resolution so a peer forwards it and the owning machine
+			// answers with the one refusal below.
 			route = fleet.RouteInbox
 		default:
 			// #185: an enabled delivery module's own name forces that module.
@@ -2023,13 +2013,13 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 				route = fleet.Route(body.Route)
 				break
 			}
-			accepted := `"auto" (or omitted), "terminal" and "inbox"`
+			accepted := `"auto" (or omitted) and "terminal"`
 			if names := svc.deliveryModuleRouteNames(); len(names) > 0 {
 				quoted := make([]string, len(names))
 				for i, n := range names {
 					quoted[i] = strconv.Quote(n)
 				}
-				accepted = `"auto" (or omitted), "terminal", "inbox" and ` + strings.Join(quoted, ", ")
+				accepted = `"auto" (or omitted), "terminal" and ` + strings.Join(quoted, ", ")
 			}
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
 				Message: fmt.Sprintf("route %q is not recognised; the accepted values are %s", body.Route, accepted),
@@ -2059,6 +2049,15 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		}
 		setResolutionHeaders(w, resolvedRuntime, via)
 
+		// #599: the inbox route is refused by the machine that owns the target.
+		// A peer-bound request forwards route:"inbox" so that machine answers;
+		// locally the refusal is a non-retryable 400 invalid and nothing sent.
+		if route == fleet.RouteInbox && via != resolvedPeer {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
+				Message: fleet.InboxRouteRefusal, Machine: machine})
+			return
+		}
+
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
@@ -2067,7 +2066,7 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		// by the machine that owns the session, so a relayed send is never held
 		// here. A send whose meaning is bound to the composer as it is right now
 		// (a resume, a replace, an expect digest, staging without a submit) or that
-		// names the inbox is answered as it always was.
+		// names the inbox is refused above (#599).
 		deferrable := via != resolvedPeer && submit && !body.ResumeIfStranded && !body.ReplaceIfStranded &&
 			body.Expect == "" && route != fleet.RouteInbox
 		holdPrincipal := svc.auditPrincipal(r)

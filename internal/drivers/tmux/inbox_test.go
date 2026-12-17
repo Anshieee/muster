@@ -84,26 +84,21 @@ func closeBeforeReading(server net.Conn) {
 	server.Close()
 }
 
-// TestCapabilities_DeliversToInbox_ReflectsWhetherAResolverIsConfigured is
-// muster #122's own acceptance surface: an operator must be able to
-// tell whether #119's path is wired without inferring it from a receipt's
-// wording. This proves the declared capability actually tracks the one
-// thing that decides sendViaInbox's first branch — d.inboxResolver == nil —
-// rather than defaulting true, defaulting false regardless of wiring, or
-// drifting from that check some other way a receipt-reading test would not
-// catch.
-func TestCapabilities_DeliversToInbox_ReflectsWhetherAResolverIsConfigured(t *testing.T) {
+// TestCapabilities_DeliversToInbox_AlwaysFalse is muster #599's acceptance
+// surface: the inbox route is deprecated and refused on every runtime, so
+// even a driver with a resolver wired internally must report false.
+func TestCapabilities_DeliversToInbox_AlwaysFalse(t *testing.T) {
 	withoutResolver := newInboxTestDriver(twoSessions(), &fakePS{}, nil, nil)
 	if withoutResolver.Capabilities().DeliversToInbox {
-		t.Error("DeliversToInbox = true with no WithInboxResolver call — #119's path cannot be live")
+		t.Error("DeliversToInbox = true with no WithInboxResolver call — the inbox route is retired (#599)")
 	}
 
 	resolver := func(context.Context, ProcessIdentity) (InboxAddress, bool, error) {
 		return InboxAddress{}, false, nil
 	}
 	withResolver := newInboxTestDriver(twoSessions(), &fakePS{}, resolver, nil)
-	if !withResolver.Capabilities().DeliversToInbox {
-		t.Error("DeliversToInbox = false with WithInboxResolver configured — an operator would wrongly conclude the path is unreachable")
+	if withResolver.Capabilities().DeliversToInbox {
+		t.Error("DeliversToInbox = true with WithInboxResolver configured — the inbox route is retired (#599)")
 	}
 }
 

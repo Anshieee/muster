@@ -162,9 +162,9 @@ const (
 	// `from`, not relayOfHuman. It is this grant, or (across a peer relay) a
 	// trusted peer's assertion of it (relayTrusted); on a machine with no
 	// principal table there is no per-caller identity at all and the assertion is
-	// honoured as it always was — which is safe only because such a machine
-	// cannot have the inbox route on (muster refuses FLEET_INBOX_INDEX
-	// without a table, #196), so the assertion can only pick the terminal path.
+	// honoured as it always was — which is safe because the inbox route is
+	// retired (#599; the #196 startup refusal retired with it), so the assertion
+	// can only pick the live lane or the terminal path.
 	//
 	// It is the grant that lets a message skip the label, so it is not one to
 	// hand to an agent. Absent means denied, like every other grant, so no

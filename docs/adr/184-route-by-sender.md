@@ -3,6 +3,8 @@
 > Superseded in part by [257](257-a-live-lane-is-the-only-input-path.md): a human relay's `auto` is no longer rewritten to `terminal` on the entering machine, and `auto` no longer tries the inbox.
 >
 > Superseded in part by [368](368-the-launch-prompt-follows-a-live-lane.md): the create-time prompt is no longer pinned to the terminal on its first attempt (it is `auto`, so a live delivery lane carries it); its retry is still pinned, and a launch prompt a lane carried is never retried.
+>
+> Superseded in part by [599](599-retire-the-inbox-route.md): the inbox half of this decision is retired. `route: "inbox"` is refused with a 400 naming the live lane and `deferred`, `deliversToInbox` is always `false`, and `FLEET_INBOX_INDEX` is deprecated and ignored.
 
 **Issue:** #184
 **Status:** decided and ratified (#193, 2026-09-24); each of the six choices that

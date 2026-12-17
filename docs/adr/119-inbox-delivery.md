@@ -4,7 +4,12 @@
 **Issue:** #119 (unblocked by #117's ruling and #116's shipped identity
 primitive; #115 is the discovery note; #118 spiked the namespace; #120, the
 reply-path question, is unresolved and out of scope here)
-**Status:** decided
+**Status:** decided; superseded by [599](599-retire-the-inbox-route.md)
+
+> Superseded by [599](599-retire-the-inbox-route.md): `route: "inbox"` is
+> refused with a 400 naming the live lane and `deferred`, `deliversToInbox` is
+> always `false`, and `FLEET_INBOX_INDEX` is deprecated and ignored. The inbox
+> code is retained for one release, without startup wiring.
 
 ## Context
 

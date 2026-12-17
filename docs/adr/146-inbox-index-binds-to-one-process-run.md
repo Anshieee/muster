@@ -3,7 +3,11 @@
 **Issue:** #146 (extends #122's `newFileInboxResolver`, which wires #119's
 delivery path; the writer that populates this index remains machine-local
 operator work outside this repository)
-**Status:** decided
+**Status:** decided; superseded by [599](599-retire-the-inbox-route.md)
+
+> Superseded by [599](599-retire-the-inbox-route.md): the inbox route is
+> refused, `FLEET_INBOX_INDEX` is deprecated and ignored, and no startup path
+> wires a resolver or reads this index.
 
 ## Context
 
