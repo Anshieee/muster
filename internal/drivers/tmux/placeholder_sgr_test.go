@@ -46,7 +46,7 @@ func TestTypedTextAfterAnEndedDimIsStillADraft(t *testing.T) {
 		"dim ended by 22":      "\x1b[2mTry\x1b[22m typed",
 		"dim ended by reset":   "\x1b[0;2mTry\x1b[0m typed",
 		"dim ended by 0;1":     "\x1b[2mTry\x1b[0;1m typed",
-		"truecolour not dim":   "\x1b[38;2;2;2;2mtyped",
+		"truecolour not dim":   "\x1b[38;2;2;20;200mtyped",
 		"256 colour 2 not dim": "\x1b[38;5;2mtyped",
 		"background not dim":   "\x1b[48;5;2mtyped",
 		"no escapes":           "typed",
@@ -67,5 +67,49 @@ func TestAutoModeFooterWithAgentsHintDoesNotMakeAFreshComposerADraft(t *testing.
 	}
 	if st, scan := composerText(newScreen(raw)); st != "" || scan != composerFound {
 		t.Errorf("composer = %q scan=%v, want empty and found", st, scan)
+	}
+}
+
+// The light themes paint the suggestion in a grey foreground and set no dim
+// attribute at all, so a rule that looked only for dim read the same Claude Code
+// build as an empty composer on one host and as a draft on another (#606). The
+// bytes below are what a fresh session painted in each theme, as the
+// multiplexer captured them.
+func TestGreyForegroundPlaceholderIsEmpty(t *testing.T) {
+	for name, hint := range map[string]string{
+		"light theme (256-colour grey)":   "\x1b[38;5;240mTry \"refactor <filepath>\"\x1b[39m",
+		"light ansi theme (bright black)": "\x1b[90mTry \"create a util logging.py that…\"\x1b[39m",
+		"bright black as a 256 colour":    "\x1b[38;5;8mTry \"fix lint errors\"\x1b[39m",
+		"truecolour grey":                 "\x1b[38;2;102;102;102mTry \"fix typecheck errors\"\x1b[39m",
+		"grey after a reset":              "\x1b[0;38;5;244mTry \"how do I log an error?\"\x1b[0m",
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := "transcript\n" + rule + "\n\x1b[39m❯\u00a0" + hint + "\n" + rule + "\n  \x1b[38;5;220m⏵⏵ auto mode on\x1b[39m"
+			text, scan := composerText(newScreen(raw))
+			if scan != composerFound {
+				t.Fatalf("composer not found, scan=%v", scan)
+			}
+			if text != "" {
+				t.Errorf("a grey hint reads as a draft: %q", text)
+			}
+		})
+	}
+}
+
+// ...while input that is coloured, or only partly grey, is still somebody's text.
+func TestColouredOrMixedInputIsStillADraft(t *testing.T) {
+	for name, frag := range map[string]string{
+		"typed after a grey hint":   "\x1b[38;5;240mTry\x1b[39m typed",
+		"grey then default":         "\x1b[90mTry \x1b[39mmine",
+		"blue (a coloured mention)": "\x1b[34m@file\x1b[39m",
+		"256 colour blue":           "\x1b[38;5;33m/command\x1b[39m",
+		"truecolour not grey":       "\x1b[38;2;10;100;200mtyped\x1b[39m",
+		"bright red":                "\x1b[91mtyped\x1b[39m",
+		"default colour":            "\x1b[39mtyped",
+		"grey ended by a reset":     "\x1b[90mgrey\x1b[0m default",
+	} {
+		if allDim(frag) {
+			t.Errorf("%s: %q reads as a wholly muted hint, so a draft would be treated as empty", name, frag)
+		}
 	}
 }

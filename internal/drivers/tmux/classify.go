@@ -392,29 +392,38 @@ func oscEnd(s string, from int) (int, bool) {
 }
 
 // allDim reports whether every visible character of a raw fragment is
-// rendered dim — the signature of a placeholder rather than typed input.
+// rendered as the runtime's muted hint — the signature of a placeholder rather
+// than typed input. Muted is either of the two ways the runtime paints it:
+//
+//   - dim (SGR 2), which the dark themes use; or
+//   - a grey foreground, which the light themes use instead and which carries no
+//     dim attribute at all: ESC[38;5;240m in one, ESC[90m in another (#606).
+//
+// Typed input is neither: it is painted at normal intensity in the default
+// foreground, with no sequence in front of it. So a fragment that is muted from
+// its first visible character to its last is a hint, and one with a single
+// default-coloured character in it is not.
 //
 // The caller passes the text AFTER the prompt marker, not the whole line: the
 // marker is painted at normal intensity even when the hint beside it is dim,
 // so including it makes every placeholder look partly real. That detail cost a
 // test, and would have cost the fix.
 //
-// Intensity is read from the sequences' meaning, not from their bytes (#606).
-// A multiplexer does not always write "dim on" as the bare ESC[2m: a cell that
-// follows bold or coloured cells opens with ESC[0;2m, and a styled hint can
-// carry other parameters beside it (ESC[2;38;5;248m). Matching only the bare
-// bytes took every such placeholder for a draft, and a session whose first
-// prompt then waited behind "unsent input" that nobody had typed. So every SGR
-// sequence is parsed: 0 and an empty list reset, 2 sets dim, 22 clears it, and
-// the arguments of an extended colour (38/48/58 ; 5 ; n or ; 2 ; r ; g ; b) are
-// skipped, because the 2 in a truecolour value is not intensity.
+// Sequences are read by their meaning, not their bytes. A multiplexer does not
+// always write "dim on" as the bare ESC[2m: a cell that follows bold or
+// coloured cells opens with ESC[0;2m, and a styled hint can carry other
+// parameters beside it (ESC[2;38;5;248m). Matching only the bare bytes took
+// every such placeholder for a draft, and a session whose first prompt then
+// waited behind "unsent input" that nobody had typed. So every SGR sequence is
+// parsed (see sgrState.apply).
 //
 // Returns false for a fragment with no visible character, and for one with
-// none of them dim: plain text is normal intensity, which is what real input
-// looks like.
+// none of them muted: plain text is normal intensity, which is what real input
+// looks like. A runtime with colour switched off paints the hint with no
+// sequence at all, which this cannot tell from typed text.
 func allDim(raw string) bool {
-	var visible, dim int
-	isDim := false
+	var visible, muted int
+	var st sgrState
 	rs := []rune(raw)
 	for i := 0; i < len(rs); {
 		if rs[i] == sgrEscape && i+1 < len(rs) {
@@ -427,7 +436,7 @@ func allDim(raw string) bool {
 				}
 				if j < len(rs) {
 					if rs[j] == 'm' {
-						isDim = applySGR(string(rs[i+2:j]), isDim)
+						st.apply(string(rs[i+2 : j]))
 					}
 					i = j + 1
 					continue
@@ -441,46 +450,99 @@ func allDim(raw string) bool {
 		}
 		if !unicode.IsSpace(rs[i]) {
 			visible++
-			if isDim {
-				dim++
+			if st.dim || st.grey {
+				muted++
 			}
 		}
 		i++
 	}
-	return visible > 0 && dim == visible
+	return visible > 0 && muted == visible
 }
 
-// applySGR returns the dim state after one SGR sequence's parameter list.
-func applySGR(params string, dim bool) bool {
+// sgrState is the part of the text style allDim cares about.
+type sgrState struct {
+	dim  bool // SGR 2 is in force
+	grey bool // the foreground is an explicit grey
+}
+
+// apply folds one SGR sequence's parameter list into the state: 0 and an empty
+// list reset, 2 sets dim and 22 clears it, 39 and every other foreground
+// colour replace the foreground, and the arguments of an extended colour
+// (38/48/58 ; 5 ; n or ; 2 ; r ; g ; b) are consumed, because the 2 in a
+// truecolour value is not intensity.
+func (st *sgrState) apply(params string) {
 	if params == "" {
-		return false
+		*st = sgrState{}
+		return
 	}
 	args := strings.FieldsFunc(params, func(r rune) bool { return r == ';' || r == ':' })
 	if len(args) == 0 {
 		// Only separators: every parameter is empty, and an empty one means 0.
-		return false
+		*st = sgrState{}
+		return
+	}
+	num := func(k int) (int, bool) {
+		if k >= len(args) {
+			return 0, false
+		}
+		n, err := strconv.Atoi(args[k])
+		return n, err == nil
 	}
 	for k := 0; k < len(args); k++ {
-		switch args[k] {
-		case "", "0":
-			dim = false
-		case "2":
-			dim = true
-		case "22":
-			dim = false
-		case "38", "48", "58":
-			// 5;n or 2;r;g;b follow: colour values, not attributes.
-			if k+1 < len(args) {
-				switch args[k+1] {
-				case "5":
-					k += 2
-				case "2":
-					k += 4
+		n, ok := num(k)
+		if !ok {
+			continue
+		}
+		switch {
+		case n == 0:
+			*st = sgrState{}
+		case n == 2:
+			st.dim = true
+		case n == 22:
+			st.dim = false
+		case n == 39 || (n >= 30 && n <= 37) || (n >= 91 && n <= 97):
+			st.grey = false
+		case n == 90:
+			st.grey = true
+		case n == 38 || n == 48 || n == 58:
+			// 5;n or 2;r;g;b follow: a colour value, not attributes. Only the
+			// foreground (38) decides whether the text is a grey hint.
+			mode, _ := num(k + 1)
+			switch mode {
+			case 5:
+				c, _ := num(k + 2)
+				if n == 38 {
+					st.grey = greyIndex(c)
 				}
+				k += 2
+			case 2:
+				r, _ := num(k + 2)
+				g, _ := num(k + 3)
+				b, _ := num(k + 4)
+				if n == 38 {
+					st.grey = greyRGB(r, g, b)
+				}
+				k += 4
 			}
 		}
 	}
-	return dim
+}
+
+// greyIndex reports whether a 256-colour index is a grey: bright black, the
+// greys of the colour cube, or the grey ramp.
+func greyIndex(c int) bool {
+	switch c {
+	case 8, 59, 102, 145, 188:
+		return true
+	}
+	return c >= 232 && c <= 255
+}
+
+// greyRGB reports whether a truecolour value is a grey: its three channels
+// within a few steps of each other.
+func greyRGB(r, g, b int) bool {
+	hi, lo := max(r, g, b), min(r, g, b)
+	return hi-lo <= 8
 }
 
 // afterMarker returns the raw fragment following the composer prompt glyph,
