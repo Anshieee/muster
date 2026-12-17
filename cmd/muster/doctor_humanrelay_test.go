@@ -32,7 +32,7 @@ func TestDoctorHumanRelayRowIsRetired(t *testing.T) {
 		{"no index", map[string]string{"FLEET_TMUX_BIN": bin}, "retired"},
 		{"stub runtime", map[string]string{"FLEET_INBOX_INDEX": index, "FLEET_RUNTIME": "stub"}, "has no inbox delivery path"},
 		{"config fails", map[string]string{
-			"FLEET_CONFIG": filepath.Join(t.TempDir(), "missing.json"),
+			"FLEET_CONFIG":      filepath.Join(t.TempDir(), "missing.json"),
 			"FLEET_INBOX_INDEX": index, "FLEET_TMUX_BIN": bin,
 		}, "config.load"},
 	}

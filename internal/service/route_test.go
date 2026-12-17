@@ -236,6 +236,9 @@ func TestSendInput_RouteInboxAcrossPeerIsRefusedByOwner(t *testing.T) {
 	if err := ownerSvc.RegisterLocalDriver("stub", od); err != nil {
 		t.Fatal(err)
 	}
+	if err := ownerSvc.RegisterPeerDriver("entrybox", &stub.Driver{}); err != nil {
+		t.Fatal(err)
+	}
 	owner := httptest.NewServer(NewMux(ownerSvc, Config{AllowLocalMutations: true, Principals: []Principal{
 		{Name: "entrybox", Token: "peer-token", Grants: []Grant{GrantSend}},
 	}}))
@@ -250,7 +253,7 @@ func TestSendInput_RouteInboxAcrossPeerIsRefusedByOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := httptest.NewServer(NewMux(entrySvc, Config{AllowLocalMutations: true, Principals: []Principal{
-		{Name: "agent", Token: "agent-token", Grants: []Grant{GrantSend}},
+		{Name: "agent", Token: "agent-token", Grants: []Grant{GrantSend, GrantRelay}},
 	}}))
 	t.Cleanup(entry.Close)
 
