@@ -101,7 +101,11 @@ type holdStore struct {
 	running bool
 	closed  bool
 	wake    chan struct{}
-	now     func() time.Time
+	// done is closed when the current holdLoop goroutine returns. Close waits
+	// on it so no state write is still in flight when the caller removes or
+	// reopens the state directory.
+	done chan struct{}
+	now  func() time.Time
 	// attempting is the hold whose release is in flight in this process, so a
 	// cancel can say so instead of racing the write.
 	attempting string
@@ -333,19 +337,25 @@ func (s *Service) kickHolds() {
 		return
 	}
 	hs.running = true
+	hs.done = make(chan struct{})
 	hs.mu.Unlock()
 	go s.holdLoop()
 }
 
-// stopHolds ends the release loop.
+// stopHolds ends the release loop and waits for it to return, so Close is a
+// real end: an in-flight release has finished writing the state document.
 func (s *Service) stopHolds() {
 	hs := s.holds
 	hs.mu.Lock()
 	hs.closed = true
+	done := hs.done
 	hs.mu.Unlock()
 	select {
 	case hs.wake <- struct{}{}:
 	default:
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -354,12 +364,19 @@ func (s *Service) stopHolds() {
 func (s *Service) holdLoop() {
 	hs := s.holds
 	timer := time.NewTimer(0)
-	defer timer.Stop()
+	defer func() {
+		timer.Stop()
+		hs.mu.Lock()
+		hs.running = false
+		if hs.done != nil {
+			close(hs.done)
+		}
+		hs.mu.Unlock()
+	}()
 	for {
 		s.releaseHolds()
 		hs.mu.Lock()
 		if hs.closed || len(hs.recs) == 0 {
-			hs.running = false
 			hs.mu.Unlock()
 			return
 		}
