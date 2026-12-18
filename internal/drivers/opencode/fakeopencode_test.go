@@ -36,6 +36,19 @@ import (
 // the inside. Failure modes are chosen through the session's working directory
 // (a marker file the test plants there), which the driver does pass on.
 
+// withoutRaceExitSleep keeps the parent's GORACE options but makes a child exit
+// without the race runtime's default one-second flush sleep.
+func withoutRaceExitSleep(opts string) string {
+	fields := strings.Fields(opts)
+	out := fields[:0]
+	for _, f := range fields {
+		if !strings.HasPrefix(f, "atexit_sleep_ms=") {
+			out = append(out, f)
+		}
+	}
+	return strings.Join(append(out, "atexit_sleep_ms=0"), " ")
+}
+
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -100,6 +113,14 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		}
 	}
+	// Every New probes this test binary as the stand-in runtime. A
+	// race-instrumented binary sleeps a second at exit by default to flush race
+	// reports (the same cost the modtest wrapper avoids), and that second per
+	// probe is minutes in this package, enough to hit CI's package timeout.
+	// The test process has already read GORACE; setting it here, only in the
+	// test process and after the stand-in branches above, travels with every
+	// probe it execs without changing the environment a session sees.
+	os.Setenv("GORACE", withoutRaceExitSleep(os.Getenv("GORACE")))
 	os.Exit(m.Run())
 }
 
