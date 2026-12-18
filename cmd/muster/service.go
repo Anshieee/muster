@@ -40,7 +40,7 @@ import (
 // so a refused run leaves the installed binary as it was; the restart is
 // decided by what changed on disk and by whether the build /v1/health reports
 // is the installed binary's (muster #523). Multi-machine peers,
-// inbox delivery and Windows stay manual; the command says where.
+// delivery modules and Windows stay manual; the command says where.
 //
 // # The principal table is not empty
 //
@@ -123,7 +123,7 @@ func usageService() string {
 		"install exits 0 when done, 3 when it refused before changing anything (the machine is as it was),",
 		"2 for a usage error and 1 for any other failure, which may have left something written.",
 		"",
-		"Peers, inbox delivery and Windows are not covered: docs/install.md continues there.",
+		"Peers, delivery modules and Windows are not covered: docs/install.md continues there.",
 	}, "\n")
 }
 
@@ -1412,7 +1412,7 @@ func (e svcEnv) printNext(p svcPaths, s svcSettings) {
 		fmt.Fprintf(e.Out, "After a reboot, a login item (%s) puts the service back into the Background domain at the next GUI login.\n"+
 			"If it is ever not running, `muster service restore` does the same by hand; never `launchctl load` it.\n", filepath.Base(p.LoginUnit))
 	}
-	fmt.Fprintf(e.Out, "Peers, inbox delivery and tmux 3.7+ are not set up here: docs/install.md steps 6, 7 and 8 continue from this point.\n")
+	fmt.Fprintf(e.Out, "Peers, delivery modules and tmux 3.7+ are not set up here: docs/install.md steps 6, 7 and 8 continue from this point.\n")
 }
 
 func (e svcEnv) logHint(p svcPaths) string {

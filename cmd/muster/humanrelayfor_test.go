@@ -76,22 +76,19 @@ func TestCheckHumanRelayFor(t *testing.T) {
 	}
 }
 
-// With an inbox index set, a listed person is a relayed person: the
-// "nobody relays a person" warning is not true, and the row says who does.
+// A listed person is a relayed person: the human-relay-for row passes for a
+// principal that holds acting-person and warns for one that does not.
 func TestDoctorHumanRelayCountsAListedPerson(t *testing.T) {
-	_, bin, index := humanRelayFixture(t)
+	bin := executable(t, t.TempDir())
 	ps := []testPrincipal{
 		{Name: "sup", Token: "a", Grants: grants(supervisorList)},
 		{Name: "webui", Token: "w", Grants: grants("send,acting-person"), HumanRelayFor: []string{"u-1@idp-a"}},
 	}
 	env := testDoctorEnv(map[string]string{
-		"FLEET_MACHINE": "m1", "FLEET_TMUX_BIN": bin, "FLEET_INBOX_INDEX": index,
+		"FLEET_MACHINE": "m1", "FLEET_TMUX_BIN": bin,
 		"FLEET_CONFIG": writeTestConfig(t, t.TempDir(), ps, nil),
 	})
 	rows := runChecks(context.Background(), env)
-	if row := rowByID(t, rows, "principals.human-relay"); row.Status != statusSkip {
-		t.Errorf("principals.human-relay = %+v, want skip: the inbox route is retired (#599)", row)
-	}
 	if row := rowByID(t, rows, "principals.human-relay-for"); row.Status != statusPass {
 		t.Errorf("principals.human-relay-for = %+v", row)
 	}
@@ -99,13 +96,10 @@ func TestDoctorHumanRelayCountsAListedPerson(t *testing.T) {
 	// The same list on a principal with no acting-person does not count, and is warned about.
 	ps[1].Grants = grants("send")
 	env = testDoctorEnv(map[string]string{
-		"FLEET_MACHINE": "m1", "FLEET_TMUX_BIN": bin, "FLEET_INBOX_INDEX": index,
+		"FLEET_MACHINE": "m1", "FLEET_TMUX_BIN": bin,
 		"FLEET_CONFIG": writeTestConfig(t, t.TempDir(), ps, nil),
 	})
 	rows = runChecks(context.Background(), env)
-	if row := rowByID(t, rows, "principals.human-relay"); row.Status != statusSkip {
-		t.Errorf("principals.human-relay = %+v, want skip: the inbox route is retired (#599)", row)
-	}
 	if row := rowByID(t, rows, "principals.human-relay-for"); row.Status != statusWarn || !strings.Contains(row.Summary, "acting-person") {
 		t.Errorf("principals.human-relay-for = %+v", row)
 	}

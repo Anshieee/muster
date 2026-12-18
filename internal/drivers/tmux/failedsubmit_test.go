@@ -9,7 +9,6 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
-	"github.com/futurelastic/muster/internal/inboxclient"
 )
 
 // #192. The submit keystroke is the one step of the terminal path that can fail
@@ -17,8 +16,8 @@ import (
 // in the composer. Every other way the submit goes wrong (swallowed, preempted,
 // a dialog appearing) already leaves a stranded record behind. This one used to
 // return the error and leave nothing, so the composer held text no record knew
-// about: a follow-up auto send saw no unconfirmed terminal delivery and took the
-// inbox, and a resumeIfStranded retry was refused for want of a record.
+// about: a follow-up send saw no unconfirmed terminal delivery and took a lane,
+// and a resumeIfStranded retry was refused for want of a record.
 
 // failingSubmit wraps a fake tmux so that, while fail is set, the submit
 // keystroke (the send-keys call carrying C-m) fails outright. The paste, the
@@ -112,39 +111,5 @@ func TestResumeFinishesAStrandCreatedByAFailedSubmitKeystroke(t *testing.T) {
 	}
 	if _, kept := d.strandedRecordFor(ref.ID, "/work/alpha"); kept {
 		t.Error("the record survived a confirmed resume")
-	}
-}
-
-// #184's guard, which the record is what feeds: after the failed keystroke the
-// same text is not ALSO sent as a peer message. Asserted on the receivers, not
-// the receipts — how many times the message reached a session. A named inbox is
-// refused and counted by the guard; since #257 route auto never reaches the
-// inbox, so it is answered by the terminal path and never trips that guard.
-func TestFailedSubmitKeystroke_FollowUpNeverTakesInbox(t *testing.T) {
-	rcv := newInboxReceiver(t)
-	f := twoSessions()
-	ps := &fakePS{}
-	ps.set(100, time.Now())
-	ps.set(200, time.Now())
-	var fail atomic.Bool
-	fail.Store(true)
-	d := newInboxTestDriverWith(f, ps, attestableResolver(inboxclient.ModeBypass),
-		rcv.dialer(receiverRecordsEnvelope), append(rcv.options(), withExec(failingSubmit(f, &fail)))...)
-
-	if _, err := d.Send(context.Background(), testCaller, alphaRef, "hello", routeOpts(fleet.RouteTerminal)); err == nil {
-		t.Fatal("setup: the submit keystroke failed but Send returned no error")
-	}
-
-	for _, route := range []fleet.Route{fleet.RouteAuto, fleet.RouteInbox} {
-		got, err := d.Send(context.Background(), testCaller, alphaRef, "hello", routeOpts(route))
-		if err != nil {
-			t.Fatalf("route %s: %v", route, err)
-		}
-		if rcv.dialCount() != 0 || rcv.received() != 0 {
-			t.Fatalf("route %s: the inbox was used for text already sitting in the composer (%+v)", route, got)
-		}
-	}
-	if n := d.Counters()[counterRouteGuardTerminalUnconfirm]; n != 1 {
-		t.Errorf("route.guard.terminal_unconfirmed = %d, want 1 (the named inbox only; auto never reaches the inbox)", n)
 	}
 }

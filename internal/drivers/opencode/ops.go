@@ -747,23 +747,14 @@ func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, s
 // silently no-ops here rather than errors: there is nothing for either to
 // act on, and neither opt-in changes this method's behaviour.
 //
-// This driver has one delivery path and no inbox, so a caller that names the
-// retired inbox route (route "inbox", #599) is refused with the shared
-// deprecation wording and nothing sent. Auto and terminal are both this
-// driver's one path; its receipts name no route, because there is nothing to
-// distinguish.
+// This driver has one delivery path. Auto and terminal are both that path; its
+// receipts name no route, because there is nothing to distinguish.
 func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
-	if opts.Route == fleet.RouteInbox {
-		return fleet.DeliveryReceipt{
-			Outcome: fleet.OutcomeRefused,
-			Reason:  fleet.InboxRouteRefusal,
-		}.WithRoute(fleet.RouteInbox), nil
-	}
-	// #185: a route naming an external delivery module (anything but auto,
-	// terminal or inbox, which the service has already validated) cannot be
+	// #185: a route naming an external delivery module (anything but auto
+	// or terminal, which the service has already validated) cannot be
 	// honoured here either: this runtime has one path and no modules.
 	// Refused with nothing sent, never served by the one path there is.
-	if opts.Route != "" && opts.Route != fleet.RouteAuto && opts.Route != fleet.RouteTerminal && opts.Route != fleet.RouteInbox {
+	if opts.Route != "" && opts.Route != fleet.RouteAuto && opts.Route != fleet.RouteTerminal {
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
 			Reason:  fmt.Sprintf("route %q names a delivery module but this runtime has none. Nothing was written", string(opts.Route)),

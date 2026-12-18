@@ -220,7 +220,7 @@ func HasReservedPrefix(name string, prefixes []string) bool {
 // at most 32 bytes — the shape of a file name that is safe in a counter name,
 // a URL field and a modules-directory lookup with nothing to escape. The
 // names the route vocabulary already uses are refused, so a module can never
-// shadow "terminal", "inbox", "auto" or the receipt's own "module".
+// shadow "terminal", "auto" or the receipt's own "module".
 func ValidModuleName(name string) bool {
 	if len(name) == 0 || len(name) > 32 {
 		return false
@@ -235,7 +235,7 @@ func ValidModuleName(name string) bool {
 		}
 	}
 	switch name {
-	case "auto", "terminal", "inbox", "module":
+	case "auto", "terminal", "module":
 		return false
 	}
 	return true

@@ -194,12 +194,9 @@ type SendOptions struct {
 
 	// Route (#184) is the delivery path the caller asked for. The zero value
 	// and fleet.RouteAuto both mean "the driver chooses": the session's live
-	// delivery lane when it has one, else the terminal path (#257: never the
-	// inbox, which is used only when named). fleet.RouteTerminal forces the
-	// terminal path.
-	// fleet.RouteInbox insists on the inbox and is REFUSED — nothing written —
-	// when the session cannot take it; a driver never quietly downgrades an
-	// explicit request.
+	// delivery lane when it has one, else the terminal path. fleet.RouteTerminal
+	// forces the terminal path. A driver never quietly downgrades an explicit
+	// request it cannot honour.
 	//
 	// # Who decides what
 	//
@@ -207,11 +204,9 @@ type SendOptions struct {
 	// non-human sender and marks a human relay (HumanRelay). A human relay's
 	// auto stays auto (#257) and crosses a peer as auto: the machine that owns
 	// the session decides. The driver decides everything that depends on the
-	// SESSION: whether its lane is live, whether the inbox is reachable when it
-	// was named, and what was actually confirmed.
+	// SESSION: whether its lane is live, and what was actually confirmed.
 	//
-	// A driver with a single delivery path treats fleet.RouteInbox as a request
-	// it cannot honour and refuses it; the other values it may ignore, since
+	// A driver with a single delivery path may ignore auto and terminal, since
 	// every path it has is the terminal one.
 	//
 	// Like ResumeIfStranded, this has no effect on a remote driver unless that
@@ -232,7 +227,7 @@ type SendOptions struct {
 
 // SenderLabel renders from as "agent · session · machine", skipping empty
 // parts, or "" for nil. It is the raw label; a driver that puts it somewhere
-// with rules of its own (the inbox envelope's sender-name attribute) must
+// with rules of its own (the sender-name normaliser, SenderName) must
 // normalise it for that place first.
 func SenderLabel(from *fleet.MessageFrom) string {
 	if from == nil {

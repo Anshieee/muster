@@ -172,7 +172,7 @@ func TestLiveLane_HumanRelayAutoUsesModuleUnlabelled(t *testing.T) {
 }
 
 // No live lane: auto from an agent goes to the terminal, labelled; from a human
-// relay, unlabelled. Neither tries the inbox. An explicit submit:false still
+// relay, unlabelled. An explicit submit:false still
 // stages the text.
 func TestNoLane_AutoGoesToTheTerminal(t *testing.T) {
 	r, _ := liveRig(t, modtest.Behaviour{})

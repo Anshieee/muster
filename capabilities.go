@@ -394,11 +394,6 @@ type DriverCapabilities struct {
 	ConfirmsDelivery bool `json:"confirmsDelivery"`
 	// SupportsResume reports whether sessions survive a service restart.
 	SupportsResume bool `json:"supportsResume"`
-	// DeliversToInbox is retained for wire compatibility and is always false:
-	// the inbox route is deprecated and refused on every runtime (muster #599).
-	// An explicit route:"inbox" request gets a 400 invalid naming the
-	// replacement; omit route or use auto. The field is removed next release.
-	DeliversToInbox bool `json:"deliversToInbox"`
 
 	SupportsPin PinSupport `json:"supportsPin"`
 

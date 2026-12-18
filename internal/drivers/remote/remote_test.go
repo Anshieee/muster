@@ -374,9 +374,8 @@ func TestSendForwardsReplaceIfStranded(t *testing.T) {
 // SAME #33 trap this file's own doc comments already name twice over, this
 // time for terminal path v2 / D7's terminal route: Send's hand-built
 // body silently dropped it, so a human's terminal-routed send relayed to a
-// peer was evaluated for inbox-eligibility on the OWNING machine as if
-// route:"terminal" had never been asked for — undoing D7's whole purpose the
-// moment the inbox path is live for anything this shape can reach.
+// peer was evaluated on the OWNING machine as if route:"terminal" had never
+// been asked for — undoing D7's whole purpose.
 func TestSendForwardsTerminalRoute(t *testing.T) {
 	var rec capture
 	srv := peerServing(t, 200, fleet.DeliveryReceipt{Outcome: fleet.OutcomeQueued}, &rec)
@@ -418,8 +417,8 @@ func TestSendOmitsRouteWhenNotForced(t *testing.T) {
 }
 
 // #184: the wire's route vocabulary. Auto is sent as NO field (an owning peer
-// built before #184 rejects any value it does not know), terminal and inbox are
-// sent as themselves.
+// built before #184 rejects any value it does not know), terminal is sent as
+// itself.
 func TestSendForwardsRoute(t *testing.T) {
 	for _, tc := range []struct {
 		route fleet.Route
@@ -428,7 +427,6 @@ func TestSendForwardsRoute(t *testing.T) {
 		{"", ""},
 		{fleet.RouteAuto, ""},
 		{fleet.RouteTerminal, "terminal"},
-		{fleet.RouteInbox, "inbox"},
 	} {
 		t.Run(string(tc.route), func(t *testing.T) {
 			var rec capture
@@ -453,35 +451,6 @@ func TestSendForwardsRoute(t *testing.T) {
 	}
 }
 
-// An owning peer that predates the "inbox" route answers it with a 400 of its
-// own. That answer is the right one: the driver returns it as an error and never
-// retries the same text on a path the caller did not ask for.
-func TestSendRouteInboxToAnOlderPeerIsAnErrorNotADowngrade(t *testing.T) {
-	requests := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/input") {
-			requests++
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(fleet.ErrorEnvelope{Error: fleet.Error{
-				Kind: fleet.ErrorInvalid, Message: `route "inbox" is not recognised; the only accepted non-empty value is "terminal"`}})
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(srv.Close)
-	d := New("peerbox", srv.URL)
-
-	_, err := d.Send(context.Background(), caller, fleet.SessionRef{ID: "s1"}, "hello",
-		driver.SendOptions{Submit: true, Route: fleet.RouteInbox})
-	if err == nil {
-		t.Fatal("an explicit inbox request to a peer that cannot honour it succeeded")
-	}
-	if requests != 1 {
-		t.Errorf("the peer was asked %d times, want exactly 1: the driver must not retry on another route", requests)
-	}
-}
-
 // The receipt's account of the path comes back from a peer as it was, and a
 // receipt from a peer built before the field has no path — never a guessed one.
 func TestSendReceiptPathPassesThroughFromAPeer(t *testing.T) {
@@ -490,7 +459,7 @@ func TestSendReceiptPathPassesThroughFromAPeer(t *testing.T) {
 		payload any
 		want    fleet.Route
 	}{
-		{"a peer that names the inbox", map[string]any{"outcome": "delivered", "delivery": map[string]any{"route": "inbox"}}, fleet.RouteInbox},
+		{"a peer still on a retired route", map[string]any{"outcome": "delivered", "delivery": map[string]any{"route": "inbox"}}, ""},
 		{"a peer that names the terminal", map[string]any{"outcome": "queued", "delivery": map[string]any{"route": "terminal"}}, fleet.RouteTerminal},
 		{"an older peer that names none", map[string]any{"outcome": "queued"}, ""},
 		{"a newer peer with a route this build does not know", map[string]any{"outcome": "queued", "delivery": map[string]any{"route": "carrier-pigeon"}}, ""},

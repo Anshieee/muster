@@ -15,7 +15,6 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
-	"github.com/futurelastic/muster/internal/inboxclient"
 	"github.com/futurelastic/muster/internal/peerkey"
 )
 
@@ -1917,8 +1916,8 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			From *fleet.MessageFrom `json:"from,omitempty"`
 			// Route (terminal path v2, item g / D7; #184) chooses the delivery
 			// path: "" or "auto" (the service picks by who is sending),
-			// "terminal" (the session's composer), or "inbox" (the runtime's own
-			// messaging socket, arriving as a peer message). Anything else is a
+			// "terminal" (the session's composer), or an enabled delivery module's
+			// name. Anything else is a
 			// caller error, rejected below rather than silently ignored — the
 			// same discipline this service already applies to a malformed body.
 			Route string `json:"route,omitempty"`
@@ -1984,11 +1983,6 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			// #180 M8 guarantee that an agent's send is never recorded as
 			// human-typed input holds because the label prints.
 			route = fleet.RouteTerminal
-		case fleet.RouteInbox:
-			// #599: the inbox route is deprecated and refused. Keep it parsed
-			// through resolution so a peer forwards it and the owning machine
-			// answers with the one refusal below.
-			route = fleet.RouteInbox
 		default:
 			// #185: an enabled delivery module's own name forces that module.
 			// The set is this machine's configuration, so it is checked here,
@@ -2028,7 +2022,7 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		}
 
 		// #184, #257: the service decides who is sending and labels; the driver
-		// decides lane, inbox and terminal. A human relay's message is the
+		// decides lane and terminal. A human relay's message is the
 		// user's own words: it stays unlabelled and keeps its route (an auto
 		// stays auto and crosses a peer as auto, the machine that owns the
 		// session decides). Anyone else's is labelled, with what the service
@@ -2049,15 +2043,6 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		}
 		setResolutionHeaders(w, resolvedRuntime, via)
 
-		// #599: the inbox route is refused by the machine that owns the target.
-		// A peer-bound request forwards route:"inbox" so that machine answers;
-		// locally the refusal is a non-retryable 400 invalid and nothing sent.
-		if route == fleet.RouteInbox && via != resolvedPeer {
-			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
-				Message: fleet.InboxRouteRefusal, Machine: machine})
-			return
-		}
-
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
@@ -2065,10 +2050,10 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		// #588: a send that waits for a session state that clears by itself is held
 		// by the machine that owns the session, so a relayed send is never held
 		// here. A send whose meaning is bound to the composer as it is right now
-		// (a resume, a replace, an expect digest, staging without a submit) or that
-		// names the inbox is refused above (#599).
+		// (a resume, a replace, an expect digest, staging without a submit) is not
+		// held.
 		deferrable := via != resolvedPeer && submit && !body.ResumeIfStranded && !body.ReplaceIfStranded &&
-			body.Expect == "" && route != fleet.RouteInbox
+			body.Expect == ""
 		holdPrincipal := svc.auditPrincipal(r)
 		holdKey := r.Header.Get("Idempotency-Key")
 		if deferrable {
@@ -2153,9 +2138,8 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 }
 
 // labelledSender makes a non-human sender's label real (#184). The terminal
-// path puts the label on the message as its first line and the inbox carries it
-// in the envelope, and either way it is what lets a receiver tell an agent's
-// text from a person's. A caller that names itself keeps exactly what it said;
+// path puts the label on the message as its first line, and it is what lets a
+// receiver tell an agent's text from a person's. A caller that names itself keeps exactly what it said;
 // a caller that names nothing gets the one fact this service actually holds —
 // the authenticated principal's name — instead of arriving as an anonymous
 // message that reads like a human typed it.
@@ -2191,7 +2175,7 @@ func (svc *Service) labelledSender(r *http.Request, from *fleet.MessageFrom) *fl
 			out.Agent = p.Name
 		}
 	}
-	if inboxclient.SenderName(driver.SenderLabel(&out)) == "" {
+	if driver.SenderName(driver.SenderLabel(&out)) == "" {
 		out.Agent = "unidentified"
 	}
 	return &out

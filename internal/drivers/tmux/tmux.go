@@ -500,14 +500,12 @@ type Driver struct {
 	// own after the live record is gone (draftrule.go, #180 M2).
 	tombstones map[string][]strandedTombstone
 
-	// unconfirmed is the cross-path ledger (#184, route.go): per session, inbox
-	// writes that put bytes on the socket and could not be confirmed. It is the
-	// reason a retry of an inbox `unknown` cannot reach the terminal path with
+	// unconfirmed is the cross-path ledger (#184, route.go): per session, lane
+	// writes that put bytes on a module's lane and could not be confirmed. It is the
+	// reason a retry of a lane `unknown` cannot reach the terminal path with
 	// the same text. Persisted beside stranded, for the same reason: a restart
 	// must not turn "written, unconfirmed" back into "never sent".
 	unconfirmed map[string][]unconfirmedEntry
-	// inboxWindow overrides inboxConfirmWindow. Tests only.
-	inboxWindow time.Duration
 
 	// delivered remembers, per session, the most recent delivery THIS DRIVER
 	// made into that session's composer — the denominator muster #111's
@@ -660,22 +658,6 @@ type Driver struct {
 	// procTable is the machine's process-table snapshot, shared by every
 	// listing (muster #404, processtable.go).
 	procTable procTableCache
-
-	// inboxResolver and inboxDial are muster #119's own seam. Nil
-	// means unconfigured — the same off-by-default contract as
-	// credentialPath and trustSeed: a driver built for a test never
-	// attempts an inbox delivery merely because it was constructed, and
-	// Send behaves exactly as it did before #119 until a composition root
-	// opts in. See inbox.go.
-	inboxResolver InboxResolver
-	inboxDial     inboxDialFunc
-
-	// counterSources are counts kept OUTSIDE this driver by something the
-	// composition root wired into it — muster #163's resolver index
-	// counters are the first. Merged into Counters under their own names.
-	// Nil means none, the same off-by-default contract as every seam above.
-	// See WithCounterSource.
-	counterSources []func() map[string]int64
 
 	// composerLocks is terminal-path-v2's per-session serialisation (D4) —
 	// see terminalpath2_lock.go. Zero value is ready to use, same as every
@@ -1034,7 +1016,6 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 		dial:             dialReal,
 		psBin:            "/bin/ps",
 		psRun:            runReal,
-		inboxDial:        dialInboxReal,
 		now:              time.Now,
 		nonce:            randomNonce,
 		observed:         map[string]observation{},
@@ -1278,10 +1259,6 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		IsolatesConfiguration: d.buildsClaudeArgv,
 		ConfirmsDelivery:      false,
 		SupportsResume:        true,
-		// #599: the inbox route is deprecated and refused on every runtime;
-		// even a resolver wired by a test must not advertise it as live.
-		// The field is retained for wire compatibility and removed next release.
-		DeliversToInbox: false,
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
 			Effort: true,
@@ -1339,41 +1316,12 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 // is configured, rather than exposed through a second driver — one map, one
 // reader, and the two registries' names do not collide because trustseed's
 // are all prefixed "trust_seed.".
-//
-// Sources added with WithCounterSource are merged last, and never overwrite a
-// name already present: a collision would silently fold two different facts
-// into one count, so the driver's own number keeps the name and the source's
-// is dropped. A source owns a prefix of its own precisely so that never
-// happens.
 func (d *Driver) Counters() map[string]int64 {
 	out := d.counters.Snapshot()
 	for k, v := range d.trustSeed.Counters() {
 		out[k] = v
 	}
-	for _, src := range d.counterSources {
-		for k, v := range src() {
-			if _, taken := out[k]; !taken {
-				out[k] = v
-			}
-		}
-	}
 	return out
-}
-
-// WithCounterSource adds counts kept outside this driver to what Counters
-// reports — muster #163. The first caller is the composition root's
-// inbox resolver: an InboxResolver is a bare function, so the counts it keeps
-// about the index it reads have no driver of their own to reach GET
-// /v1/health through, and the resolver only ever runs inside this driver's
-// send path anyway. src is called on every Counters read, must be safe to call
-// concurrently, and should name everything under a prefix of its own (see
-// Counters on collisions). A nil src is ignored.
-func WithCounterSource(src func() map[string]int64) Option {
-	return func(d *Driver) {
-		if src != nil {
-			d.counterSources = append(d.counterSources, src)
-		}
-	}
 }
 
 // WithRemoteControlInputGate turns #272's gate on or off: with it on, `input`
@@ -3019,7 +2967,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// Review fix: sanitise ONCE, here, before anything downstream forms an
 	// opinion about these bytes — including the #53 guard immediately below.
 	// Every comparison and every delivery from this point on uses THIS same
-	// sanitised string: the guard, the inbox path, paneLabelled's label, the
+	// sanitised string: the guard, paneLabelled's label, the
 	// paste, confirmLandedV2/confirmSubmittedV2's comparisons, and the
 	// stranded record. Sanitising a second time later (pasteBracketed still
 	// does, defensively) is a no-op once this has already run.
@@ -3081,8 +3029,8 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 
 	// #184: which path. The service has already decided everything that depends
 	// on WHO is sending (a human relay's auto arrives here as terminal); what is
-	// decided here depends on the SESSION — whether its inbox can take this
-	// message, and what to do when it cannot.
+	// decided here depends on the SESSION — whether its lane is live, and
+	// what to do when it is not.
 	route := opts.Route
 	if route == "" {
 		route = fleet.RouteAuto
@@ -3105,22 +3053,10 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 				"module does not have. Nothing was written", string(route)),
 		}.WithModule(string(route))), nil
 	}
-	if route == fleet.RouteInbox && (!opts.Submit || opts.ResumeIfStranded || opts.ReplaceIfStranded) {
-		// The same shape rule the service applies, stated again because a driver
-		// can be called without it. An explicit inbox request is never quietly
-		// turned into a composer operation.
-		return d.observeEarly(delivery.Refused, fleet.DeliveryReceipt{
-			Outcome: fleet.OutcomeRefused,
-			Reason: "route \"inbox\" delivers a message as a turn: it cannot be combined with " +
-				"submit:false, resumeIfStranded or replaceIfStranded, which name a composer the inbox " +
-				"does not have. Nothing was written",
-		}.WithRoute(fleet.RouteInbox)), nil
-	}
-
 	// #257: a live delivery lane is the session's only input path. For a
 	// caller's /input (LiveLaneOnly) on a session whose lane is usable right
 	// now, a shape that would reach the terminal instead is refused with
-	// nothing written. A named inbox keeps its own rules; a forced module was
+	// nothing written. A forced module was
 	// judged above. pinned remembers the live module so the module step below
 	// refuses, instead of falling back to the terminal, if the lane is lost
 	// between here and the write.
@@ -3167,7 +3103,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 		return receipt, nil
 	}
 
-	// #184: the cross-path ledger, before any path is chosen. An earlier inbox
+	// #184: the cross-path ledger, before any path is chosen. An earlier lane
 	// write of this same text that could not be confirmed may already be in the
 	// receiver's hands: nothing is written on EITHER path, whatever the flags —
 	// a resumeIfStranded retry is a terminal operation and would paste it again.
@@ -3182,49 +3118,6 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// the caller's own text: prefixing first would move a leading slash command
 	// off the first line and past the guard.
 	labelled := paneLabelled(text, opts.From)
-
-	// muster #119: capability-detected inbox path over a target session's
-	// own inbox, tried before anything below touches the pane. inboxEligible
-	// excludes every shape (!Submit, ResumeIfStranded, ReplaceIfStranded, a
-	// forced terminal route) that names a pane-composer concept the inbox has
-	// none of — those calls fall straight through to the terminal path.
-	// sendViaInbox manages its own bounded context internally (mirroring
-	// ResolveProcessIdentity/VerifyProcessIdentity, which it calls); it does not
-	// use the `ctx` this function bounds below, because it must run — and
-	// possibly return — before that bound exists.
-	if inboxEligible(opts) {
-		switch {
-		case d.terminalUnconfirmed(ref.ID, labelled):
-			// The composer already holds this text as a stranded delivery of
-			// ours. The inbox would deliver it once and leave a copy waiting to
-			// be submitted — twice — so the inbox is not used. Auto goes on to
-			// the terminal, whose own stranded-record rules decide; an explicit
-			// inbox request is refused, never quietly sent to the terminal.
-			d.counters.incr(counterRouteGuardTerminalUnconfirm)
-			if route == fleet.RouteInbox {
-				return fleet.DeliveryReceipt{
-					Outcome: fleet.OutcomeRefused,
-					Reason: "an earlier terminal delivery of this same text is unconfirmed and still in the " +
-						"session's composer, so it was not also sent to the inbox. Nothing was written",
-				}.WithRoute(fleet.RouteInbox), nil
-			}
-		default:
-			res, err := d.sendViaInbox(ctx, ref, text, opts)
-			if err != nil {
-				return fleet.DeliveryReceipt{}, err
-			}
-			if res.Final {
-				return res.Receipt, nil
-			}
-			// Declined with nothing written: a named inbox is refused, never
-			// quietly sent to the terminal (#257: auto never reaches here).
-			return fleet.DeliveryReceipt{
-				Outcome: fleet.OutcomeRefused,
-				Reason: "route \"inbox\" was requested but the session cannot take it: " + res.Why +
-					". Nothing was written",
-			}.WithRoute(fleet.RouteInbox), nil
-		}
-	}
 
 	// #185: an optional external delivery module, when this session holds a
 	// lane and the send is eligible for it (modulelane_send.go). Nothing has
@@ -4081,9 +3974,8 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		// it must leave the same record.
 		// Returning the error alone left the composer holding text nothing
 		// remembered: a follow-up auto send saw no unconfirmed terminal
-		// delivery (terminalUnconfirmed) and took the inbox, delivering the
-		// text once as a peer message with a copy still waiting to be
-		// submitted, and a resumeIfStranded retry was refused for want of a
+		// delivery (terminalUnconfirmed) and took a lane, delivering the
+		// text once with a copy still waiting to be submitted, and a resumeIfStranded retry was refused for want of a
 		// record. The record is what both of those, and #184's route guard,
 		// read. Noted before returning, with the transcript source resolved
 		// before the keystroke so a later resume can still ask the runtime
@@ -6786,9 +6678,8 @@ func (d *Driver) settleNewSession(req fleet.Request, ref fleet.SessionRef, spec 
 // carries it only when the lane is not up. Until #368 both attempts were pinned
 // to the terminal (#184), on the strength of two reasons, and neither survives
 // #257. The prompt is a user turn on the lane exactly as it is in the composer,
-// so authority is not a reason; and `auto` no longer tries the inbox, which is
-// the path whose peer-message authority and unconfirmable write the pin kept
-// the creator's instruction away from. Measured with the pin still in place: the
+// so authority is not a reason; and `auto` no longer tries a peer-message path, whose authority and
+// unconfirmable write the pin kept the creator's instruction away from. Measured with the pin still in place: the
 // lane read live about a second after create, the prompt was typed into the
 // composer anyway, stranded there, and a person had to discard it and send it
 // again three minutes later.

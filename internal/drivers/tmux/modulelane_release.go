@@ -21,7 +21,7 @@ package tmux
 //
 // # What lets go, and what never does
 //
-// The same transcript the inbox path reads (#184) answers it, and this driver
+// The runtime's own transcript (#184) answers it, and this driver
 // reads it itself: the module's own `confirm` is unchanged (#185). The transcript's
 // position and the text's fingerprint are taken BEFORE the lane write, so an
 // identical earlier message sits before the offset and cannot count.

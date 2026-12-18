@@ -683,7 +683,7 @@ here is information, never a cue to drive the terminal yourself: a caller that
 types into the multiplexer when this service refuses defeats the rule and can
 double-deliver.
 
-**Choosing a route (#184, #257, #599).** `input` takes an optional `route`:
+**Choosing a route (#184, #257).** `input` takes an optional `route`:
 `auto` (the default — send nothing and you get it), `terminal`, or an enabled
 delivery module's name. Under `auto` the service labels a sender that is not a
 human relay (`[from: …]`, with the principal you authenticated as if you send
@@ -691,10 +691,7 @@ no `from`), and the session's own state decides the path: its live lane when it
 has one, else the terminal. A principal holding the `human-relay` grant arrives
 unlabelled, as the user's own turn, and its `auto` crosses a peer relay as
 `auto` so the machine that owns the session decides. Read `delivery.route` on
-the receipt to see which path carried it. `route: "inbox"` is retired: it is a
-non-retryable `400 invalid` naming the replacement (`auto`, the live lane, and
-`deferred` with a `holdId` for a send the session cannot take now), and nothing
-is sent or downgraded. And do not try to look like a human: no header, no `from`
+the receipt to see which path carried it. And do not try to look like a human: no header, no `from`
 and no `relayOfHuman` changes which path a message takes; only the principal's
 own grant does — and on a machine in `humanRelay: "proof-only"` even that does
 not: only a signed proof makes the input human, and everything else is labelled
@@ -724,7 +721,7 @@ session closed, the hold expired (24 hours by default) or someone cancelled it.
 `GET …/sessions/{id}/holds` lists your open holds and `DELETE …/holds/{holdId}`
 cancels one that is not being delivered at that moment. A client that predates the
 value reads it as accepted, which is right, and must not resend. It is not `held`
-(an inbox keeping a message for a human's approval): `deferred` is the service's
+(a receiving runtime keeping a message for a human's approval): `deferred` is the service's
 own queue and it is a promise. A send whose meaning is bound to the composer as it
 is now (`submit: false`, `resumeIfStranded`, `replaceIfStranded`, `expect`) is
 never deferred; it still answers `refused`.
@@ -762,17 +759,14 @@ idle (#589); a sender may also send the same text, with the same `from`, and
 `resumeIfStranded: true`. A sender that wants to be sure of an important message
 watches for that state after a `queued`.
 
-**If an older peer answers `unknown` on `delivery.route: "inbox"`, do not retry
-— wait and read the transcript.** This build retires the inbox route (`route:
-"inbox"` is a `400 invalid` and `deliversToInbox` is always `false`), so this
-paragraph applies only to a receipt from an older peer or a historical record.
-Nothing is sitting in a composer: the message was written to the session's inbox
-and the receiver's transcript has not recorded it yet, so it may have arrived,
-may be held, or may have been dropped. The service will not send it again: for
-30 minutes, or until it is recorded, the same text from the same sender to the
-same session is answered with the same `unknown` on every path,
-`resumeIfStranded` included, because sending it again could deliver it twice.
-Different text is a different message and goes through.
+**If a module lane answers `unknown`, do not retry — wait and read the
+transcript.** Nothing is sitting in a composer: the message was written to the
+session's delivery lane and neither the module nor the receiver's transcript has
+recorded it yet, so it may have arrived, may be held, or may have been dropped.
+The service will not send it again: for 30 minutes, or until it is recorded,
+the same text from the same sender to the same session is answered with the same
+`unknown` on every path, `resumeIfStranded` included, because sending it again
+could deliver it twice. Different text is a different message and goes through.
 
 **The draft rule (#180): the service never clears or submits composer text it
 cannot prove is its own, unless you prove you saw it.** When no live record

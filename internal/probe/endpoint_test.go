@@ -13,7 +13,7 @@ import (
 
 // TestNonOwnerProcessCanCreateEndpointInSharedDirectory answers the first
 // half of #118: "can a non-session process create an addressable endpoint
-// inside [the runtime's inbox] namespace at all, or is creation gated on
+// inside [the runtime's message] namespace at all, or is creation gated on
 // being the runtime?"
 //
 // This does NOT touch the real namespace. That directory is a real,

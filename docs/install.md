@@ -77,7 +77,7 @@ and restarts the service when it exits.
   `--machine`, `--addr` and `--tmux` change them.
 - **A variable you added to the unit stays.** Some runtimes are switched on only
   by the environment (`FLEET_RUNTIME_OPENCODE=1` with `FLEET_OPENCODE_BIN` and the
-  rest of the opencode settings, `FLEET_INBOX_INDEX`), and the locale (`LANG`,
+  rest of the opencode settings), and the locale (`LANG`,
   `LC_*`) decides what a session's tools can print. Add them to the unit by hand
   and every later run, an update included, writes them back; without this an update
   would turn the runtime off. Every `FLEET_*` name and `LANG` / `LC_*` is kept, and
@@ -232,7 +232,7 @@ muster service uninstall --purge   # ...and delete them (the tokens go too)
 ```
 
 Not covered, and continuing in the manual procedure: peers (steps 5-6 of it, the
-two-sided enrolment), inbox delivery (step 7), tmux 3.7 or newer (step 8), and
+two-sided enrolment), delivery modules (step 7), tmux 3.7 or newer (step 8), and
 Windows ([its own section](#windows)). The command prints these when it finishes.
 
 ## From the release host
@@ -308,11 +308,9 @@ result works.
 ## What a working installation is
 
 Every row below is something an installation can be missing and still start.
-Several of them are missing silently, and each has cost somebody a day: a
+Some of them are missing silently, and each has cost somebody a day: a
 supervising principal without the `keys` grant verifies clean and then refuses
-every keypress (#68); an unset inbox index leaves every delivery on the pane
-path (#122); an index without a permission-mode class uses the inbox for
-nothing while reporting that it delivers to it (#148).
+every keypress (#68).
 
 `muster doctor` reports each of these as a row — step 9 below — so the
 order of this page and the order of its output are the same.
@@ -497,15 +495,7 @@ order of this page and the order of its output are the same.
    `push-list` (`muster machine-list push`), and applies at once. See
    [`machine-list.md`](machine-list.md).
 
-7. **Inbox delivery is retired (muster #599).** Leave `FLEET_INBOX_INDEX` unset
-   and do not run an index writer. When set it is deprecated and ignored:
-   startup logs one warning naming the deprecation, `doctor` reports row
-   `inbox.index` as `warn` (`FLEET_INBOX_INDEX is set but unused — remove it`),
-   and `inbox.mode-class` and `principals.human-relay` are `skip`. The former
-   principal-table requirement (#196) is retired with it. See `docs/deploy.md`,
-   "Turning the inbox route off".
-
-   **Optional external delivery modules** — `FLEET_DELIVERY_MODULES` (#185). A
+7. **Optional external delivery modules** — `FLEET_DELIVERY_MODULES` (#185). A
    module is a separate helper program that delivers a message by a channel other
    than the terminal; this service uses it for sessions it launches itself, and
    falls back to the built-in terminal path for everything else. Unset or empty
@@ -536,7 +526,7 @@ order of this page and the order of its output are the same.
 
    - execute the absolute path from step 1 with the single argument `serve` (a unit still pointing at the former `colab-fleetd` name keeps starting bare, which is the same thing for one release);
    - set `FLEET_MACHINE`, `FLEET_ADDR`, `FLEET_STATE_DIR`, `FLEET_CONFIG`, and
-     where they apply `FLEET_INBOX_INDEX`, `FLEET_PEERS` and
+     where they apply `FLEET_PEERS` and
      `FLEET_DELIVERY_MODULES` (with `FLEET_MODULES_DIR` and
      `FLEET_DELIVERY_MODULE_ENV` if you use them);
    - set `FLEET_TMUX_BIN` to the multiplexer's absolute path — a service
@@ -656,9 +646,7 @@ order of this page and the order of its output are the same.
    never prints a token, a path or a peer address, so its output can be pasted
    into an issue as it is. `--json` is for scripts; `--offline` skips the peer
    probe; `--skip=<row>` marks a row deliberate (for example
-   `--skip=inbox.index` on a machine without an index writer; since #599 the
-   inbox route is retired and `inbox.index` is a `warn` only if the variable is
-   still set).
+   `--skip=hooks.pre-commit` on a machine that is not a source clone).
 
    One row is always `unknown` for now: `peer.<m>.grants`. Whether a peer
    grants this machine `keys` is not readable from this machine (#106) — run

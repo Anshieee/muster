@@ -287,9 +287,10 @@ func TestDeferred_ARefusalTimeWillNotFixStaysRefused(t *testing.T) {
 			t.Errorf("%s: %+v, want refused and no hold", name, r)
 		}
 	}
-	// #599: a request naming the inbox is refused with 400 invalid, never a receipt.
+	// #600: a request naming the removed inbox route is an unknown route: 400
+	// invalid, never a receipt.
 	if resp := postInput(t, srv, "agent-token", nil, map[string]any{"text": "x", "route": "inbox"}); resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("the inbox: status %d, want 400", resp.StatusCode)
+		t.Fatalf("the removed inbox route: status %d, want 400", resp.StatusCode)
 	}
 }
 

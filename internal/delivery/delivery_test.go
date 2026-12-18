@@ -64,7 +64,7 @@ func TestValidModuleName(t *testing.T) {
 	}
 	long := strings.Repeat("a", 33)
 	for _, bad := range []string{"", "-a", "2a", "A", "re lay", "re/lay", "..", "a.b", "a_b", long,
-		"auto", "terminal", "inbox", "module", "relay\n"} {
+		"auto", "terminal", "module", "relay\n"} {
 		if ValidModuleName(bad) {
 			t.Errorf("%q accepted", bad)
 		}

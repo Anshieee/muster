@@ -233,81 +233,6 @@ func TestDoctorRelayRequiredOnlyWithPeers(t *testing.T) {
 	}
 }
 
-func TestDoctorInboxIndex(t *testing.T) {
-	dir := t.TempDir()
-	bin := executable(t, dir)
-	file := filepath.Join(dir, "not-a-dir")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	index := filepath.Join(dir, "index")
-	if err := os.Mkdir(index, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	cases := []struct {
-		name string
-		vars map[string]string
-		skip string
-		want rowStatus
-	}{
-		{"unset under tmux is the retired default", map[string]string{"FLEET_TMUX_BIN": bin}, "", statusSkip},
-		{"stub has no inbox", map[string]string{"FLEET_RUNTIME": "stub"}, "", statusSkip},
-		{"--skip", map[string]string{"FLEET_TMUX_BIN": bin}, "inbox.index", statusSkip},
-		{"set to a file is still ignored and warned", map[string]string{"FLEET_TMUX_BIN": bin, "FLEET_INBOX_INDEX": file}, "", statusWarn},
-		{"set to a directory is ignored and warned", map[string]string{"FLEET_TMUX_BIN": bin, "FLEET_INBOX_INDEX": index}, "", statusWarn},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			env := testDoctorEnv(tc.vars)
-			if tc.skip != "" {
-				env.Skip[tc.skip] = true
-			}
-			rows := runChecks(context.Background(), env)
-			if row := rowByID(t, rows, "inbox.index"); row.Status != tc.want {
-				t.Fatalf("got %+v, want %s", row, tc.want)
-			}
-			if row := rowByID(t, rows, "inbox.mode-class"); row.Status != statusSkip {
-				t.Fatalf("mode-class must skip: the inbox route is retired: %+v", row)
-			}
-		})
-	}
-}
-
-// The #148 shape: an index that resolves but carries no permission-mode class
-// uses the inbox for nothing.
-func TestDoctorModeClass(t *testing.T) {
-	entry := func(class string) string {
-		b, _ := json.Marshal(map[string]string{
-			"socket": "s", "token_path": "/nonexistent/token-never-read", "started_at": "2026-01-01T00:00:00Z", "mode_class": class,
-		})
-		return string(b)
-	}
-	cases := []struct {
-		name    string
-		entries map[string]string
-		want    rowStatus
-	}{
-		{"all attestable", map[string]string{"1.json": entry("bypass"), "2.json": entry("prompting")}, statusPass},
-		{"missing class", map[string]string{"1.json": entry("bypass"), "2.json": entry("")}, statusWarn},
-		{"unrecognised class", map[string]string{"1.json": entry("yolo")}, statusFail},
-		{"empty index", map[string]string{"README": "not an entry"}, statusUnknown},
-		{"torn entry", map[string]string{"1.json": `{"socket":`}, statusWarn},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			for name, body := range tc.entries {
-				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if row := checkModeClass(dir); row.Status != tc.want {
-				t.Fatalf("got %+v, want %s", row, tc.want)
-			}
-		})
-	}
-}
-
 // The state.dir row answers "is this directory writable and private to its
 // owner" with the platform's own vocabulary: a POSIX mode and access(2) on
 // Unix, the directory's access list (privfs.Check) elsewhere. The rows that do
@@ -675,19 +600,12 @@ func TestDoctorNeverPrintsSecretsOrPaths(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
-	index := filepath.Join(dir, "index")
-	if err := os.Mkdir(index, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(index, "1.json"), []byte(`{"socket":"s","token_path":"/x","started_at":"2026-01-01T00:00:00Z","mode_class":"nope"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	cfg := writeTestConfig(t, dir, []testPrincipal{
 		{Name: "sup", Token: "SECRET-principal-token", Grants: grants("read")},
 	}, []testPeer{{Machine: "m2", URL: srv.URL, Token: "SECRET-peer-token"}})
 	vars := map[string]string{
 		"FLEET_MACHINE": "m1", "FLEET_CONFIG": cfg, "FLEET_TOKEN": "SECRET-env-token",
-		"FLEET_STATE_DIR": state, "FLEET_INBOX_INDEX": index, "FLEET_TMUX_BIN": executable(t, dir),
+		"FLEET_STATE_DIR": state, "FLEET_TMUX_BIN": executable(t, dir),
 		"FLEET_ADDR": "10.0.0.5:9000",
 	}
 	host := strings.TrimPrefix(srv.URL, "http://")
@@ -703,13 +621,6 @@ func TestDoctorNeverPrintsSecretsOrPaths(t *testing.T) {
 
 func TestDoctorIsReadOnly(t *testing.T) {
 	dir := t.TempDir()
-	index := filepath.Join(dir, "index")
-	if err := os.Mkdir(index, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(index, "1.json"), []byte(`{"socket":"s","token_path":"/x","started_at":"2026-01-01T00:00:00Z"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	cfg := writeTestConfig(t, dir, []testPrincipal{{Name: "sup", Token: "t", Grants: grants("read")}}, nil)
 	state := filepath.Join(dir, "state-not-created")
 
@@ -734,7 +645,7 @@ func TestDoctorIsReadOnly(t *testing.T) {
 	}
 	before := snapshot()
 	runDoctorTest(map[string]string{
-		"FLEET_CONFIG": cfg, "FLEET_STATE_DIR": state, "FLEET_INBOX_INDEX": index,
+		"FLEET_CONFIG": cfg, "FLEET_STATE_DIR": state,
 		"FLEET_TMUX_BIN": "/nonexistent",
 	}, "--offline")
 	if after := snapshot(); after != before {
@@ -759,7 +670,7 @@ func TestDoctorExitCodes(t *testing.T) {
 	if code, _, _ := runDoctorTest(warnOnly, "--bogus"); code != 2 {
 		t.Fatalf("unknown flag: exit %d, want 2", code)
 	}
-	if code, _, errOut := runDoctorTest(warnOnly, "--skip=inbox.idx"); code != 2 || !strings.Contains(errOut, "inbox.idx") {
+	if code, _, errOut := runDoctorTest(warnOnly, "--skip=no.such.row"); code != 2 || !strings.Contains(errOut, "no.such.row") {
 		t.Fatalf("a --skip naming no row must be a usage error: exit %d, %q", code, errOut)
 	}
 	if code, out, _ := runDoctorTest(warnOnly, "--help"); code != 0 || !strings.Contains(out, "usage") {

@@ -621,25 +621,6 @@ func TestModuleSend_StrandedTerminalTextSkipsModule(t *testing.T) {
 	_ = pastes
 }
 
-// Since #257 the inbox only ever sees a named inbox: the unset route, auto,
-// terminal and a module route never try it.
-func TestModuleSend_InboxEligibilityIgnoresModuleRoutes(t *testing.T) {
-	for _, tc := range []struct {
-		route fleet.Route
-		want  bool
-	}{
-		{"", false}, {fleet.RouteAuto, false}, {fleet.RouteInbox, true},
-		{fleet.RouteTerminal, false}, {modName, false},
-	} {
-		if got := inboxEligible(driver.SendOptions{Submit: true, Route: tc.route}); got != tc.want {
-			t.Errorf("route %q: inboxEligible = %v, want %v", tc.route, got, tc.want)
-		}
-		if got := inboxEligible(driver.SendOptions{Submit: false, Route: tc.route}); got {
-			t.Errorf("route %q without submit: inboxEligible = true, want false", tc.route)
-		}
-	}
-}
-
 // Many sessions sending at once: answers are matched by id, every send reaches
 // its own lane, and none waits on another.
 func TestModuleSend_ManySessionsConcurrent(t *testing.T) {
