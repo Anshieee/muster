@@ -76,43 +76,13 @@ fix the call. `muster doctor --principal=<name>` names the near half as
 rows `principals.supervisor` and `principals.relay`; the far half is that
 peer's own `doctor` run.
 
-**A verified deploy is not yet a usable inbox delivery path either
-(muster #122).** `deliversToInbox: true` on `GET /v1/runtimes` is
-contingent on `FLEET_INBOX_INDEX` being set on that machine — a deploy that
-verifies clean but never sets that variable runs with #119's resolver nil,
-and every delivery keeps falling through to the pane path exactly as #122
-found it doing in production. Setting it is an operator step this script
-does not perform and cannot: the directory it names, and what populates it,
-are machine-local facts this repository never commits (`cmd/muster`'s
-own doc comment names the variable; it does not name a value). Check
-`deliversToInbox` after any deploy you expect this path to be live on,
-rather than assuming a clean verify implies it — `muster doctor` reports
-it as row `inbox.index`, run under the service's own environment.
-
-**And `deliversToInbox: true` is still not a usable path unless the index
-carries a permission-mode class (muster #148).** Each index entry now has
-an optional `mode_class` naming the class its target session RUNS IN. Without
-it a send cannot be attested and falls back to the terminal path — silently,
-and while the flag still reads true. Until whatever populates that directory
-emits the field, expect a correctly-deployed machine to use the inbox for
-nothing at all. That is the intended state, not a fault: sending unattested is
-what caused #148, where 206 sends in three days were reported delivered and
-were in fact held by the receiver and dropped.
-
-Two things to check on a deploy you expect this path to be live on:
-
-- the index writer emits `mode_class`, and emits the class the session is
-  actually running in — a *wrong* class is held exactly as firmly as a missing
-  one, so a writer that guesses is worse than one that omits the field;
-- the resolver's `inbox_index.unattestable_entry` counter stops growing as the
-  writer rolls out. It exists precisely because "the field is not being
-  written" and "the fix did not take" are otherwise indistinguishable from
-  outside.
-
-`muster doctor` counts both from the index itself, as row
-`inbox.mode-class`: entries attestable, entries without a class, entries with
-an unrecognised one. That is one reading of the index on disk; the counters
-are what the running service actually met.
+**The inbox route is retired (muster #599).** `deliversToInbox` on
+`GET /v1/runtimes` is always `false`, and `FLEET_INBOX_INDEX` is deprecated and
+ignored: a machine that still sets it logs one startup warning and `muster
+doctor` reports row `inbox.index` as `warn` (`set but unused — remove it`). To
+finish removing the old path, unset the variable, stop the index writer, and
+move any remaining `route: "inbox"` caller to omitted/`auto`; see "Turning the
+inbox route off" below.
 
 **The resolver's index counters are read from `GET /v1/health`
 (muster #163),** under the terminal runtime's entry in `counters`, and
@@ -142,13 +112,12 @@ The counters are in memory: a reading covers only the window since that
 machine's `startedAt`. `inbox.fallback_no_mode_class` is the same class rollout
 seen per send rather than per index entry.
 
-**Rolling out the live-lane input contract (muster #257) — read this before
-the inbox section below.** Since #257 a session's live delivery lane is its only
-input path for `/input`, and `auto` never tries the inbox: the inbox is used only
-when a caller names it (`route: "inbox"`). Where the section below says an `auto`
-send goes through the inbox or falls back from it, read it as superseded by this
-paragraph; the rest of the inbox mechanics (the gate, the counters, the ledger)
-apply to a **named** inbox send.
+**Rolling out the live-lane input contract (muster #257, inbox retired by
+#599).** Since #257 a session's live delivery lane is its only input path for
+`/input`, and `auto` never tries the inbox. Since #599 the inbox route is
+retired entirely: `route: "inbox"` is refused `400 invalid` with nothing sent,
+and `FLEET_INBOX_INDEX` is deprecated and ignored. Older inbox sections below
+describe historical counters and an older peer, not a route this build delivers.
 
 - **Before this reaches a machine:** change any caller that falls back to
   driving the multiplexer **directly** whenever this service answers with a
@@ -210,93 +179,34 @@ with no config file, are on.
   practice: the shared token counts as holding the grant, so the gate has
   nothing to refuse.
 
-**Turning the inbox route on (muster #184) — what has to be true first, in
-this order.** Since #184 a send with no `route` is `auto`: anyone who does not
-hold the `human-relay` grant goes through the inbox whenever the session can take
-it. On a machine whose index emits no class that is nobody, so shipping this
-changes nothing there — the terminal carries every message, now with the
-`delivery.route` on the receipt and a label on every non-human message. Enabling
-the inbox is the operator step that follows, and it has an order:
+**Turning the inbox route off (muster #599) — unset the variable and stop the
+index writer.** The inbox route is retired and refused with a non-retryable
+`400 invalid` naming the replacement: omit `route` or use `auto`; the live lane
+delivers, and a send a session cannot take now is answered `deferred` with a
+`holdId`. `deliversToInbox` is reported `false` on every runtime and is
+deprecated (removed in the following release). To finish removing it:
 
-0. **A machine with no principal table needs one before this build (#196).**
-   The inbox route is not available without a table: with `FLEET_INBOX_INDEX`
-   set and `FLEET_CONFIG` unset, `muster` **refuses to start**, naming the
-   table. The reason is the one step 1 turns on — who relays a person's messages
-   has to be a grant the table holds, and a single-token machine has nothing
-   but a header any bearer of the token can set to say so. **Before you install
-   this build on a machine that sets `FLEET_INBOX_INDEX`, run `muster
-   doctor` there, under the service's own environment: row
-   `principals.human-relay` reads `fail` on exactly the machines that would
-   refuse to start.** Then either write a table
-   (`docs/install.md` step 5) and continue with step 1, or unset
-   `FLEET_INBOX_INDEX` to keep every delivery on the terminal path. A machine with
-   no table and no index is unaffected — it has no inbox route, so nothing is
-   diverted into a peer message — and its single-token relay keeps working as it
-   did.
-1. **Give the `human-relay` grant to the principal that relays a person's
-   messages, before any class is emitted.** Without it that principal is an
-   ordinary sender: once the inbox is live its messages arrive as **peer
-   messages**, which the receiving runtime treats as not coming from the user and
-   which cannot grant escalation — measured, a receiver refused an operator's
-   approval for exactly this reason. `muster doctor` runs offline and does
-   not read the running service's counters or its callers, so it cannot see who
-   actually relays a person's messages — but it can see the configuration that
-   makes the failure possible: row `principals.human-relay` warns when
-   `FLEET_INBOX_INDEX` is set, a principal table is configured and no principal
-   holds the grant (`--skip=principals.human-relay` where every caller is an
-   agent). It is a warning, never a failure — nothing is broken until an index
-   also emits a class. Two things it does not cover: a pass means *someone*
-   holds the grant, not that the holder is the principal that relays (a
-   `--principal` does not narrow it — that flag names the supervising client, and
-   the grant is deliberately outside the supervisor set); and in single-token mode
-   there is no grant to hold, so with an index set the row **fails** instead —
-   see step 0.
-2. **Have the index writer emit `mode_class`** (above). Until it does, a named
-   `route: "inbox"` send is refused and this is a no-op.
-3. **Take one live look** on throwaway sessions, from the receiver's side, before
-   trusting the counters — the things below are precisely what no offline test can
-   establish:
-   - an agent's message sent with `route: "inbox"` arrives as a peer message
-     carrying the sender's name and the runtime's own warning, and the receipt
-     says `delivered` on `delivery.route: "inbox"`;
-   - a human relay's `auto` message arrives as a plain, unlabelled user turn,
-     receipt `delivery.route: "module"` on a session with a live lane and
-     `"terminal"` otherwise;
-   - an agent's `auto` message to a session with no live lane arrives through the
-     terminal with its `[from: …]` line, receipt `terminal`;
-   - which of `inbox.confirmed_by_envelope` and `inbox.confirmed_by_origin_body`
-     moved — that is the transcript shape the runtime actually writes for a peer
-     message, which this repository has never seen;
-   - a receiver in the middle of a turn: how long its transcript takes to record
-     the message, against the 4-second confirmation window.
-4. **Then read the counters** on `GET /v1/health`, under the terminal runtime's
-   entry, summed across machines and remembering they are in memory since that
-   machine's `startedAt`:
-   - the **decline rate** — `inbox.attempted` minus the sends that wrote. Every
-     named inbox send the inbox declined before writing a byte (since #257 `auto`
-     does not try the inbox, so `route.auto_fallback` is gone). Read the reasons
-     in the `inbox.*` exits
-     (`fallback_no_mode_class`, `fallback_no_transcript`, `fallback_dial_failed`,
-     …); they sum to `inbox.attempted`, per ADR 150, with two more exits since
-     #184 (`fallback_no_transcript`, `unknown_partial_write`);
-   - the **unconfirmed rate** — `inbox.unconfirmed / inbox.written`. Written is
-     the sum of confirmed and unconfirmed. Near zero is healthy. Near one means the
-     matcher does not recognise what the runtime writes — every message is safe
-     (`unknown`, never resent) but the path is not doing its job — or receivers are
-     holding messages; step 3's transcript look tells which;
-   - `route.guard.*` — follow-ups the ledger answered instead of sending again
-     (`inbox_unconfirmed`), text kept out of the inbox because it was already
-     stranded in the composer (`terminal_unconfirmed`), and earlier writes found
-     recorded after all (`late_confirmed`). On a module lane, `module_unconfirmed`
-     counts a follow-up held from an earlier write the module could not confirm, and
-     `module_released` one let go because the session's transcript proved the write
-     never arrived (#491): the ratio says how often that proof is available.
+1. **Unset `FLEET_INBOX_INDEX`** on every machine and remove it from the
+   service's environment or unit. It is ignored when retired: startup logs one
+   warning naming the deprecation, and `muster doctor` reports row `inbox.index`
+   as `warn` (`FLEET_INBOX_INDEX is set but unused — remove it`), not a
+   requirement. The former principal-table requirement (#196) is retired too.
+2. **Stop the index writer** that populated the directory. `doctor` rows
+   `inbox.mode-class` and `principals.human-relay` are now `skip`: the retired
+   route reads no entries and no longer needs a `human-relay` grant.
+3. **Move callers to `auto`.** Replace any `route: "inbox"` request with no
+   route (or `auto`); a caller reading `delivery.route: "inbox"` or an inbox
+   `unknown` should be treated as talking to an older peer or a historical
+   record, never a current send.
+4. **Check the live-lane behavior** on throwaway sessions: an agent's `auto`
+   arrives through the live lane when one is live, otherwise the terminal with
+   its `[from: …]` line and receipt `delivery.route: "terminal"`; a human relay's
+   `auto` arrives as an unlabelled user turn (`"module"` on a live lane,
+   `"terminal"` otherwise).
 
-The permission-mode class gate itself (#148) is **unchanged** by #184. Its
-re-check, the evidence it rested on and what would reopen it are recorded in
-`docs/adr/184-route-by-sender.md`: the short version is that the measurement that
-prompted it covered no receiver running with permission prompts bypassed, which
-is the case the gate exists for.
+The permission-mode class check (#148) is retired with the inbox route. Existing
+code and historical counters remain for one release; see ADR 599 for the
+rationale.
 
 **One check this script — and `doctor` — cannot perform: whether the sender
 label actually renders (muster #158).** `/input`'s optional `from` object

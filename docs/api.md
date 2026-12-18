@@ -1737,7 +1737,7 @@ remembered id. `capabilities.reportsConversation` says whether a runtime looks.
 { "text": "…", "submit": true, "resumeIfStranded": false,
   "replaceIfStranded": false, "expect": "<composerDigest>",
   "from": { "agent": "…", "session": "…", "relayOfHuman": false },
-  "route": "auto" }   // or "terminal", "inbox", or an enabled module's name
+  "route": "auto" }   // or "terminal", or an enabled module's name ("inbox" is refused)
 ```
 
 Returns `200` with a **delivery receipt** — always `200`, even on refusal.
@@ -1747,10 +1747,12 @@ Returns `200` with a **delivery receipt** — always `200`, even on refusal.
 ```
 
 **`route`** (optional, #184) chooses the delivery path: `"auto"` (the default —
-omitted and `""` mean the same), `"terminal"`, `"inbox"` or — when the machine
-has enabled an optional external delivery module (#185) — that module's name.
-Anything else is a `400` naming every accepted value, before any driver is
-resolved.
+omitted and `""` mean the same), `"terminal"`, or — when the machine has enabled
+an optional external delivery module (#185) — that module's name. Anything else
+is a `400` naming every accepted value, before any driver is resolved. An
+explicit `"inbox"` is retired (#599) and answers `400 invalid` naming the
+replacement (`auto`, the live lane, and `deferred` with a `holdId`), with
+nothing sent; across a peer relay the owning machine answers the same refusal.
 
 - **A live lane is the session's only input path (#257).** A session whose
   `delivery.clientConnected` reads `true` has a live lane: every `/input` is
@@ -1766,8 +1768,9 @@ resolved.
 - **`submit` defaults to `true` (#257).** Leave it out and the text is
   submitted; send `"submit": false` only to stage text in the composer, which a
   session with a live lane refuses.
-- **`auto` never tries the inbox (#257).** The inbox is used only when you name
-  it with `route: "inbox"`.
+- **`auto` never tries the inbox (#257), and the inbox is retired (#599).** An
+  `auto` send takes the live lane or the terminal. `route: "inbox"` is a `400
+  invalid` naming `auto`, the live lane and `deferred`, with nothing sent.
 - **The label is mandatory for everyone but a human relay, on every route.** If
   you send no `from`, the service labels the message with the one fact it holds —
   the principal you authenticated as, and the machine your request entered — so
@@ -1784,26 +1787,23 @@ resolved.
 - **`route: "terminal"`** forces the composer. It is refused on a session with a
   live lane (above). A caller holding the `human-relay` grant is not labelled; any
   other caller is labelled with its principal when it sends no `from` that prints.
-- **`route: "inbox"`** insists on the inbox. When the session cannot take it the
-  receipt is **`refused`**, `delivery.route` is `inbox`, and the `reason` says
-  why and that **nothing was written** — the request is never quietly downgraded
-  to the terminal. `route: "inbox"` combined with `submit: false`,
-  `resumeIfStranded` or `replaceIfStranded` is a `400`: those name a composer the
-  inbox does not have.
+- **`route: "inbox"` is retired (muster #599).** The request is a non-retryable
+  `400 invalid` naming the replacement — omit `route` or use `auto`; the live
+  lane delivers, and a send the session cannot take now is answered `deferred`
+  with a `holdId` — and **nothing is sent**, never a quiet downgrade. Across a
+  peer relay the owning machine answers the same refusal.
 - **`route: "<module>"`** (#185) forces one enabled external delivery module.
   `submit: false`, `resumeIfStranded` or `replaceIfStranded` is a `400`, and when
   the session's module lane is not live right now the receipt is **`refused`**,
   says why and that **nothing was written** — never a quiet fall back to the
   terminal.
-- **A session is inbox-eligible** only when the machine has an inbox configured
-  and an index entry for the session, the entry names its permission-mode class
-  (#148), the text can be carried in a peer-message envelope that is guaranteed
-  to arrive intact, and the session's transcript can be located to confirm a
-  delivery against. `deliversToInbox` on `GET /v1/runtimes` is a statement about
-  wiring, not a promise about a send.
+- **No session is inbox-eligible since #599.** `deliversToInbox` on
+  `GET /v1/runtimes` is always `false`, and `FLEET_INBOX_INDEX` is deprecated and
+  ignored (startup warns when it is set; `doctor` reports it as `warn`).
 
-**`delivery.route`** names the path that produced the receipt: `inbox`,
-`terminal`, or `module` (#185) — in which case `delivery.module` names which. A
+**`delivery.route`** names the path that produced the receipt: `terminal`, or
+`module` (#185) — in which case `delivery.module` names which; `inbox` appears
+only on an older peer's receipt or a historical record (muster #599). A
 module that confirmed the runtime took the message answers **`queued`**, never
 `submitted`, and one that wrote it and cannot say whether it landed answers
 **`unknown` and is never followed by a second send of the same text on any
@@ -1852,8 +1852,8 @@ service's.
 | `stalled` | The session reads `working` and has drawn nothing for the whole stall bound (`state.stalled`, #391). **Nothing was written.** Not a `refused`: it does not clear by waiting | Do not send again — recover the session (client guide, *A session that stops drawing*) |
 | `ended` | The session's own process exited while the delivery was being confirmed (#411) — typically a `/quit` that worked. `reason` carries the exit status when known; it does not say the text was read. Nothing is kept for the session | **Do not retry** — there is no session to retry on. The structured exit is in `/v1/sessions/closed` |
 | `deferred` | The service **accepted** the text and holds it (#588): the session cannot take it now for a cause that clears by itself, so it is queued under `holdId` and written when the session can. **Nothing was written yet** | **Do not resend.** A repeat while the hold is open gets the same hold. Watch `delivery.released` / `delivery.ended` on the session's events, `GET …/holds` lists yours, `DELETE …/holds/{holdId}` cancels one |
-| `unknown` | Sent, outcome unverifiable. On `delivery.route: "terminal"` **the text may be sitting unsent** | On the terminal: the service finishes it itself once the session is idle (#589); a retry with `resumeIfStranded: true` is still accepted. On **`inbox`: do not** — the message may have arrived; see below |
-| `delivered` | The receiver's own transcript recorded the message as a peer message — reachable only on `delivery.route: "inbox"` | Done |
+| `unknown` | Sent, outcome unverifiable. On `delivery.route: "terminal"` **the text may be sitting unsent** | On the terminal: the service finishes it itself once the session is idle (#589); a retry with `resumeIfStranded: true` is still accepted. On a legacy **`inbox` receipt: do not** — the message may have arrived; see below |
+| `delivered` | The receiver's own transcript recorded the message as a peer message — legacy `delivery.route: "inbox"` receipts only (#599 retired the route) | Done |
 
 **`unknown` on the inbox (#184) means the message may have arrived, and it will
 not be sent again.** The inbox has no reply channel, so a clean write only proves
@@ -2845,10 +2845,9 @@ with the implementation is worse than one that admits where it does.
   switched off wherever it was measured): until it has, `inbox.unconfirmed`
   close to `inbox.written` means the matcher does not recognise what the runtime
   writes, not that messages are being lost.
-- **`deliversToInbox: true` does not imply any send will use the inbox.** Since
-  #148 a send also needs the target's permission-mode class from the
-  machine-local index; without it every send falls back while this flag still
-  reads true. On a machine whose index writer does not emit that field yet, that
-  is every send.
+- **`deliversToInbox` is always `false` and deprecated (muster #599).** The inbox
+  route is retired; the field stays on the wire for compatibility and is removed
+  in the following release. `FLEET_INBOX_INDEX` is ignored and reported as a
+  `warn` row by `doctor` when set; unset it and stop the index writer.
 - **`/v1/machines` and `/v1/runtimes` take no `scope`.** Every other plural
   endpoint does.

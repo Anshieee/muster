@@ -199,8 +199,9 @@ const (
 	// the sender is a human relay). Asked for by name on a session with a live
 	// delivery lane it is refused (#257).
 	RouteTerminal Route = "terminal"
-	// RouteInbox is the runtime's own messaging socket: the text arrives as a
-	// cross-session peer message, marked by the runtime as not from the user.
+	// RouteInbox is the retired inbox route (muster #599). It remains a value
+	// a receipt and older wire peers can carry, but a request that names it is
+	// refused with InboxRouteRefusal and never delivered.
 	RouteInbox Route = "inbox"
 	// RouteModule is the RECEIPT's name for a delivery an optional external
 	// delivery module carried (#185): the text arrived as the user's own turn,
@@ -227,6 +228,12 @@ func (r Route) Valid() bool {
 func (r Route) IsPath() bool {
 	return r == RouteTerminal || r == RouteInbox || r == RouteModule
 }
+
+// InboxRouteRefusal is the one wording every layer uses when an explicit
+// route:"inbox" request is refused (muster #599). It names the replacement:
+// omit route or use auto, whose live lane delivers, and a send the session
+// cannot take now is answered deferred with a holdId.
+const InboxRouteRefusal = `route "inbox" is deprecated and no longer available: omit "route" or use "auto"; the live lane delivers, and a send the session cannot take now is answered "deferred" with a holdId. Nothing was sent`
 
 // DeliveryPath is the receipt's account of how a send was carried out. It is
 // an object, not a bare string, so a later field (a delivery module's name,

@@ -281,12 +281,15 @@ func TestDeferred_ARefusalTimeWillNotFixStaysRefused(t *testing.T) {
 		"replaceIfStranded": {"text": "x", "replaceIfStranded": true},
 		"submit false":      {"text": "x", "submit": false},
 		"expect":            {"text": "x", "expect": "abc"},
-		"the inbox":         {"text": "x", "route": "inbox"},
 	} {
 		r := receiptOf(t, postInput(t, srv, "agent-token", nil, body))
 		if r.Outcome != fleet.OutcomeRefused || r.HoldID != "" {
 			t.Errorf("%s: %+v, want refused and no hold", name, r)
 		}
+	}
+	// #599: a request naming the inbox is refused with 400 invalid, never a receipt.
+	if resp := postInput(t, srv, "agent-token", nil, map[string]any{"text": "x", "route": "inbox"}); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("the inbox: status %d, want 400", resp.StatusCode)
 	}
 }
 

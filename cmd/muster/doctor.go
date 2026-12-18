@@ -70,12 +70,11 @@ func runTmuxVersion(ctx context.Context, bin string) (string, error) {
 //
 // This repository documents several ways an installation can verify clean and
 // still not work, and every one of them is silent: a principal table without
-// the keys grant (#68) verifies clean and then refuses every keypress; an
-// unset FLEET_INBOX_INDEX (#122) leaves every delivery falling through to the
-// pane path; an index whose entries carry no permission-mode class (#148)
-// reports deliversToInbox while nothing uses the inbox. A machine added to a
-// fleet once came up with a supervising principal that lacked one grant its
-// peers held, and nothing surfaced it for weeks.
+// the keys grant (#68) verifies clean and then refuses every keypress; a
+// machine added to a fleet once came up with a supervising principal that
+// lacked one grant its peers held, and nothing surfaced it for weeks. The
+// inbox checks (#122, #148) are historical since #599 retired the route; the
+// command still reports their rows so scripts find the deprecation.
 //
 // A deploy verifies by asking the running service what it IS. Nothing asked
 // whether what it is was complete. This command asks, one row per dependency,
@@ -540,10 +539,9 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 		}
 	}
 
-	// --- who relays a person's messages (#189) --------------------------------
-	// Its own row, after the grants block, because it reads two things that
-	// block does not: the inbox index and the runtime. --principal deliberately
-	// does not narrow it (see checkHumanRelay).
+	// --- who relays a person's messages (#189, retired with the inbox #599) ---
+	// Kept as a skip row so operators who scripted the ID still see why it no
+	// longer has a requirement to report.
 	c.add(checkHumanRelay(runtime, getenv("FLEET_INBOX_INDEX"), cfgFailed, cfg != nil, principals))
 	if row, ok := checkHumanRelayFor(cfgFailed, principals); ok {
 		c.add(row)
@@ -603,14 +601,9 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 
 	// --- inbox ----------------------------------------------------------------
 	indexDir := getenv("FLEET_INBOX_INDEX")
-	indexRow := checkInboxIndex(runtime, indexDir)
-	c.add(indexRow)
-	if c.last().Status != statusPass {
-		c.add(doctorRow{ID: "inbox.mode-class", Status: statusSkip,
-			Summary: "undecidable until inbox.index passes", Refs: []int{148}})
-	} else {
-		c.add(checkModeClass(indexDir))
-	}
+	c.add(checkInboxIndex(runtime, indexDir))
+	c.add(doctorRow{ID: "inbox.mode-class", Status: statusSkip,
+		Summary: "the inbox route is retired (#599); no index entries are read", Refs: []int{148, 599}})
 
 	// --- delivery modules (#185) -----------------------------------------------
 	c.add(checkDeliveryModules(getenv))
@@ -1125,74 +1118,29 @@ func checkRelay(principals []service.Principal, named string, peerCount int) doc
 // "Does anyone hold it" is the question the row can answer; "is the holder the
 // right one" is not, and a pass says so.
 //
-// Single-token mode is the other half (#196, ruled on #195). It has no
-// per-caller identity, so there is no grant to hold — and the only way left to
-// say "this is a person" is a header any bearer of the token can set. So the
-// inbox route is not available there at all: the service refuses to start with
-// FLEET_INBOX_INDEX set and no principal table (requireTableForInbox), and this
-// row FAILS for that shape, under ADR 160's meaning of fail — "the service will
-// refuse to start". A single-token machine with no index is unaffected and
-// skips above: nothing is diverted into a peer message when there is no inbox.
+// Since #599 the inbox route is retired and FLEET_INBOX_INDEX is ignored, so
+// the former #196 principal-table requirement is retired too. The row remains
+// as a skip explaining that who holds human-relay is no longer an inbox
+// requirement, so scripts that name the ID still find it.
 func checkHumanRelay(runtime, indexDir string, cfgFailed, tableMode bool, principals []service.Principal) doctorRow {
-	row := doctorRow{ID: "principals.human-relay", Refs: []int{184, 189, 195, 196}}
+	row := doctorRow{ID: "principals.human-relay", Refs: []int{184, 189, 195, 196, 599}}
 	switch {
 	case cfgFailed:
 		row.Status = statusSkip
 		row.Summary = "undecidable until config.load passes"
-		return row
 	case runtime != "tmux":
 		row.Status = statusSkip
 		row.Summary = fmt.Sprintf("FLEET_RUNTIME=%s has no inbox delivery path", runtime)
-		return row
-	case indexDir == "":
+	case indexDir != "":
+		// #599: the index is set but unused, so its old principal-table
+		// requirement is retired. The row stays as a skip rather than failing
+		// or warning about a route no delivery can take.
 		row.Status = statusSkip
-		row.Summary = "FLEET_INBOX_INDEX unset — no delivery takes the inbox route, so who relays a person's messages does not matter here"
-		return row
-	case requireTableForInbox(indexDir, tableMode) != nil:
-		row.Status = statusFail
-		row.Summary = inboxNeedsTableSummary + " — the service refuses to start"
-		row.Detail = inboxNeedsTableRemedy + ". Single-token mode has no per-caller identity, so there is no " +
-			"human-relay grant to hold there; --skip=principals.human-relay hides this row but the service still refuses"
-		return row
+		row.Summary = "FLEET_INBOX_INDEX is set but unused — the inbox route is retired, so who holds human-relay is not an inbox requirement"
+	default:
+		row.Status = statusSkip
+		row.Summary = "FLEET_INBOX_INDEX unset — the inbox route is retired, so who relays a person's messages does not route sends here"
 	}
-
-	var holders []string
-	for _, p := range principals {
-		if p.Allows(service.GrantHumanRelay) {
-			holders = append(holders, p.Name)
-		}
-	}
-	// A principal that names persons in humanRelayFor (#524) relays a person's
-	// messages too, for those persons only, and only while it can have a claim
-	// honoured. It answers "does anyone relay a person" as the grant does; the
-	// per-entry findings are the principals.human-relay-for row's.
-	var forPersons []string
-	for _, p := range principals {
-		if len(p.HumanRelayFor) > 0 && p.Allows(service.GrantActingPerson) && !p.Allows(service.GrantHumanRelay) {
-			forPersons = append(forPersons, p.Name)
-		}
-	}
-	if len(holders) == 0 && len(forPersons) > 0 {
-		row.Status = statusPass
-		row.Summary = "human-relay held for listed persons by " + quoteAll(forPersons)
-		row.Detail = "humanRelayFor names the persons whose input arrives as the user's own turn; input from " +
-			"anyone else through that principal stays labelled"
-		row.Refs = append(row.Refs, 524)
-		return row
-	}
-	if len(holders) > 0 {
-		row.Status = statusPass
-		row.Summary = "human-relay held by " + quoteAll(holders)
-		row.Detail = "this row cannot tell which caller relays a person's messages — check the holder is that one; " +
-			"--principal does not narrow it"
-		return row
-	}
-	row.Status = statusWarn
-	row.Summary = "FLEET_INBOX_INDEX is set but no principal holds human-relay — a person's relayed message will arrive as a peer message once an index emits a class"
-	row.Detail = "the receiving runtime treats a peer message as not coming from the user, and it cannot grant escalation. " +
-		"Grant human-relay to the principal that relays a person's messages BEFORE the index writer emits mode_class " +
-		"(docs/deploy.md, \"Turning the inbox route on\"). Nothing is broken until a class is emitted; " +
-		"--skip=principals.human-relay silences it where every caller is an agent"
 	return row
 }
 
@@ -2173,41 +2121,29 @@ func joinInts(ns []int) string {
 }
 
 func checkInboxIndex(runtime, dir string) doctorRow {
-	row := doctorRow{ID: "inbox.index", Refs: []int{122}}
+	row := doctorRow{ID: "inbox.index", Refs: []int{122, 599}}
 	if runtime != "tmux" {
 		row.Status = statusSkip
 		row.Summary = fmt.Sprintf("FLEET_RUNTIME=%s has no inbox delivery path", runtime)
 		return row
 	}
 	if dir == "" {
-		row.Status = statusWarn
-		row.Summary = "FLEET_INBOX_INDEX unset — every delivery uses the pane path"
-		row.Detail = "right for a machine with no index writer; on one you expect to deliver to an inbox, " +
-			"this is #122. --skip=inbox.index silences it where it is deliberate"
+		row.Status = statusSkip
+		row.Summary = "FLEET_INBOX_INDEX unset — the intended state; the inbox route is retired"
+		row.Detail = "deliveries use auto (the live lane when available, otherwise the terminal)"
 		return row
 	}
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
-		row.Status = statusFail
-		row.Summary = "FLEET_INBOX_INDEX is set but does not name a directory"
-		return row
-	}
-	f, err := os.Open(dir)
-	if err != nil {
-		row.Status = statusFail
-		row.Summary = "FLEET_INBOX_INDEX is not readable by this user"
-		return row
-	}
-	f.Close()
-	row.Status = statusPass
-	row.Summary = "FLEET_INBOX_INDEX names a readable directory"
+	row.Status = statusWarn
+	row.Summary = inboxIndexDeprecatedSummary
+	row.Detail = "the inbox route is deprecated and refused (#599), so this variable is ignored. " +
+		"Unset FLEET_INBOX_INDEX and stop the index writer (docs/deploy.md)"
 	return row
 }
 
-// checkModeClass is the one place anything in this repository lists the inbox
-// index directory. The resolver deliberately never does (inboxresolver.go);
-// a diagnostic that reports "how many entries are attestable" has to. It
-// parses each entry and reads no further — token_path is never followed.
+// checkModeClass is retained for direct tests of the historical #148 shape;
+// since #599 doctor reports inbox.mode-class as skip and no delivery reads the
+// index. It parses each entry and reads no further — token_path is never
+// followed.
 func checkModeClass(dir string) doctorRow {
 	row := doctorRow{ID: "inbox.mode-class", Refs: []int{148}}
 	entries, err := os.ReadDir(dir)
@@ -2253,8 +2189,8 @@ func checkModeClass(dir string) doctorRow {
 	case missing > 0:
 		row.Status = statusWarn
 		row.Summary = counts
-		row.Detail = "an entry without mode_class cannot be attested, so its sends use the pane path while " +
-			"deliversToInbox still reads true — the intended day-one state until the writer emits the field"
+		row.Detail = "an entry without mode_class cannot be attested; the inbox route is retired (#599), " +
+			"so this check is historical and no delivery reads the entry"
 	case torn > 0:
 		row.Status = statusWarn
 		row.Summary = counts

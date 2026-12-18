@@ -1922,8 +1922,9 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 // not as "auto": an owning peer built before #184 knows only "" and "terminal"
 // and rejects anything else with a 400, so naming a value it may not know for a
 // send that never asked for one would break exactly the callers that changed
-// nothing. An explicit "inbox" is sent as itself — and an older peer's 400 is
-// the right answer to it, never a silent downgrade to the terminal.
+// nothing. An explicit "inbox" is sent as itself so the machine that owns the
+// session answers with the #599 deprecation refusal (an older peer's own 400
+// is the right answer too), never a silent downgrade to the terminal.
 //
 // Kept as its own function so the ONE place this type becomes that string is
 // visible in a diff, rather than an inline expression easy to re-derive wrong
@@ -1964,7 +1965,7 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// prevent. Since #257 a human relay's auto is NOT rewritten on the entering
 	// machine: it crosses as auto with the human-relay assertion header, and the
 	// owner (which alone can see the session's lane) decides. "inbox" is
-	// forwarded verbatim, so an owner that cannot honour it answers, rather than
+	// forwarded verbatim, so the owner answers with its #599 refusal rather than
 	// this driver deciding for it.
 	body := struct {
 		Text              string             `json:"text"`

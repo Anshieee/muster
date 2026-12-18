@@ -250,11 +250,11 @@ func TestDoctorInboxIndex(t *testing.T) {
 		skip string
 		want rowStatus
 	}{
-		{"unset under tmux is named", map[string]string{"FLEET_TMUX_BIN": bin}, "", statusWarn},
+		{"unset under tmux is the retired default", map[string]string{"FLEET_TMUX_BIN": bin}, "", statusSkip},
 		{"stub has no inbox", map[string]string{"FLEET_RUNTIME": "stub"}, "", statusSkip},
 		{"--skip", map[string]string{"FLEET_TMUX_BIN": bin}, "inbox.index", statusSkip},
-		{"set to a file", map[string]string{"FLEET_TMUX_BIN": bin, "FLEET_INBOX_INDEX": file}, "", statusFail},
-		{"set to a directory", map[string]string{"FLEET_TMUX_BIN": bin, "FLEET_INBOX_INDEX": index}, "", statusPass},
+		{"set to a file is still ignored and warned", map[string]string{"FLEET_TMUX_BIN": bin, "FLEET_INBOX_INDEX": file}, "", statusWarn},
+		{"set to a directory is ignored and warned", map[string]string{"FLEET_TMUX_BIN": bin, "FLEET_INBOX_INDEX": index}, "", statusWarn},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -266,10 +266,8 @@ func TestDoctorInboxIndex(t *testing.T) {
 			if row := rowByID(t, rows, "inbox.index"); row.Status != tc.want {
 				t.Fatalf("got %+v, want %s", row, tc.want)
 			}
-			if tc.want != statusPass {
-				if row := rowByID(t, rows, "inbox.mode-class"); row.Status != statusSkip {
-					t.Fatalf("mode-class must skip when inbox.index does not pass: %+v", row)
-				}
+			if row := rowByID(t, rows, "inbox.mode-class"); row.Status != statusSkip {
+				t.Fatalf("mode-class must skip: the inbox route is retired: %+v", row)
 			}
 		})
 	}

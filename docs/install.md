@@ -497,20 +497,13 @@ order of this page and the order of its output are the same.
    `push-list` (`muster machine-list push`), and applies at once. See
    [`machine-list.md`](machine-list.md).
 
-7. **Inbox delivery, if this machine has an index writer** —
-   `FLEET_INBOX_INDEX`. Absent means every delivery uses the pane path, which is
-   correct on a machine with nothing populating an index and is #122 on a
-   machine you expected to deliver to an inbox. Where it is set, the writer
-   must emit `mode_class` for each entry, and emit the class the session is
-   actually running in — an entry without one cannot be attested and is sent
-   through the pane path (#148). **Setting it requires a principal table
-   (step 5): with none, the service refuses to start (#196)** — who relays a
-   person's messages has to be a grant the table holds, not a header a caller
-   sets. The principal that relays a person's messages must also hold
-   `human-relay` **before** the writer emits a class — otherwise its messages
-   arrive through the inbox as peer messages (#184; `docs/deploy.md`, "Turning
-   the inbox route on"). Rows: `inbox.index`, `inbox.mode-class`,
-   `principals.human-relay` (fails when an index is set and there is no table).
+7. **Inbox delivery is retired (muster #599).** Leave `FLEET_INBOX_INDEX` unset
+   and do not run an index writer. When set it is deprecated and ignored:
+   startup logs one warning naming the deprecation, `doctor` reports row
+   `inbox.index` as `warn` (`FLEET_INBOX_INDEX is set but unused — remove it`),
+   and `inbox.mode-class` and `principals.human-relay` are `skip`. The former
+   principal-table requirement (#196) is retired with it. See `docs/deploy.md`,
+   "Turning the inbox route off".
 
    **Optional external delivery modules** — `FLEET_DELIVERY_MODULES` (#185). A
    module is a separate helper program that delivers a message by a channel other
@@ -663,7 +656,9 @@ order of this page and the order of its output are the same.
    never prints a token, a path or a peer address, so its output can be pasted
    into an issue as it is. `--json` is for scripts; `--offline` skips the peer
    probe; `--skip=<row>` marks a row deliberate (for example
-   `--skip=inbox.index` on a machine without an index writer).
+   `--skip=inbox.index` on a machine without an index writer; since #599 the
+   inbox route is retired and `inbox.index` is a `warn` only if the variable is
+   still set).
 
    One row is always `unknown` for now: `peer.<m>.grants`. Whether a peer
    grants this machine `keys` is not readable from this machine (#106) — run

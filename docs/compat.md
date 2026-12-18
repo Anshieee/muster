@@ -453,5 +453,5 @@ not needed. If one is ever needed it gets a new issue. Not built:
 
 Also outside every version of this command, on purpose: paths that register a bridge with an outside
 service (a check never attaches one, so the remote-control checks are static or negative-only), the
-inbox path, and quota and API-error screens, which cannot be produced on demand and are checked as
-wording only.
+retired inbox path (muster #599 refused `route: "inbox"` for new sends), and quota and API-error
+screens, which cannot be produced on demand and are checked as wording only.

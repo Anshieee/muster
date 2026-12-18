@@ -188,7 +188,7 @@ func inboxAnswered(r fleet.DeliveryReceipt) inboxResult {
 // either failing is that same final refusal.
 func (d *Driver) sendViaInbox(ctx context.Context, ref fleet.SessionRef, text string, opts driver.SendOptions) (inboxResult, error) {
 	if d.inboxResolver == nil {
-		return inboxResult{Why: "this machine has no inbox delivery configured"}, nil
+		return inboxResult{Why: fleet.InboxRouteRefusal}, nil
 	}
 	from := opts.From
 	// #150: from here on, every return below increments exactly one exit
