@@ -474,6 +474,19 @@ func TestCompatBrokenSyntheticCandidates(t *testing.T) {
 		}
 	})
 
+	t.Run("a placeholder painted in a grey foreground reads as empty", func(t *testing.T) {
+		// The light themes paint the suggestion grey and set no dim attribute (#606).
+		rep, exit := runFake(t, python, map[string]string{"FAKE_PLACEHOLDER": "grey"}, "F-COMPOSER", "F-MLDRAFT")
+		for _, id := range []string{"F-COMPOSER", "F-MLDRAFT"} {
+			if !strings.HasPrefix(rep[id], "pass") {
+				t.Errorf("%s = %s", id, rep[id])
+			}
+		}
+		if exit != 0 {
+			t.Errorf("exit %d, want 0", exit)
+		}
+	})
+
 	t.Run("a placeholder that is not dim is read as a draft", func(t *testing.T) {
 		// The driver tells a placeholder from typed text by its dimness, so a
 		// placeholder painted without it reads as a draft — and an empty composer
