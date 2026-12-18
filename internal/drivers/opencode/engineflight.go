@@ -1,0 +1,191 @@
+package opencode
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+)
+
+// Bounding what the driver asks of one runtime (muster #562).
+//
+// A runtime that is slow to answer a message read must be asked LESS, not more:
+// every caller that gives up and asks again adds a second whole-record
+// serialisation to a process that is still doing the first (cancelling the
+// driver's side does not stop the runtime's work). Two bounds, both applied in do
+// and so to every request the driver makes of an engine except the /event stream,
+// which is opened outside it:
+//
+//   - A read of a session's message list is shared. While one is in flight for a
+//     path, a caller of the same path joins it instead of sending its own, and
+//     each decodes the one answer into its own value. A caller's own deadline ends
+//     only its wait, never the request, so the next caller joins rather than adds.
+//   - At most engineMaxInflight requests of any kind are in flight to one runtime;
+//     a caller past the cap waits for a place, bounded by its own context.
+//
+// # When a read may be joined
+//
+// Only a read that started after the last thing that could have changed the
+// answer: the status cache's record generation moves on every bus event that says
+// a record changed and on every write of the driver's own (statuscache.go), and a
+// flight is joined only under the generation it started in. A caller that arrives
+// after the generation moved is not handed an answer read before the change; it
+// waits for the running read to end and shares ONE read started after it. So per
+// path there is never more than one request running and one waiting to start,
+// however fast the events come.
+
+const (
+	// engineMaxInflight is the most requests of one runtime in flight at once.
+	engineMaxInflight = 16
+	// engineFlightMax bounds one shared read. It is longer than any caller's own
+	// bound, so the request is not what a caller's deadline cuts short, and is
+	// the longest a request for a message list stays on a runtime.
+	engineFlightMax = 30 * time.Second
+)
+
+// isMessageListPath reports whether path reads a session's whole message list (or
+// a tail of it): /session/<id>/message, with or without a query, and not the
+// route of one message under it.
+func isMessageListPath(path string) bool {
+	p := pathOnly(path)
+	if !strings.HasPrefix(p, "/session/") || !strings.HasSuffix(p, "/message") {
+		return false
+	}
+	return strings.Count(strings.TrimPrefix(p, "/"), "/") == 2
+}
+
+// msgFlight is one read of a message list on its way to every caller waiting on it.
+type msgFlight struct {
+	gen  uint64
+	done chan struct{}
+	raw  json.RawMessage
+	err  error
+}
+
+// msgSlot is the reads of one path on one server: the one running, and the one
+// that will start the moment it ends.
+type msgSlot struct {
+	cur, next *msgFlight
+}
+
+// joinMessageRead returns the flight a caller of path waits on, and whether this
+// caller is the one that must start it (cur was empty).
+func (c *statusCache) joinMessageRead(path string) (fl *msgFlight, start bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.msgSlots == nil {
+		c.msgSlots = map[string]*msgSlot{}
+	}
+	s := c.msgSlots[path]
+	if s == nil {
+		s = &msgSlot{}
+		c.msgSlots[path] = s
+	}
+	switch {
+	case s.cur == nil:
+		s.cur = &msgFlight{gen: c.recGen, done: make(chan struct{})}
+		return s.cur, true
+	case s.cur.gen == c.recGen:
+		return s.cur, false
+	case s.next != nil:
+		// It starts after this caller arrived, which is all freshness asks.
+		return s.next, false
+	default:
+		s.next = &msgFlight{done: make(chan struct{})}
+		return s.next, false
+	}
+}
+
+// endMessageRead closes cur and hands the slot to the flight waiting behind it,
+// returning that flight when one has to be started.
+func (c *statusCache) endMessageRead(path string, fl *msgFlight) *msgFlight {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.msgSlots[path]
+	if s == nil || s.cur != fl {
+		return nil
+	}
+	s.cur = nil
+	if s.next == nil {
+		delete(c.msgSlots, path)
+		return nil
+	}
+	s.cur, s.next = s.next, nil
+	s.cur.gen = c.recGen
+	return s.cur
+}
+
+// runMessageRead sends one shared read and then starts the one queued behind it.
+func (d *Driver) runMessageRead(srv *server, path string, fl *msgFlight) {
+	for fl != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), engineFlightMax)
+		var raw json.RawMessage
+		fl.err = d.exchangeBounded(ctx, srv, "GET", path, nil, &raw, false)
+		cancel()
+		if fl.err == nil {
+			fl.raw = raw
+		}
+		close(fl.done)
+		fl = srv.status.endMessageRead(path, fl)
+	}
+}
+
+// coalescedGet is do for a read of a message list.
+func (d *Driver) coalescedGet(ctx context.Context, srv *server, path string, out any) error {
+	started := time.Now()
+	fl, start := srv.status.joinMessageRead(path)
+	if start {
+		go d.runMessageRead(srv, path, fl)
+	}
+	select {
+	case <-fl.done:
+	case <-ctx.Done():
+		// The caller's own time ran out; the request goes on for whoever joins it.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(context.Cause(ctx), context.Canceled) {
+			d.noteTimeout(srv, time.Since(started))
+		}
+		return &fleet.Error{
+			Kind:      fleet.ErrorUnreachable,
+			Message:   fmt.Sprintf("no answer from the local opencode server: %v", ctx.Err()),
+			Machine:   d.machine,
+			Retryable: true,
+		}
+	}
+	if fl.err != nil {
+		return fl.err
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(fl.raw, out); err != nil {
+		return fmt.Errorf("opencode: decoding response from GET %s: %w", path, err)
+	}
+	return nil
+}
+
+// slots is the semaphore that caps requests in flight to this server.
+func (s *server) slots() chan struct{} {
+	s.slotOnce.Do(func() { s.slotCh = make(chan struct{}, engineMaxInflight) })
+	return s.slotCh
+}
+
+// exchangeBounded is exchange under the per-runtime cap.
+func (d *Driver) exchangeBounded(ctx context.Context, srv *server, method, path string, body, out any, note bool) error {
+	slots := srv.slots()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		return &fleet.Error{
+			Kind:      fleet.ErrorUnreachable,
+			Message:   fmt.Sprintf("opencode: %s %s: waited for a place among the runtime's requests: %v", method, pathOnly(path), ctx.Err()),
+			Machine:   d.machine,
+			Retryable: true,
+		}
+	}
+	return d.exchange(ctx, srv, method, path, body, out, note)
+}

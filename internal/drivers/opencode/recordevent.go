@@ -47,7 +47,13 @@ import (
 // part updates is one read.
 const recordWindow = 250 * time.Millisecond
 
-// recordGrew opens a session's window if none is open.
+// recordWindowMax is the longest the window grows to while the runtime's reads take
+// longer than it (muster #562): a slow runtime is asked less often, not more.
+const recordWindowMax = 5 * time.Second
+
+// recordGrew opens a session's window if none is open. While the read a window
+// ended in is still in flight it opens nothing: it notes that the record moved
+// again, and the read's end opens the one window that says so.
 func (s *subscription) recordGrew(ref fleet.SessionRef) {
 	s.mu.Lock()
 	t := s.track[ref.ID]
@@ -55,55 +61,92 @@ func (s *subscription) recordGrew(ref fleet.SessionRef) {
 		t = &sessionTrack{}
 		s.track[ref.ID] = t
 	}
+	if t.recordReading {
+		t.recordDirty = true
+		s.mu.Unlock()
+		return
+	}
 	if t.recordArmed {
 		s.mu.Unlock()
 		return
 	}
 	t.recordArmed = true
+	delay := t.recordDelay
+	if delay < recordWindow {
+		delay = recordWindow
+	}
 	s.mu.Unlock()
-	time.AfterFunc(recordWindow, func() { s.recordWindowEnd(ref) })
+	time.AfterFunc(delay, func() { s.recordWindowEnd(ref) })
 }
 
 // recordWindowEnd closes a session's window: it mints the cursor and says so.
 func (s *subscription) recordWindowEnd(ref fleet.SessionRef) {
-	// Disarmed BEFORE the read, so a hint that arrives while the runtime is being
-	// asked opens the next window instead of being absorbed into one whose read
-	// may already have missed it.
-	s.mu.Lock()
-	if t := s.track[ref.ID]; t != nil {
-		t.recordArmed = false
-	}
-	s.mu.Unlock()
-
-	if s.ctx.Err() != nil {
-		return
-	}
-	if _, ok := s.d.wasSeen(ref.ID); !ok {
-		return
-	}
-	ctx, cancel := context.WithTimeout(s.ctx, busReadTimeout)
-	cursor, started, err := s.d.recordHead(ctx, ref)
-	cancel()
-	if err != nil || cursor == "" || s.ctx.Err() != nil {
-		return
-	}
-
+	// At most one read per session is in flight (muster #562). The window is
+	// disarmed and the read marked in one step, so a hint that arrives while the
+	// runtime is being asked is held as dirty and opens the next window when the
+	// read ends, rather than a window of its own whose read would overlap this one.
 	s.mu.Lock()
 	t := s.track[ref.ID]
 	if t == nil {
 		t = &sessionTrack{}
 		s.track[ref.ID] = t
 	}
-	if t.recordLast == cursor {
-		s.mu.Unlock()
-		return
-	}
-	t.recordLast = cursor
+	t.recordArmed = false
+	t.recordReading = true
 	s.mu.Unlock()
 
-	s.push(fleet.Event{
-		Machine: s.d.machine,
-		Kind:    fleet.EventSessionRecord,
-		Payload: fleet.SessionRecordPayload{Ref: ref, StartedAt: &started, Cursor: cursor},
-	})
+	began := time.Now()
+	cursor, started, ok := s.readRecordHead(ref)
+
+	s.mu.Lock()
+	took := time.Since(began)
+	t.recordReading = false
+	// A read slower than the window backs the next window off to that long, up to a
+	// ceiling; a quick one brings it back.
+	switch {
+	case took > recordWindow:
+		t.recordDelay = took
+		if t.recordDelay > recordWindowMax {
+			t.recordDelay = recordWindowMax
+		}
+	default:
+		t.recordDelay = 0
+	}
+	again := t.recordDirty && s.ctx.Err() == nil
+	t.recordDirty = false
+	send := false
+	if ok && s.ctx.Err() == nil && t.recordLast != cursor {
+		t.recordLast = cursor
+		send = true
+	}
+	s.mu.Unlock()
+
+	if send {
+		s.push(fleet.Event{
+			Machine: s.d.machine,
+			Kind:    fleet.EventSessionRecord,
+			Payload: fleet.SessionRecordPayload{Ref: ref, StartedAt: &started, Cursor: cursor},
+		})
+	}
+	if again {
+		s.recordGrew(ref)
+	}
+}
+
+// readRecordHead is the read a window ends in. ok is false when there is no cursor
+// to give: the session is parked, gone or unreadable, or the subscription ended.
+func (s *subscription) readRecordHead(ref fleet.SessionRef) (cursor string, started time.Time, ok bool) {
+	if s.ctx.Err() != nil {
+		return "", time.Time{}, false
+	}
+	if _, seen := s.d.wasSeen(ref.ID); !seen {
+		return "", time.Time{}, false
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, busReadTimeout)
+	cursor, started, err := s.d.recordHead(ctx, ref)
+	cancel()
+	if err != nil || cursor == "" || s.ctx.Err() != nil {
+		return "", time.Time{}, false
+	}
+	return cursor, started, true
 }

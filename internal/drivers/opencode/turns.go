@@ -153,10 +153,11 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 // widens until it does, and a record that does not hold the cursor's anchor even
 // when read whole is the caller's stale belief.
 func (d *Driver) readTurnRecords(ctx context.Context, srv *server, id string, fromCursor bool, anchor string, limit int) ([]turnRec, error) {
+	// A cursor with no anchor is "from the start", which the tail window answers when
+	// the record is short, and which widens to the whole record only when it is not
+	// (muster #562): a poll with a cursor minted on an empty record, in the first turn
+	// of a session, no longer reads everything on every call.
 	window := turnsWindowStart
-	if fromCursor && anchor == "" {
-		window = 0 // "from the start" is the whole record
-	}
 	for {
 		path := "/session/" + url.PathEscape(id) + "/message"
 		if window > 0 {
