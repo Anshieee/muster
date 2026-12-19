@@ -975,9 +975,20 @@ func (d *Driver) announceProcessGone(srv *server) {
 			Machine: d.machine,
 			Kind:    fleet.EventSessionClosed,
 			Payload: fleet.SessionStatePayload{Ref: ref, State: fleet.InferredState(fleet.StatusDead,
-				d.exitedEvidence(srv), nil), FinalUsage: d.finalOfLive(id, cred)},
+				d.exitedEvidence(srv), d.exitTime(srv)), FinalUsage: d.finalOfLive(id, cred)},
 		})
 	}
+}
+
+// exitTime is when the process behind srv exited, for the Since of a dead session
+// (muster #626): the client and any reader of the event can tell how long it has been
+// gone. nil while the process is unknown or has not exited.
+func (d *Driver) exitTime(srv *server) *fleet.Timestamp {
+	if srv == nil || srv.proc == nil || !srv.proc.exited() {
+		return nil
+	}
+	at := srv.proc.exitedAt
+	return &at
 }
 
 // endSubscriptions ends every open stream; Shutdown calls it.
