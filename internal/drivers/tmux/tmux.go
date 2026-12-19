@@ -7366,15 +7366,29 @@ func (d *Driver) settleQuota(sessions []fleet.Session, creds []string, now time.
 func (d *Driver) settleCredential(credential string, sessions []fleet.Session, idx []int, now time.Time) bool {
 	var sawLimit, sawWorking bool
 	var hint string
+	// refused: the sessions sitting on the sign-in-required screen; working:
+	// the ones seen working (muster #614).
+	var refused, working []string
 	for _, i := range idx {
 		switch sessions[i].State.Status {
 		case fleet.StatusQuotaBlocked:
+			// A session rewritten to quota_blocked because of a REFUSED
+			// credential is the driver's own fact read back, not a notice on a
+			// screen: it is not a usage limit and says nothing new.
+			if q := sessions[i].State.Quota; q != nil && q.Cause == fleet.QuotaCauseCredentialRefused {
+				break
+			}
 			sawLimit = true
 			if q := sessions[i].State.Quota; q != nil && q.ResetHint != "" {
 				hint = q.ResetHint
 			}
 		case fleet.StatusWorking:
 			sawWorking = true
+			working = append(working, sessions[i].ID)
+		case fleet.StatusWaitingInput:
+			if p := sessions[i].State.Prompt; p != nil && p.Kind == fleet.PromptSignInRequired {
+				refused = append(refused, sessions[i].ID)
+			}
 		}
 	}
 	// What the runtime's own records say about the credential, settled once for
@@ -7383,7 +7397,7 @@ func (d *Driver) settleCredential(credential string, sessions []fleet.Session, i
 	var quotaRecord apiErrorFact
 	quotaVerdict := recordUnavailable
 	read := false
-	if q, _ := d.quotaBlockFor(credential); q != nil || sawLimit {
+	if q, _ := d.quotaBlockFor(credential); q != nil || sawLimit || len(refused) > 0 {
 		members := make([]fleet.Session, len(idx))
 		for k, i := range idx {
 			members[k] = sessions[i]
@@ -7397,6 +7411,7 @@ func (d *Driver) settleCredential(credential string, sessions []fleet.Session, i
 		// changed since is the refusal the block was about, not a new one.
 		d.noteServed(credential, now, now)
 	}
+	d.noteRefusal(credential, refused, working, sawWorking || quotaVerdict == recordCleanTurn)
 	d.noteQuotaBlock(credential, sawLimit, hint, sawWorking, quotaRecord, quotaVerdict, now)
 
 	// Apply it. A session that reads idle on a credential that is refusing work
@@ -7545,6 +7560,19 @@ type quotaAccount struct {
 	// A block or a refusal dated before it is history. Memory only: a restarted
 	// driver reads it back from the records on its first full listing.
 	served time.Time
+	// generation is the credential store's modification time when a refused
+	// block began (muster #614), zero when the store could not be read then or is
+	// not configured. A refused block needs a changed store AND a served turn to
+	// end by that route, so this is what "changed" is measured against.
+	generation time.Time
+	// onScreen is the sessions seen on the sign-in-required screen at the last
+	// read, and ignored the ones that stood on it when the block last ended: a
+	// screen a session has not left is stale, not a new refusal, and re-raising
+	// the block for it would flap the credential. A session leaves ignored when
+	// it is seen off the screen. Memory only: after a restart the screens still
+	// there raise the block again, which is the same fact.
+	onScreen map[string]bool
+	ignored  map[string]bool
 }
 
 // accountLocked is the account held for credential, made when there is none.
@@ -7596,6 +7624,12 @@ func (d *Driver) noteQuotaBlock(credential string, sawLimit bool, hint string, s
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	a := d.accountLocked(credential)
+	if a.block != nil && a.block.Cause == fleet.QuotaCauseCredentialRefused {
+		// A refused credential is not a usage limit: no notice promotes it, no
+		// reset hint belongs to it, and a session working or a clean turn does
+		// not by itself end it. noteRefusal owns it, and its conditions.
+		return
+	}
 	switch {
 	case sawWorking, verdict == recordCleanTurn:
 		if a.block != nil {
@@ -7631,6 +7665,90 @@ func (d *Driver) noteQuotaBlock(credential string, sawLimit bool, hint string, s
 		a.block.ResetHint = hint
 		d.saveQuotaLocked()
 	}
+}
+
+// noteRefusal keeps the block of a credential the runtime refused (muster #614).
+//
+// refused names the sessions on the credential that stand on the sign-in-required
+// screen now, working the ones seen working, and served says some session on it
+// showed a turn served (seen working, or a clean turn in the runtime's record).
+//
+// The block begins when a session stands on the screen that has not been
+// ignored, and ends on exactly two conditions:
+//
+//   - a session that stood on the screen is now working: its retry left the
+//     screen into a turn; or
+//   - the credential store's generation changed since the block began AND a
+//     session on the credential was served.
+//
+// Neither "a session is working" nor "a clean turn" ends it alone, as they end
+// a usage limit: a session that was mid-turn when the credential was revoked is
+// seen working for a moment, and says nothing about the next session's first
+// turn.
+func (d *Driver) noteRefusal(credential string, refused, working []string, served bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	a := d.quotas[credential]
+	if a == nil && len(refused) == 0 {
+		return
+	}
+	a = d.accountLocked(credential)
+	nowOn := make(map[string]bool, len(refused))
+	for _, id := range refused {
+		nowOn[id] = true
+	}
+	// A session off the screen is no longer stale on it.
+	for id := range a.ignored {
+		if !nowOn[id] {
+			delete(a.ignored, id)
+		}
+	}
+	prev := a.onScreen
+	a.onScreen = nowOn
+
+	if a.block != nil && a.block.Cause == fleet.QuotaCauseCredentialRefused {
+		retried := false
+		for _, id := range working {
+			if prev[id] {
+				retried = true
+			}
+		}
+		gen := d.credentialGeneration()
+		changed := gen != nil && !a.generation.IsZero() && !gen.Equal(a.generation)
+		if retried || (changed && served) {
+			a.block = nil
+			a.sinceObserved = false
+			a.generation = time.Time{}
+			a.ignored = make(map[string]bool, len(nowOn))
+			for id := range nowOn {
+				a.ignored[id] = true
+			}
+			d.saveQuotaLocked()
+		}
+		return
+	}
+	fresh := false
+	for _, id := range refused {
+		if !a.ignored[id] {
+			fresh = true
+		}
+	}
+	if !fresh {
+		return
+	}
+	since := d.now()
+	if a.block != nil {
+		// A usage limit that turns out to be a refused credential keeps its
+		// start: the credential has been refusing work since then.
+		since = a.block.Since
+	}
+	a.block = &fleet.QuotaBlock{Credential: credential, Since: since, Cause: fleet.QuotaCauseCredentialRefused}
+	a.sinceObserved = false
+	a.generation = time.Time{}
+	if g := d.credentialGeneration(); g != nil {
+		a.generation = *g
+	}
+	d.saveQuotaLocked()
 }
 
 // quotaBlockFor reports credential's remembered block, if any, and whether its
@@ -7733,6 +7851,12 @@ func quotaBlockedState(st fleet.SessionState, q *fleet.QuotaBlock, sinceObserved
 	}
 	st.Status = fleet.StatusQuotaBlocked
 	st.Quota = q
+	if q.Cause == fleet.QuotaCauseCredentialRefused {
+		// Not a usage limit: no reset time exists, and the block's start is
+		// this driver's own first sighting of the screen by construction.
+		st.Evidence = "the credential this session runs on was refused by the runtime (a session on it stopped on the sign-in-required screen); " + seen
+		return st
+	}
 	st.Evidence = "the credential this session runs on is refusing work; " + seen
 	if sinceObserved {
 		st.Evidence += "; since is the runtime's own record of the refusal"
@@ -7786,6 +7910,10 @@ type quotaPersistedBlock struct {
 	Since         time.Time `json:"since"`
 	ResetHint     string    `json:"resetHint,omitempty"`
 	SinceObserved bool      `json:"sinceObserved,omitempty"`
+	// Cause and Generation are a refused credential's (muster #614). A file
+	// without them is a usage limit, as every block before them was.
+	Cause      fleet.QuotaCause `json:"cause,omitempty"`
+	Generation time.Time        `json:"generation,omitzero"`
 }
 
 func (d *Driver) saveQuotaLocked() {
@@ -7802,6 +7930,7 @@ func (d *Driver) saveQuotaLocked() {
 		}
 		p.Credentials[credential] = quotaPersistedBlock{
 			Since: a.block.Since, ResetHint: a.block.ResetHint, SinceObserved: a.sinceObserved,
+			Cause: a.block.Cause, Generation: a.generation,
 		}
 	}
 	_ = d.store.Save("quota", p)
@@ -7825,8 +7954,9 @@ func (d *Driver) loadQuota() {
 			continue
 		}
 		a := d.accountLocked(credential)
-		a.block = &fleet.QuotaBlock{Credential: credential, Since: b.Since, ResetHint: b.ResetHint}
+		a.block = &fleet.QuotaBlock{Credential: credential, Since: b.Since, ResetHint: b.ResetHint, Cause: b.Cause}
 		a.sinceObserved = b.SinceObserved
+		a.generation = b.Generation
 	}
 }
 
