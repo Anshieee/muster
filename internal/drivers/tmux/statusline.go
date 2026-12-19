@@ -297,20 +297,21 @@ func (d *Driver) sweepStatusLines(rows []paneRow) {
 
 // Credentials implements driver.CredentialReporter for the terminal runtime (muster
 // #577, #632): one row per account the machine's own sign-in has reported under,
-// each naming that account (email, plan) and carrying that account's figures. It
-// reads files this service's own relay wrote and makes no request to the engine or
-// a provider.
+// each naming that account (email, plan) and carrying that account's figures. The
+// account signed in now is always a row, even before it has reported any figures.
+// It reads files this service's own relay wrote and makes no request to the engine
+// or a provider.
 //
-// The row is the machine's own sign-in. A session that was handed a credential of
+// The rows are the machine's own sign-in. A session that was handed a credential of
 // its own (credentialVars) runs on another account whose figures a row would
-// misstate, so those sessions' figures are not used, and when they are all there
-// is the single row says so.
+// misstate, so those sessions' figures are not used, and when they are all there is
+// the single row says so.
 //
-// A machine whose person switches between two logins keeps two rows: the figures
-// the relay stamped with the account it was signed in to when it recorded them
-// are grouped by that account, never merged across a switch. A figure the relay
-// could not stamp (no account metadata to read) is attributed to whoever is
-// signed in now, so a build with no reader still reports one row as before.
+// A machine whose person switches between two logins keeps two rows: the readings
+// the relay stamped with the account it was signed in to when it recorded them are
+// grouped by that account, never merged across a switch. A reading the relay could
+// not stamp (no account metadata to read) is attributed to whoever is signed in
+// now, so a build with no reader still reports one row as before.
 func (d *Driver) Credentials() []fleet.RuntimeCredential {
 	if !d.buildsClaudeArgv {
 		return nil
@@ -321,8 +322,8 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 		return []fleet.RuntimeCredential{d.credentialRow(current, &fleet.PlanLimits{Reason: statusLineReasonOff})}
 	}
 	type accountFigures struct {
-		account statusline.Account
-		files   []statusline.Figures
+		account  statusline.Account
+		readings []statusline.AccountReading
 	}
 	var order []string
 	groups := map[string]*accountFigures{}
@@ -342,37 +343,51 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 			other = true
 			continue
 		}
-		account := current
-		if f.Account != nil {
-			account = *f.Account
+		for _, r := range f.Accounts {
+			account := r.Account
+			if account.Email == "" {
+				account = current
+			}
+			g := groups[account.Email]
+			if g == nil {
+				g = &accountFigures{account: account}
+				groups[account.Email] = g
+				order = append(order, account.Email)
+			}
+			g.readings = append(g.readings, r)
 		}
-		if account.Email == "" {
-			account = current
+	}
+	// noFigures is the reason a row carries when the machine can attribute no
+	// reading to it, by the same rule the single-row fallback used.
+	noFigures := func() *fleet.PlanLimits {
+		switch {
+		case other:
+			return &fleet.PlanLimits{Reason: statusLineReasonOwnCredential}
+		case reporting || d.statusLine.defaultOn:
+			return &fleet.PlanLimits{Reason: statusLineReasonNone}
 		}
-		g := groups[account.Email]
-		if g == nil {
-			g = &accountFigures{account: account}
-			groups[account.Email] = g
-			order = append(order, account.Email)
-		}
-		g.files = append(g.files, f)
+		return &fleet.PlanLimits{Reason: statusLineReasonOff}
+	}
+	// The machine's own sign-in is always a row, even before it has reported any
+	// figures: naming it is the point of the row (muster #632).
+	if current.Email != "" && groups[current.Email] == nil {
+		groups[current.Email] = &accountFigures{account: current}
+		order = append(order, current.Email)
 	}
 	if len(order) > 0 {
 		rows := make([]fleet.RuntimeCredential, 0, len(order))
 		for _, key := range order {
 			g := groups[key]
-			rows = append(rows, d.credentialRow(g.account, mergedPlanLimits(g.files, d.now())))
+			limits := noFigures()
+			if len(g.readings) > 0 {
+				limits = mergedPlanLimits(g.readings, d.now())
+			}
+			rows = append(rows, d.credentialRow(g.account, limits))
 		}
 		sort.Slice(rows, func(i, j int) bool { return accountEmail(rows[i]) < accountEmail(rows[j]) })
 		return rows
 	}
-	switch {
-	case other:
-		return []fleet.RuntimeCredential{d.credentialRow(current, &fleet.PlanLimits{Reason: statusLineReasonOwnCredential})}
-	case reporting || d.statusLine.defaultOn:
-		return []fleet.RuntimeCredential{d.credentialRow(current, &fleet.PlanLimits{Reason: statusLineReasonNone})}
-	}
-	return []fleet.RuntimeCredential{d.credentialRow(current, &fleet.PlanLimits{Reason: statusLineReasonOff})}
+	return []fleet.RuntimeCredential{d.credentialRow(current, noFigures())}
 }
 
 // credentialRow is one engine-store row for an account and its figures.
@@ -397,10 +412,10 @@ func (d *Driver) readCredentialAccount() statusline.Account {
 	return statusline.ReadAccount(d.credentialPath)
 }
 
-// mergedPlanLimits is the figures of one account across the sessions that reported
+// mergedPlanLimits is the figures of one account across the readings that reported
 // it. It is never nil: a group with no live window says so, as every row does.
-func mergedPlanLimits(files []statusline.Figures, now time.Time) *fleet.PlanLimits {
-	windows, at, ok := statusline.Merge(files, now)
+func mergedPlanLimits(readings []statusline.AccountReading, now time.Time) *fleet.PlanLimits {
+	windows, at, ok := statusline.Merge(readings, now)
 	if !ok {
 		return &fleet.PlanLimits{Reason: statusLineReasonNone}
 	}

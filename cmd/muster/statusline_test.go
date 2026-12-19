@@ -64,11 +64,12 @@ func TestRelaySubcommandRecordsFiguresAndAlwaysExitsZero(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	f, err := statusline.ReadFile(filepath.Join(dir, statusline.FileName))
-	if err != nil || len(f.Windows) != 1 || f.Windows[0].Window != "weekly" || f.Credential != "default" {
+	if err != nil || len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 1 ||
+		f.Accounts[0].Windows[0].Window != "weekly" || f.Credential != "default" {
 		t.Fatalf("figures = %+v (%v)", f, err)
 	}
-	if f.Account == nil || f.Account.Email != "a@example.com" || f.Account.Plan != "max" {
-		t.Errorf("account = %+v, want the --account store's account", f.Account)
+	if a := f.Accounts[0].Account; a.Email != "a@example.com" || a.Plan != "max" {
+		t.Errorf("account = %+v, want the --account store's account", a)
 	}
 	// A command line it does not understand still exits 0 and records nothing.
 	if code := runStatusLineRelay([]string{"--nope"}, strings.NewReader(doc), &out); code != 0 {

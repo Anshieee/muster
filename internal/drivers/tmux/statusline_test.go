@@ -428,15 +428,17 @@ func TestStatusLine_APlanTheEngineDoesNotNameIsNull(t *testing.T) {
 	}
 }
 
+// TestStatusLine_ALoginSwitchKeepsTwoRowsOnePerAccount: ONE session that records
+// under account a and then under the account signed in now, b, keeps both rows
+// with their own figures. A switch never erases the account that is gone (#632).
 func TestStatusLine_ALoginSwitchKeepsTwoRowsOnePerAccount(t *testing.T) {
 	store := writeAccountStore(t, "b@example.com", "pro")
 	d, _ := relayDriver(t, twoSessions(), testRelayExe, true, WithCredentialPath(store))
 	soon := statusLineNow.Add(3 * time.Hour)
 	week := statusLineNow.Add(5 * 24 * time.Hour)
-	// One session reported under account a, another under the account signed in now.
 	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "a@example.com", Plan: "max"},
 		statusLineNow.Add(-time.Minute), statusline.Window{Window: "weekly", UsedPercent: 70, ResetsAt: week})
-	recordFiguresAs(t, d, "s2", credentialDefault, statusline.Account{Email: "b@example.com", Plan: "pro"},
+	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "b@example.com", Plan: "pro"},
 		statusLineNow.Add(-10*time.Second), statusline.Window{Window: "5h", UsedPercent: 12, ResetsAt: soon})
 	rows := d.Credentials()
 	if len(rows) != 2 {
@@ -450,6 +452,55 @@ func TestStatusLine_ALoginSwitchKeepsTwoRowsOnePerAccount(t *testing.T) {
 	}
 	if pl := rows[1].PlanLimits; !pl.Available || len(pl.Windows) != 1 || pl.Windows[0].Window != "5h" || pl.Windows[0].UsedPercent != 12 {
 		t.Errorf("account b planLimits = %+v, want its own 5h window", pl)
+	}
+}
+
+// TestStatusLine_TheSignedInAccountIsAlwaysARow: when the only figures on file
+// belong to another account, the account signed in now is still a row, with
+// available:false and the reason it has no figures (muster #632).
+func TestStatusLine_TheSignedInAccountIsAlwaysARow(t *testing.T) {
+	store := writeAccountStore(t, "b@example.com", "pro")
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, true, WithCredentialPath(store))
+	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "a@example.com", Plan: "max"},
+		statusLineNow, statusline.Window{Window: "weekly", UsedPercent: 70, ResetsAt: statusLineNow.Add(time.Hour)})
+	rows := d.Credentials()
+	if len(rows) != 2 {
+		t.Fatalf("credentials = %+v, want a row for each of a and the signed-in b", rows)
+	}
+	if accountEmail(rows[0]) != "a@example.com" || accountEmail(rows[1]) != "b@example.com" {
+		t.Fatalf("row order = %q, %q, want ordered by email", accountEmail(rows[0]), accountEmail(rows[1]))
+	}
+	if pl := rows[0].PlanLimits; !pl.Available || len(pl.Windows) != 1 {
+		t.Errorf("account a planLimits = %+v, want its figures", pl)
+	}
+	b := rows[1]
+	if b.Account == nil || b.Account.Email != "b@example.com" || b.Account.Plan == nil || *b.Account.Plan != "pro" {
+		t.Fatalf("the signed-in account is missing: %+v", b.Account)
+	}
+	if pl := b.PlanLimits; pl.Available || len(pl.Windows) != 0 || !strings.Contains(pl.Reason, "no session") {
+		t.Errorf("signed-in b planLimits = %+v, want unavailable with the existing reason", pl)
+	}
+}
+
+// TestStatusLine_AnEchoOfTheOldAccountsFiguresIsNotStampedWithTheNew: a redraw
+// after a login switch that still carries the previous account's exact window is
+// not recorded for the new account (muster #632).
+func TestStatusLine_AnEchoOfTheOldAccountsFiguresIsNotStampedWithTheNew(t *testing.T) {
+	store := writeAccountStore(t, "b@example.com", "pro")
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, true, WithCredentialPath(store))
+	w := statusline.Window{Window: "weekly", UsedPercent: 70, ResetsAt: statusLineNow.Add(5 * 24 * time.Hour)}
+	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "a@example.com", Plan: "max"}, statusLineNow, w)
+	// The same window, now under b: it stays with a, not recorded for b.
+	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "b@example.com", Plan: "pro"}, statusLineNow.Add(time.Minute), w)
+	rows := d.Credentials()
+	if len(rows) != 2 {
+		t.Fatalf("credentials = %+v, want a and b rows", rows)
+	}
+	if pl := rows[0].PlanLimits; !pl.Available || len(pl.Windows) != 1 || pl.Windows[0].Window != "weekly" {
+		t.Errorf("account a planLimits = %+v, want its weekly window", pl)
+	}
+	if pl := rows[1].PlanLimits; pl.Available || len(pl.Windows) != 0 {
+		t.Errorf("account b planLimits = %+v, want the echoed window left out", pl)
 	}
 }
 
