@@ -17,16 +17,19 @@ import (
 const statusLineRelayArg = "statusline-relay"
 
 // runStatusLineRelay is `muster statusline-relay --dir D --credential C
-// [--isolated]`. It reads the CLI's document on standard input, records the plan
-// usage in it under D, and prints what the person's own status line prints for the
-// same document. It exits 0 whatever happens: a status line that fails shows the
-// person an error where their own line used to be, so every failure of its own is
-// swallowed and only the person's command speaks.
+// [--account A] [--isolated]`. It reads the CLI's document on standard input,
+// records the plan usage in it under D, and prints what the person's own status
+// line prints for the same document. A is the engine's own account metadata file,
+// read on every run so a login switch mid-session is seen; the email and plan it
+// names stamp the figures. It exits 0 whatever happens: a status line that fails
+// shows the person an error where their own line used to be, so every failure of
+// its own is swallowed and only the person's command speaks.
 func runStatusLineRelay(args []string, stdin io.Reader, stdout io.Writer) int {
 	fs := flag.NewFlagSet(statusLineRelayArg, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	dir := fs.String("dir", "", "the session's figures directory")
 	credential := fs.String("credential", "", "the credential the session runs on")
+	account := fs.String("account", "", "the engine's own account metadata file (email and plan), never a token")
 	isolated := fs.Bool("isolated", false, "the session reads only the project's own settings")
 	if err := fs.Parse(args); err != nil {
 		// Still pass the person's own line through: the flags only say where to
@@ -34,7 +37,7 @@ func runStatusLineRelay(args []string, stdin io.Reader, stdout io.Writer) int {
 		*dir = ""
 	}
 	_ = statusline.Relay(context.Background(), stdin, stdout, statusline.Options{
-		Dir: *dir, Credential: *credential, Isolated: *isolated,
+		Dir: *dir, Credential: *credential, AccountPath: *account, Isolated: *isolated,
 	})
 	return 0
 }
