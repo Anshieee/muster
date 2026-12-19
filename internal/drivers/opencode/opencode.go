@@ -328,6 +328,11 @@ type Driver struct {
 	wedgeBusySpan time.Duration
 	cpuOf         func(pid int) (time.Duration, bool)
 
+	// wedgeUpstreamWait is how long a silent runtime with a step in flight is left
+	// alone: the runtime's own upstream request timeout, which this driver cannot read
+	// (wedge.go, muster #626). A field, so a test does not spend minutes on it.
+	wedgeUpstreamWait time.Duration
+
 	// catalogSettle and catalogPoll bound the re-read of the runtime's model list
 	// before a model is refused as unlisted (muster #384). Fields, not constants,
 	// so a test does not spend seconds on every refusal.
@@ -900,6 +905,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 	d.busKeep, d.busConnect = defaultBusKeep, busConnectTimeout
 	d.wedgeTimeoutRun, d.wedgeTimeoutSpan, d.wedgeAnswerWait = wedgeTimeoutRun, wedgeTimeoutSpan, wedgeAnswerWait
 	d.wedgeBusySpan = wedgeBusySpan
+	d.wedgeUpstreamWait = wedgeUpstreamWait
 	d.statusTTL = statusTTLs{bus: statusTTLBus, bare: statusTTLBare}
 	for _, o := range opts {
 		o(d)
@@ -1083,17 +1089,17 @@ func (d *Driver) trackServer(s *server) bool {
 	return true
 }
 
-// watchExit leaves one line when a server's process ends and this driver did not
-// stop it (muster #506). A session is reported dead on that fact, and a client
-// that closes it on `dead` takes the session's directory with it; before this,
-// nothing recorded how the process ended, so "was it a real exit?" could not be
-// answered afterwards. A close, a park and the service stopping all set
-// server.stopping before they signal the process, so none of them reads as a death.
-// It names the session ids, the exit code or signal and the durations — never what
-// the process wrote.
+// watchExit records, once, that a server's process ended and this driver did not
+// stop it (muster #506, #626). It leaves one line naming the session, the exit code
+// or signal and the durations — never what the process wrote — and announces the
+// session closed so a client (and a test with no event feed of its own) sees the
+// death even when nothing is following the bus. announceProcessGone is idempotent, so
+// the path through busSettled never doubles the event. A close, a park, a wedge and
+// the service stopping all set server.stopping, or the park/wedge note, before they
+// signal the process, so none of them reads as a death.
 func (d *Driver) watchExit(s *server) {
 	<-s.proc.done
-	if s.stopping.Load() {
+	if s.stopping.Load() || s.stoppedOnPurpose() {
 		return
 	}
 	detail := d.exitDetail(s)
@@ -1102,6 +1108,7 @@ func (d *Driver) watchExit(s *server) {
 			d.say("opencode: the runtime process behind session %s exited and this driver had not stopped it (%s)", id, detail)
 		}
 	}
+	d.announceProcessGone(s)
 }
 
 var _ driver.Driver = (*Driver)(nil)
