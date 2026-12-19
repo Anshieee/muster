@@ -39,18 +39,21 @@ func scanLeftoverEngines() []int {
 	return pids
 }
 
-// splitPidCommand splits one line of `ps -o pid=,command=`.
+// splitPidCommand splits one line of `ps -o pid=,command=`. The pid field is
+// right-aligned, so it may be preceded by spaces; the separator between the pid
+// and the command is whitespace (a space or a tab), and the command itself may
+// contain spaces, so only the first run of whitespace is a separator.
 func splitPidCommand(line string) (pid int, cmd string, ok bool) {
 	rest := strings.TrimLeft(line, " \t")
-	field, after, found := strings.Cut(rest, " ")
-	if !found {
+	i := strings.IndexAny(rest, " \t")
+	if i < 0 {
 		return 0, "", false
 	}
-	pid, err := strconv.Atoi(field)
+	pid, err := strconv.Atoi(rest[:i])
 	if err != nil {
 		return 0, "", false
 	}
-	cmd = strings.TrimLeft(after, " \t")
+	cmd = strings.TrimLeft(rest[i:], " \t")
 	return pid, cmd, cmd != ""
 }
 
