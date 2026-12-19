@@ -229,6 +229,14 @@ type sessionTrack struct {
 	// this subscription carried, "" before the first.
 	recordArmed bool
 	recordLast  string
+
+	// recordReading is true while the read a window ended in is in flight, and
+	// recordDirty that a hint arrived during it (muster #562): the read's end opens
+	// one more window instead of every hint opening its own. recordDelay is how
+	// long the next window waits, grown while reads take longer than the window.
+	recordReading bool
+	recordDirty   bool
+	recordDelay   time.Duration
 }
 
 type subscription struct {

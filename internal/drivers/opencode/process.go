@@ -195,6 +195,11 @@ func (p *process) exited() bool {
 // credential and environment are that session's alone. In shared mode — the
 // test seam WithBaseURL — there is exactly one and proc/dir are nil.
 type server struct {
+	// slotCh caps the requests in flight to this server (engineflight.go); made on
+	// first use.
+	slotOnce sync.Once
+	slotCh   chan struct{}
+
 	baseURL  string
 	username string
 	// password is this server's own credential. Generated per process, held

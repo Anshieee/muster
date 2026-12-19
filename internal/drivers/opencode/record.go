@@ -386,10 +386,11 @@ func (d *Driver) openRead(ctx context.Context, req fleet.Request, ref fleet.Sess
 // it does, and a record that does not hold the cursor's message even when read whole
 // is the caller's stale belief.
 func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordScope, fromCursor bool, anchor string, limit int) ([]recordMessage, bool, error) {
+	// A cursor with no anchor is "from the start", which the tail window answers when
+	// the record is short, and which widens to the whole record only when it is not
+	// (muster #562): a poll with a cursor minted on an empty record, in the first turn
+	// of a session, no longer reads everything on every call.
 	window := turnsWindowStart
-	if fromCursor && anchor == "" {
-		window = 0 // "from the start" is the whole record
-	}
 	for {
 		path := "/session/" + url.PathEscape(sc.session) + "/message"
 		if window > 0 {
