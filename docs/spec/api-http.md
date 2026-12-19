@@ -436,6 +436,12 @@ RuntimeCredential {
   state    : "usable" | "signed-out" | "revoked" | "degraded"   // open on read
   reason?  : string                                    // one sentence for a person; present unless state is "usable"
   planLimits? : PlanLimits                             // how much of the plan is used (#532); see below
+  account? : RuntimeCredentialAccount                  // which sign-in the row names (#632); see below
+}
+
+RuntimeCredentialAccount {
+  email : string          // the signed-in account's email address; present on a row that names one
+  plan? : string          // "pro" | "max" | ... the engine's own plan name; open on read, absent when it names none
 }
 
 PlanLimits {
@@ -454,7 +460,10 @@ PlanWindow {
 
 - **Names and states only.** A key, a token or the path of a key file never leaves the
   service, and neither does a `reason`: it names the variable an operator declared
-  (`OPENAI_API_KEY`) and never the file behind it or any of its content.
+  (`OPENAI_API_KEY`) and never the file behind it or any of its content. The one identifier
+  that does leave is `account.email` on the engine-store rows (#632): the address the machine's
+  own sign-in holds, which a client needs to tell the accounts apart. It is read from the
+  engine's account metadata and never logged.
 - **It is answered from what the service holds, with no request to the runtime or to a
   provider** (`planLimits` is the last reading of an interval the service keeps, below),
   like the rest of the row, so it is the same with the runtime's program off
@@ -497,17 +506,25 @@ PlanWindow {
   stale. The provider's usage endpoint is undocumented and may change without notice;
   that reads as `available: false`, never an error. No token, header, path or raw answer
   is in the field, an event or a log. The `grant` row (the ChatGPT sign-in) carries figures
-  from the provider. **The terminal runtime's one row carries them from the engine's status
+  from the provider. **The terminal runtime's rows carry them from the engine's status
   line, and only by opt-in** (muster #577): `provider: "anthropic"`, `kind: "subscription"`,
   `source: "engine-store"`, `state: "usable"`. The engine puts
   `rate_limits.<window>.{used_percentage, resets_at}` in the JSON its status line command
   receives once it has seen a window (`five_hour` → `5h`, `seven_day` → `weekly`,
   `seven_day_<model>` → `<model>-weekly`), so a session reports them only when it was started
-  with `statusLinePlanLimits` (§3.3) and the service's relay was its status line. The row is
+  with `statusLinePlanLimits` (§3.3) and the service's relay was its status line. The rows are
   the machine's own sign-in: figures reported by sessions that run on a credential of their own
-  are not used. For each window the newest reporting session's reading wins, a window whose
-  `resetsAt` has passed is left out, and `fetchedAt` is the newest reading used. With nothing
-  to report the row says `{available: false, reason}`: the reason names the opt-in when
+  are not used. **There is one row per account the machine has been signed in to** (muster
+  #632): a session keeps each account's figures under that account, so a login switch leaves
+  the account that is gone its own row rather than merging the two. Each row names its account
+  in `account: {email, plan}` — the email the engine's own account metadata holds and the plan
+  it reports (`plan` is absent when it names none) — and carries only that account's
+  `planLimits`. The row of the sign-in that is current is always present, with
+  `{available: false, reason}` when it has no figures of its own. For each window the newest
+  reporting session's reading for that account wins, a window whose `resetsAt` has passed is
+  left out, and `fetchedAt` is the newest reading used — so a client tells which rows have
+  current figures by comparing each `fetchedAt` against now. With nothing to report a row says
+  `{available: false, reason}`: the reason names the opt-in when
   nobody has opted in, says nothing was reported yet when somebody has, and says so when only
   sessions on credentials of their own did. The listing reads files the relay left in the
   service's own state directory and makes no request to the engine or a provider.

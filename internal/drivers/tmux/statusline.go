@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -176,7 +177,7 @@ func (d *Driver) prepareStatusLine(spec fleet.SessionSpec, name string, built *f
 		return nil, fmt.Errorf("create: preparing the status line relay: %w", err)
 	}
 	drop := func() { _ = os.RemoveAll(dir) }
-	merged, err := statusLineSettings(spec, d.statusLine.exe, dir, credentialIdentity(spec.Env))
+	merged, err := statusLineSettings(spec, d.statusLine.exe, dir, credentialIdentity(spec.Env), d.credentialPath)
 	if err != nil {
 		drop()
 		return nil, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: " + err.Error() + " (#577)", Machine: d.machine}
@@ -192,7 +193,7 @@ func (d *Driver) prepareStatusLine(spec fleet.SessionSpec, name string, built *f
 
 // statusLineSettings is the one settings document the session starts with: the
 // create's own launch settings (already validated) and the relay as the status line.
-func statusLineSettings(spec fleet.SessionSpec, exe, dir, credential string) ([]byte, error) {
+func statusLineSettings(spec fleet.SessionSpec, exe, dir, credential, accountPath string) ([]byte, error) {
 	doc := map[string]json.RawMessage{}
 	if s, err := fleet.ValidateLaunchSettings(spec.PermissionMode, spec.Settings); err != nil {
 		return nil, err
@@ -206,7 +207,7 @@ func statusLineSettings(spec fleet.SessionSpec, exe, dir, credential string) ([]
 	}
 	line, err := json.Marshal(map[string]string{
 		"type":    "command",
-		"command": statusLineCommand(exe, dir, credential, spec.IsolateConfiguration),
+		"command": statusLineCommand(exe, dir, credential, accountPath, spec.IsolateConfiguration),
 	})
 	if err != nil {
 		return nil, err
@@ -217,9 +218,14 @@ func statusLineSettings(spec fleet.SessionSpec, exe, dir, credential string) ([]
 
 // statusLineCommand is the shell command the engine runs for its status line. Every
 // word is quoted: the binary's and the directory's paths are the service's own, but
-// they may hold a space.
-func statusLineCommand(exe, dir, credential string, isolated bool) string {
+// they may hold a space. accountPath is the engine's own account metadata file; the
+// relay reads it on every run (never at create) so a login switch mid-session is
+// seen, and it is passed only when the driver knows one.
+func statusLineCommand(exe, dir, credential, accountPath string, isolated bool) string {
 	parts := []string{shQuote(exe), "statusline-relay", "--dir", shQuote(dir), "--credential", shQuote(credential)}
+	if accountPath != "" {
+		parts = append(parts, "--account", shQuote(accountPath))
+	}
 	if isolated {
 		parts = append(parts, "--isolated")
 	}
@@ -290,34 +296,37 @@ func (d *Driver) sweepStatusLines(rows []paneRow) {
 }
 
 // Credentials implements driver.CredentialReporter for the terminal runtime (muster
-// #577): one row, the engine's own plan sign-in, whose planLimits are the figures
-// the sessions started with the opt-in last relayed. It reads files this service's
-// own relay wrote and makes no request to the engine or a provider.
+// #577, #632): one row per account the machine's own sign-in has reported under,
+// each naming that account (email, plan) and carrying that account's figures. The
+// account signed in now is always a row, even before it has reported any figures.
+// It reads files this service's own relay wrote and makes no request to the engine
+// or a provider.
 //
-// The row is the machine's own sign-in. A session that was handed a credential of
-// its own (credentialVars) runs on another account whose figures this row would
-// misstate, so those sessions' figures are not used, and the row says so when they
-// are all there is.
+// The rows are the machine's own sign-in. A session that was handed a credential of
+// its own (credentialVars) runs on another account whose figures a row would
+// misstate, so those sessions' figures are not used, and when they are all there is
+// the single row says so.
+//
+// A machine whose person switches between two logins keeps two rows: the readings
+// the relay stamped with the account it was signed in to when it recorded them are
+// grouped by that account, never merged across a switch. A reading the relay could
+// not stamp (no account metadata to read) is attributed to whoever is signed in
+// now, so a build with no reader still reports one row as before.
 func (d *Driver) Credentials() []fleet.RuntimeCredential {
 	if !d.buildsClaudeArgv {
 		return nil
 	}
-	return []fleet.RuntimeCredential{{
-		Provider:   statusLineProvider,
-		Kind:       fleet.CredentialSubscription,
-		Source:     fleet.SourceEngineStore,
-		State:      fleet.CredentialUsable,
-		PlanLimits: d.statusLinePlanLimits(),
-	}}
-}
-
-// statusLinePlanLimits is the row's figures.
-func (d *Driver) statusLinePlanLimits() *fleet.PlanLimits {
+	current := d.readCredentialAccount()
 	root, why := d.statusLineRoot()
 	if why != "" {
-		return &fleet.PlanLimits{Reason: statusLineReasonOff}
+		return []fleet.RuntimeCredential{d.credentialRow(current, &fleet.PlanLimits{Reason: statusLineReasonOff})}
 	}
-	var own []statusline.Figures
+	type accountFigures struct {
+		account  statusline.Account
+		readings []statusline.AccountReading
+	}
+	var order []string
+	groups := map[string]*accountFigures{}
 	other := false
 	reporting := false
 	entries, _ := os.ReadDir(root)
@@ -330,28 +339,115 @@ func (d *Driver) statusLinePlanLimits() *fleet.PlanLimits {
 		if err != nil {
 			continue
 		}
-		if f.Credential == credentialDefault {
-			own = append(own, f)
-		} else {
+		if f.Credential != credentialDefault {
 			other = true
+			continue
+		}
+		for _, r := range f.Accounts {
+			account := r.Account
+			if account.Email == "" {
+				account = current
+			}
+			g := groups[account.Email]
+			if g == nil {
+				g = &accountFigures{account: account}
+				groups[account.Email] = g
+				order = append(order, account.Email)
+			}
+			g.readings = append(g.readings, r)
 		}
 	}
-	if windows, at, ok := statusline.Merge(own, d.now()); ok {
-		out := &fleet.PlanLimits{Available: true}
-		for _, w := range windows {
-			out.Windows = append(out.Windows, fleet.PlanWindow{Window: w.Window, UsedPercent: w.UsedPercent, ResetsAt: w.ResetsAt.UTC()})
+	// noFigures is the reason a row carries when the machine can attribute no
+	// reading to it, by the same rule the single-row fallback used.
+	noFigures := func() *fleet.PlanLimits {
+		switch {
+		case other:
+			return &fleet.PlanLimits{Reason: statusLineReasonOwnCredential}
+		case reporting || d.statusLine.defaultOn:
+			return &fleet.PlanLimits{Reason: statusLineReasonNone}
 		}
-		at = at.UTC().Truncate(time.Second)
-		out.FetchedAt = &at
-		return out
+		return &fleet.PlanLimits{Reason: statusLineReasonOff}
 	}
-	switch {
-	case other && len(own) == 0:
-		return &fleet.PlanLimits{Reason: statusLineReasonOwnCredential}
-	case reporting || d.statusLine.defaultOn:
+	// The machine's own sign-in is always a row, even before it has reported any
+	// figures: naming it is the point of the row (muster #632).
+	if current.Email != "" && groups[current.Email] == nil {
+		groups[current.Email] = &accountFigures{account: current}
+		order = append(order, current.Email)
+	}
+	if len(order) > 0 {
+		rows := make([]fleet.RuntimeCredential, 0, len(order))
+		for _, key := range order {
+			g := groups[key]
+			limits := noFigures()
+			if len(g.readings) > 0 {
+				limits = mergedPlanLimits(g.readings, d.now())
+			}
+			rows = append(rows, d.credentialRow(g.account, limits))
+		}
+		sort.Slice(rows, func(i, j int) bool { return accountEmail(rows[i]) < accountEmail(rows[j]) })
+		return rows
+	}
+	return []fleet.RuntimeCredential{d.credentialRow(current, noFigures())}
+}
+
+// credentialRow is one engine-store row for an account and its figures.
+func (d *Driver) credentialRow(account statusline.Account, limits *fleet.PlanLimits) fleet.RuntimeCredential {
+	return fleet.RuntimeCredential{
+		Provider:   statusLineProvider,
+		Kind:       fleet.CredentialSubscription,
+		Source:     fleet.SourceEngineStore,
+		State:      fleet.CredentialUsable,
+		Account:    credentialAccount(account),
+		PlanLimits: limits,
+	}
+}
+
+// readCredentialAccount is the account the engine's own store says this machine is
+// signed in to, or the zero account when there is no store or it could not be
+// read. It reads only the email and the plan, never a token.
+func (d *Driver) readCredentialAccount() statusline.Account {
+	if d.credentialPath == "" {
+		return statusline.Account{}
+	}
+	return statusline.ReadAccount(d.credentialPath)
+}
+
+// mergedPlanLimits is the figures of one account across the readings that reported
+// it. It is never nil: a group with no live window says so, as every row does.
+func mergedPlanLimits(readings []statusline.AccountReading, now time.Time) *fleet.PlanLimits {
+	windows, at, ok := statusline.Merge(readings, now)
+	if !ok {
 		return &fleet.PlanLimits{Reason: statusLineReasonNone}
 	}
-	return &fleet.PlanLimits{Reason: statusLineReasonOff}
+	out := &fleet.PlanLimits{Available: true}
+	for _, w := range windows {
+		out.Windows = append(out.Windows, fleet.PlanWindow{Window: w.Window, UsedPercent: w.UsedPercent, ResetsAt: w.ResetsAt.UTC()})
+	}
+	at = at.UTC().Truncate(time.Second)
+	out.FetchedAt = &at
+	return out
+}
+
+// credentialAccount is the account as a credential row carries it, or nil when
+// nothing names one. The plan is null on the wire when the engine named none.
+func credentialAccount(a statusline.Account) *fleet.RuntimeCredentialAccount {
+	if a.Email == "" && a.Plan == "" {
+		return nil
+	}
+	out := &fleet.RuntimeCredentialAccount{Email: a.Email}
+	if a.Plan != "" {
+		plan := a.Plan
+		out.Plan = &plan
+	}
+	return out
+}
+
+// accountEmail is a row's account email, for a stable row order.
+func accountEmail(r fleet.RuntimeCredential) string {
+	if r.Account == nil {
+		return ""
+	}
+	return r.Account.Email
 }
 
 var _ interface {
