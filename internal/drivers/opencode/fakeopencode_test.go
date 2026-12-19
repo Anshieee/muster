@@ -121,7 +121,11 @@ func TestMain(m *testing.M) {
 	// test process and after the stand-in branches above, travels with every
 	// probe it execs without changing the environment a session sees.
 	os.Setenv("GORACE", withoutRaceExitSleep(os.Getenv("GORACE")))
-	os.Exit(m.Run())
+	code := m.Run()
+	// muster #607: fail the run if any stand-in engine outlived its test. The
+	// driver helpers stop their own; this is the backstop for one that did not.
+	guardAgainstLeakedEngines()
+	os.Exit(code)
 }
 
 // failLoggedSuffix names the file beside this executable that makes it behave

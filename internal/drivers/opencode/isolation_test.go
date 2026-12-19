@@ -41,6 +41,9 @@ func newIsolatedDriver(t *testing.T, extra ...Option) (*Driver, string) {
 	// With a state directory a close deletes in the background (muster #436); this
 	// runs before the test's directories are removed, so the two do not race.
 	t.Cleanup(func() { privfs.WaitDiscards(30 * time.Second) })
+	// muster #607: stop every engine this test started, even one the driver's own
+	// Shutdown above would only detach. Runs first (cleanups run LIFO).
+	stopEnginesUnder(t, root)
 	return d, root
 }
 
