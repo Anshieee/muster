@@ -36,6 +36,11 @@ func newStateDriver(t *testing.T, stateDir string, extra ...Option) *Driver {
 	// test made its state directory, so it runs before that directory's own removal
 	// and the two do not delete the same tree at once.
 	t.Cleanup(func() { privfs.WaitDiscards(30 * time.Second) })
+	// muster #607: no engine this test started or adopted outlives it, whether the
+	// test stopped the driver, crashed it, or failed before reaching a cleanup of
+	// its own. Registered here, between the two above, so it runs after the feeds
+	// stop and before the background deletions are waited for (cleanups run LIFO).
+	stopEnginesUnder(t, d.sessionRoot)
 	t.Cleanup(d.stopFeeds) // muster #563
 	return d
 }
