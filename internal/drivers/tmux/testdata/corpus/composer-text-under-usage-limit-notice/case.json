@@ -1,0 +1,10 @@
+{
+  "name": "composer-text-under-usage-limit-notice",
+  "for": "A usage-limit notice and unsent composer text on one screen (#625). The runtime prints the notice, then the composer below it, and a human types into the composer after the refusal without sending — a send is refused, so nothing clears the text. The composer's text is an observation of the present (a human is one keystroke from sending); the notice is a remembered fact about the CREDENTIAL. The classifier read the notice FIRST, so this screen reported quota_blocked with WaitingOn and ComposerDigest unset — and because settleCredential rewrites quota_blocked to idle once the credential is seen serving again, the session then read idle, the one status that means 'send it work', for over two hours while a human's text sat in its composer. The composer reader already found the text; the defect was that the usage-limit branch suppressed it. This case pins that the text wins the STATUS (waiting_input), with the credential fact riding along on Quota rather than being lost. A notice with an EMPTY composer must still be quota_blocked — that is the sibling case, not this one.",
+  "source": "#625",
+  "redactedFrom": "reconstructed from #625's own description of the layout (notice line(s), separator, composer with text, separator, footer) — no raw capture was kept, and this driver persists only a screenDigest, never the text (see resolveAmbiguity's comment), so a historical finding can only be as faithful as what was written down at the time. The notice line is the redactor's own fixed template for the marker substrings usageLimit matches, and the composer is the redactor's own '<input>' placeholder, so the screen is a fixed point of RedactCapture by construction.",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "waiting_input" }
+  ]
+}

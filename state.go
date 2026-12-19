@@ -682,13 +682,21 @@ type SessionState struct {
 	// the prose does not.
 	ScreenDigest string `json:"screenDigest,omitempty"`
 
-	// Quota carries the account-level block when Status is quota_blocked —
-	// including a reset hint in the runtime's own words, so a caller need not
-	// scrape it out of the evidence prose the way every consumer of this
-	// screen has had to. It is the block of the credential THIS session runs
-	// on (muster #490), named in Quota.Credential; a session on a credential
-	// that still has quota never carries one, whatever another session on the
-	// same machine is told.
+	// Quota carries the account-level block when the session's credential is
+	// refusing work — including a reset hint in the runtime's own words, so a
+	// caller need not scrape it out of the evidence prose the way every
+	// consumer of this screen has had to. It is the block of the credential
+	// THIS session runs on (muster #490), named in Quota.Credential; a session
+	// on a credential that still has quota never carries one, whatever another
+	// session on the same machine is told.
+	//
+	// It is ordinarily present with Status quota_blocked, and there it is the
+	// whole story. It is ALSO present with Status waiting_input when a usage-
+	// limit notice shares the screen with unsent composer text (#625): the
+	// unsent text is the more specific truth observed just now and wins the
+	// status (ComposerDigest), while the notice still rides here so the
+	// credential fact is neither lost nor re-read as idle once the credential
+	// is seen serving again.
 	Quota *QuotaBlock `json:"quota,omitempty"`
 
 	// LastTurn reports how the most recent turn ended, when the screen says

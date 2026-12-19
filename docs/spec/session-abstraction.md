@@ -429,7 +429,7 @@ SessionState {
   composerDigest? : string        // fingerprint of unsent composer text
   strandedDelivery? : boolean     // true only with waitingOn unsent-input: the unsent text is a message THIS driver delivered and reported queued, handed back by the runtime (#240)
   screenDigest?   : string        // fingerprint of the screen read — corroborates `keys` (§3); only from a driver declaring deliversRawKeys (§4.3)
-  quota?          : QuotaBlock    // set when status is quota_blocked: the block of the credential THIS session runs on (muster #490)
+  quota?          : QuotaBlock    // the block of the credential THIS session runs on (muster #490): set when status is quota_blocked, and also with waiting_input when a usage-limit notice shares the screen with unsent composer text (#625) — the unsent text wins the status, the notice rides here
   lastTurn?       : TurnEnd       // how the most recent turn ended, if the driver knows
   stalled?        : Stall         // status is `working` and nothing has been drawn for the whole stall bound (#391); only from a driver declaring observesStall (§4.3); absent = not judged stalled, never "healthy"
   turns?          : integer       // agent turns completed since the most recent prompt delivery (#111); 0 is a finding, absent means the driver could not count

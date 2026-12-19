@@ -7389,6 +7389,21 @@ func (d *Driver) settleCredential(credential string, sessions []fleet.Session, i
 			if p := sessions[i].State.Prompt; p != nil && p.Kind == fleet.PromptSignInRequired {
 				refused = append(refused, sessions[i].ID)
 			}
+			// #625: a session holding unsent text over a usage-limit notice
+			// reports waiting_input, not quota_blocked — the text is the more
+			// specific truth observed just now, and a remembered fact must not
+			// overwrite it (see the spec's F54 note). The notice still rides on
+			// Quota, and it is still a sighting of the credential's block, so it
+			// must promote the account exactly as a quota_blocked screen does.
+			// Without this the notice would be hidden from noteQuotaBlock
+			// whenever the only pane showing it also held a human's draft, and
+			// the block would never be recorded from a screen at all.
+			if q := sessions[i].State.Quota; q != nil && q.Cause != fleet.QuotaCauseCredentialRefused {
+				sawLimit = true
+				if q.ResetHint != "" {
+					hint = q.ResetHint
+				}
+			}
 		}
 	}
 	// What the runtime's own records say about the credential, settled once for
@@ -7454,19 +7469,31 @@ func (d *Driver) settleCredential(credential string, sessions []fleet.Session, i
 	// outlives the notice scrolling off the one pane that showed it.
 	if sawWorking || quotaVerdict == recordCleanTurn {
 		for _, i := range idx {
-			if sessions[i].State.Status != fleet.StatusQuotaBlocked {
-				continue
+			switch sessions[i].State.Status {
+			case fleet.StatusQuotaBlocked:
+				st := sessions[i].State
+				st.Status = fleet.StatusIdle
+				st.Quota = nil
+				if quotaVerdict == recordCleanTurn {
+					st.Evidence = "a limit notice is on screen, but a later turn on this credential " +
+						"already succeeded, so the notice is history"
+				} else {
+					st.Evidence = "a limit notice is on screen, but another session on this credential is working now, so the notice is history"
+				}
+				sessions[i].State = st
+			case fleet.StatusWaitingInput:
+				// #625: the same stale notice can share a screen with unsent
+				// text, so this session is not rewritten above — the text wins
+				// the status. The notice is history here all the same, and the
+				// credential fact must go with it: keeping it would report a
+				// block the account has already cleared, on a session whose own
+				// status says it is ready for a human.
+				if sessions[i].State.Quota != nil {
+					st := sessions[i].State
+					st.Quota = nil
+					sessions[i].State = st
+				}
 			}
-			st := sessions[i].State
-			st.Status = fleet.StatusIdle
-			st.Quota = nil
-			if quotaVerdict == recordCleanTurn {
-				st.Evidence = "a limit notice is on screen, but a later turn on this credential " +
-					"already succeeded, so the notice is history"
-			} else {
-				st.Evidence = "a limit notice is on screen, but another session on this credential is working now, so the notice is history"
-			}
-			sessions[i].State = st
 		}
 	}
 
