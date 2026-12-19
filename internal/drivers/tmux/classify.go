@@ -3223,11 +3223,45 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 		return st, ambNone
 	}
 
+	// The composer is read BEFORE the usage-limit notice, because the two can
+	// sit on the same screen and the composer's text is the more specific fact.
+	//
+	// The runtime prints the notice, then the composer below it, and a human
+	// types into the composer after the refusal without sending — a send is
+	// refused, so nothing clears the text. The composer's text is an
+	// observation of the present (a human is one keystroke from sending); the
+	// notice is a remembered fact about the CREDENTIAL, which settleCredential
+	// already refuses to let overwrite "unsent text ... observed just now".
+	// Reading the notice first reported quota_blocked with WaitingOn and
+	// ComposerDigest unset, and once the credential was seen serving again
+	// settleCredential rewrote that to idle: a session that read "waiting for
+	// you" while a human's text sat in its composer (#625).
+	pending, composerScanResult := composerText(s)
+	hasComposer := composerScanResult == composerFound
+	// clipped (muster#134): a composer is structurally there, this driver just
+	// could not read it in full. Handled as its own branch below, ahead of
+	// every case that would otherwise assert "composer empty" from hasComposer
+	// being false — clipped must never be read as empty, and must never be read
+	// as absent (see composerText's contract).
+	clipped := composerScanResult == composerClipped
+
 	// Checked before anything that could resolve to idle. A session blocked by
 	// a usage limit paints exactly like a healthy one waiting for work — empty
 	// composer, no spinner — and `idle` is the single status that means "send
 	// it work", so this is the one misreading that actively causes harm.
 	if hint, blocked := usageLimit(s); blocked {
+		// A notice AND unsent text on one screen: the text wins the STATUS,
+		// because it is what a caller must act on, and the block rides along on
+		// Quota so the credential fact is not lost. This is the same precedence
+		// the switch below applies to a finished turn holding text.
+		if hasComposer && pending != "" {
+			held := fleet.InferredState(fleet.StatusWaitingInput,
+				"composer holds unsent input, and a usage-limit notice is on screen", nil)
+			held.WaitingOn = fleet.WaitingUnsentInput
+			held.ComposerDigest = composerTextDigest(pending)
+			held.Quota = &fleet.QuotaBlock{ResetHint: hint}
+			return held, ambNone
+		}
 		evidence := "blocked by a usage limit"
 		if hint != "" {
 			evidence += "; resets " + hint
@@ -3269,17 +3303,11 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 
 	running, foundSpinner := spinner(s)
 
-	// Unsent composer text is checked after the spinner, because a running
-	// turn with queued input is still working — the queued text is a send
-	// hazard (§2.4), not a state.
-	pending, composerScanResult := composerText(s)
-	hasComposer := composerScanResult == composerFound
-	// clipped (muster#134): a composer is structurally there, this
-	// driver just could not read it in full. Handled as its own branch
-	// below, ahead of every case that would otherwise assert "composer
-	// empty" from hasComposer being false — clipped must never be read as
-	// empty, and must never be read as absent (see composerText's contract).
-	clipped := composerScanResult == composerClipped
+	// pending, hasComposer and clipped were read above, before the usage-limit
+	// check, so that a notice and unsent text on one screen can be told apart.
+	// A running turn with queued input is still working — the queued text is a
+	// send hazard (§2.4), not a state — which is why the spinner branch below
+	// still takes precedence over the unsent-text branch.
 
 	switch {
 	case foundSpinner && running:

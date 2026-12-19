@@ -1147,6 +1147,48 @@ func TestUsageLimitIsNotIdle(t *testing.T) {
 	}
 }
 
+// #625: the runtime prints a limit notice, then the composer below it, and a
+// human types into the composer after the refusal without sending — a send is
+// refused, so nothing clears the text. The notice is a remembered fact about
+// the CREDENTIAL; the composer's text is an observation of the present. Reading
+// the notice FIRST reported quota_blocked with WaitingOn and ComposerDigest
+// unset, and once the credential was seen serving again settleCredential
+// rewrote that to idle — the one status meaning "send it work" — while a
+// human's text sat in the composer. The composer reader already found the text;
+// the defect was that the usage-limit branch suppressed it.
+func TestComposerTextUnderUsageLimitNoticeIsUnsentInput(t *testing.T) {
+	const rule = "────────────────────"
+	held := "transcript\n" +
+		"You've hit your weekly limit · resets Thu 9:00\n" +
+		rule + "\n❯ finish the migration\n" + rule + "\n"
+
+	st := classifyAged(held, true, false)
+	if st.Status != fleet.StatusWaitingInput {
+		t.Fatalf("status = %s, want waiting_input — the unsent text is the fact a caller must act on", st.Status)
+	}
+	if st.WaitingOn != fleet.WaitingUnsentInput {
+		t.Errorf("waitingOn = %q, want %q", st.WaitingOn, fleet.WaitingUnsentInput)
+	}
+	if st.ComposerDigest == "" {
+		t.Error("composerDigest is empty — the issue's own symptom was a null unsentInput, " +
+			"and a client cannot offer discard without it")
+	}
+	// The credential fact must not be lost with the status: it rides on Quota,
+	// which is what lets settleCredential still record the account block from a
+	// screen whose only pane showing the notice also held a human's draft.
+	if st.Quota == nil || st.Quota.ResetHint == "" {
+		t.Errorf("quota = %+v, want the notice's reset hint carried", st.Quota)
+	}
+
+	// The sibling case: a notice with an EMPTY composer is still quota_blocked.
+	// The text is what wins the status; with no text there is nothing to win it.
+	empty := "transcript\nYou've hit your weekly limit · resets Thu 9:00\n" +
+		rule + "\n❯ \n" + rule + "\n"
+	if st := classifyAged(empty, true, false); st.Status != fleet.StatusQuotaBlocked {
+		t.Errorf("empty composer: status = %s, want quota_blocked", st.Status)
+	}
+}
+
 // After --resume the runtime re-renders the transcript, so an OLD limit notice
 // scrolls past again. Judging by anything but the live bottom reports a session
 // as blocked by a limit it recovered from hours ago.
