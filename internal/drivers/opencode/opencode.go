@@ -328,7 +328,7 @@ type Driver struct {
 	wedgeBusySpan time.Duration
 	cpuOf         func(pid int) (time.Duration, bool)
 
-	// wedgeUpstreamWait is how long a silent runtime with a step in flight is left
+	// wedgeUpstreamWait is how long a silent runtime with a request in flight is left
 	// alone: the runtime's own upstream request timeout, which this driver cannot read
 	// (wedge.go, muster #626). A field, so a test does not spend minutes on it.
 	wedgeUpstreamWait time.Duration

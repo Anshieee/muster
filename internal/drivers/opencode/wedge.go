@@ -100,16 +100,23 @@ import (
 //
 // Even a quiet runtime can be working: while a model request is out, the runtime
 // holds its thread and writes nothing at all, at 0% CPU, and a long provider call
-// therefore looked exactly like a stuck one. The event bus says when a step — one
-// model request and its answer — is in flight (a step-start part with no step-finish
-// yet), so a silent runtime with an open step younger than wedgeUpstreamWait is
+// therefore looked exactly like a stuck one. The event bus says when a request is out:
+// the runtime opens an assistant message (a message.updated with time.completed unset)
+// when it sends the request and closes it when the answer is in (time.completed set, or
+// that message's step-finish). A step-start part opens the request too, for a feed that
+// attached in the middle of a turn — it marks the first bytes of the answer, not the
+// sending of the request, so it cannot be the only signal. One runtime carries its own
+// session and its sub-tasks' on the same bus, so requests are kept by session and
+// message id, and a silent runtime with a request younger than wedgeUpstreamWait is
 // waiting on its model and is not replaced. Past that bound the runtime would have
 // abandoned the request itself, and silence is silence again.
 //
 // The cause of a replacement says which of the three it saw, in the same words a
-// reader can search for: `waitingOn: upstream-request for 2m0s`, `waitingOn: none`
-// (the bus said the turn had nothing in flight) or `waitingOn: unknown` (the bus said
-// nothing, so the driver cannot tell). Never guessed into a value nobody measured.
+// reader can search for: `waitingOn: upstream-request for 2m0s` (a request is out),
+// `waitingOn: none` (the bus named the turn and nothing is in flight) or
+// `waitingOn: unknown` (the bus said nothing, or only that the runtime is busy, which
+// is working but not a request the driver can name). Never guessed into a value nobody
+// measured.
 //
 // Each stop is also written on the record (wedgeRecord.StopsMs), whatever the way,
 // and the doctor's row for sessions left unknown counts them over the last hour and
@@ -164,7 +171,7 @@ const (
 	wedgeAnswerWait  = 3 * time.Second
 
 	// wedgeUpstreamWait stands for the runtime's own upstream request timeout, which
-	// this driver cannot read (muster #626): a silent runtime with a step in flight
+	// this driver cannot read (muster #626): a silent runtime with a request in flight
 	// younger than this is waiting on its model, not stuck, and is left alone. A
 	// request older than any bound the runtime would itself apply is silence again.
 	wedgeUpstreamWait = 10 * time.Minute
@@ -181,14 +188,29 @@ type wedgeNote struct {
 // its own model (muster #626). It is folded from the bus on the feed's reader
 // goroutine (bus.go, dispatch) and read when a silent runtime is judged.
 //
-// known says the bus said anything about the turn at all; open says a step is in
-// flight (a model request sent and not yet finished) and since is when it began. The
-// three are what `waiting` turns into the cause's waitingOn.
+// A request is out from the moment the runtime opens an assistant message — a
+// message.updated with time.completed unset — until it closes it, by setting
+// time.completed or by that message's step-finish. A step-start part opens the request
+// too, so a feed that attached in the middle of a turn still sees it. One runtime
+// carries its own session and its sub-tasks' on the same bus, so each open request is
+// kept by its session and message id, and one session's idle or error closes only its
+// own. waiting reports the oldest still open.
+//
+// known says the bus named the turn at all (an assistant message, an idle). A busy
+// status alone does not: the runtime is working and the driver has not seen on what,
+// which is unknown, not a claim that nothing is in flight.
 type upstreamTrack struct {
 	mu    sync.Mutex
 	known bool
-	open  bool
-	since time.Time
+	open  map[upstreamKey]time.Time
+}
+
+// upstreamKey names one model request: the session that asked and the assistant
+// message the runtime is writing for it. A request not tied to a message (a retry
+// status) carries an empty message id.
+type upstreamKey struct {
+	session string
+	message string
 }
 
 // observe folds one bus event into the track. Only the events that say something
@@ -196,80 +218,163 @@ type upstreamTrack struct {
 // event's own properties, decoded no further than the field that matters.
 func (u *upstreamTrack) observe(typ string, props json.RawMessage, now time.Time) {
 	switch typ {
+	case "message.updated":
+		m := messageOf(props)
+		if m.Role != "assistant" || m.ID == "" {
+			return // a user, or an unreadable, message is not a request being answered
+		}
+		k := upstreamKey{session: m.SessionID, message: m.ID}
+		if m.Time.Completed == 0 {
+			u.opened(k, now) // the runtime is writing an answer: the request is out
+		} else {
+			u.closed(k)
+		}
 	case "message.part.updated":
 		// Both spellings: the runtime has used step-finish and step_finish alike
 		// (usage.go), so neither is trusted alone.
-		switch partTypeOf(props) {
+		p := partOf(props)
+		k := upstreamKey{session: p.SessionID, message: p.messageID()}
+		switch p.Type {
 		case "step-start", "step_start":
-			u.opened(now)
+			u.opened(k, now)
 		case "step-finish", "step_finish":
-			u.closed()
+			u.closed(k)
 		}
 	case "session.status":
 		switch statusTypeOf(props) {
-		case "busy":
-			u.knownOnly()
 		case "retry":
-			u.opened(now) // the model call is still out, being retried
+			u.opened(upstreamKey{session: sessionIDOf(props)}, now) // the call is still out
 		case "idle":
-			u.closed()
+			u.closedSession(sessionIDOf(props))
 		}
+		// busy: the runtime is working, but not on what the driver can name, so it
+		// stays unknown rather than being called idle.
 	case "session.idle", "session.error":
-		u.closed()
+		u.closedSession(sessionIDOf(props))
 	}
 }
 
 // waiting is what the cause says: which of the three the runtime is on, and how long
-// an open request has been out (zero unless it is).
+// its oldest open request has been out (zero unless one is).
 func (u *upstreamTrack) waiting(now time.Time) (string, time.Duration) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	switch {
-	case u.open:
-		return "upstream-request", now.Sub(u.since)
-	case u.known:
-		return "none", 0
-	default:
+	if len(u.open) == 0 {
+		if u.known {
+			return "none", 0
+		}
 		return "unknown", 0
 	}
+	var oldest time.Time
+	for _, since := range u.open {
+		if oldest.IsZero() || since.Before(oldest) {
+			oldest = since
+		}
+	}
+	return "upstream-request", now.Sub(oldest)
 }
 
-func (u *upstreamTrack) opened(now time.Time) {
+// opened notes that k is a request the model is answering, from now. A request already
+// open keeps the time it first opened, so a repeat of the same event does not move its
+// age.
+func (u *upstreamTrack) opened(k upstreamKey, now time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.known = true
-	if !u.open {
-		u.open, u.since = true, now
+	if u.open == nil {
+		u.open = map[upstreamKey]time.Time{}
+	}
+	if _, ok := u.open[k]; !ok {
+		u.open[k] = now
 	}
 }
 
-func (u *upstreamTrack) closed() {
+// closed notes that k's request was answered or abandoned.
+func (u *upstreamTrack) closed(k upstreamKey) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.known = true
-	u.open, u.since = false, time.Time{}
+	delete(u.open, k)
 }
 
-func (u *upstreamTrack) knownOnly() {
+// closedSession notes that every request of session was answered or abandoned, whoever
+// named it: the runtime's own idle, or its own error.
+func (u *upstreamTrack) closedSession(session string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.known = true
+	for k := range u.open {
+		if k.session == session {
+			delete(u.open, k)
+		}
+	}
 }
 
-// partTypeOf reads a message.part.updated properties' part type, or "" for no part.
-func partTypeOf(props json.RawMessage) string {
+// upstreamMessage is the part of a message's "info" the track reads.
+type upstreamMessage struct {
+	ID        string `json:"id"`
+	Role      string `json:"role"`
+	SessionID string `json:"sessionID"`
+	Time      struct {
+		Completed int64 `json:"completed"`
+	} `json:"time"`
+}
+
+// messageOf reads a message.updated properties' assistant message, or the zero value
+// for none. The session is read from the message, or, if it carries none, from the
+// properties (every bus event names its session there).
+func messageOf(props json.RawMessage) upstreamMessage {
 	if len(props) == 0 {
-		return ""
+		return upstreamMessage{}
 	}
 	var p struct {
-		Part *struct {
-			Type string `json:"type"`
-		} `json:"part"`
+		SessionID string          `json:"sessionID"`
+		Info      upstreamMessage `json:"info"`
+	}
+	if json.Unmarshal(props, &p) != nil {
+		return upstreamMessage{}
+	}
+	if p.Info.SessionID == "" {
+		p.Info.SessionID = p.SessionID
+	}
+	return p.Info
+}
+
+// upstreamPart is the part of a message.part.updated properties' part the track reads.
+type upstreamPart struct {
+	ID        string `json:"id"`
+	Type      string `json:"type"`
+	SessionID string `json:"sessionID"`
+	MessageID string `json:"messageID"`
+}
+
+// messageID is the message the part belongs to. A part that carries none falls back to
+// its own id, so a step-start still pairs with its step-finish for a feed that saw only
+// the parts.
+func (p upstreamPart) messageID() string {
+	if p.MessageID != "" {
+		return p.MessageID
+	}
+	return p.ID
+}
+
+// partOf reads a message.part.updated properties' part, or the zero value for none.
+func partOf(props json.RawMessage) upstreamPart {
+	if len(props) == 0 {
+		return upstreamPart{}
+	}
+	var p struct {
+		SessionID string        `json:"sessionID"`
+		Part      *upstreamPart `json:"part"`
 	}
 	if json.Unmarshal(props, &p) != nil || p.Part == nil {
-		return ""
+		return upstreamPart{}
 	}
-	return p.Part.Type
+	part := *p.Part
+	if part.SessionID == "" {
+		part.SessionID = p.SessionID
+	}
+	return part
 }
 
 // statusTypeOf reads a session.status properties' status type, or "" for no status.
@@ -284,6 +389,20 @@ func statusTypeOf(props json.RawMessage) string {
 		return ""
 	}
 	return p.Status.Type
+}
+
+// sessionIDOf reads a bus event properties' session id, or "" for none.
+func sessionIDOf(props json.RawMessage) string {
+	if len(props) == 0 {
+		return ""
+	}
+	var p struct {
+		SessionID string `json:"sessionID"`
+	}
+	if json.Unmarshal(props, &p) != nil {
+		return ""
+	}
+	return p.SessionID
 }
 
 // wedgeRecord is the part of this that outlives the service: when the driver
@@ -463,7 +582,7 @@ func (d *Driver) noteTimeout(srv *server, elapsed time.Duration) {
 		d.noteBusy(srv, cpuNote, span)
 		return
 	}
-	// A silent runtime with a step in flight is waiting on its model, not stuck
+	// A silent runtime with a request in flight is waiting on its model, not stuck
 	// (muster #626): within the runtime's own request timeout it is left alone. Past
 	// it, or with nothing in flight, silence is silence.
 	waitKind, waitAge := srv.upstream.waiting(now)
