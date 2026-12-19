@@ -165,6 +165,16 @@ func TestStaticMarkersAreTiedToTheClassifier(t *testing.T) {
 			return isDialogOverflowNotice("↑ 85 more lines · flagged by a hook") &&
 				!isDialogOverflowNotice("↑ 85 more lines · flagged by a person")
 		},
+		// classifyPromptKind's sign-in-required rule (#614): both options, each in
+		// its own row, and neither alone.
+		"retry now": func() bool {
+			return classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Retry now", "Sign in again"}}) == fleet.PromptSignInRequired &&
+				classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Retry now", "Quit"}}) == ""
+		},
+		"sign in again": func() bool {
+			return classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Retry now", "Sign in again"}}) == fleet.PromptSignInRequired &&
+				classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Wait", "Sign in again"}}) == ""
+		},
 		// controlStateIn
 		"/rc active": func() bool {
 			st, ok := controlStateIn("/rc active")
@@ -406,7 +416,7 @@ func TestRunCompatStaticChecks(t *testing.T) {
 // suite. Live checks belong behind FLEET_TMUX_INTEGRATION.
 func TestStaticCheckSetNeedsNoMultiplexer(t *testing.T) {
 	suite := newCompatSuite(&compatHarness{})
-	static := map[string]bool{"F-LIMIT": true, "F-APIERR": true, "H-RC": true, "H-RCREC": true, "F-USAGE": true, "F-DIALOG": true}
+	static := map[string]bool{"F-LIMIT": true, "F-APIERR": true, "H-RC": true, "H-RCREC": true, "F-USAGE": true, "F-DIALOG": true, "F-SIGNIN": true}
 	probesOf := map[string][]string{}
 	for _, c := range suite.Checks {
 		probesOf[c.ID] = c.Probes

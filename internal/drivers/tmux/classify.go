@@ -2523,6 +2523,12 @@ func classifyPromptKind(p *fleet.SessionPrompt) fleet.PromptKind {
 		// fails to empty rather than to a kind a consent would then answer
 		// (muster #211).
 		return fleet.PromptExternalImports
+	case hasOption("retry now") && hasOption("sign in again"):
+		// The start-failure screen of a refused credential (muster #614). Both
+		// halves, each in ONE option, like external-imports: a screen carrying
+		// only "Retry now" is a retry offer for some other failure and is not
+		// named a credential problem.
+		return fleet.PromptSignInRequired
 	case hasOption("don't ask again"), hasOption("allow this"):
 		return fleet.PromptToolPermission
 	}
