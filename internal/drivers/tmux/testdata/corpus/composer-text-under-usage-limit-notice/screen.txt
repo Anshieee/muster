@@ -1,0 +1,7 @@
+  You've hit your weekly limit · resets <redacted>
+     You've hit your weekly limit
+────────────────────────────────────────────────────────────────────────────────
+❯ <input>
+────────────────────────────────────────────────────────────────────────────────
+  ▸ Opus 5 · <project>
+  ⏵⏵ auto mode on (shift+tab to cycle)

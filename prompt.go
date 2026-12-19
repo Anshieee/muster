@@ -189,6 +189,29 @@ const (
 	// A client puts this prompt in front of a person and does nothing else with
 	// it.
 	PromptFeedbackReview PromptKind = "feedback-review"
+	// PromptSignInRequired: the runtime's start-failure screen, which a new
+	// session stops on when the credential it was started with is refused
+	// (revoked, or signed out) — before its first turn. It offers two numbered
+	// options, "Retry now" and "Sign in again" (muster #614).
+	//
+	// # Not a question for a person to answer
+	//
+	// It looks like a menu and was reported as an ordinary unclassified
+	// question, which is the failure this kind exists to end: a client that
+	// reads a waiting session as "a person has something to decide" parks
+	// every session created while a credential is refused, as a person's work.
+	// The kind says what the screen is. The credential it belongs to is listed
+	// in the machine's quotas with the cause QuotaCauseCredentialRefused, which
+	// is what a scheduler should read before it creates more sessions.
+	//
+	// # Answered by retrying, and only that
+	//
+	// Choice 1 ("Retry now") is the answer a client may give, with the screen's
+	// nonce, once it has reason to think the credential works again. "Sign in
+	// again" opens a browser flow no client of this layer can complete, so
+	// nothing here answers it on a client's behalf, and the kind is absent from
+	// consentableKinds: a create-time consent has no credential to vouch for.
+	PromptSignInRequired PromptKind = "sign-in-required"
 )
 
 // PromptKinds returns every kind this package defines, in declaration order, as
@@ -207,6 +230,7 @@ func PromptKinds() []PromptKind {
 		PromptToolPermission,
 		PromptBypassAcceptance,
 		PromptFeedbackReview,
+		PromptSignInRequired,
 	}
 }
 

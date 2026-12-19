@@ -429,7 +429,7 @@ SessionState {
   composerDigest? : string        // fingerprint of unsent composer text
   strandedDelivery? : boolean     // true only with waitingOn unsent-input: the unsent text is a message THIS driver delivered and reported queued, handed back by the runtime (#240)
   screenDigest?   : string        // fingerprint of the screen read — corroborates `keys` (§3); only from a driver declaring deliversRawKeys (§4.3)
-  quota?          : QuotaBlock    // set when status is quota_blocked: the block of the credential THIS session runs on (muster #490)
+  quota?          : QuotaBlock    // the block of the credential THIS session runs on (muster #490): set when status is quota_blocked, and also with waiting_input when a usage-limit notice shares the screen with unsent composer text (#625) — the unsent text wins the status, the notice rides here
   lastTurn?       : TurnEnd       // how the most recent turn ended, if the driver knows
   stalled?        : Stall         // status is `working` and nothing has been drawn for the whole stall bound (#391); only from a driver declaring observesStall (§4.3); absent = not judged stalled, never "healthy"
   turns?          : integer       // agent turns completed since the most recent prompt delivery (#111); 0 is a finding, absent means the driver could not count
@@ -525,6 +525,7 @@ QuotaBlock {
   credential?: string     // muster #490: the credential this block belongs to — opaque, comparable for equality, never a secret; sessions started with none of their own share "default"
   since     : Timestamp   // when the refusal happened, per a driver able to say so; otherwise when this driver first saw the notice — evidence states which (#56)
   resetHint?: string      // the runtime's own words on when it lifts; display, never parse
+  cause?    : "credential-refused"  // muster #614: absent = a usage limit. "credential-refused" = the runtime refused the credential itself (revoked or signed out), seen as a session on it standing on the "sign-in-required" prompt; no resetHint exists, and no wait lifts it
 }
 
 TurnEnd {
@@ -1266,7 +1267,20 @@ PromptKind =
                           // matching alone — see prompt.go's PromptBypassAcceptance
   | "feedback-review"     // the runtime's feedback-draft card ("1 to review · 2 to send · 0 to
                           // dismiss"); reported only while it hides the composer, never consentable
+  | "sign-in-required"    // muster #614: the start-failure screen of a refused credential ("1. Retry now" /
+                          // "2. Sign in again"); answered by choice 1 with the screen's nonce, never consentable
 ```
+
+`sign-in-required` is the screen a new session stops on, before its first turn,
+when the credential it was started with is refused. It is not a question for a
+person: while any session on a credential stands on it, that credential is listed
+in the machine's quotas with `cause: "credential-refused"` and `machine.quota`
+is sent. The block ends on exactly two conditions: a session that stood on the
+screen is now working (its retry left the screen into a turn), or the credential
+store's generation changed since the block began **and** a session on the
+credential was served. A session seen working, or a clean turn, does not end it
+alone, as it ends a usage limit. A screen a session has not left does not raise
+the block again once it has ended.
 
 The question a session is blocked on, carried **on `SessionState`** so every
 path that reports state reports the question too — a single read, a listing,
