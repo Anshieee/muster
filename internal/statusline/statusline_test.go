@@ -387,7 +387,8 @@ func TestRelayRecordsTheFiguresAndThePersonsOwnStatusLineStillRenders(t *testing
 		t.Errorf("the person's own status line printed %q", got)
 	}
 	f, err := ReadFile(filepath.Join(dir, FileName))
-	if err != nil || len(f.Windows) != 1 || f.Windows[0].Window != "weekly" || f.Windows[0].UsedPercent != 94 {
+	if err != nil || len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 1 ||
+		f.Accounts[0].Windows[0].Window != "weekly" || f.Accounts[0].Windows[0].UsedPercent != 94 {
 		t.Fatalf("figures = %+v (%v)", f, err)
 	}
 	// Nothing but the figures was kept: no path, no cwd, no transcript.
@@ -410,7 +411,7 @@ func TestRelayWithNoStatusLineOfItsOwnPrintsNothingAndStillRecords(t *testing.T)
 	if out.Len() != 0 {
 		t.Errorf("printed %q with no status line of its own", out.String())
 	}
-	if f, err := ReadFile(filepath.Join(dir, FileName)); err != nil || f.Credential != "c-1" || len(f.Windows) != 1 {
+	if f, err := ReadFile(filepath.Join(dir, FileName)); err != nil || f.Credential != "c-1" || len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 1 {
 		t.Errorf("figures = %+v (%v)", f, err)
 	}
 }
