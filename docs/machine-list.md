@@ -88,8 +88,10 @@ provider account its sessions run on, or read what its sessions said is decided 
 that machine, by its own operator, in its config. One machine of a fleet can still
 read another's records: the operator of the machine that owns the sessions adds
 `record` to that peer's principal (`muster principal grant machine-a record`).
-In `prefer` and `only`, only `push-list` survives a list naming the same machine
-(see below); the others do not yet (#502).
+In `prefer` and `only`, every one of these grants survives a list naming the same
+machine: `push-list`, `debug`, `credentials` and `record` are carried across from
+the hand-written principal of the same name, and lapse if the list gives that
+machine a different key (see below, and #502).
 
 Principals that are not machines (an operator's token, say) are never touched.
 `prefer` and `only` replace a hand-written principal of the same name as a listed
@@ -201,13 +203,15 @@ muster principal grant machine-a push-list                                      
 A push from a peer without it is refused before its body is read. The grant is
 **local on purpose**: a signed list that names `push-list` is refused as a whole
 (like an unknown grant), because who may hand a machine its next list is decided
-there, like the pinned signer. In `prefer` and `only`, where a listed machine
-replaces a hand-written principal of the same name, that one grant is carried
-across to the listed machine **when the key is the same**; if the list gives that
-machine a different key the grant lapses and `muster doctor` (row `machine-list`)
-says so. Grant it only after the machine runs a build that knows it, and revoke it
-before rolling back: an older build refuses a config that names a grant it does
-not know.
+there, like the pinned signer. `debug`, `credentials` and `record` are refused
+the same way, for the same reason: each is a decision about the machine that
+holds it. In `prefer` and `only`, where a listed machine replaces a hand-written
+principal of the same name, every such local grant the operator wrote there —
+`push-list`, `debug`, `credentials`, `record` — is carried across to the listed
+machine **when the key is the same**; if the list gives that machine a different
+key the grants lapse and `muster doctor` (row `machine-list`) says so. Grant one
+only after the machine runs a build that knows it, and revoke it before rolling
+back: an older build refuses a config that names a grant it does not know.
 
 **What a push is checked against**, in this order, refusing at the first failure
 and changing nothing:

@@ -498,10 +498,14 @@ func TestPushListComesFromTheOperatorNotTheList(t *testing.T) {
 	cfgWith := func(f *listFixture, mode string, handKey ed25519.PublicKey) *fileConfig {
 		cfg := peersFrom(t, fmt.Sprintf(`{"peers":[{"machine":"machine-b","url":"http://old-b:1","token":"tb"}],
 		  "principals":[{"name":"operator","token":"op","grants":["read"]},
-		                {"name":"machine-a","publicKey":%q,"grants":["read","push-list"]}]}`, peerkey.FormatPublicKey(handKey)))
+		                {"name":"machine-a","publicKey":%q,"grants":["read","push-list","debug","credentials","record"]},
+		                {"name":"machine-c","token":"c","grants":["read","send","push-list","debug","credentials","record"]}]}`, peerkey.FormatPublicKey(handKey)))
 		cfg.MachineList = &machineListConfig{Mode: mode, Path: f.listPath, Fleet: "fleet-1", Signer: listPub(f.owner)}
 		return cfg
 	}
+	// everyLocal is the grants a list may not give and an operator writes by hand
+	// on this machine (#352, #450, #498, #455); #502 carries them together.
+	everyLocal := []service.Grant{service.GrantPushList, service.GrantDebug, service.GrantCredentials, service.GrantRecord}
 	effective := func(cfg *fileConfig, o listOutcome) map[string][]service.Grant {
 		base, err := cfg.principals()
 		if err != nil {
@@ -549,7 +553,7 @@ func TestPushListComesFromTheOperatorNotTheList(t *testing.T) {
 		})
 	}
 
-	t.Run("prefer and only carry the operator's grant to the listed machine of the same key", func(t *testing.T) {
+	t.Run("prefer and only carry every operator grant to the listed machine of the same key", func(t *testing.T) {
 		for _, mode := range []string{"prefer", "only"} {
 			f, _ := newListFixture(t, mode, 4)
 			cfg := cfgWith(f, mode, aPub)
@@ -558,28 +562,72 @@ func TestPushListComesFromTheOperatorNotTheList(t *testing.T) {
 				t.Fatalf("%s: %v", mode, o.err)
 			}
 			got := effective(cfg, o)["machine-a"]
-			if !has(got, service.GrantPushList) || !has(got, service.GrantSend) {
-				t.Errorf("%s: effective machine-a grants = %v, want the list's read+send and the operator's push-list", mode, got)
+			if !has(got, service.GrantSend) {
+				t.Errorf("%s: effective machine-a grants = %v, want the list's send", mode, got)
+			}
+			for _, local := range everyLocal {
+				if !has(got, local) {
+					t.Errorf("%s: effective machine-a grants = %v, want the operator's %s kept", mode, got, local)
+				}
 			}
 			if row := listDoctorRow(o, nil, mustPrincipals(t, cfg)); row.Status != statusPass || !strings.Contains(row.Detail, "machine-a") {
-				t.Errorf("%s: doctor row = %+v, want a pass naming machine-a as a push-list holder", mode, row)
+				t.Errorf("%s: doctor row = %+v, want a pass naming machine-a as a local-grant holder", mode, row)
 			}
 		}
 	})
 
-	t.Run("a different key in the list lets the grant lapse, and doctor says so", func(t *testing.T) {
+	t.Run("a different key in the list lets every grant lapse, and doctor says so", func(t *testing.T) {
 		f, _ := newListFixture(t, "prefer", 4)
 		cfg := cfgWith(f, "prefer", listKey(0x99).Public().(ed25519.PublicKey))
 		o := loadMachineList(cfg, f.stateDir, "self")
 		if o.err != nil {
 			t.Fatal(o.err)
 		}
-		if has(effective(cfg, o)["machine-a"], service.GrantPushList) {
-			t.Error("push-list was carried to a machine whose key is not the one the operator named")
+		for _, local := range everyLocal {
+			if has(effective(cfg, o)["machine-a"], local) {
+				t.Errorf("%s was carried to a machine whose key is not the one the operator named", local)
+			}
 		}
 		row := listDoctorRow(o, nil, mustPrincipals(t, cfg))
 		if row.Status != statusWarn || !strings.Contains(row.Detail, "NOT carried over") {
-			t.Errorf("doctor row = %+v, want a warn about the lapsed grant", row)
+			t.Errorf("doctor row = %+v, want a warn about the lapsed grants", row)
+		}
+		// The warning must name the grants it lapses, not only the machine. Slice
+		// after "NOT carried over" first: the held note in the same row already
+		// names them, so searching the whole detail would pass without the fix.
+		after := row.Detail[strings.Index(row.Detail, "NOT carried over"):]
+		if !strings.Contains(after, "machine-a") {
+			t.Errorf("lapsed warning does not name machine-a: %q", after)
+		}
+		for _, local := range everyLocal {
+			if !strings.Contains(after, string(local)) {
+				t.Errorf("lapsed warning does not name %s: %q", local, after)
+			}
+		}
+	})
+
+	t.Run("a machine the list does not name keeps its hand-written local grants", func(t *testing.T) {
+		// machine-c is a hand-written principal with no hand-written peer entry and
+		// no list entry, so neither prefer nor only touches it: its grants stay
+		// exactly as the operator wrote them (the owner's ruling on #502).
+		want := []service.Grant{service.GrantRead, service.GrantSend, service.GrantPushList, service.GrantDebug, service.GrantCredentials, service.GrantRecord}
+		for _, mode := range []string{"prefer", "only"} {
+			f, _ := newListFixture(t, mode, 4)
+			cfg := cfgWith(f, mode, aPub)
+			o := loadMachineList(cfg, f.stateDir, "self")
+			if o.err != nil {
+				t.Fatalf("%s: %v", mode, o.err)
+			}
+			got := effective(cfg, o)["machine-c"]
+			if len(got) != len(want) {
+				t.Errorf("%s: machine-c grants = %v, want exactly %v", mode, got, want)
+				continue
+			}
+			for _, g := range want {
+				if !has(got, g) {
+					t.Errorf("%s: machine-c grants = %v, want exactly %v", mode, got, want)
+				}
+			}
 		}
 	})
 

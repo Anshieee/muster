@@ -4201,9 +4201,10 @@ the only one, which is why the list has no `since=`.
   (muster #455), because which machine may read this machine's session content is
   a local decision, like `push-list`, `debug` and `credentials`. One machine of a
   fleet is still allowed to read another's records when the operator adds `record`
-  to that peer's principal on the machine that owns the sessions (in `prefer` and
-  `only`, a machine the list also names has its hand-written principal replaced and
-  does not yet keep it: muster #502). For a peer target it does not also require
+  to that peer's principal on the machine that owns the sessions; when the list also
+  names that machine, `prefer` and `only` replace its hand-written principal but the
+  operator's local grants — `record` included — are carried across when the key is
+  the same (muster #502). For a peer target it does not also require
   `relay` (muster #81); the machine that owns the
   session applies its own table to the asserted caller, so a relayed read needs
   `record` on the entry machine's principal and on the owner, for the principal the
