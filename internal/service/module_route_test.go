@@ -97,7 +97,7 @@ func TestSendInput_UnrecognisedRouteNamesTheEnabledModules(t *testing.T) {
 		t.Errorf("with no module enabled the message names auto and terminal, got %q", msg)
 	}
 	if strings.Contains(msg, `"inbox"`) {
-		t.Errorf("the retired inbox route must not be advertised as accepted, got %q", msg)
+		t.Errorf("the removed inbox route must not be advertised as accepted, got %q", msg)
 	}
 }
 
@@ -188,7 +188,7 @@ func TestSendInput_ExplicitTerminalStaysTerminalAndAgentAutoIsLabelled(t *testin
 	// way a caller cannot clear it, and now nothing is delivered either.
 	before := d.sends()
 	resp := postInput(t, srv, "agent-token", nil,
-		map[string]any{"text": "x", "submit": true, "route": "inbox", "liveLaneOnly": false})
+		map[string]any{"text": "x", "submit": true, "route": "auto", "liveLaneOnly": false})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("a body naming liveLaneOnly: status = %d, want 400", resp.StatusCode)
 	}
@@ -209,7 +209,7 @@ func TestSendInput_AbsentSubmitMeansTrue(t *testing.T) {
 }
 
 func TestSetDeliveryModuleRoutes_RejectsReservedWords(t *testing.T) {
-	for _, bad := range []string{"auto", "terminal", "inbox", "module", "", "Relay", "a b", "../x", strings.Repeat("a", 33)} {
+	for _, bad := range []string{"auto", "terminal", "module", "", "Relay", "a b", "../x", strings.Repeat("a", 33)} {
 		if err := New("m").SetDeliveryModuleRoutes([]string{"ok-name", bad}); err == nil {
 			t.Errorf("%q was accepted as a delivery module name", bad)
 		}

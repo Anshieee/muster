@@ -12,7 +12,6 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/stub"
-	"github.com/futurelastic/muster/internal/inboxclient"
 )
 
 // sendCapturingDriver is stub.Driver that accepts every send and remembers
@@ -136,7 +135,7 @@ func TestRouteTerminalLabelsAFromThatPrintsAsNothing(t *testing.T) {
 			if got.Route != fleet.RouteTerminal || got.HumanRelay {
 				t.Fatalf("driver got %+v, want a terminal send that is not a human relay", got)
 			}
-			if inboxclient.SenderName(driver.SenderLabel(got.From)) == "" {
+			if driver.SenderName(driver.SenderLabel(got.From)) == "" {
 				t.Fatalf("from = %+v prints as nothing", got.From)
 			}
 		})

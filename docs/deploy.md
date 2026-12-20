@@ -76,48 +76,8 @@ fix the call. `muster doctor --principal=<name>` names the near half as
 rows `principals.supervisor` and `principals.relay`; the far half is that
 peer's own `doctor` run.
 
-**The inbox route is retired (muster #599).** `deliversToInbox` on
-`GET /v1/runtimes` is always `false`, and `FLEET_INBOX_INDEX` is deprecated and
-ignored: a machine that still sets it logs one startup warning and `muster
-doctor` reports row `inbox.index` as `warn` (`set but unused — remove it`). To
-finish removing the old path, unset the variable, stop the index writer, and
-move any remaining `route: "inbox"` caller to omitted/`auto`; see "Turning the
-inbox route off" below.
-
-**The resolver's index counters are read from `GET /v1/health`
-(muster #163),** under the terminal runtime's entry in `counters`, and
-only on a machine with `FLEET_INBOX_INDEX` set — absent there means the
-resolver is not wired, `0` means wired and not yet hit:
-
-- `inbox_index.unattestable_entry` — resolves that found a live, matching
-  entry with no usable `mode_class` (#148);
-- `inbox_index.start_time_mismatch` — resolves that found an entry for the pid
-  whose `started_at` names a different process run (#147). A value that grows
-  with every send means the writer's start time never matches, which otherwise
-  fails silently: a resolver error reads as "no inbox", and the send goes to the
-  pane.
-
-They are in memory like every other counter here, so "stops growing" means
-between two readings with the same `startedAt`. They count lookups against the
-index, not exits of the send path, so they are named apart from `inbox.*` and
-are not part of the ADR-150 sum below.
-
-**Whether the body rule is worth widening is read from `GET /v1/health`
-(muster #150).** The terminal runtime's entry under `counters` carries one
-`inbox.*` counter per exit of the inbox send path; the full list, and how they
-sum, is in `docs/adr/150-count-inbox-fallbacks-before-widening.md`. The number
-that decision needs is `inbox.attest_body_lookalike / inbox.attest_checked`,
-summed across machines — independent of whether the index carries classes yet.
-The counters are in memory: a reading covers only the window since that
-machine's `startedAt`. `inbox.fallback_no_mode_class` is the same class rollout
-seen per send rather than per index entry.
-
-**Rolling out the live-lane input contract (muster #257, inbox retired by
-#599).** Since #257 a session's live delivery lane is its only input path for
-`/input`, and `auto` never tries the inbox. Since #599 the inbox route is
-retired entirely: `route: "inbox"` is refused `400 invalid` with nothing sent,
-and `FLEET_INBOX_INDEX` is deprecated and ignored. Older inbox sections below
-describe historical counters and an older peer, not a route this build delivers.
+**Rolling out the live-lane input contract (muster #257).** Since #257 a
+session's live delivery lane is its only input path for `/input`.
 
 - **Before this reaches a machine:** change any caller that falls back to
   driving the multiplexer **directly** whenever this service answers with a
@@ -151,7 +111,7 @@ describe historical counters and an older peer, not a route this build delivers.
   carries, and `initial_prompt.delivery_lane_unconfirmed` counts launch prompts a
   lane wrote and could not confirm (resolved `unknown`, not retried).
 - **The per-send line (#368).** Every send writes one line to the service log:
-  `tmux: send session=<id> machine=<m> requested=<route> route=<terminal|inbox|module/<name>|none|error> outcome=<o> fallback=<bool> reason="…"`,
+  `tmux: send session=<id> machine=<m> requested=<route> route=<terminal|module/<name>|none|error> outcome=<o> fallback=<bool> reason="…"`,
   with `detail="…"` added when the send was refused or unknown. The counters say
   how many `auto` sends fell back to the terminal; `grep 'fallback=true'` says
   which sessions, and the `reason` is the module's own decline text. The message
@@ -179,51 +139,42 @@ with no config file, are on.
   practice: the shared token counts as holding the grant, so the gate has
   nothing to refuse.
 
-**Turning the inbox route off (muster #599) — unset the variable and stop the
-index writer.** The inbox route is retired and refused with a non-retryable
-`400 invalid` naming the replacement: omit `route` or use `auto`; the live lane
-delivers, and a send a session cannot take now is answered `deferred` with a
-`holdId`. `deliversToInbox` is reported `false` on every runtime and is
-deprecated (removed in the following release). To finish removing it:
+**The peer-message ("inbox") route is gone (muster #600).** It was deprecated
+and refused in the previous release (#599) and is removed in this one. Nothing
+reads its index any more, so on every machine:
 
-1. **Unset `FLEET_INBOX_INDEX`** on every machine and remove it from the
-   service's environment or unit. It is ignored when retired: startup logs one
-   warning naming the deprecation, and `muster doctor` reports row `inbox.index`
-   as `warn` (`FLEET_INBOX_INDEX is set but unused — remove it`), not a
-   requirement. The former principal-table requirement (#196) is retired too.
-2. **Stop the index writer** that populated the directory. `doctor` rows
-   `inbox.mode-class` and `principals.human-relay` are now `skip`: the retired
-   route reads no entries and no longer needs a `human-relay` grant.
-3. **Move callers to `auto`.** Replace any `route: "inbox"` request with no
-   route (or `auto`); a caller reading `delivery.route: "inbox"` or an inbox
-   `unknown` should be treated as talking to an older peer or a historical
-   record, never a current send.
-4. **Check the live-lane behavior** on throwaway sessions: an agent's `auto`
+1. **Unset `FLEET_INBOX_INDEX`** if it is still in the service's environment or
+   unit, and stop the index writer that populated the directory. The variable
+   is no longer read and nothing warns about it.
+2. **Drop `--skip=inbox.index`, `--skip=inbox.mode-class` and
+   `--skip=principals.human-relay`** from any script that runs `muster doctor`:
+   those three rows no longer exist, and a `--skip` naming no row is a usage
+   error (exit 2).
+3. **Move callers to `auto`.** A request naming `route: "inbox"` is now an
+   ordinary unrecognised route, `400 invalid`; omit `route` or use `auto`. A
+   receipt carrying `delivery.route: "inbox"` from an older peer reads as a
+   receipt that names no path.
+4. **Read the counters accordingly.** The `inbox.*` and `inbox_index.*`
+   counters are gone from `GET /v1/health`, and `deliversToInbox` is gone from
+   `GET /v1/runtimes`.
+5. **Check the live-lane behaviour** on throwaway sessions: an agent's `auto`
    arrives through the live lane when one is live, otherwise the terminal with
    its `[from: …]` line and receipt `delivery.route: "terminal"`; a human relay's
    `auto` arrives as an unlabelled user turn (`"module"` on a live lane,
    `"terminal"` otherwise).
 
-The permission-mode class check (#148) is retired with the inbox route. Existing
-code and historical counters remain for one release; see ADR 599 for the
-rationale.
-
 **One check this script — and `doctor` — cannot perform: whether the sender
 label actually renders (muster #158).** `/input`'s optional `from` object
-reaches the receiving side either as the envelope's sender-name attribute
-(inbox path) or as a first line on the pane (terminal path) — proven
-byte-identical against a transcription of the receiver's grammar, never
-against the real receiving runtime, because no index and no real receiver
-exist in this repo's own test environment. After a deploy that is expected to
+reaches the receiving side as a first line on the pane (terminal path) —
+proven against the fake multiplexer, never against the real receiving
+runtime, because no real receiver exists in this repo's own test
+environment. After a deploy that is expected to
 carry this, look once at an actual received message on the other side: the
 label should read `agent · session · machine` (parts empty get skipped) ahead
 of the runtime's own advisory paragraph, and a `relayOfHuman: true` send
 should add exactly one declaration line and change nothing about what the
-receiver allows. No counter exists for this the way #122's unattestable-entry
-counter does — it is a one-time look, not an ongoing signal, because the
-underlying risk is a runtime grammar that is a different version than the one
-this repo's tests were written against
-(`docs/gotchas.d/148-attested-envelope-round-trip.md`).
+receiver allows. No counter exists for this — it is a one-time look, not an
+ongoing signal.
 
 `FLEET_CAPTURE_LINES` is the other operator lever this deploy gains. It widens
 how much of each pane the driver captures to classify it. The default is

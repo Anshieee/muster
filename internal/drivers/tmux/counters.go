@@ -172,66 +172,12 @@ const (
 	counterCaptureReuseMissed = "capture.reuse_missed"
 	counterCaptureReuseRaced  = "capture.reuse_raced"
 
-	// muster#150: the inbox send path's exits. sendViaInbox reports
-	// every fallback as the same ok=false, and a fallback costs only
-	// latency, so nothing outside this driver can tell the reasons apart —
-	// the same laundering #44 names. attempted counts every call that had a
-	// resolver to try; each such call then ends in exactly one of the ten
-	// exits below it, so attempted equals their sum and a health read checks
-	// itself. A machine with no inbox configured counts nothing at all: a
-	// zero there would claim a measurement that was never taken.
-	//
-	// written, not delivered: nothing observes delivery on this path (#144).
-	counterInboxAttempted                  = "inbox.attempted"
-	counterInboxFallbackIdentityUnresolved = "inbox.fallback_identity_unresolved"
-	counterInboxErrorIdentityResolve       = "inbox.error_identity_resolve"
-	counterInboxFallbackResolverError      = "inbox.fallback_resolver_error"
-	counterInboxFallbackResolverDeclined   = "inbox.fallback_resolver_declined"
-	counterInboxRefusedIdentityUnverified  = "inbox.refused_identity_unverified"
-	counterInboxFallbackNoModeClass        = "inbox.fallback_no_mode_class"
-	counterInboxFallbackBodyUnattestable   = "inbox.fallback_body_unattestable"
-	counterInboxFallbackDialFailed         = "inbox.fallback_dial_failed"
-	counterInboxFallbackWriteFailed        = "inbox.fallback_write_failed"
-	counterInboxWritten                    = "inbox.written"
-
-	// muster#184: two more exits, and what "written" now splits into.
-	//
-	// no_transcript: the inbox needs the receiver's transcript to CONFIRM a
-	// write, so a session whose transcript this driver cannot locate cannot
-	// have an inbox delivery it can stand behind — the same "half a capability
-	// is none of it" rule as no_mode_class (ADR 119, ADR 148). A fallback, taken
-	// before anything is dialled.
-	//
-	// unknown_partial_write: a write that put SOME bytes on the socket and then
-	// failed. Unlike write_failed (which now means ZERO bytes) this is never a
-	// fallback: the receiver may have been given a message, and the same text is
-	// not sent down the other path. It ends `unknown`.
-	//
-	// written is still an exit — a complete write — and is now split into
-	// confirmed and unconfirmed by whether the receiver's own transcript
-	// recorded the message. written = confirmed + unconfirmed, so a read checks
-	// itself. unconfirmed / written is the rate an operator watches: it is what
-	// a silently-held message (#148) looks like now that there is something to
-	// confirm against. confirmed_by_envelope / confirmed_by_origin_body say
-	// which transcript shape the runtime actually writes for a peer message,
-	// which no offline test can tell.
-	counterInboxFallbackNoTranscript  = "inbox.fallback_no_transcript"
-	counterInboxUnknownPartialWrite   = "inbox.unknown_partial_write"
-	counterInboxConfirmed             = "inbox.confirmed"
-	counterInboxUnconfirmed           = "inbox.unconfirmed"
-	counterInboxConfirmedByEnvelope   = "inbox.confirmed_by_envelope"
-	counterInboxConfirmedByOriginBody = "inbox.confirmed_by_origin_body"
-	counterInboxLedgerEntryWritten    = "inbox.unconfirmed_ledger_written"
-
 	// muster#184: one family per Send, whatever path it took, so an
 	// operator can split deliveries by route. Every Send is counted exactly
 	// once in route.decided.<requested>.<taken>, where <taken> is the path the
-	// receipt names (inbox | terminal) or "none" when the receipt names no path
+	// receipt names (terminal | module) or "none" when the receipt names no path
 	// (a refusal made before any path was chosen) or "error" when Send returned
 	// an error. route.outcome.<path>.<outcome> is the same delivery by outcome.
-	//
-	// (#257: the auto-to-inbox fallback, and with it route.auto_fallback, is
-	// retired: the inbox is tried only when a caller names it.)
 	//
 	// refused.lane_live (#257) counts a /input refused because the session's
 	// delivery lane is live and the call asked for a path that would bypass it
@@ -249,15 +195,12 @@ const (
 	// be starting a turn (modulelane_hold.go, #586).
 	//
 	// The guard counters are the cross-path ledger's (docs/adr/184-route-by-sender.md):
-	// inbox_unconfirmed — a follow-up was answered from an earlier unconfirmed
-	// inbox write instead of being sent again; terminal_unconfirmed — the inbox
-	// was skipped (auto) or refused (route inbox) because the same text is
+	// terminal_unconfirmed — a lane write was skipped because the same text is
 	// stranded in the composer; late_confirmed — a follow-up found the earlier
-	// inbox write recorded after all.
+	// lane write recorded after all.
 	counterRouteRefusedLaneLive        = "route.refused.lane_live"
 	counterRouteRefusedLaneLivePrefix  = "route.refused.lane_live."
 	counterRouteRefusedLaneLost        = "route.refused.lane_lost"
-	counterRouteGuardInboxUnconfirmed  = "route.guard.inbox_unconfirmed"
 	counterRouteGuardTerminalUnconfirm = "route.guard.terminal_unconfirmed"
 	counterRouteGuardLateConfirmed     = "route.guard.late_confirmed"
 	counterModuleLedgerEntryWritten    = "module.unconfirmed_ledger_written"
@@ -269,16 +212,6 @@ const (
 	// per create and a muster doctor warning; this is the number a health read can
 	// compare across time.
 	counterSessionEnvOptionalUnusable = "session_env.optional_unusable"
-
-	// The number #150's decision reads. attest_checked counts every call
-	// that reached attestation; attest_body_lookalike counts those whose
-	// body the current rule refuses, WHETHER OR NOT the class was also
-	// missing. Attest checks the class first, so while an index still omits
-	// classes a body refusal hides behind the class one, and
-	// fallback_body_unattestable alone would read as a clean rate that is
-	// only a masked one. See docs/adr/150-count-inbox-fallbacks-before-widening.md.
-	counterInboxAttestChecked       = "inbox.attest_checked"
-	counterInboxAttestBodyLookalike = "inbox.attest_body_lookalike"
 
 	// muster#149: every refusal of a composer taller than the capture
 	// window (#134's composerClipped), one name per verb. ADR 149 found no

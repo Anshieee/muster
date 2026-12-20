@@ -66,7 +66,7 @@ func TestServeAnswersWhileReconcilePending(t *testing.T) {
 		"FLEET_ALLOW_MUTATIONS=1", "FLEET_LOG_FILE=", "FLEET_STATE_DIR="+filepath.Join(t.TempDir(), "state"),
 		"FLEET_RECORD_ROOT=", "FLEET_PROCESS_SESSIONS_ROOT=", "FLEET_CREDENTIAL_PATH=",
 		// Whatever this machine's own environment sets must not reach the child.
-		"FLEET_RUNTIME_OPENCODE=", "FLEET_CONFIG=", "FLEET_PEERS=", "FLEET_INBOX_INDEX=",
+		"FLEET_RUNTIME_OPENCODE=", "FLEET_CONFIG=", "FLEET_PEERS=", "FLEET_EXTRA_DIR=",
 		"FLEET_TRUST_ROOTS=", "FLEET_DEFAULT_RUNTIME=")
 	_ = cmd
 	lines := scanLines(sc)

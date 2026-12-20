@@ -177,7 +177,7 @@ func TestPromptDelivery_RefusesToPresentSomethingItCannotSupport(t *testing.T) {
 // know is dropped on the way in rather than failing the whole receipt.
 
 func TestDeliveryReceipt_RouteRoundTrips(t *testing.T) {
-	for _, route := range []Route{RouteInbox, RouteTerminal} {
+	for _, route := range []Route{RouteTerminal} {
 		in := DeliveryReceipt{Outcome: OutcomeDelivered, Reason: "why"}.WithRoute(route)
 		b, err := json.Marshal(in)
 		if err != nil {
@@ -272,8 +272,8 @@ func TestDeliveryReceipt_ModuleRouteRoundTrip(t *testing.T) {
 	if out.RouteOf() != RouteModule || out.ModuleOf() != "relay-a" {
 		t.Fatalf("round trip: got %+v", out.Delivery)
 	}
-	// The other two paths never name a module.
-	for _, route := range []Route{RouteTerminal, RouteInbox} {
+	// The terminal path never names a module.
+	for _, route := range []Route{RouteTerminal} {
 		r := DeliveryReceipt{Outcome: OutcomeDelivered}.WithRoute(route)
 		if r.ModuleOf() != "" {
 			t.Errorf("route %q names module %q", route, r.ModuleOf())
@@ -286,7 +286,6 @@ func TestDeliveryReceipt_ModuleRouteWithoutNameRefused(t *testing.T) {
 	for _, bad := range []*DeliveryPath{
 		{Route: RouteModule},
 		{Route: RouteTerminal, Module: "relay-a"},
-		{Route: RouteInbox, Module: "relay-a"},
 	} {
 		if _, err := json.Marshal(DeliveryReceipt{Outcome: OutcomeQueued, Delivery: bad}); err == nil {
 			t.Errorf("Marshal accepted %+v", bad)
@@ -314,7 +313,7 @@ func TestDeliveryReceipt_ModuleRouteWithoutNameRefused(t *testing.T) {
 	}
 }
 
-// muster #588: `deferred` is its own outcome, distinct from the inbox's `held`,
+// muster #588: `deferred` is its own outcome, distinct from `held`,
 // and its hold id crosses the wire. ClearsByItself is a driver's word to its own
 // service and must not: a refusal that crossed a peer hop stays a refusal.
 func TestDeferredReceiptWire(t *testing.T) {

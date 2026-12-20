@@ -147,14 +147,11 @@ const (
 	//
 	//   - route "auto" — the default — carries it through the terminal,
 	//     UNLABELLED, so it arrives as the user's own turn. Anyone else's auto
-	//     send goes through the session's inbox when it can (arriving as a peer
-	//     message the runtime marks as not from the user) and is always
-	//     labelled. Routing a person's approval through the inbox is exactly
-	//     what this grant exists to prevent: the receiver refused it as coming
-	//     from a peer;
+	//     send goes through the session's live lane when it has one and the
+	//     terminal otherwise, and is always labelled;
 	//   - route "terminal" needs no `from` label, where every other caller needs
 	//     one that prints (#180 M8) — otherwise an agent could opt a delivery out
-	//     of the inbox and have it recorded as unlabelled, human-typed input;
+	//     of its label and have it recorded as unlabelled, human-typed input;
 	//   - a leading "/" is delivered, as a human at a keyboard types slash
 	//     commands.
 	//
@@ -162,9 +159,8 @@ const (
 	// `from`, not relayOfHuman. It is this grant, or (across a peer relay) a
 	// trusted peer's assertion of it (relayTrusted); on a machine with no
 	// principal table there is no per-caller identity at all and the assertion is
-	// honoured as it always was — which is safe because the inbox route is
-	// retired (#599; the #196 startup refusal retired with it), so the assertion
-	// can only pick the live lane or the terminal path.
+	// honoured as it always was — which is safe because the assertion can only
+	// pick the live lane or the terminal path.
 	//
 	// It is the grant that lets a message skip the label, so it is not one to
 	// hand to an agent. Absent means denied, like every other grant, so no
@@ -532,8 +528,8 @@ const humanRelayHeader = "Fleet-Human-Relay"
 // on-behalf-of principal, the human-relay fact — may be honoured (#180 M8).
 // With no principal table every caller presents the one shared token and
 // nothing tells a relay from anyone else, so the assertion is honoured as it
-// always was — and, since #196, can only ever pick the terminal path, because a
-// machine with no table cannot turn the inbox route on. With a table, only a principal that is one of this service's
+// always was — and it can only ever pick the live lane or the terminal path.
+// With a table, only a principal that is one of this service's
 // configured peers relays: any other caller setting these headers is
 // asserting authority it was never given, and the headers are ignored.
 func (svc *Service) relayTrusted(r *http.Request) bool {

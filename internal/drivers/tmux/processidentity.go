@@ -23,16 +23,13 @@ import (
 // since been handed the same number". StartedAt is what makes the pair
 // specific to one process's one run rather than to a slot the kernel reuses.
 //
-// # Why this lives here, and why it stops short of a socket
+// # Why this lives here
 //
-// #116 is the prerequisite #119 (delivery over a session's own inbox) is
-// blocked on, filed after a relay resolved a session name to a process by
-// walking the process table and got a DIFFERENT session's inbox — a
-// misroute that reported success. #116's own ask is narrower than #119's:
-// an authoritative resolution, a pre-write verification, a refusal instead
-// of a best guess, and a coverage check — not the inbox connection itself,
-// which needs #117's still-open human ruling on credentials first. This
-// file is exactly that narrower thing: it answers "which OS process is
+// #116 was filed after a relay resolved a session name to a process by
+// walking the process table and got a DIFFERENT session's process — a
+// misroute that reported success. Its ask is an authoritative resolution, a
+// pre-write verification, a refusal instead of a best guess, and a coverage
+// check. This file is exactly that: it answers "which OS process is
 // genuinely this session's runtime, right now, and is that still true a
 // moment later" and stops there.
 type ProcessIdentity struct {
@@ -76,15 +73,11 @@ const psStartTimeLayout = "Mon Jan _2 15:04:05 2006"
 // correct only for text genuinely produced by `ps` on THIS machine, in the
 // zone this process is currently running in. It is not a general-purpose
 // parser for "a start time from somewhere else": muster #146 originally
-// proposed reusing it to parse the inbox index's StartedAt field too, on the
-// theory that a plain field copy compared exactly needed no format
-// conversion or clock reasoning. #147 measured that reasoning wrong — the
-// index is populated by a writer that renders in UTC, not this machine's
-// zone, so parsing its output with time.Local silently produced the wrong
-// instant on every call. The index now carries an RFC 3339 (zone-bearing)
-// timestamp instead and no longer calls this function; see
-// cmd/muster/inboxresolver.go's inboxIndexEntry.StartedAt doc comment.
-// Reach for this function only where the source text is actually `ps
+// proposed reusing it to parse a start time written by another program, on
+// the theory that a plain field copy compared exactly needed no format
+// conversion or clock reasoning. #147 measured that reasoning wrong — that
+// writer renders in UTC, not this machine's zone, so parsing its output with
+// time.Local silently produced the wrong instant on every call. Reach for this function only where the source text is actually `ps
 // -o lstart=` output (or an exact stand-in for it, as in this package's own
 // tests) — never for a value that may have crossed a process, a machine, or
 // a serialization boundary in between.
@@ -105,44 +98,33 @@ func ParseProcessStartTime(s string) (time.Time, error) {
 // the time this call gets there — never falls through to a zero value or a
 // stale one, which is #116's third requirement, not just its first.
 func (d *Driver) ResolveProcessIdentity(ctx context.Context, ref fleet.SessionRef) (ProcessIdentity, error) {
-	id, _, err := d.resolveProcessIdentityRow(ctx, ref)
-	return id, err
-}
-
-// resolveProcessIdentityRow is ResolveProcessIdentity plus the multiplexer row
-// the identity was read from. The inbox path (#184) needs the row's working
-// directory and pane to locate the receiver's transcript, and taking it from
-// the SAME enumeration the identity came from means the two describe one
-// session at one instant — a second enumerate could observe a different one.
-// The row is the zero value whenever the error is non-nil.
-func (d *Driver) resolveProcessIdentityRow(ctx context.Context, ref fleet.SessionRef) (ProcessIdentity, paneRow, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
 	rows, _, err := d.enumerate(ctx)
 	if err != nil {
-		return ProcessIdentity{}, paneRow{}, fmt.Errorf("resolving process identity for %q: %w", ref.ID, err)
+		return ProcessIdentity{}, fmt.Errorf("resolving process identity for %q: %w", ref.ID, err)
 	}
 	for _, r := range rows {
 		if r.session != ref.ID {
 			continue
 		}
 		if r.dead {
-			return ProcessIdentity{}, paneRow{}, fmt.Errorf("%w: %q: pane is dead", ErrProcessIdentityUnresolved, ref.ID)
+			return ProcessIdentity{}, fmt.Errorf("%w: %q: pane is dead", ErrProcessIdentityUnresolved, ref.ID)
 		}
 		if r.pid <= 0 {
 			d.counters.incr(counterProcessIdentityUnresolved)
-			return ProcessIdentity{}, paneRow{}, fmt.Errorf("%w: %q: multiplexer reported no usable pid",
+			return ProcessIdentity{}, fmt.Errorf("%w: %q: multiplexer reported no usable pid",
 				ErrProcessIdentityUnresolved, ref.ID)
 		}
 		startedAt, err := d.processStartedAt(ctx, r.pid)
 		if err != nil {
 			d.counters.incr(counterProcessIdentityUnresolved)
-			return ProcessIdentity{}, paneRow{}, fmt.Errorf("%w: %q: %v", ErrProcessIdentityUnresolved, ref.ID, err)
+			return ProcessIdentity{}, fmt.Errorf("%w: %q: %v", ErrProcessIdentityUnresolved, ref.ID, err)
 		}
-		return ProcessIdentity{PID: r.pid, StartedAt: startedAt}, r, nil
+		return ProcessIdentity{PID: r.pid, StartedAt: startedAt}, nil
 	}
-	return ProcessIdentity{}, paneRow{}, fmt.Errorf("%w: %q: no such session", ErrProcessIdentityUnresolved, ref.ID)
+	return ProcessIdentity{}, fmt.Errorf("%w: %q: no such session", ErrProcessIdentityUnresolved, ref.ID)
 }
 
 // VerifyProcessIdentity answers muster #116's second requirement: a

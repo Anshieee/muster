@@ -51,7 +51,7 @@ import (
 // why it gets its own counter and is tried first — but it is still not an
 // acknowledgement from the ADDRESSED PARTY (the agent) that it received or
 // acted on the message, which is what this fleet reserves OutcomeSubmitted
-// for (the inbox path's own receipt). Upgrading the outcome on the strength
+// for (a delivery module's own receipt). Upgrading the outcome on the strength
 // of this evidence would be exactly the "guess dressed as a reading" this
 // driver's own §5.6 discipline exists to refuse. If that bar is ever revised,
 // it should be revised for the whole fleet's Outcome vocabulary at once, not

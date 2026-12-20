@@ -235,13 +235,6 @@
 //	                       how often the above re-scans for a worktree
 //	                       created since the last pass. Defaults to 2m;
 //	                       Go duration syntax.
-//	FLEET_INBOX_INDEX      deprecated and ignored since muster #599: the
-//	                       inbox route is retired and explicit route:"inbox"
-//	                       requests are refused. When set, startup logs one
-//	                       warning naming the deprecation and doctor reports a
-//	                       warn row ("set but unused — remove it"). Unset it and
-//	                       stop the index writer (docs/deploy.md). No resolver
-//	                       or counter source is wired.
 //	FLEET_DELIVERY_MODULES ordered, comma-separated names of OPTIONAL external
 //	                       delivery modules to enable (muster #185), in order
 //	                       of preference. Empty or unset means none, and this
@@ -310,7 +303,7 @@
 //	muster principal add|list|grant|revoke   enrol a client, change its grants (enrol.go, grants.go)
 //	muster doctor [--json]      read-only check that this installation is
 //	                                  complete — token, config, grants, state
-//	                                  directory, inbox index, peers (doctor.go,
+//	                                  directory, peers (doctor.go,
 //	                                  muster #160). Run it under the service
 //	                                  unit's environment.
 //	muster compat --claude PATH check a candidate build of the agent runtime
@@ -585,13 +578,6 @@ func main() {
 	// reaches the case that would construct it (ADR 303).
 	if err := checkRuntimeName(hostOS(), runtimeName); err != nil {
 		log.Fatalf("muster: %v", err)
-	}
-	// muster #599: FLEET_INBOX_INDEX is deprecated and ignored on every
-	// runtime. The inbox route is refused by the service before any driver is
-	// called, so no resolver or counter source is wired and there is no fatal
-	// or principal-table requirement. One warning, never echoing the path.
-	if dir := os.Getenv("FLEET_INBOX_INDEX"); dir != "" {
-		log.Print(inboxIndexWarning(dir))
 	}
 	switch runtimeName {
 	case runtimeTmux:

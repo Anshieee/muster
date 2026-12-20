@@ -2,21 +2,20 @@ package tmux
 
 // This file is muster #184's routing layer: which path a send takes, what
 // is counted about it, and the ledger that keeps one message from arriving
-// twice when the two paths meet.
+// twice when two paths meet.
 //
 // # The rule the ledger exists to keep
 //
-// A send goes down ONE path. The inbox may decline before it has written a
-// byte (a NAMED inbox, since #257, is then refused rather than carried by the
-// terminal; `auto` never tries the inbox). Once ANY byte has reached the inbox the
-// message may be in the receiver's hands, and from then on the same text must
-// not be sent down the other path. Inside a single Send that is a matter of
-// control flow. Across Sends it is not: a send that ends `unknown` invites its
-// caller to try again, and the documented way to try again (`resumeIfStranded`)
-// is a terminal operation. Left alone, a retry of an inbox `unknown` would
-// paste the same text into the composer, and the receiver would take it twice.
+// A send goes down ONE path. Once ANY byte has reached an external delivery
+// module's lane the message may be in the receiver's hands, and from then on
+// the same text must not be sent down the other path. Inside a single Send that
+// is a matter of control flow. Across Sends it is not: a send that ends
+// `unknown` invites its caller to try again, and the documented way to try
+// again (`resumeIfStranded`) is a terminal operation. Left alone, a retry of a
+// lane `unknown` would paste the same text into the composer, and the receiver
+// would take it twice.
 //
-// So every inbox write that could not be confirmed leaves an entry in a small
+// So every lane write that could not be confirmed leaves an entry in a small
 // ledger, and every Send consults it before it chooses a path. An entry is
 // evidence about ONE delivery — the same text from the same sender to the same
 // session — and lapses after strandedRetention, like a stranded record. It
@@ -36,7 +35,6 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
-	"github.com/futurelastic/muster/internal/inboxclient"
 )
 
 // unconfirmedPerSession bounds the ledger: a session that is sent many
@@ -44,7 +42,7 @@ import (
 // ones a caller could still be retrying.
 const unconfirmedPerSession = 8
 
-// unconfirmedEntry is what is remembered about one inbox write that could not
+// unconfirmedEntry is what is remembered about one lane write that could not
 // be confirmed.
 type unconfirmedEntry struct {
 	// Key identifies the delivery: a digest of the text, who the sender said it
@@ -56,20 +54,17 @@ type unconfirmedEntry struct {
 	// name.
 	Cwd string    `json:"cwd"`
 	At  time.Time `json:"at"`
-	// TranscriptPath and TranscriptOffset are where the delivery would have been
-	// recorded and the size the file had before the write — enough to look again
-	// later, which is how a follow-up learns the message did arrive after all.
+	// TranscriptPath and TranscriptOffset are the transcript's position taken
+	// before the lane write.
 	TranscriptPath   string `json:"transcriptPath,omitempty"`
 	TranscriptOffset int64  `json:"transcriptOffset,omitempty"`
-	// Probe fingerprints the delivery for that later look.
-	Probe inboxProbe `json:"probe"`
 	// Partial is true when the write itself broke part-way, as opposed to a
 	// complete write nothing recorded.
 	Partial bool `json:"partial,omitempty"`
 
-	// Module, LaneKey and SendID are set instead of the transcript fields when
-	// the unconfirmed write went to an external delivery module's lane (#185):
-	// they are how the module is asked, later, whether it arrived. LaneKey is
+	// Module, LaneKey and SendID are set when the unconfirmed write went to an
+	// external delivery module's lane (#185): they are how the module is asked,
+	// later, whether it arrived. LaneKey is
 	// the module's opaque handle and is never put in a path.
 	Module  string `json:"module,omitempty"`
 	LaneKey string `json:"laneKey,omitempty"`
@@ -79,8 +74,6 @@ type unconfirmedEntry struct {
 	// for the transcript look that can let its hold go (#491). It is deliberately
 	// unexported and so never persisted: this ledger holds digests, never a
 	// message, and an entry reloaded after a restart simply has none (no release).
-	// For a module entry TranscriptPath and TranscriptOffset above are the
-	// transcript's position taken before the lane write.
 	needle string
 }
 
@@ -96,8 +89,8 @@ type unconfirmedEntry struct {
 // sent it, and it is exactly what changes when a caller retries: a client that
 // fails over to the peer enters through a different machine with the same text
 // and the same identity. Keyed on the label as the receiver sees it, that retry
-// would miss the entry, and an inbox that then declined with nothing written
-// would let the terminal carry the message a second time. The cost of leaving
+// would miss the entry, and the terminal could then carry the message a second
+// time. The cost of leaving
 // the machine out is on the safe side: two callers that give the same identity
 // and send the same text to the same session inside the retention window are
 // held as one, which reads as "not sent again" rather than as a duplicate.
@@ -111,7 +104,7 @@ func deliveryKey(text string, from *fleet.MessageFrom) string {
 	h := sha256.New()
 	h.Write([]byte(text))
 	h.Write([]byte{0})
-	h.Write([]byte(inboxclient.SenderName(driver.SenderLabel(withoutMachine(from)))))
+	h.Write([]byte(driver.SenderName(driver.SenderLabel(withoutMachine(from)))))
 	h.Write([]byte{0})
 	if driver.SenderLabel(from) != "" {
 		h.Write([]byte{1})
@@ -140,7 +133,7 @@ func withoutMachine(from *fleet.MessageFrom) *fleet.MessageFrom {
 	return &id
 }
 
-// noteUnconfirmed records an inbox write that could not be confirmed. An entry
+// noteUnconfirmed records a lane write that could not be confirmed. An entry
 // for the same delivery already there is replaced, so the ledger never holds
 // two answers about one message.
 func (d *Driver) noteUnconfirmed(id string, e unconfirmedEntry) {
@@ -162,11 +155,7 @@ func (d *Driver) noteUnconfirmed(id string, e unconfirmedEntry) {
 	}
 	d.unconfirmed[id] = list
 	d.saveStrandedLocked()
-	if e.Module != "" {
-		d.counters.incr(counterModuleLedgerEntryWritten)
-	} else {
-		d.counters.incr(counterInboxLedgerEntryWritten)
-	}
+	d.counters.incr(counterModuleLedgerEntryWritten)
 }
 
 // unconfirmedFor returns the live entry for this delivery, if there is one,
@@ -231,10 +220,10 @@ func (d *Driver) sweepUnconfirmedLocked() bool {
 }
 
 // answerFromLedger is the guard every Send runs before it chooses a path. When
-// an earlier inbox write of this same delivery is still unconfirmed, nothing is
-// written on either path: the transcript is looked at again, and the answer is
-// either "it arrived" or "still unknown — not sent again". ok=false means there
-// is no such entry and the Send proceeds normally.
+// an earlier lane write of this same delivery is still unconfirmed, nothing is
+// written on either path: the module is asked again, and the answer is either
+// "it arrived" or "still unknown — not sent again". ok=false means there is no
+// such entry and the Send proceeds normally.
 //
 // The session is looked up first, for §5.4: an entry whose working directory no
 // longer matches describes a session that has since been replaced under the same
@@ -252,36 +241,15 @@ func (d *Driver) answerFromLedger(ctx context.Context, req fleet.Request, ref fl
 		}
 	}
 
-	if entry.Module != "" {
-		// #185: the earlier write went to a module's lane; the module, not a
-		// transcript this driver reads, is who can say whether it arrived.
-		return d.answerFromModuleLedger(ctx, req, ref, key, entry)
+	if entry.Module == "" {
+		// An entry from a version that still had a route this driver no longer has: nothing here
+		// can look it up any more, and holding a send for it would only block.
+		d.dropUnconfirmed(ref.ID, key)
+		return fleet.DeliveryReceipt{}, false
 	}
-
-	if entry.TranscriptPath != "" {
-		res, err := inboxTailScan(entry.TranscriptPath, entry.TranscriptOffset, entry.Probe)
-		if err != nil {
-			d.counters.incr(counterTranscriptScannerUnreadable)
-		}
-		if res != inboxScanSilent {
-			d.dropUnconfirmed(ref.ID, key)
-			d.counters.incr(counterRouteGuardLateConfirmed)
-			return fleet.DeliveryReceipt{
-				Outcome: fleet.OutcomeDelivered,
-				Reason: "an earlier send of this same text was written to the session's inbox and the " +
-					"receiver's transcript has since recorded it; it was not sent again",
-			}.WithRoute(fleet.RouteInbox), true
-		}
-	}
-	d.counters.incr(counterRouteGuardInboxUnconfirmed)
-	return fleet.DeliveryReceipt{
-		Outcome: fleet.OutcomeUnknown,
-		Reason: fmt.Sprintf("an earlier send of this same text was written to the session's inbox at %s and the "+
-			"receiver's transcript has not recorded it. It has NOT been sent again on any path: sending it "+
-			"again could deliver it twice. Read the session's transcript before deciding; this holds for %s "+
-			"or until the message is recorded, and text that differs is not held",
-			entry.At.UTC().Format(time.RFC3339), strandedRetention),
-	}.WithRoute(fleet.RouteInbox), true
+	// #185: the earlier write went to a module's lane; the module, not a
+	// transcript this driver reads, is who can say whether it arrived.
+	return d.answerFromModuleLedger(ctx, req, ref, key, entry)
 }
 
 // sessionCwd reports the working directory of session id. known=false means the
@@ -303,14 +271,14 @@ func (d *Driver) sessionCwd(ctx context.Context, id string) (cwd string, known b
 
 // terminalUnconfirmed reports whether the session's composer already holds THIS
 // text as a stranded delivery of ours. While it does, sending the same text down
-// the inbox would deliver it once as a peer message and leave a copy waiting in
-// the composer for someone to submit — twice.
+// a lane would deliver it once and leave a copy waiting in the composer for
+// someone to submit — twice.
 //
 // The comparison is the labelled text, because that is what a stranded record
 // stores. The session's working directory is deliberately not corroborated here:
 // a mismatch means the id was recycled, and the only cost of treating that as a
 // hit is that an auto send takes the terminal path it would have taken with no
-// inbox at all.
+// lane at all.
 func (d *Driver) terminalUnconfirmed(id, labelled string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -416,8 +384,6 @@ func (d *Driver) logSend(ref fleet.SessionRef, requested fleet.Route, r fleet.De
 			reason = "the session's delivery lane was live"
 		case r.RouteOf() == fleet.RouteTerminal:
 			reason = "the built-in path carried it"
-		case r.RouteOf() == fleet.RouteInbox:
-			reason = "the inbox route was named"
 		default:
 			reason = "no path was taken"
 		}

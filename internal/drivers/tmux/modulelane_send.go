@@ -19,11 +19,9 @@ package tmux
 //	route            who                          module?
 //	auto             any sender (#257)            yes — the live lane first; the
 //	                                              built-in path only when the
-//	                                              lane was not live (the inbox
-//	                                              is never tried for auto)
+//	                                              lane was not live
 //	terminal         anyone                       never; refused on a live lane
 //	                                              for a caller's /input
-//	inbox            —                            never
 //	<module name>    anyone eligible for it       that module or a refusal
 //
 // # The rule the outcomes keep
@@ -34,7 +32,7 @@ package tmux
 // module the send is its own: it ends `queued` (confirmed), `refused` (the
 // runtime rejected it) or `unknown`, and an `unknown` is remembered so the
 // retry a caller is invited to make cannot deliver the text a second time by
-// any path (the same ledger #184 keeps for the inbox).
+// any path (the cross-path ledger of #184).
 
 import (
 	"context"
@@ -463,10 +461,9 @@ func (d *Driver) moduleSkipReason(route fleet.Route, opts driver.SendOptions) st
 	}
 }
 
-// sendViaModule is Send's module step, run after the inbox and before the
-// built-in path. handled=false means the built-in path carries this send:
+// sendViaModule is Send's module step, run before the built-in path. handled=false means the built-in path carries this send:
 // nothing was written. text is the caller's sanitised text (the ledger's key is
-// computed from it, as the inbox's is); labelled is what the module receives.
+// computed from it); labelled is what the module receives.
 func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text, labelled string, opts driver.SendOptions, forced, pinned string, note *routeNote) (fleet.DeliveryReceipt, bool) {
 	h := d.mods
 	refuse := func(module, why string) fleet.DeliveryReceipt {

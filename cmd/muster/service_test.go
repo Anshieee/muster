@@ -846,7 +846,7 @@ func TestServiceInstallKeepsOperatorVariables(t *testing.T) {
 			oc := fakeOpencode(t)
 			kept := []operatorVar{
 				{"FLEET_RUNTIME_OPENCODE", "1"}, {"FLEET_OPENCODE_BIN", oc}, {"FLEET_OPENCODE_PROVIDERS", "deepseek,opencode/deepseek-v4-pro"},
-				{"FLEET_OPENCODE_IDLE_STOP", "30m"}, {"FLEET_INBOX_INDEX", "/var/inbox"}, {"LANG", "en_US.UTF-8"}, {"LC_ALL", "en_US.UTF-8"},
+				{"FLEET_OPENCODE_IDLE_STOP", "30m"}, {"FLEET_EXTRA_DIR", "/var/extra"}, {"LANG", "en_US.UTF-8"}, {"LC_ALL", "en_US.UTF-8"},
 			}
 			addToUnit(t, f, kept...)
 			f.mgr.reset()
@@ -886,7 +886,7 @@ func TestServiceInstallKeepsOperatorVariables(t *testing.T) {
 			if !strings.Contains(f.out.String(), "carried   7 variable(s)") {
 				t.Errorf("install did not say what it kept:\n%s", f.out)
 			}
-			if strings.Contains(f.out.String(), "/var/inbox") || strings.Contains(f.out.String(), "deepseek") {
+			if strings.Contains(f.out.String(), "/var/extra") || strings.Contains(f.out.String(), "deepseek") {
 				t.Errorf("install printed a carried value:\n%s", f.out)
 			}
 
@@ -914,7 +914,7 @@ func TestServiceInstallKeepsOperatorVariables(t *testing.T) {
 			if !strings.Contains(f.out.String(), "FLEET_OPENCODE_BIN") || !strings.Contains(f.out.String(), "LC_ALL") {
 				t.Errorf("status does not list the carried set:\n%s", f.out)
 			}
-			if strings.Contains(f.out.String(), "/var/inbox") {
+			if strings.Contains(f.out.String(), "/var/extra") {
 				t.Errorf("status printed a carried value:\n%s", f.out)
 			}
 		})
@@ -1202,7 +1202,7 @@ func TestServiceInstallKeepsAPathWhereverTheOperatorPutIt(t *testing.T) {
 	}
 	dropUnitPath(t, f)
 	custom := "/Users/op/bin:/usr/bin"
-	addToUnit(t, f, operatorVar{"PATH", custom}, operatorVar{"FLEET_INBOX_INDEX", "/var/inbox"})
+	addToUnit(t, f, operatorVar{"PATH", custom}, operatorVar{"FLEET_EXTRA_DIR", "/var/extra"})
 	if code := f.run(t, "install"); code != 0 {
 		t.Fatalf("update: %d\n%s%s", code, f.out, f.errb)
 	}
@@ -1210,10 +1210,10 @@ func TestServiceInstallKeepsAPathWhereverTheOperatorPutIt(t *testing.T) {
 	if got, keys := plistPath(string(unit)); got != custom || keys != 1 {
 		t.Errorf("PATH is %q (%d keys), want %q once:\n%s", got, keys, custom, unit)
 	}
-	if !strings.Contains(string(unit), "FLEET_INBOX_INDEX") {
+	if !strings.Contains(string(unit), "FLEET_EXTRA_DIR") {
 		t.Errorf("a carried variable was lost beside the PATH:\n%s", unit)
 	}
-	if strings.Contains(f.out.String(), "carried   2 variable(s)") || strings.Contains(f.out.String(), "kept from the unit: FLEET_INBOX_INDEX, PATH") {
+	if strings.Contains(f.out.String(), "carried   2 variable(s)") || strings.Contains(f.out.String(), "kept from the unit: FLEET_EXTRA_DIR, PATH") {
 		t.Errorf("PATH is reported among the carried names (it has its own line):\n%s", f.out)
 	}
 }

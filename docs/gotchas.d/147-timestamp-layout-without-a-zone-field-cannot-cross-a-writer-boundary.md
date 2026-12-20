@@ -5,7 +5,7 @@
 
 ## What happened
 
-#146 bound each inbox-index record to one process run by having the index
+#146 bound each record of a since-removed delivery index to one process run by having the index
 carry the exact textual layout `ps -o lstart=` produces (`"Mon Jan _2
 15:04:05 2006"`), reasoning that this was "a field copy compared exactly. No
 tolerance, no format conversion, no clock reasoning." That reasoning was
@@ -30,11 +30,11 @@ index's copy of a start time against a fresh resolve of the same process:
 The failure was also silent by construction, not just by accident:
 
 - a mismatch is returned as an error from the resolver
-- the caller (`sendViaInbox`) treats a resolver error as capability-absent —
+- the caller treats a resolver error as capability-absent —
   correct behavior for a genuinely stale/recycled-pid record, the case this
   comparison exists to catch
 - so every send fell back to the pane path and succeeded
-- while the capability-advertised flag (`deliversToInbox`) stayed **true**,
+- while the capability-advertised flag stayed **true**,
   because it answers "is a resolver wired", not "does it ever resolve"
 
 An operator watching this system would see the capability advertised,

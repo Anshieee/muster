@@ -659,7 +659,7 @@ func ValidateMaxInputBytes(n int) error {
 // SetDeliveryModuleRoutes tells the service which external delivery module
 // names a caller may force with a send's `route` (#185). Meant to be called at
 // most once, at startup. A name outside the module-name grammar, or one that
-// would shadow a fixed route ("auto", "terminal", "inbox", "module"), is
+// would shadow a fixed route ("auto", "terminal", "module"), is
 // refused: a typo in an operator's list is a message read once at boot, never
 // a route that silently means something else.
 func (s *Service) SetDeliveryModuleRoutes(names []string) error {

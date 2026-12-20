@@ -306,7 +306,7 @@ if [ -n "${FLEET_MODULE_SOURCES:-}" ]; then
 	# different locales. Same rule as scripts/fetch-module.sh.
 	module_name_ok() {
 		case "$1" in
-		'' | auto | terminal | inbox | module) return 1 ;;
+		'' | auto | terminal | module) return 1 ;;
 		[!abcdefghijklmnopqrstuvwxyz]* | *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;;
 		esac
 		[ "${#1}" -le 32 ]

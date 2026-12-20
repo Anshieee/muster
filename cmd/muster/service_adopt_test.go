@@ -73,7 +73,7 @@ func (f *svcFixture) writeHubUnit(t *testing.T, addr string, extra ...operatorVa
 		{"FLEET_TMUX_BIN", f.tmux},
 		{"FLEET_RUNTIME_OPENCODE", "1"},
 		{"FLEET_OPENCODE_BIN", "/opt/opencode/bin/opencode"},
-		{"FLEET_INBOX_INDEX", "/var/lib/hub/inbox-index.json"},
+		{"FLEET_EXTRA_DIR", "/var/lib/hub/extra-dir.json"},
 		{"FLEET_DELIVERY_MODULES", "/opt/hub/modules"},
 		{"LANG", "ja_JP.UTF-8"},
 		{"ZZ_NOT_CARRIED", "left behind"},
@@ -132,8 +132,8 @@ func TestAdoptTakesOverAFederationHubUnit(t *testing.T) {
 			// One unit: the standard one, with the operator's address and every variable
 			// the operator set that install keeps.
 			unit := readUnitText(t, f.p.Unit)
-			for _, want := range []string{f.hubAddr(), "hub", "FLEET_RUNTIME_OPENCODE", "/opt/opencode/bin/opencode", "FLEET_INBOX_INDEX",
-				"/var/lib/hub/inbox-index.json", "FLEET_DELIVERY_MODULES", "/opt/hub/modules", "ja_JP.UTF-8"} {
+			for _, want := range []string{f.hubAddr(), "hub", "FLEET_RUNTIME_OPENCODE", "/opt/opencode/bin/opencode", "FLEET_EXTRA_DIR",
+				"/var/lib/hub/extra-dir.json", "FLEET_DELIVERY_MODULES", "/opt/hub/modules", "ja_JP.UTF-8"} {
 				if !strings.Contains(unit, want) {
 					t.Errorf("the unit lost %q:\n%s", want, unit)
 				}

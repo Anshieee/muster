@@ -56,35 +56,35 @@ const (
 	// receipt.
 	OutcomeEnded Outcome = "ended"
 
-	// The five values below are muster #119's own: a target's own
-	// inbox — reached only when a driver capability-detects one and
-	// delivers over it instead of the terminal surface (§2.4's four values
-	// above are the terminal-surface vocabulary; these are distinct rather
-	// than reused, because #119 was explicit that a richer vocabulary must
-	// not be mapped down onto the existing three just because current
-	// callers expect three values). OutcomeRefused above IS reused for an
-	// inbox refusal — same word, same shape (Reason explains why, the
-	// decision was made rather than left unresolved) — only these five
-	// have no honest existing analogue.
+	// The five values below are muster #119's own: the vocabulary of a receiving
+	// runtime that reports what became of a message on its own side, distinct
+	// from §2.4's four terminal-surface values above rather than mapped down
+	// onto them, because #119 was explicit that a richer vocabulary must not be
+	// flattened just because current callers expect fewer values. OutcomeRefused
+	// above IS reused for a refusal — same word, same shape (Reason explains
+	// why, the decision was made rather than left unresolved) — only these five
+	// have no honest existing analogue. No built-in path reports them since #600
+	// removed the peer-message route that did; they remain part of the wire
+	// vocabulary a receipt may carry.
 
-	// OutcomeDelivered means the target's own inbox confirmed the message
+	// OutcomeDelivered means the receiving runtime confirmed the message
 	// reached the session as a genuine turn.
 	OutcomeDelivered Outcome = "delivered"
-	// OutcomeHeld means the target's own inbox is holding the message for
+	// OutcomeHeld means the receiving runtime is holding the message for
 	// a human-approval step before it reaches the session. This is that
 	// runtime's own last human checkpoint in the delivery path; a caller
 	// must see it as held, never as a flattened success.
 	OutcomeHeld Outcome = "held"
-	// OutcomeDenied means the target's own inbox rejected the message
+	// OutcomeDenied means the receiving runtime rejected the message
 	// outright. Distinct from OutcomeRefused: a refusal is this driver's
 	// own pre-write guard, decided before anything was sent; a denial is
 	// the remote side's decision, reached after this driver already
 	// attempted delivery.
 	OutcomeDenied Outcome = "denied"
-	// OutcomeExpired means the target's own inbox accepted the message and
+	// OutcomeExpired means the receiving runtime accepted the message and
 	// it aged out unconsumed.
 	OutcomeExpired Outcome = "expired"
-	// OutcomeDropped means the target's own inbox discarded the message
+	// OutcomeDropped means the receiving runtime discarded the message
 	// for a reason it attributed to neither denial nor expiry.
 	OutcomeDropped Outcome = "dropped"
 
@@ -95,7 +95,7 @@ const (
 	// session's queue and delivers it when the session can. HoldID names the hold
 	// and Reason the cause. Nothing has been written to the session.
 	//
-	// It is deliberately not OutcomeHeld. `held` is the target's own inbox keeping
+	// It is deliberately not OutcomeHeld. `held` is the receiving runtime keeping
 	// a message for a human-approval step (ADR 119), a decision made on the
 	// receiving side; `deferred` is this service's own store-and-release step, and
 	// it is a promise: the sender must not resend (a repeat while the hold is open
@@ -186,8 +186,8 @@ func (r DeliveryReceipt) Clearing() DeliveryReceipt {
 //
 // Two of the values name a path a delivery can actually take. RouteAuto is
 // only ever a REQUEST: it asks for the session's live delivery lane when it
-// has one and the terminal otherwise (never the inbox, #257), and a receipt
-// never carries it, because a receipt reports what happened.
+// has one and the terminal otherwise, and a receipt never carries it, because
+// a receipt reports what happened.
 type Route string
 
 const (
@@ -199,10 +199,6 @@ const (
 	// the sender is a human relay). Asked for by name on a session with a live
 	// delivery lane it is refused (#257).
 	RouteTerminal Route = "terminal"
-	// RouteInbox is the retired inbox route (muster #599). It remains a value
-	// a receipt and older wire peers can carry, but a request that names it is
-	// refused with InboxRouteRefusal and never delivered.
-	RouteInbox Route = "inbox"
 	// RouteModule is the RECEIPT's name for a delivery an optional external
 	// delivery module carried (#185): the text arrived as the user's own turn,
 	// like RouteTerminal, over a lane the module holds instead of the
@@ -220,20 +216,14 @@ const (
 // set is per-machine configuration, so the service checks it (#185), and
 // RouteModule itself is a receipt value and is not requestable.
 func (r Route) Valid() bool {
-	return r == RouteAuto || r == RouteTerminal || r == RouteInbox
+	return r == RouteAuto || r == RouteTerminal
 }
 
 // IsPath reports whether r names a path a delivery can take — the values a
 // receipt may carry.
 func (r Route) IsPath() bool {
-	return r == RouteTerminal || r == RouteInbox || r == RouteModule
+	return r == RouteTerminal || r == RouteModule
 }
-
-// InboxRouteRefusal is the one wording every layer uses when an explicit
-// route:"inbox" request is refused (muster #599). It names the replacement:
-// omit route or use auto, whose live lane delivers, and a send the session
-// cannot take now is answered deferred with a holdId.
-const InboxRouteRefusal = `route "inbox" is deprecated and no longer available: omit "route" or use "auto"; the live lane delivers, and a send the session cannot take now is answered "deferred" with a holdId. Nothing was sent`
 
 // DeliveryPath is the receipt's account of how a send was carried out. It is
 // an object, not a bare string, so a later field (a delivery module's name,

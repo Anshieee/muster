@@ -11,9 +11,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
-	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/drivers/stub"
-	"github.com/futurelastic/muster/internal/inboxclient"
 )
 
 // #184: the service's half of routing — everything that depends on WHO is
@@ -101,7 +99,7 @@ func TestSendInput_RouteValues(t *testing.T) {
 		{"empty", map[string]any{"text": "x", "submit": true, "route": ""}, 200, fleet.RouteAuto, ""},
 		{"auto", map[string]any{"text": "x", "submit": true, "route": "auto"}, 200, fleet.RouteAuto, ""},
 		{"terminal with a label", map[string]any{"text": "x", "submit": true, "route": "terminal", "from": map[string]any{"agent": "a"}}, 200, fleet.RouteTerminal, ""},
-		{"inbox", map[string]any{"text": "x", "submit": true, "route": "inbox"}, 400, "", `"inbox"`},
+		{"the removed inbox route", map[string]any{"text": "x", "submit": true, "route": "inbox"}, 400, "", `route "inbox" is not recognised`},
 		{"a value nobody defined", map[string]any{"text": "x", "submit": true, "route": "carrier-pigeon"}, 400, "", `"auto"`},
 		{"the wrong case", map[string]any{"text": "x", "submit": true, "route": "Inbox"}, 400, "", `"Inbox"`},
 	} {
@@ -116,13 +114,8 @@ func TestSendInput_RouteValues(t *testing.T) {
 				if !strings.Contains(msg, tc.message) {
 					t.Errorf("message = %q, want it to mention %q", msg, tc.message)
 				}
-				if tc.name != "inbox" && (!strings.Contains(msg, `"auto"`) || !strings.Contains(msg, `"terminal"`)) {
+				if !strings.Contains(msg, `"auto"`) || !strings.Contains(msg, `"terminal"`) {
 					t.Errorf("message = %q, want it to name every accepted value", msg)
-				}
-				if tc.name == "inbox" && (!strings.Contains(msg, "deprecated") || !strings.Contains(msg, "omit") ||
-					!strings.Contains(msg, `"auto"`) || !strings.Contains(msg, "live lane") ||
-					!strings.Contains(msg, "deferred") || !strings.Contains(msg, "holdId")) {
-					t.Errorf("inbox refusal = %q, want the deprecation and replacement", msg)
 				}
 				if d.sends() != before {
 					t.Error("a rejected route reached the driver")
@@ -136,12 +129,13 @@ func TestSendInput_RouteValues(t *testing.T) {
 	}
 }
 
-// #599: route:"inbox" is deprecated and refused in every request shape, with a
-// non-retryable 400 invalid naming omit/auto, the live lane, and deferred/holdId.
-// Nothing reaches the driver.
-func TestSendInput_RouteInboxIsRefusedAsDeprecated(t *testing.T) {
+// #600: route:"inbox" was removed. It is an ordinary unknown route in every
+// request shape: a 400 invalid that says it is not recognised and lists the
+// accepted values, and nothing reaches the driver.
+func TestSendInput_RemovedInboxRouteIsAnUnknownRoute(t *testing.T) {
 	d, srv := routeOwner(t)
 	for name, body := range map[string]map[string]any{
+		"plain":        {"text": "x", "submit": true, "route": "inbox"},
 		"submit false": {"text": "x", "submit": false, "route": "inbox"},
 		"resume":       {"text": "x", "submit": true, "route": "inbox", "resumeIfStranded": true},
 		"replace":      {"text": "x", "submit": true, "route": "inbox", "replaceIfStranded": true},
@@ -151,16 +145,18 @@ func TestSendInput_RouteInboxIsRefusedAsDeprecated(t *testing.T) {
 			if resp.StatusCode != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400", resp.StatusCode)
 			}
-			if msg := decodeError(t, resp).Error.Message; !strings.Contains(msg, "deprecated") ||
-				!strings.Contains(msg, "omit") || !strings.Contains(msg, `"auto"`) ||
-				!strings.Contains(msg, "live lane") || !strings.Contains(msg, "deferred") ||
-				!strings.Contains(msg, "holdId") {
-				t.Errorf("message = %q, want the deprecation and replacement", msg)
+			msg := decodeError(t, resp).Error.Message
+			if !strings.Contains(msg, `route "inbox" is not recognised`) ||
+				!strings.Contains(msg, `"auto"`) || !strings.Contains(msg, `"terminal"`) {
+				t.Errorf("message = %q, want the ordinary unknown-route refusal naming the accepted values", msg)
+			}
+			if strings.Contains(msg, "deprecated") {
+				t.Errorf("message = %q still reads as a deprecation", msg)
 			}
 		})
 	}
 	if d.sends() != 0 {
-		t.Error("a malformed inbox request reached the driver")
+		t.Error("a request for the removed route reached the driver")
 	}
 }
 
@@ -168,7 +164,7 @@ func TestSendInput_RouteInboxIsRefusedAsDeprecated(t *testing.T) {
 // names none is not given one.
 func TestSendInput_ReceiptDeliveryRoutePassesThrough(t *testing.T) {
 	d, srv := routeOwner(t)
-	for _, route := range []fleet.Route{fleet.RouteInbox, fleet.RouteTerminal, ""} {
+	for _, route := range []fleet.Route{fleet.RouteTerminal, ""} {
 		d.receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeQueued}.WithRoute(route)
 		resp := postInput(t, srv, "agent-token", nil, map[string]any{"text": "x", "submit": true})
 		mustOK(t, resp)
@@ -210,66 +206,20 @@ func TestSendInput_HumanRelayCrossesAPeerAndStaysAuto(t *testing.T) {
 	}
 }
 
-// A human relay asking for the inbox explicitly gets the same #599 refusal:
-// the route is retired for every caller, and nothing reaches the driver.
-func TestSendInput_HumanRelayExplicitInboxIsRefused(t *testing.T) {
+// A human relay asking for the removed inbox route gets the same unknown-route
+// refusal as everyone else, and nothing reaches the driver.
+func TestSendInput_HumanRelayRemovedInboxRouteIsRefused(t *testing.T) {
 	d, srv := routeOwner(t)
 	before := d.sends()
 	resp := postInput(t, srv, "human-token", nil, map[string]any{"text": "x", "submit": true, "route": "inbox"})
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
-	if msg := decodeError(t, resp).Error.Message; !strings.Contains(msg, "deprecated") {
-		t.Errorf("message = %q, want it to name the deprecation", msg)
+	if msg := decodeError(t, resp).Error.Message; !strings.Contains(msg, "not recognised") {
+		t.Errorf("message = %q, want the unknown-route refusal", msg)
 	}
 	if d.sends() != before {
-		t.Error("a refused inbox request reached the driver")
-	}
-}
-
-// #599: a route:"inbox" crossing a peer relay is forwarded as asked so the
-// machine that owns the target answers with the one 400 invalid refusal, and
-// nothing reaches the owning driver.
-func TestSendInput_RouteInboxAcrossPeerIsRefusedByOwner(t *testing.T) {
-	ownerSvc := New("owner")
-	od := &routeDriver{Driver: stub.Driver{DeadlineMs: 500}}
-	if err := ownerSvc.RegisterLocalDriver("stub", od); err != nil {
-		t.Fatal(err)
-	}
-	if err := ownerSvc.RegisterPeerDriver("entrybox", &stub.Driver{}); err != nil {
-		t.Fatal(err)
-	}
-	owner := httptest.NewServer(NewMux(ownerSvc, Config{AllowLocalMutations: true, Principals: []Principal{
-		{Name: "entrybox", Token: "peer-token", Grants: []Grant{GrantSend}},
-	}}))
-	t.Cleanup(owner.Close)
-
-	entrySvc := New("entrybox")
-	if err := entrySvc.RegisterLocalDriver("stub", &stub.Driver{DeadlineMs: 500}); err != nil {
-		t.Fatal(err)
-	}
-	if err := entrySvc.RegisterPeerDriver("owner",
-		remote.New("owner", owner.URL, remote.WithIdentity("peer-token"), remote.WithSelf("entrybox"))); err != nil {
-		t.Fatal(err)
-	}
-	entry := httptest.NewServer(NewMux(entrySvc, Config{AllowLocalMutations: true, Principals: []Principal{
-		{Name: "agent", Token: "agent-token", Grants: []Grant{GrantSend, GrantRelay}},
-	}}))
-	t.Cleanup(entry.Close)
-
-	resp := postInputTo(t, entry, "owner", "agent-token", nil,
-		map[string]any{"text": "x", "submit": true, "route": "inbox"})
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 answered by the owning machine", resp.StatusCode)
-	}
-	msg := decodeError(t, resp).Error.Message
-	for _, want := range []string{"deprecated", "omit", `"auto"`, "live lane", "deferred", "holdId"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("refusal = %q, want %q", msg, want)
-		}
-	}
-	if od.sends() != 0 {
-		t.Error("the owning driver received a refused inbox request")
+		t.Error("a refused request reached the driver")
 	}
 }
 
@@ -392,10 +342,9 @@ func TestSendInput_CallerSetClaimsNeverMakeAHumanRelay(t *testing.T) {
 // as they always were — and that is what lets a single-token machine relay a
 // person unlabelled at all. #196 (ruled on #195, option 2) did NOT change this
 // request-time behaviour; it removed what made it dangerous. The header can only
-// ever pick the terminal path here, because since #599 the inbox route is
-// retired for every caller anyway (cmd/muster/inboxgate.go), so a person's
-// message is never diverted into a peer message, whether it carried the header
-// or not. If this test starts failing because the headers stopped being
+// ever pick the live lane or the terminal path here, so a person's message is
+// never diverted into a peer message, whether it carried the header or not. If
+// this test starts failing because the headers stopped being
 // honoured, that is a different decision from #196's and it strands unlabelled
 // relay on single-token machines: read #195 before flipping it.
 func TestSendInput_WithoutAPrincipalTableRelayHeadersAreHonoured(t *testing.T) {
@@ -425,7 +374,7 @@ func TestSendInput_ForcedTerminalUnlabelledIsLabelled(t *testing.T) {
 	if got.Route != fleet.RouteTerminal || got.HumanRelay {
 		t.Fatalf("driver got %+v, want a terminal send that is not a human relay", got)
 	}
-	if got.From == nil || inboxclient.SenderName(driver.SenderLabel(got.From)) == "" {
+	if got.From == nil || driver.SenderName(driver.SenderLabel(got.From)) == "" {
 		t.Errorf("driver got from = %+v, want a label that prints", got.From)
 	}
 }

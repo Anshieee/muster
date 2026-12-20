@@ -337,7 +337,6 @@ func TestFetchModule_UnrecognisedFormSilent(t *testing.T) {
 		{"name too long", longName, src},
 		{"reserved: auto", "auto", src},
 		{"reserved: terminal", "terminal", src},
-		{"reserved: inbox", "inbox", src},
 		{"reserved: module", "module", src},
 	}
 	for _, tc := range cases {

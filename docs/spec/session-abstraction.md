@@ -987,7 +987,7 @@ DeliveryReceipt {
 }
 
 DeliveryPath {
-  route   : "terminal" | "inbox" | "module"
+  route   : "terminal" | "module"
   module? : string          // the delivery module that carried it; present exactly when route is "module"
 }
 ```
@@ -1032,14 +1032,14 @@ Input delivery is **not** fire-and-forget, and not a boolean.
   it; `reason` is the cause. The hold ends as the receipt it would have got
   (`queued`, `submitted`, `delivered`, …) or as `ended`, `expired` or
   `cancelled`, each announced on the session's event stream (api-http.md §3.3,
-  §4). It is not `held`: that is a target's own inbox keeping a message for a
+  §4). It is not `held`: that is a receiving runtime keeping a message for a
   human-approval step (ADR 119); `deferred` is this service's own store-and-release
   step and it is a promise. A client that predates the value reads an outcome it
   does not know as accepted and must not resend.
 
 `delivery` names the path that made the receipt (#184): `terminal` (the
-session's composer — the text arrives as the user's own turn) or `inbox` (the
-runtime's own messaging socket — the text arrives as a peer message). It is
+session's composer — the text arrives as the user's own turn) or `module` (a
+delivery module's lane). It is
 **absent** when the receipt names no path — a refusal made before any path was
 chosen, a driver with a single path, or a peer that predates the field — and a
 consumer must read absent as "not stated", never as either value. A value this
@@ -1052,24 +1052,25 @@ already holds unsent input the human typed. That protection belongs in the
 contract, not in each caller's memory of a past incident.
 
 The five values on the second line are muster #119's own: a driver that
-delivers over a target session's own inbox instead of the terminal surface,
-when it capability-detects one, reports that surface's own richer vocabulary
-rather than collapsing it onto the four above — `refused` is reused there
-(same word, same shape), but `held`/`denied`/`expired`/`dropped` have no
-honest match among the terminal-surface four and must never be flattened
-into one:
+delivers over a surface other than the terminal reports that surface's own
+richer vocabulary rather than collapsing it onto the four above — `refused` is
+reused there (same word, same shape), but `held`/`denied`/`expired`/`dropped`
+have no honest match among the terminal-surface four and must never be
+flattened into one. No send on this build produces any of the five (the route
+that did was removed, muster #600); they stay in the vocabulary so a receipt
+from an older peer, or a stored record, still reads:
 
-- `delivered` — the target's own inbox confirmed the message reached the
+- `delivered` — the receiving runtime confirmed the message reached the
   session as a genuine turn
-- `held` — the target's own inbox is holding the message for a
+- `held` — the receiving runtime is holding the message for a
   human-approval step before it reaches the session — that surface's own
   last human checkpoint in the path; never reported as a success
-- `denied` — the target's own inbox rejected the message outright, a
+- `denied` — the receiving runtime rejected the message outright, a
   decision made by the remote side after the driver already attempted
   delivery (unlike `refused`, decided locally before anything was sent)
-- `expired` — the target's own inbox accepted the message and it aged out
+- `expired` — the receiving runtime accepted the message and it aged out
   unconsumed
-- `dropped` — the target's own inbox discarded the message for a reason
+- `dropped` — the receiving runtime discarded the message for a reason
   attributed to neither denial nor expiry
 
 ### 2.5 Ack
@@ -2389,8 +2390,7 @@ text, same `from`) finishes it too. See `docs/adr/240-a-queued-delivery-is-not-g
 This record belongs to the terminal path. A delivery module answers `unknown`
 for a bare enqueue and `queued` only for a turn the runtime accepted, so no
 provisional record is kept on that lane; and on a live lane a resume is refused
-(#257), the recovery being `discard` with `expect`, then a fresh send. The inbox
-lane keeps none for the same reasons. See the ADR's "Module and inbox lanes".
+(#257), the recovery being `discard` with `expect`, then a fresh send.
 
 `discard` removes unsent composer text **without submitting it** — the verb
 between "run it" and "destroy the session holding it", which was missing. `send`
@@ -2509,7 +2509,6 @@ DriverCapabilities {
   sandboxUnavailable? : string      // why `sandbox` is absent on a driver that could offer one (muster #345): no mechanism on the host, the service already inside a profile, or the runtime's CLI did not start and authenticate under the profile when measured here; informational, the refusal is decided by `sandbox` alone
   confirmsDelivery: boolean   // can distinguish submitted from queued
   supportsResume  : boolean   // sessions survive a service restart
-  deliversToInbox : boolean   // deprecated (muster #599): always false; removed next release
   supportsPin     : { model: boolean, effort: boolean, agent: boolean }
   validatesModel  : boolean   // checks `model` against the runtime's own list at create and refuses an unknown id `invalid` (§4.3, muster #287)
   remoteControl?  : { toggle: boolean, off: boolean }   // can turn a RUNNING session's remote control on (and off); absent = cannot (muster #269)
@@ -2858,12 +2857,10 @@ table above, **absent meaning "as its runtime says"**.
   want of it. Declared no: every such create is refused `unsupported`, reason `agent-spec-unsupported`,
   and the client falls back to `agent` by name. Absent is not declared, which is not "cannot" (muster #509).
 
-**`deliversToInbox` is always `false` and deprecated since muster #599.** The
-inbox route is retired: `route: "inbox"` is refused with `400 invalid` naming
-the live lane and `deferred`, and `FLEET_INBOX_INDEX` is ignored. The field
-remains on the wire for compatibility with readers of an older peer and is
-removed in the following release. Historical receipts may still carry
-`delivery.route: "inbox"`; no current send produces one.
+**`deliversToInbox` was removed (muster #600).** The field was always `false`
+since the peer-message route was retired (muster #599). A reader that still
+sends or stores it is unaffected: an unknown capability field is ignored, and a
+missing one reads as `false`.
 
 **A declaration carries its own provenance.** `observed` means the driver these
 describe reported them — a local driver is always this, since it is describing

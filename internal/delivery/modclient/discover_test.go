@@ -170,11 +170,11 @@ func TestDiscover_PreservesOrder(t *testing.T) {
 }
 
 func TestParseModuleList(t *testing.T) {
-	valid, invalid := modclient.ParseModuleList(" alpha, beta ,,alpha,Bad_Name , gamma-2,terminal,beta,inbox,,9x ")
+	valid, invalid := modclient.ParseModuleList(" alpha, beta ,,alpha,Bad_Name , gamma-2,terminal,beta,,9x ")
 	if !reflect.DeepEqual(valid, []string{"alpha", "beta", "gamma-2"}) {
 		t.Errorf("valid = %v", valid)
 	}
-	if !reflect.DeepEqual(invalid, []string{"Bad_Name", "terminal", "inbox", "9x"}) {
+	if !reflect.DeepEqual(invalid, []string{"Bad_Name", "terminal", "9x"}) {
 		t.Errorf("invalid = %v (route words and malformed names are refused)", invalid)
 	}
 	if v, i := modclient.ParseModuleList(""); len(v) != 0 || len(i) != 0 {

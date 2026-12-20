@@ -66,7 +66,7 @@
 # A non-zero exit, or no such file, is a skip - exactly like a failed Go build.
 #
 # NAME must be 1-32 characters of a-z, 0-9 and '-', starting with a letter, and
-# not one of the names the service reserves (auto, terminal, inbox, module);
+# not one of the names the service reserves (auto, terminal, module);
 # anything else is skipped. NAME only decides whether to build - the caller
 # passes the final path in OUT and OUT's own name is not inspected.
 #
@@ -134,7 +134,7 @@ DIGITS=0123456789
 
 valid_name() {
 	case "$NAME" in
-	'' | auto | terminal | inbox | module) return 1 ;;
+	'' | auto | terminal | module) return 1 ;;
 	[!$LOWER]* | *[!$LOWER$DIGITS-]*) return 1 ;;
 	esac
 	[ "${#NAME}" -le 32 ]
