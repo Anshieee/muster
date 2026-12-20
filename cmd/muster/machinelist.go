@@ -335,8 +335,8 @@ func (o listOutcome) principalsFor(base []service.Principal, handPeers []peerEnt
 	}
 	for _, p := range o.principals {
 		if listed[p.Name] {
-			if carriesPushList(hand[p.Name], p) {
-				p.Grants = append(append([]service.Grant(nil), p.Grants...), service.GrantPushList)
+			if carried := carriesLocalGrants(hand[p.Name], p); len(carried) > 0 {
+				p.Grants = append(append([]service.Grant(nil), p.Grants...), carried...)
 			}
 			out = append(out, p)
 		}
@@ -344,15 +344,43 @@ func (o listOutcome) principalsFor(base []service.Principal, handPeers []peerEnt
 	return out
 }
 
-// carriesPushList reports whether a listed machine keeps the push-list grant its
-// hand-written principal holds. The list replaces a hand-written principal of
-// the same name, and a list cannot give push-list, so without this an operator
-// could never grant it to a listed machine in prefer or only. It is carried only
-// when the hand-written principal names the same public key: a list that rotates
-// the machine's key lets the grant lapse, which is the safe direction, and
-// `muster doctor` says so (muster #352).
-func carriesPushList(hand, listed service.Principal) bool {
-	return hand.Allows(service.GrantPushList) && len(hand.PublicKey) > 0 && bytes.Equal(hand.PublicKey, listed.PublicKey)
+// localGrants are the grants a signed list may not give and an operator writes by
+// hand on this machine, each a decision about THIS machine: who may hand it a list
+// (push-list, muster #352), profile its process (debug, #450), change the provider
+// account its sessions bill (credentials, #498), or read their full record
+// (record, #455). machinePrincipals refuses a list that names any of them; in
+// prefer and only they are carried across from a hand-written principal of the
+// same name (carriesLocalGrants).
+func localGrants() []service.Grant {
+	return []service.Grant{
+		service.GrantPushList, service.GrantDebug, service.GrantCredentials, service.GrantRecord,
+	}
+}
+
+// localGrantsOf lists the local-only grants a principal holds, in localGrants'
+// order.
+func localGrantsOf(p service.Principal) []service.Grant {
+	var out []service.Grant
+	for _, g := range localGrants() {
+		if p.Allows(g) {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// carriesLocalGrants are the local-only grants a listed machine keeps from its
+// hand-written principal of the same name. The list replaces that principal, and
+// a list cannot give these grants, so without this an operator could never grant
+// any of them to a listed machine in prefer or only (muster #502, generalizing
+// the push-list rule of #352). They are carried only when the hand-written
+// principal names the same public key: a list that rotates the machine's key lets
+// them lapse, which is the safe direction, and `muster doctor` says so.
+func carriesLocalGrants(hand, listed service.Principal) []service.Grant {
+	if len(hand.PublicKey) == 0 || !bytes.Equal(hand.PublicKey, listed.PublicKey) {
+		return nil
+	}
+	return localGrantsOf(hand)
 }
 
 // commit records the list's seq as the highest accepted, so an older genuine
@@ -816,14 +844,14 @@ func listDoctorRow(o listOutcome, base []peerEntry, handPrincipals []service.Pri
 		}
 	}
 	if o.mode != listModeOff {
-		holders, lapsed := pushListNotes(o, handPrincipals)
+		held, lapsed := localGrantNotes(o, handPrincipals)
 		var notes []string
-		if len(holders) > 0 {
-			notes = append(notes, "may push a list to this machine (push-list): "+strings.Join(holders, ", "))
+		if len(held) > 0 {
+			notes = append(notes, "local-only grants an operator wrote here, which a list cannot give: "+strings.Join(held, ", "))
 		}
 		if len(lapsed) > 0 {
-			notes = append(notes, "push-list is NOT carried over to the listed machine(s) "+strings.Join(lapsed, ", ")+
-				", whose key in the list differs from the one the config names: re-grant it with the key the list now gives them")
+			notes = append(notes, "these local-only grants are NOT carried over to the listed machine(s) "+strings.Join(lapsed, ", ")+
+				", whose key in the list differs from the one the config names: re-grant them with the key the list now gives them")
 			if row.Status == statusPass {
 				row.Status = statusWarn
 			}
@@ -838,27 +866,43 @@ func listDoctorRow(o listOutcome, base []peerEntry, handPrincipals []service.Pri
 	return row
 }
 
-// pushListNotes says who holds push-list under the config, and which hand-written
-// holders of it a prefer or only list would strip because the list gives that
-// machine a different key (muster #352).
-func pushListNotes(o listOutcome, hand []service.Principal) (holders, lapsed []string) {
+// localGrantNotes says which local-only grants an operator wrote under the config,
+// and which of them a prefer or only list would strip because the list gives that
+// machine a different key than the config names (muster #352, extended to every
+// local grant by #502). A listed machine keeps them when the key matches; a key
+// rotation in the list lets them lapse, the safe direction.
+func localGrantNotes(o listOutcome, hand []service.Principal) (held, lapsed []string) {
 	listed := map[string]service.Principal{}
 	for _, p := range o.principals {
 		listed[p.Name] = p
 	}
 	for _, h := range hand {
-		if !h.Allows(service.GrantPushList) {
+		gs := localGrantsOf(h)
+		if len(gs) == 0 {
 			continue
 		}
-		holders = append(holders, h.Name)
+		held = append(held, h.Name+" ("+localGrantList(gs)+")")
 		if o.verified == nil || !o.active() {
 			continue
 		}
-		if lp, ok := listed[h.Name]; ok && fleet.MachineId(h.Name) != o.self && !carriesPushList(h, lp) {
+		lp, ok := listed[h.Name]
+		if !ok || fleet.MachineId(h.Name) == o.self {
+			continue
+		}
+		if len(carriesLocalGrants(h, lp)) < len(gs) {
 			lapsed = append(lapsed, h.Name)
 		}
 	}
-	sort.Strings(holders)
+	sort.Strings(held)
 	sort.Strings(lapsed)
-	return holders, lapsed
+	return held, lapsed
+}
+
+// localGrantList renders grants for a doctor note, comma-separated.
+func localGrantList(gs []service.Grant) string {
+	names := make([]string, len(gs))
+	for i, g := range gs {
+		names[i] = string(g)
+	}
+	return strings.Join(names, ", ")
 }

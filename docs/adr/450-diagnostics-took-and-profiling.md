@@ -71,9 +71,11 @@ macOS that blamed this service for load that was elsewhere.
 - The switch is read at start. A running service cannot be flipped on or off by editing
   the file: such an edit is refused whole, naming `profilingEndpoint`, like the other
   start-time settings.
-- `debug` is not carried across a machine list the way `push-list` is for a listed
-  machine of the same key: an operator who wants a *listed* machine to profile another
-  grants it in that machine's own config, not in a list.
+- `debug` is carried across a machine list the way `push-list` is for a listed
+  machine of the same key: an operator who wants a *listed* machine to profile
+  another grants it in that machine's own config, and a key rotation in the list
+  lets it lapse (`muster doctor` says so). A list still cannot name `debug`
+  itself.
 - `go tool pprof <url>` cannot send a bearer header, so the documented flow is fetch the
   file with `curl`, then open it.
 - The opencode runtime reports no `terminal` phase: its slow create, where there is one,

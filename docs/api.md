@@ -1143,13 +1143,13 @@ sub-task is left out (it has no media reference). The sub-task is read under the
 **Authority.** The `record` grant under a principal table — `read` and `send` do
 not stand in for it, and it is in no default set (`muster service install` does not
 enrol the local service principal with it, and a signed machine list cannot give it:
-an operator adds it to a peer's principal on the machine that owns the sessions;
-`docs/machine-list.md` says where that does not yet reach a machine the list also
-names). Without a principal table a valid token is the credential, exactly as for
-`turns`. For a peer target it does **not** also require `relay`; the machine that
-owns the session applies its own table to the asserted caller, so a read relayed
-through machine A needs `record` on A's principal **and** on the owner, for the
-principal A relays as.
+an operator adds it to a peer's principal on the machine that owns the sessions; a
+machine the list also names still keeps that grant in `prefer` and `only` when the
+key is the same (muster #502; `docs/machine-list.md`). Without a principal table a
+valid token is the credential, exactly as for `turns`. For a peer target it does
+**not** also require `relay`; the machine that owns the session applies its own
+table to the asserted caller, so a read relayed through machine A needs `record`
+on A's principal **and** on the owner, for the principal A relays as.
 
 **The switch.** `"refuseRecordReads": true` in the config file refuses the route
 wholesale on that machine, read at start: every call — local, peer target or

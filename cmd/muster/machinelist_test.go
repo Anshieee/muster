@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -398,5 +399,65 @@ func TestListMayNotGrantRecord(t *testing.T) {
 	}
 	if o.verified != nil {
 		t.Errorf("a refused list was put in force: %+v", o.verified)
+	}
+}
+
+// muster #502: a list cannot give the local-only grants (push-list, debug,
+// credentials, record), so an operator writes them on the machine's hand-written
+// principal. In prefer and only the list replaces that principal; every such grant
+// the operator wrote there must survive, when the key is the same. Without this a
+// fleet on prefer or only could not let one machine read another's records
+// (#455's ruling), nor profile a peer or change its credentials.
+func TestListedMachineKeepsOperatorLocalGrants(t *testing.T) {
+	f := &listFixture{dir: t.TempDir(), owner: listKey(0x01)}
+	f.listPath = filepath.Join(f.dir, "machines.json")
+	f.stateDir = filepath.Join(f.dir, "state")
+	f.write(t, 4, f.owner) // machine-a: key listKey(0x11), grants read+send
+	local := []service.Grant{service.GrantPushList, service.GrantDebug, service.GrantCredentials, service.GrantRecord}
+
+	cfgFor := func(mode string, handKey ed25519.PublicKey) *fileConfig {
+		cfg := peersFrom(t, fmt.Sprintf(`{"principals":[
+			{"name":"operator","token":"op","grants":["read"]},
+			{"name":"machine-a","publicKey":%q,"grants":["read","push-list","debug","credentials","record"]}]}`,
+			peerkey.FormatPublicKey(handKey)))
+		cfg.MachineList = &machineListConfig{Mode: mode, Path: f.listPath, Fleet: "fleet-1", Signer: listPub(f.owner)}
+		return cfg
+	}
+	effective := func(cfg *fileConfig) map[string]service.Principal {
+		base, err := cfg.principals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := loadMachineList(cfg, f.stateDir, "self")
+		if o.err != nil {
+			t.Fatal(o.err)
+		}
+		hand, _ := resolvePeers("", cfg)
+		out := map[string]service.Principal{}
+		for _, p := range o.principalsFor(base, hand) {
+			out[p.Name] = p
+		}
+		return out
+	}
+
+	aKey := listKey(0x11).Public().(ed25519.PublicKey)
+	for _, mode := range []string{"prefer", "only"} {
+		got := effective(cfgFor(mode, aKey))["machine-a"]
+		if !got.Allows(service.GrantSend) {
+			t.Errorf("%s: machine-a lost the list's send: %v", mode, got.Grants)
+		}
+		for _, g := range local {
+			if !got.Allows(g) {
+				t.Errorf("%s: machine-a lost the operator's %s: %v", mode, g, got.Grants)
+			}
+		}
+	}
+
+	// A list that gives machine-a a different key lets every local grant lapse.
+	rotated := effective(cfgFor("prefer", listKey(0x99).Public().(ed25519.PublicKey)))["machine-a"]
+	for _, g := range local {
+		if rotated.Allows(g) {
+			t.Errorf("a rotated key carried the operator's %s: %v", g, rotated.Grants)
+		}
 	}
 }

@@ -54,8 +54,9 @@ not a wider `turns`: `turns` keeps its shape, its boundary and its grant.
   One machine of a fleet is still allowed to read another's records: the operator
   adds `record` to that peer's principal on the machine that owns the sessions.
   (A machine the list also names has its hand-written principal replaced in
-  `prefer` and `only`, and only `push-list` is carried across, so there the grant
-  does not yet reach it: #502.) For a peer target it does not also require
+  `prefer` and `only`, but the operator's local grants, `record` among them, are
+  carried across when the key is the same, so the grant reaches it: #502.) For a
+  peer target it does not also require
   `relay` (the ruling of [#81](81-relay-grant-not-required-for-reads.md): reaching
   is not changing); the machine that owns the session applies its own table to the
   asserted caller. A read relayed through machine A therefore needs `record` on
