@@ -498,7 +498,8 @@ func TestPushListComesFromTheOperatorNotTheList(t *testing.T) {
 	cfgWith := func(f *listFixture, mode string, handKey ed25519.PublicKey) *fileConfig {
 		cfg := peersFrom(t, fmt.Sprintf(`{"peers":[{"machine":"machine-b","url":"http://old-b:1","token":"tb"}],
 		  "principals":[{"name":"operator","token":"op","grants":["read"]},
-		                {"name":"machine-a","publicKey":%q,"grants":["read","push-list","debug","credentials","record"]}]}`, peerkey.FormatPublicKey(handKey)))
+		                {"name":"machine-a","publicKey":%q,"grants":["read","push-list","debug","credentials","record"]},
+		                {"name":"machine-c","token":"c","grants":["read","send","push-list","debug","credentials","record"]}]}`, peerkey.FormatPublicKey(handKey)))
 		cfg.MachineList = &machineListConfig{Mode: mode, Path: f.listPath, Fleet: "fleet-1", Signer: listPub(f.owner)}
 		return cfg
 	}
@@ -590,6 +591,43 @@ func TestPushListComesFromTheOperatorNotTheList(t *testing.T) {
 		row := listDoctorRow(o, nil, mustPrincipals(t, cfg))
 		if row.Status != statusWarn || !strings.Contains(row.Detail, "NOT carried over") {
 			t.Errorf("doctor row = %+v, want a warn about the lapsed grants", row)
+		}
+		// The warning must name the grants it lapses, not only the machine. Slice
+		// after "NOT carried over" first: the held note in the same row already
+		// names them, so searching the whole detail would pass without the fix.
+		after := row.Detail[strings.Index(row.Detail, "NOT carried over"):]
+		if !strings.Contains(after, "machine-a") {
+			t.Errorf("lapsed warning does not name machine-a: %q", after)
+		}
+		for _, local := range everyLocal {
+			if !strings.Contains(after, string(local)) {
+				t.Errorf("lapsed warning does not name %s: %q", local, after)
+			}
+		}
+	})
+
+	t.Run("a machine the list does not name keeps its hand-written local grants", func(t *testing.T) {
+		// machine-c is a hand-written principal with no hand-written peer entry and
+		// no list entry, so neither prefer nor only touches it: its grants stay
+		// exactly as the operator wrote them (the owner's ruling on #502).
+		want := []service.Grant{service.GrantRead, service.GrantSend, service.GrantPushList, service.GrantDebug, service.GrantCredentials, service.GrantRecord}
+		for _, mode := range []string{"prefer", "only"} {
+			f, _ := newListFixture(t, mode, 4)
+			cfg := cfgWith(f, mode, aPub)
+			o := loadMachineList(cfg, f.stateDir, "self")
+			if o.err != nil {
+				t.Fatalf("%s: %v", mode, o.err)
+			}
+			got := effective(cfg, o)["machine-c"]
+			if len(got) != len(want) {
+				t.Errorf("%s: machine-c grants = %v, want exactly %v", mode, got, want)
+				continue
+			}
+			for _, g := range want {
+				if !has(got, g) {
+					t.Errorf("%s: machine-c grants = %v, want exactly %v", mode, got, want)
+				}
+			}
 		}
 	})
 

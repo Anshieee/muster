@@ -1142,8 +1142,8 @@ sub-task is left out (it has no media reference). The sub-task is read under the
 
 **Authority.** The `record` grant under a principal table — `read` and `send` do
 not stand in for it, and it is in no default set (`muster service install` does not
-enrol the local service principal with it, and a signed machine list cannot give it:
-an operator adds it to a peer's principal on the machine that owns the sessions; a
+enrol the local service principal with it, and a signed machine list cannot give it).
+An operator adds it to a peer's principal on the machine that owns the sessions; a
 machine the list also names still keeps that grant in `prefer` and `only` when the
 key is the same (muster #502; `docs/machine-list.md`). Without a principal table a
 valid token is the credential, exactly as for `turns`. For a peer target it does

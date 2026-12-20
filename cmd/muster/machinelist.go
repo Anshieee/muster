@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -202,7 +203,9 @@ func (e listGrantError) Is(target error) bool { return target == errListGrant }
 // list may call this one with the grants the list gives it, proving itself by
 // its key. Every grant must be one this build knows, or the whole list is
 // refused — a grant silently dropped would be a machine quietly given less, or
-// one that a newer owner meant to withhold, given more by a typo.
+// one that a newer owner meant to withhold, given more by a typo. The local-only
+// grants a list may never give are refused the same way, from the one set in
+// localGrants (muster #502).
 func machinePrincipals(doc machinelist.Document) ([]service.Principal, error) {
 	var out []service.Principal
 	for _, m := range doc.Machines {
@@ -212,35 +215,12 @@ func machinePrincipals(doc machinelist.Document) ([]service.Principal, error) {
 			if !service.ValidGrant(gr) {
 				return nil, listGrantError{fmt.Sprintf("machine list: machine %q: unknown grant %q", m.ID, g)}
 			}
-			// Who may hand this machine its next list is decided HERE, by an
-			// operator, like the pinned signer: a signed list cannot name its own
-			// pushers (muster #352). Refused whole, as an unknown grant is, rather
-			// than dropped, which would be a machine quietly given less than the
-			// owner wrote.
-			if gr == service.GrantPushList {
-				return nil, listGrantError{fmt.Sprintf("machine list: machine %q: a list cannot give %q; an operator grants it on this machine, in the config", m.ID, g)}
-			}
-			// The same for debug (muster #450): whether this machine's process may
-			// be profiled, and by whom, is as local a decision as the pinned
-			// signer. A list that named it would let an owner-signed file widen
-			// who can read this process's internals on every machine at once.
-			if gr == service.GrantDebug {
-				return nil, listGrantError{fmt.Sprintf("machine list: machine %q: a list cannot give %q; an operator grants it on this machine, in the config", m.ID, g)}
-			}
-			// And for credentials (muster #498): who may change which provider account
-			// this machine's sessions bill, or hand them a different key, is a local
-			// decision. A list that named it would let one owner-signed file widen that
-			// on every machine at once.
-			if gr == service.GrantCredentials {
-				return nil, listGrantError{fmt.Sprintf("machine list: machine %q: a list cannot give %q; an operator grants it on this machine, in the config", m.ID, g)}
-			}
-			// And for record (muster #455, the owner's ruling on #441's open question):
-			// a session's full record is whatever its agent printed or read, so which
-			// machine may read it is for the machine that owns the sessions to say. One
-			// owner-signed list that named it would open every machine's session content
-			// to a peer at once. A fleet still lets one machine read another's records:
-			// the operator adds record to that peer's principal on the owning machine.
-			if gr == service.GrantRecord {
+			// A grant the list may not give is refused whole, as an unknown grant
+			// is, rather than dropped: dropping it would be a machine quietly
+			// given less than the owner wrote. The set and each member's reason
+			// live in localGrants(), written once so a client validator and the
+			// replacement rule can never disagree about it (muster #502).
+			if isLocalGrant(gr) {
 				return nil, listGrantError{fmt.Sprintf("machine list: machine %q: a list cannot give %q; an operator grants it on this machine, in the config", m.ID, g)}
 			}
 			grants = append(grants, gr)
@@ -345,16 +325,33 @@ func (o listOutcome) principalsFor(base []service.Principal, handPeers []peerEnt
 }
 
 // localGrants are the grants a signed list may not give and an operator writes by
-// hand on this machine, each a decision about THIS machine: who may hand it a list
-// (push-list, muster #352), profile its process (debug, #450), change the provider
-// account its sessions bill (credentials, #498), or read their full record
-// (record, #455). machinePrincipals refuses a list that names any of them; in
-// prefer and only they are carried across from a hand-written principal of the
-// same name (carriesLocalGrants).
+// hand on this machine. Each is a decision about THIS machine, so a list that names
+// one is refused whole (machinePrincipals), and in prefer and only each is carried
+// across from a hand-written principal of the same name (carriesLocalGrants). The
+// set is defined here, once, and read by both through isLocalGrant; muster #502.
+//
+//   - push-list (muster #352): who may hand this machine its next list is decided
+//     HERE, by an operator, like the pinned signer; a signed list cannot name its
+//     own pushers.
+//   - debug (muster #450): whether this machine's process may be profiled, and by
+//     whom, is as local a decision as the pinned signer; a list that named it would
+//     let one owner-signed file read this process's internals everywhere at once.
+//   - credentials (muster #498): who may change which provider account this
+//     machine's sessions bill, or hand them a different key; a list that named it
+//     would widen that on every machine at once.
+//   - record (muster #455, the owner's ruling on #441): a session's full record is
+//     whatever its agent printed or read, so which machine may read it is for the
+//     machine that owns the sessions to say; one list that named it would open every
+//     machine's session content to a peer at once.
 func localGrants() []service.Grant {
 	return []service.Grant{
 		service.GrantPushList, service.GrantDebug, service.GrantCredentials, service.GrantRecord,
 	}
+}
+
+// isLocalGrant reports whether g is a grant a signed list may not give (localGrants).
+func isLocalGrant(g service.Grant) bool {
+	return slices.Contains(localGrants(), g)
 }
 
 // localGrantsOf lists the local-only grants a principal holds, in localGrants'
@@ -889,8 +886,20 @@ func localGrantNotes(o listOutcome, hand []service.Principal) (held, lapsed []st
 		if !ok || fleet.MachineId(h.Name) == o.self {
 			continue
 		}
-		if len(carriesLocalGrants(h, lp)) < len(gs) {
-			lapsed = append(lapsed, h.Name)
+		// Name every grant this machine lapses, in the same `name (grant, grant)`
+		// form the held note uses, so the warning says which grants an operator
+		// must re-grant, not only that something lapsed (the owner's ruling on
+		// #502). The rule is all-or-nothing — a match keeps all, a rotated key
+		// drops all — so the difference is every grant in gs.
+		kept := carriesLocalGrants(h, lp)
+		var missed []service.Grant
+		for _, g := range gs {
+			if !slices.Contains(kept, g) {
+				missed = append(missed, g)
+			}
+		}
+		if len(missed) > 0 {
+			lapsed = append(lapsed, h.Name+" ("+localGrantList(missed)+")")
 		}
 	}
 	sort.Strings(held)
