@@ -405,7 +405,7 @@ type eventStream struct {
 	// credentials this stream last saw blocked (muster #490), so a transition of
 	// ONE credential is one event and the rest are not re-announced.
 	quotaKnown   bool
-	quotaBlocked map[string]bool
+	quotaBlocked map[string]fleet.QuotaCause
 
 	// credential generation tracking (#12), owned by run() alone — no lock.
 	// See run()'s own comment for why, unlike quota, the FIRST read never
@@ -1340,10 +1340,13 @@ func (s *eventStream) quotaEvents(ctx context.Context) {
 	if all == nil {
 		all = []fleet.QuotaBlock{}
 	}
-	now := make(map[string]bool, len(blocks))
+	now := make(map[string]fleet.QuotaCause, len(blocks))
 	for i := range blocks {
-		now[blocks[i].Credential] = true
-		if s.quotaBlocked[blocks[i].Credential] {
+		now[blocks[i].Credential] = blocks[i].Cause
+		// A credential already announced under the same cause is not announced
+		// again; a change of cause (a usage limit that became a refused
+		// credential) is a new fact, so it is.
+		if was, ok := s.quotaBlocked[blocks[i].Credential]; ok && was == blocks[i].Cause {
 			continue
 		}
 		q := blocks[i]
@@ -1361,7 +1364,7 @@ func (s *eventStream) quotaEvents(ctx context.Context) {
 	}
 	var cleared []string
 	for credential := range s.quotaBlocked {
-		if !now[credential] {
+		if _, ok := now[credential]; !ok {
 			cleared = append(cleared, credential)
 		}
 	}

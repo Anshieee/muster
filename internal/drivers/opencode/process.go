@@ -195,6 +195,11 @@ func (p *process) exited() bool {
 // credential and environment are that session's alone. In shared mode — the
 // test seam WithBaseURL — there is exactly one and proc/dir are nil.
 type server struct {
+	// slotCh caps the requests in flight to this server (engineflight.go); made on
+	// first use.
+	slotOnce sync.Once
+	slotCh   chan struct{}
+
 	baseURL  string
 	username string
 	// password is this server's own credential. Generated per process, held
@@ -305,6 +310,12 @@ type server struct {
 	// (bus.go, muster #563). Made on first use, under feedMu.
 	feedMu sync.Mutex
 	feed   *busFeed
+
+	// upstream is what this server's event bus last said about the runtime waiting on
+	// its own model: a step in flight, or none (wedge.go, muster #626). Read when a
+	// silent runtime is about to be replaced, so one holding an upstream request within
+	// its own timeout is left alone.
+	upstream upstreamTrack
 
 	// oomBase is how many processes the service's cgroup had had killed for memory when
 	// this server started, and oomBaseOK whether that could be read (muster #534;

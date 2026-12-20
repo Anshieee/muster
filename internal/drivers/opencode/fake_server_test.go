@@ -58,6 +58,13 @@ type fakeServer struct {
 	// error: a runtime that answered the status read and not the message read
 	// (muster #426).
 	messagesDown bool
+	// messagesHold, when non-nil, makes GET /session/{id}/message wait until it is
+	// closed before answering: a runtime slow to serialise a record (muster #562).
+	// messagesInflight and messagesPeak count the reads waiting or being answered
+	// now, and the most there were at once.
+	messagesHold     chan struct{}
+	messagesInflight int
+	messagesPeak     int
 
 	// catalog, when non-nil, is served by GET /config/providers as provider id
 	// to model ids; nil makes the endpoint 404, like a runtime without it.
@@ -594,7 +601,24 @@ func (f *fakeServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/session/"), "/message")
 	f.mu.Lock()
 	down := f.messagesDown
+	hold := f.messagesHold
+	f.messagesInflight++
+	if f.messagesInflight > f.messagesPeak {
+		f.messagesPeak = f.messagesInflight
+	}
 	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.messagesInflight--
+		f.mu.Unlock()
+	}()
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+			return
+		}
+	}
 	if down {
 		if hj, ok := w.(http.Hijacker); ok {
 			if conn, _, err := hj.Hijack(); err == nil {
@@ -900,4 +924,32 @@ func (f *fakeServer) handleProviders(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// holdMessages makes message reads wait; the returned func lets them all through.
+func (f *fakeServer) holdMessages() (release func()) {
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.messagesHold = hold
+	f.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { close(hold) }) }
+}
+
+// messageReads counts the message-list reads the fake received, those whose query
+// satisfies match.
+func (f *fakeServer) messageReads(match func(query string) bool) int {
+	n := 0
+	for _, r := range f.requestsSnapshot() {
+		if r.method == "GET" && strings.HasPrefix(r.path, "/session/") && strings.HasSuffix(r.path, "/message") && match(r.query) {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeServer) messagePeak() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.messagesPeak
 }

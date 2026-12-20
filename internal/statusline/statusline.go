@@ -57,13 +57,69 @@ type Window struct {
 	ResetsAt    time.Time `json:"resetsAt"`
 }
 
+// Account is the engine account a relay run was signed in to (muster #632): the
+// email the engine's own account metadata names, and the plan it reports ("pro",
+// "max", …). Plan is empty when the engine names none; both are empty when no
+// account metadata was read at all. It carries no token and no secret, and the
+// email is never logged.
+type Account struct {
+	Email string `json:"email,omitempty"`
+	Plan  string `json:"plan,omitempty"`
+}
+
+// AccountReading is one account's figures as a session's relay last saw them: the
+// account it recorded under and the windows it held then. A machine that switches
+// between two logins keeps one of these per account, so a switch leaves the old
+// account's windows with the old account rather than merging them into the new
+// one (muster #632). Account is the zero Account for a relay that could read no
+// account metadata; the reader attributes such a reading to whoever is signed in.
+type AccountReading struct {
+	Account   Account   `json:"account"`
+	Windows   []Window  `json:"windows"`
+	FetchedAt time.Time `json:"fetchedAt"`
+}
+
 // Figures is what one session's relay last saw. Credential names the credential
 // the session runs on (the driver's own opaque name for it), because a plan's
 // figures belong to the account and sessions on two accounts report two sets.
+// Accounts holds one reading per account the session has recorded under, so a
+// login switch mid-session keeps both accounts' figures rather than erasing the
+// account that is gone (muster #632).
 type Figures struct {
-	Credential string    `json:"credential"`
-	Windows    []Window  `json:"windows"`
-	FetchedAt  time.Time `json:"fetchedAt"`
+	Credential string           `json:"credential"`
+	Accounts   []AccountReading `json:"accounts"`
+}
+
+// UnmarshalJSON reads both the current shape (accounts, one reading per account)
+// and the shape a build before the per-account change wrote (a single account, its
+// windows and fetchedAt at the top level), so a figures file left by either reads
+// (muster #632).
+func (f *Figures) UnmarshalJSON(data []byte) error {
+	var doc struct {
+		Credential string           `json:"credential"`
+		Accounts   []AccountReading `json:"accounts"`
+		Account    *Account         `json:"account,omitempty"`
+		Windows    []Window         `json:"windows"`
+		FetchedAt  time.Time        `json:"fetchedAt"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	f.Credential = doc.Credential
+	if len(doc.Accounts) > 0 {
+		f.Accounts = doc.Accounts
+		return nil
+	}
+	// The legacy single-account shape: an account, its windows and its fetchedAt
+	// sat at the top level.
+	if doc.Account != nil || len(doc.Windows) > 0 {
+		a := Account{}
+		if doc.Account != nil {
+			a = *doc.Account
+		}
+		f.Accounts = []AccountReading{{Account: a, Windows: doc.Windows, FetchedAt: doc.FetchedAt}}
+	}
+	return nil
 }
 
 // WindowName is the wire name of a window the CLI calls key: "five_hour" is
@@ -147,31 +203,137 @@ func parseResetsAt(raw json.RawMessage) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// ReadAccount reads the engine's own account metadata at path and returns the
+// signed-in account it names, or the zero Account when the file is absent,
+// unreadable, not JSON, or names no account. It reads only the account's email
+// and plan, never a token: the rest of the file (tokens, project state) is never
+// touched, and an email read here is never logged.
+//
+// The email field is the one confirmed on a real engine store
+// (oauthAccount.emailAddress). The plan is read from the first field that names
+// one: oauthAccount.subscriptionType, then oauthAccount.organizationType with the
+// engine's "claude_" prefix removed, then a top-level subscriptionType. A real
+// engine store carries "claude_max" under oauthAccount.organizationType and no
+// subscriptionType, so it reads as "max"; a build that names none reads as unknown.
+func ReadAccount(path string) Account {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Account{}
+	}
+	var doc struct {
+		OAuthAccount *struct {
+			EmailAddress     string `json:"emailAddress"`
+			SubscriptionType string `json:"subscriptionType"`
+			OrganizationType string `json:"organizationType"`
+		} `json:"oauthAccount"`
+		SubscriptionType string `json:"subscriptionType"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return Account{}
+	}
+	var a Account
+	if doc.OAuthAccount != nil {
+		a.Email = strings.TrimSpace(doc.OAuthAccount.EmailAddress)
+		a.Plan = planName(doc.OAuthAccount.SubscriptionType, doc.OAuthAccount.OrganizationType)
+	}
+	// An account is named by its email: with none there is no account to report,
+	// and a bare top-level plan is not attributed to anyone.
+	if a.Email == "" {
+		return Account{}
+	}
+	if a.Plan == "" {
+		a.Plan = planName(doc.SubscriptionType, "")
+	}
+	return a
+}
+
+// planName is the plan the engine's metadata names, as the engine spells it: a
+// subscription type when it carries one, else an organization type with the
+// engine's own "claude_" prefix stripped ("claude_max" -> "max"). Empty when
+// neither names one.
+func planName(subscription, organization string) string {
+	if s := strings.TrimSpace(subscription); s != "" {
+		return s
+	}
+	if o := strings.TrimSpace(organization); o != "" {
+		return strings.TrimPrefix(o, "claude_")
+	}
+	return ""
+}
+
 // Write records a session's figures in dir as FileName, atomically and owner-only,
-// merging with what is there: a window the document no longer carries keeps its
-// last reading (the CLI sends a window only once it has seen it, and a status
-// line redraw that lacks one says nothing about it). A window whose reset time
-// has passed is dropped, as the reader does. Write with no windows changes nothing.
-func Write(dir, credential string, windows []Window, now time.Time) error {
+// keeping one reading per account (muster #632). Within one account it merges with
+// what is there: a window the document no longer carries keeps its last reading
+// (the CLI sends a window only once it has seen it, and a status line redraw that
+// lacks one says nothing about it). A window whose reset time has passed is
+// dropped, as the reader does, and an account left with no live window is dropped
+// with it. Each account keeps its own fetchedAt. Write with no windows changes
+// nothing.
+//
+// account is the account this redraw was recorded under. A window identical to one
+// another account's reading already holds (same name, percent and reset time) is
+// not recorded for this account: it is the previous account's figures the document
+// still carries, and stamping them with the new account would misstate them
+// (muster #632). A redraw whose windows are all such echoes changes nothing.
+func Write(dir, credential string, account Account, windows []Window, now time.Time) error {
 	if len(windows) == 0 {
 		return nil
 	}
-	merged := map[string]Window{}
+	var readings []AccountReading
 	if prev, err := ReadFile(filepath.Join(dir, FileName)); err == nil {
-		for _, w := range prev.Windows {
-			if w.ResetsAt.After(now) {
-				merged[w.Window] = w
-			}
+		readings = prev.Accounts
+	}
+	// Drop windows past their reset, and any account they leave empty.
+	kept := readings[:0]
+	for _, r := range readings {
+		r.Windows = liveWindows(r.Windows, now)
+		if len(r.Windows) > 0 {
+			kept = append(kept, r)
 		}
 	}
+	readings = kept
+
+	incoming := make([]Window, 0, len(windows))
 	for _, w := range windows {
+		if heldByAnotherAccount(readings, account, w) {
+			continue
+		}
+		incoming = append(incoming, w)
+	}
+	if len(incoming) == 0 {
+		return nil
+	}
+
+	idx := -1
+	for i, r := range readings {
+		if sameAccount(r.Account, account) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		readings = append(readings, AccountReading{Account: account})
+		idx = len(readings) - 1
+	}
+	merged := map[string]Window{}
+	for _, w := range readings[idx].Windows {
 		merged[w.Window] = w
 	}
-	f := Figures{Credential: credential, FetchedAt: now.UTC().Truncate(time.Second)}
-	for _, w := range merged {
-		f.Windows = append(f.Windows, w)
+	for _, w := range incoming {
+		merged[w.Window] = w
 	}
-	sort.Slice(f.Windows, func(i, j int) bool { return f.Windows[i].Window < f.Windows[j].Window })
+	r := readings[idx]
+	r.Account = account
+	r.Windows = r.Windows[:0]
+	for _, w := range merged {
+		r.Windows = append(r.Windows, w)
+	}
+	sort.Slice(r.Windows, func(i, j int) bool { return r.Windows[i].Window < r.Windows[j].Window })
+	r.FetchedAt = now.UTC().Truncate(time.Second)
+	readings[idx] = r
+	sort.Slice(readings, func(i, j int) bool { return readings[i].Account.Email < readings[j].Account.Email })
+
+	f := Figures{Credential: credential, Accounts: readings}
 	data, err := json.Marshal(f)
 	if err != nil {
 		return err
@@ -204,6 +366,47 @@ func Write(dir, credential string, windows []Window, now time.Time) error {
 	return nil
 }
 
+// liveWindows is the windows whose reset time has not passed.
+func liveWindows(windows []Window, now time.Time) []Window {
+	out := windows[:0]
+	for _, w := range windows {
+		if w.ResetsAt.After(now) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// heldByAnotherAccount reports whether w is identical to a window another
+// account's reading already holds: the previous account's figures a redraw after a
+// login switch would otherwise stamp with the new account (muster #632).
+func heldByAnotherAccount(readings []AccountReading, account Account, w Window) bool {
+	for _, r := range readings {
+		if sameAccount(r.Account, account) {
+			continue
+		}
+		for _, held := range r.Windows {
+			if sameWindow(held, w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sameAccount reports whether two readings are of the same account: they are when
+// they name the same email. Two unnamed accounts are the same account, so a build
+// whose metadata could not be read still keeps one reading.
+func sameAccount(a, b Account) bool {
+	return a.Email == b.Email
+}
+
+// sameWindow reports whether two windows are the same reading: same name, same
+// percent and same reset time.
+func sameWindow(a, b Window) bool {
+	return a.Window == b.Window && a.UsedPercent == b.UsedPercent && a.ResetsAt.Equal(b.ResetsAt)
+}
+
 // ReadFile reads one figures file.
 func ReadFile(path string) (Figures, error) {
 	data, err := os.ReadFile(path)
@@ -217,23 +420,23 @@ func ReadFile(path string) (Figures, error) {
 	return f, nil
 }
 
-// Merge is the figures of one credential across the sessions that report it: each
-// window comes from the newest file that carries it, a window whose reset time has
-// passed is left out (its usage is unknown until the CLI reports it again), and
-// FetchedAt is the newest reading used. ok is false when nothing is left.
-func Merge(files []Figures, now time.Time) (windows []Window, fetchedAt time.Time, ok bool) {
-	sorted := append([]Figures(nil), files...)
+// Merge is the figures of one account across the sessions that reported it: each
+// window comes from the newest reading that carries it, a window whose reset time
+// has passed is left out (its usage is unknown until the CLI reports it again), and
+// fetchedAt is the newest reading used. ok is false when nothing is left.
+func Merge(readings []AccountReading, now time.Time) (windows []Window, fetchedAt time.Time, ok bool) {
+	sorted := append([]AccountReading(nil), readings...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].FetchedAt.After(sorted[j].FetchedAt) })
 	seen := map[string]bool{}
-	for _, f := range sorted {
-		for _, w := range f.Windows {
+	for _, r := range sorted {
+		for _, w := range r.Windows {
 			if seen[w.Window] || !w.ResetsAt.After(now) {
 				continue
 			}
 			seen[w.Window] = true
 			windows = append(windows, w)
-			if f.FetchedAt.After(fetchedAt) {
-				fetchedAt = f.FetchedAt
+			if r.FetchedAt.After(fetchedAt) {
+				fetchedAt = r.FetchedAt
 			}
 		}
 	}
@@ -247,6 +450,10 @@ type Options struct {
 	Dir string
 	// Credential is the name of the credential the session runs on.
 	Credential string
+	// AccountPath is the engine's own account metadata file, read on every run so
+	// a login switch mid-session is seen: the email and plan it names stamp the
+	// figures recorded. Empty records figures with no account.
+	AccountPath string
 	// Isolated is true for a session started with isolateConfiguration: the CLI
 	// then reads only the project's own settings, so only that layer can hold the
 	// person's status line.
@@ -276,7 +483,11 @@ func Relay(ctx context.Context, in io.Reader, out io.Writer, o Options) error {
 		now = o.Now
 	}
 	if o.Dir != "" {
-		_ = Write(o.Dir, o.Credential, ParseFigures(doc), now())
+		account := Account{}
+		if o.AccountPath != "" {
+			account = ReadAccount(o.AccountPath)
+		}
+		_ = Write(o.Dir, o.Credential, account, ParseFigures(doc), now())
 	}
 	cmd := OwnCommand(doc, o)
 	if cmd == "" {

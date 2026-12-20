@@ -163,6 +163,22 @@ type wireMessage struct {
 // response that merely looks empty, which is the distinction §5.7 and
 // #55's second trap both turn on.
 func (d *Driver) do(ctx context.Context, srv *server, method, path string, body, out any) error {
+	// A read of a message list is shared with whoever else is reading it, and every
+	// request is held to the runtime's cap (engineflight.go, muster #562).
+	if method == "GET" && body == nil && isMessageListPath(path) {
+		return d.coalescedGet(ctx, srv, path, out)
+	}
+	err := d.exchangeBounded(ctx, srv, method, path, body, out, true)
+	if method != "GET" {
+		// A write changes what a read already on its way would have said.
+		srv.status.recordMoved()
+	}
+	return err
+}
+
+// exchange is one request, sent. note says whether a request that runs out of
+// time counts toward the wedge check: a shared read does not, its waiters do.
+func (d *Driver) exchange(ctx context.Context, srv *server, method, path string, body, out any, note bool) error {
 	// Every call this driver makes to one of its engines, by method and path with
 	// the ids and the query left out of the key by engineCallName (#555).
 	defer telemetry.Loop(engineCallName(method, path))()
@@ -189,7 +205,7 @@ func (d *Driver) do(ctx context.Context, srv *server, method, path string, body,
 		// A request that ran out of time with no answer is evidence of a runtime that
 		// is alive and stuck (muster #563, wedge.go). One the caller gave up on does not
 		// count: only the bound running out does.
-		if isTimeout(err) && !errors.Is(context.Cause(ctx), context.Canceled) {
+		if note && isTimeout(err) && !errors.Is(context.Cause(ctx), context.Canceled) {
 			d.noteTimeout(srv, time.Since(started))
 		}
 		// A transport failure is unreachable, never not_found: nothing

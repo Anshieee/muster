@@ -71,22 +71,25 @@ func TestParseFigures(t *testing.T) {
 func TestWriteKeepsOnlyFiguresAndMergesAndIsOwnerOnly(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "s-1")
 	soon, later := now.Add(time.Hour), now.Add(48*time.Hour)
-	if err := Write(dir, "default", []Window{{"weekly", 10, later}}, now); err != nil {
+	if err := Write(dir, "default", Account{}, []Window{{"weekly", 10, later}}, now); err != nil {
 		t.Fatal(err)
 	}
 	// A redraw that carries only 5h keeps the weekly reading; one with nothing changes nothing.
-	if err := Write(dir, "default", []Window{{"5h", 20, soon}}, now.Add(time.Minute)); err != nil {
+	if err := Write(dir, "default", Account{}, []Window{{"5h", 20, soon}}, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := Write(dir, "default", nil, now.Add(2*time.Minute)); err != nil {
+	if err := Write(dir, "default", Account{}, nil, now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	f, err := ReadFile(filepath.Join(dir, FileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Windows) != 2 || f.Credential != "default" || !f.FetchedAt.Equal(now.Add(time.Minute)) {
+	if len(f.Accounts) != 1 || f.Credential != "default" || !f.Accounts[0].FetchedAt.Equal(now.Add(time.Minute)) {
 		t.Errorf("figures = %+v", f)
+	}
+	if ws := f.Accounts[0].Windows; len(ws) != 2 {
+		t.Errorf("windows = %+v, want both merged into one reading", ws)
 	}
 	if info, _ := os.Stat(filepath.Join(dir, FileName)); info.Mode().Perm() != 0o600 {
 		t.Errorf("mode = %v, want owner-only", info.Mode())
@@ -95,11 +98,11 @@ func TestWriteKeepsOnlyFiguresAndMergesAndIsOwnerOnly(t *testing.T) {
 		t.Errorf("dir mode = %v, want owner-only", info.Mode())
 	}
 	// A window past its reset is dropped by the next write rather than carried.
-	if err := Write(dir, "default", []Window{{"weekly", 11, later}}, soon.Add(time.Minute)); err != nil {
+	if err := Write(dir, "default", Account{}, []Window{{"weekly", 11, later}}, soon.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	f, _ = ReadFile(filepath.Join(dir, FileName))
-	if len(f.Windows) != 1 || f.Windows[0].Window != "weekly" {
+	if len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 1 || f.Accounts[0].Windows[0].Window != "weekly" {
 		t.Errorf("figures = %+v, want the 5h window dropped after its reset", f)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
@@ -107,11 +110,190 @@ func TestWriteKeepsOnlyFiguresAndMergesAndIsOwnerOnly(t *testing.T) {
 	}
 }
 
+// TestWriteKeepsOneReadingPerAccount: a redraw stamped with a different account
+// than the file's is a login switch, and the two accounts keep separate readings
+// rather than one erasing the other (muster #632).
+func TestWriteKeepsOneReadingPerAccount(t *testing.T) {
+	later := now.Add(48 * time.Hour)
+	a := Account{Email: "a@example.com", Plan: "max"}
+	b := Account{Email: "b@example.com", Plan: "pro"}
+
+	dir := filepath.Join(t.TempDir(), "s-1")
+	if err := Write(dir, "default", a, []Window{{"weekly", 10, later}}, now); err != nil {
+		t.Fatal(err)
+	}
+	// The same account merges: a redraw with only 5h keeps the weekly reading.
+	if err := Write(dir, "default", a, []Window{{"5h", 20, later}}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := ReadFile(filepath.Join(dir, FileName))
+	if len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 2 {
+		t.Fatalf("same account merged to %+v, want one reading with both windows", f.Accounts)
+	}
+	// A different account is a second reading: the first account's windows stay
+	// with it, and the new account gets its own.
+	if err := Write(dir, "default", b, []Window{{"5h", 40, later}}, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	f, _ = ReadFile(filepath.Join(dir, FileName))
+	if len(f.Accounts) != 2 {
+		t.Fatalf("accounts = %+v, want one reading per account", f.Accounts)
+	}
+	if f.Accounts[0].Account.Email != "a@example.com" || len(f.Accounts[0].Windows) != 2 {
+		t.Errorf("account a = %+v, want its two windows kept", f.Accounts[0])
+	}
+	if f.Accounts[1].Account.Email != "b@example.com" || f.Accounts[1].Account.Plan != "pro" {
+		t.Errorf("account b = %+v", f.Accounts[1])
+	}
+	if ws := f.Accounts[1].Windows; len(ws) != 1 || ws[0].Window != "5h" || ws[0].UsedPercent != 40 {
+		t.Errorf("account b windows = %+v, want its own 5h", ws)
+	}
+	// Each reading keeps its own fetchedAt.
+	if !f.Accounts[0].FetchedAt.Equal(now.Add(time.Minute)) || !f.Accounts[1].FetchedAt.Equal(now.Add(2*time.Minute)) {
+		t.Errorf("fetchedAt = %v, %v, want each account's own", f.Accounts[0].FetchedAt, f.Accounts[1].FetchedAt)
+	}
+
+	// A window identical to one another account holds is an echo, not a reading:
+	// a redraw under b that carries a's exact window is not recorded for b.
+	dir2 := filepath.Join(t.TempDir(), "s-2")
+	if err := Write(dir2, "default", a, []Window{{"weekly", 10, later}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(dir2, "default", b, []Window{{"weekly", 10, later}}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	f2, _ := ReadFile(filepath.Join(dir2, FileName))
+	if len(f2.Accounts) != 1 || f2.Accounts[0].Account.Email != "a@example.com" {
+		t.Errorf("an echoed window was recorded for the new account: %+v", f2.Accounts)
+	}
+	// A genuinely new window under b is recorded, with the echo left out.
+	if err := Write(dir2, "default", b, []Window{{"weekly", 10, later}, {"5h", 40, later}}, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	f2, _ = ReadFile(filepath.Join(dir2, FileName))
+	if len(f2.Accounts) != 2 || f2.Accounts[1].Account.Email != "b@example.com" ||
+		len(f2.Accounts[1].Windows) != 1 || f2.Accounts[1].Windows[0].Window != "5h" {
+		t.Errorf("accounts = %+v, want b's own new window only", f2.Accounts)
+	}
+
+	// Two unnamed redraws are one account, as a build whose metadata could not be
+	// read still keeps one reading.
+	dir3 := filepath.Join(t.TempDir(), "s-3")
+	if err := Write(dir3, "default", Account{}, []Window{{"weekly", 10, later}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(dir3, "default", Account{}, []Window{{"5h", 20, later}}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := ReadFile(filepath.Join(dir3, FileName)); len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 2 {
+		t.Errorf("an unnamed account did not merge into one reading: %+v", f.Accounts)
+	}
+}
+
+// TestReadFileReadsTheLegacySingleAccountShape: a file the build before the
+// per-account change wrote (a single account, its windows and fetchedAt at the
+// top level) still reads as one account's reading, and the next write merges with
+// it (muster #632).
+func TestReadFileReadsTheLegacySingleAccountShape(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `{"credential":"default","account":{"email":"a@example.com","plan":"max"},` +
+		`"windows":[{"window":"weekly","usedPercent":94,"resetsAt":"2030-01-01T00:00:00Z"}],` +
+		`"fetchedAt":"2026-08-04T00:00:00Z"}`
+	p := filepath.Join(dir, FileName)
+	if err := os.WriteFile(p, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Credential != "default" || len(f.Accounts) != 1 {
+		t.Fatalf("figures = %+v, want one reading", f)
+	}
+	r := f.Accounts[0]
+	if r.Account.Email != "a@example.com" || r.Account.Plan != "max" {
+		t.Errorf("account = %+v", r.Account)
+	}
+	if len(r.Windows) != 1 || r.Windows[0].Window != "weekly" || r.Windows[0].UsedPercent != 94 {
+		t.Errorf("windows = %+v", r.Windows)
+	}
+	if r.FetchedAt.Format(time.RFC3339) != "2026-08-04T00:00:00Z" {
+		t.Errorf("fetchedAt = %v", r.FetchedAt)
+	}
+	// The next write reads the legacy file and merges into its account.
+	a := Account{Email: "a@example.com", Plan: "max"}
+	if err := Write(dir, "default", a, []Window{{"5h", 20, now.Add(time.Hour)}}, now); err != nil {
+		t.Fatal(err)
+	}
+	f, _ = ReadFile(p)
+	if len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 2 {
+		t.Errorf("a write over a legacy file = %+v, want one reading with both windows", f.Accounts)
+	}
+}
+
+func TestReadAccount(t *testing.T) {
+	dir := t.TempDir()
+	if got := ReadAccount(filepath.Join(dir, "absent.json")); got != (Account{}) {
+		t.Errorf("absent = %+v, want the zero account", got)
+	}
+	bad := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(bad, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadAccount(bad); got != (Account{}) {
+		t.Errorf("non-JSON = %+v, want the zero account", got)
+	}
+
+	p := filepath.Join(dir, "store.json")
+	// The email is oauthAccount.emailAddress; the plan is subscriptionType first.
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"oauthAccount":{"emailAddress":"a@example.com","subscriptionType":"max"},"other":"ignored"}`)
+	if got := ReadAccount(p); got != (Account{Email: "a@example.com", Plan: "max"}) {
+		t.Errorf("account = %+v", got)
+	}
+	// No subscriptionType: organizationType, without the engine's prefix.
+	write(`{"oauthAccount":{"emailAddress":"b@example.com","organizationType":"claude_pro"}}`)
+	if got := ReadAccount(p); got != (Account{Email: "b@example.com", Plan: "pro"}) {
+		t.Errorf("account = %+v, want the organization type with the prefix stripped", got)
+	}
+	// No plan field anywhere reads as unknown, not an error.
+	write(`{"oauthAccount":{"emailAddress":"c@example.com"}}`)
+	if got := ReadAccount(p); got != (Account{Email: "c@example.com"}) {
+		t.Errorf("account = %+v, want the email with no plan", got)
+	}
+	// A store naming no account email reads as the zero account, even with a
+	// top-level plan: a plan with no account is attributed to no one.
+	write(`{"subscriptionType":"max"}`)
+	if got := ReadAccount(p); got != (Account{}) {
+		t.Errorf("account = %+v, want the zero account", got)
+	}
+}
+
+func TestPlanName(t *testing.T) {
+	for _, tc := range []struct{ sub, org, want string }{
+		{"max", "", "max"},
+		{"", "claude_pro", "pro"},
+		{"", "claude_max", "max"},
+		{"", "enterprise", "enterprise"},
+		{"", "", ""},
+		{"  pro  ", "claude_max", "pro"},
+	} {
+		if got := planName(tc.sub, tc.org); got != tc.want {
+			t.Errorf("planName(%q, %q) = %q, want %q", tc.sub, tc.org, got, tc.want)
+		}
+	}
+}
+
 func TestMerge(t *testing.T) {
 	soon, later := now.Add(time.Hour), now.Add(48*time.Hour)
-	old := Figures{FetchedAt: now.Add(-time.Hour), Windows: []Window{{"5h", 1, soon}, {"weekly", 2, later}, {"gone", 3, now.Add(-time.Second)}}}
-	newer := Figures{FetchedAt: now, Windows: []Window{{"5h", 9, soon}}}
-	got, at, ok := Merge([]Figures{old, newer}, now)
+	old := AccountReading{FetchedAt: now.Add(-time.Hour), Windows: []Window{{"5h", 1, soon}, {"weekly", 2, later}, {"gone", 3, now.Add(-time.Second)}}}
+	newer := AccountReading{FetchedAt: now, Windows: []Window{{"5h", 9, soon}}}
+	got, at, ok := Merge([]AccountReading{old, newer}, now)
 	if !ok || len(got) != 2 || got[0].Window != "5h" || got[0].UsedPercent != 9 || got[1].Window != "weekly" {
 		t.Errorf("merge = %+v %v %v", got, at, ok)
 	}
@@ -205,7 +387,8 @@ func TestRelayRecordsTheFiguresAndThePersonsOwnStatusLineStillRenders(t *testing
 		t.Errorf("the person's own status line printed %q", got)
 	}
 	f, err := ReadFile(filepath.Join(dir, FileName))
-	if err != nil || len(f.Windows) != 1 || f.Windows[0].Window != "weekly" || f.Windows[0].UsedPercent != 94 {
+	if err != nil || len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 1 ||
+		f.Accounts[0].Windows[0].Window != "weekly" || f.Accounts[0].Windows[0].UsedPercent != 94 {
 		t.Fatalf("figures = %+v (%v)", f, err)
 	}
 	// Nothing but the figures was kept: no path, no cwd, no transcript.
@@ -228,8 +411,38 @@ func TestRelayWithNoStatusLineOfItsOwnPrintsNothingAndStillRecords(t *testing.T)
 	if out.Len() != 0 {
 		t.Errorf("printed %q with no status line of its own", out.String())
 	}
-	if f, err := ReadFile(filepath.Join(dir, FileName)); err != nil || f.Credential != "c-1" || len(f.Windows) != 1 {
+	if f, err := ReadFile(filepath.Join(dir, FileName)); err != nil || f.Credential != "c-1" || len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 1 {
 		t.Errorf("figures = %+v (%v)", f, err)
+	}
+}
+
+// TestRelayStampsTheAccountAndPrintsNone: the relay reads the engine's account
+// metadata and stamps the figures with it, but the email never reaches the
+// person's terminal — with no status line of its own the relay prints nothing
+// (muster #632).
+func TestRelayStampsTheAccountAndPrintsNone(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "s-1")
+	acct := filepath.Join(t.TempDir(), "store.json")
+	if err := os.WriteFile(acct, []byte(`{"oauthAccount":{"emailAddress":"a@example.com","subscriptionType":"max"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	doc := `{"cwd":` + strconv.Quote(t.TempDir()) + `,"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}}`
+	var out bytes.Buffer
+	if err := Relay(context.Background(), strings.NewReader(doc), &out, Options{
+		Dir: dir, Credential: "default", AccountPath: acct, Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("the relay printed %q; the account's email must not reach the terminal", out.String())
+	}
+	f, err := ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Accounts) != 1 || f.Accounts[0].Account.Email != "a@example.com" || f.Accounts[0].Account.Plan != "max" {
+		t.Errorf("account = %+v, want the store's account", f.Accounts)
 	}
 }
 

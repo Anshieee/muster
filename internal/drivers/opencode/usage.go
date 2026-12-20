@@ -64,7 +64,17 @@ type usageMemo struct {
 	mu   sync.Mutex
 	msgs []usageMsg
 	have bool // at least one full read has landed
+
+	// wholeFailed is when a read of the whole history last failed, zero when none
+	// has since a whole read landed (muster #562). A whole read is the costliest
+	// thing the driver asks of a runtime and a failed one is usually a runtime too
+	// slow to answer it, so it is not repeated at once: for usageWholeRetry the
+	// session is read by its tail alone.
+	wholeFailed time.Time
 }
+
+// usageWholeRetry is how long after a failed whole-history read the next one waits.
+const usageWholeRetry = time.Minute
 
 func (d *Driver) usageMemoFor(id string) *usageMemo {
 	d.usageMu.Lock()
@@ -88,20 +98,30 @@ func (d *Driver) usageMemoFor(id string) *usageMemo {
 // decides whether the newest turn is "last".
 func (d *Driver) usageOf(ctx context.Context, srv *server, id string, idle bool) *fleet.Usage {
 	m := d.usageMemoFor(id)
+	// m.mu is never held across a request (muster #562): callers of one session
+	// would queue behind a read the runtime is slow to answer. The memo is read and
+	// written under it, the request is made outside, and a splice is re-checked
+	// against the memo as it is when the answer lands.
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	limit := usageTailWindow
-	if !m.have {
+	if !m.have && (m.wholeFailed.IsZero() || d.now().Sub(m.wholeFailed) >= usageWholeRetry) {
 		limit = 0 // the whole history, once
 	}
+	m.mu.Unlock()
+
 	for {
 		path := "/session/" + url.PathEscape(id) + "/message"
 		if limit > 0 {
 			path = fmt.Sprintf("%s?limit=%d", path, limit)
 		}
 		var wire []wireMessage
-		if err := d.do(ctx, srv, "GET", path, nil, &wire); err != nil {
+		err := d.do(ctx, srv, "GET", path, nil, &wire)
+		m.mu.Lock()
+		if err != nil {
+			if limit == 0 {
+				m.wholeFailed = d.now()
+			}
+			defer m.mu.Unlock()
 			return m.stamp(m.snapshot(idle), srv.credential) // stale beats absent; AsOf says how stale
 		}
 		fresh := make([]usageMsg, 0, len(wire))
@@ -112,14 +132,23 @@ func (d *Driver) usageOf(ctx context.Context, srv *server, id string, idle bool)
 		if whole {
 			m.msgs = fresh
 			m.have = true
+			m.wholeFailed = time.Time{}
 			break
 		}
 		if at := m.indexOf(fresh); at >= 0 {
 			m.msgs = append(m.msgs[:at:at], fresh...)
 			break
 		}
+		if !m.have && !m.wholeFailed.IsZero() {
+			// No memory to splice onto and the whole read is being held off: widening
+			// would end in that very read. Answer with what is known (nothing).
+			defer m.mu.Unlock()
+			return m.stamp(m.snapshot(idle), srv.credential)
+		}
+		m.mu.Unlock()
 		limit *= usageTailGrowth
 	}
+	defer m.mu.Unlock()
 	return m.stamp(m.snapshot(idle), srv.credential)
 }
 

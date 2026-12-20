@@ -101,6 +101,10 @@ type statusCache struct {
 	recGen uint64
 	record map[string]*recordMemo
 
+	// msgSlots are the message-list reads of this server that are running or
+	// waiting to run, by path (engineflight.go, muster #562).
+	msgSlots map[string]*msgSlot
+
 	// lastStatus and lastAt are the most recent status read that succeeded,
 	// kept even when the cache drops it or its window expires. A listing that
 	// cannot get an answer may still report what it last knew (muster #549);

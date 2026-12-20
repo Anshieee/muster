@@ -430,11 +430,13 @@ good sign-in), and sessions on an API key are not counted. `muster doctor` shows
 thing as a warning on `runtime.opencode.grant`.
 
 **`credentials` says which provider credentials this machine can give a session of
-the runtime** (#497): a list of `{provider, kind, source, state, reason?}`. `kind` is
+the runtime** (#497): a list of `{provider, kind, source, state, reason?, account?}`. `kind` is
 `api-key` or `subscription`, `source` is `operator-env` (a `sessionEnv` entry supplies the
 key) or `grant` (the stored sign-in), and `state` is `usable`, `signed-out`, `revoked` or
 `degraded`, with a `reason` sentence for anything but `usable`. It is **names and states
-only**: no key, token or file path, and the reason never names a path. The service is the
+only**: no key, token or file path, and the reason never names a path. (An engine-store row
+also carries `account`, below: the email and plan of the machine's own sign-in, which is what
+a client needs to tell two accounts apart.) The service is the
 party that starts the runtime and holds its keys, so a client asks here instead of running
 the runtime's own `auth list` from its own `PATH`, and checks a choice (a model, a
 provider) against it when it creates a session. It is answered with no request to the
@@ -454,14 +456,19 @@ as zero: an API key says it has no plan, a sign-in that is out says so, and a pr
 cannot be read says so. **Your GET never triggers a read**: the service refreshes the figures
 every five minutes on its own and the listing returns the last one, so check `fetchedAt` for
 age. The figures of the `grant` row come from the ChatGPT sign-in the service already holds;
-nothing secret leaves the service. **The terminal runtime has one row, `provider: "anthropic"`,
-`kind: "subscription"`, `source: "engine-store"`, and its figures are opt-in (#577):** the engine
+nothing secret leaves the service. **The terminal runtime has one row per account the machine
+has been signed in to — `provider: "anthropic"`, `kind: "subscription"`, `source: "engine-store"`,
+each naming its `account: {email, plan}` — and its figures are opt-in (#577):** the engine
 reports the plan's windows only to its status line command, so they exist only for a session that
-was started with `statusLinePlanLimits` (below). With nobody opted in the row says
-`{available: false, reason}` and the reason names the opt-in. It is the machine's own sign-in:
-sessions that were handed a credential of their own do not speak for it. A window whose reset time
-has passed is left out until the engine reports it again, and `fetchedAt` is the newest reading
-used. See `docs/spec/api-http.md`.
+was started with `statusLinePlanLimits` (below). A login switch keeps both accounts: each session
+holds its figures under the account they were recorded under, so the account that is gone keeps
+its own row rather than merging into the new one (#632). `plan` is the engine's own name for the
+plan and is absent when it names none; the row of the sign-in that is current is always present,
+saying `{available: false, reason}` when it has no figures of its own. With nobody opted in the
+row says `{available: false, reason}` and the reason names the opt-in. It is the machine's own
+sign-in: sessions that were handed a credential of their own do not speak for it. A window whose
+reset time has passed is left out until the engine reports it again, and `fetchedAt` is the newest
+reading used, so compare it against now to tell which rows are current. See `docs/spec/api-http.md`.
 
 **`packageCachePolicy` says which default package-cache seeds reach the runtime** (#499): a list of
 `{seed, managers, allowFullCopy, appliesTo?, enforceable}`, one per rule of the machine's `createPolicy`

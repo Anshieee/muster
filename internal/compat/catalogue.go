@@ -64,6 +64,12 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/drivers/tmux/classify.go#isDialogOverflowNotice"},
 	},
 	{
+		ID:       "F-SIGNIN",
+		Gate:     GateWarn,
+		Asserts:  "The candidate still contains the wording of the two options of the screen a new session stops on when its credential is refused (\"Retry now\" and \"Sign in again\"), which the classifier names as a sign-in-required prompt. Static text only: no check can make a credential be refused, and the words being present does not prove they sit on one screen.",
+		ReliedOn: []string{"internal/drivers/tmux/classify.go#classifyPromptKind"},
+	},
+	{
 		ID:       "F-MODE",
 		Gate:     GateWarn,
 		Asserts:  "The driver reads the permission mode a live session shows: a session started in the default mode reads as default and one started in bypass-permissions mode reads as bypass, and the candidate still contains the wording of the accept-edits, plan and auto indicator rows. The other three modes cannot be entered without pressing keys in a session other checks share, so their wording is checked statically.",

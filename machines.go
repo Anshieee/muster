@@ -305,6 +305,26 @@ type RuntimeCredential struct {
 	// plan windows says so (available false and a reason), so a client never reads
 	// a missing figure as zero. Absent only on a row from a build before #532.
 	PlanLimits *PlanLimits `json:"planLimits,omitempty"`
+	// Account names the account a subscription credential is signed in to (muster
+	// #632): the email and plan the engine's own account metadata reports. Present
+	// on the terminal runtime's engine-store row; absent on a runtime that reports
+	// no account, or on a row from a build before #632. It never carries a token or
+	// a secret, and the email appears only in this authenticated view.
+	Account *RuntimeCredentialAccount `json:"account,omitempty"`
+}
+
+// RuntimeCredentialAccount is the account a subscription credential is signed in
+// to, as the engine's own account metadata reports it (muster #632). It lets a
+// client tell which account a plan figure belongs to; it carries no token or
+// secret.
+type RuntimeCredentialAccount struct {
+	// Email is the signed-in account's email, as the engine reports it. Always
+	// present on a row that carries an account.
+	Email string `json:"email"`
+	// Plan is the plan the engine reports the account is on ("pro", "max", …), or
+	// null when the engine names none. The set is open on read: render a name you
+	// do not know as it is.
+	Plan *string `json:"plan"`
 }
 
 // PlanWindow is one usage window of a subscription plan.

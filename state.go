@@ -315,7 +315,24 @@ type QuotaBlock struct {
 	// ResetHint is the runtime's own words about when it lifts, when it said
 	// anything. Display it; do not parse it.
 	ResetHint string `json:"resetHint,omitempty"`
+	// Cause says why the credential is refusing work. Absent means a usage
+	// limit, which is every block there was before this field existed.
+	// QuotaCauseCredentialRefused means the runtime refused the credential
+	// itself (revoked, or signed out), which no wait lifts: such a block never
+	// has a ResetHint, and it ends only when the credential is shown to work
+	// again (muster #614).
+	Cause QuotaCause `json:"cause,omitempty"`
 }
+
+// QuotaCause is why one credential is listed as refusing work.
+type QuotaCause string
+
+const (
+	// QuotaCauseCredentialRefused: the runtime refused the credential itself —
+	// a session on it stopped on the sign-in-required screen — and not because
+	// a usage limit was reached. No reset time exists.
+	QuotaCauseCredentialRefused QuotaCause = "credential-refused"
+)
 
 // TurnEnd says how the most recent turn FINISHED, when the screen says
 // anything about it.
@@ -665,13 +682,21 @@ type SessionState struct {
 	// the prose does not.
 	ScreenDigest string `json:"screenDigest,omitempty"`
 
-	// Quota carries the account-level block when Status is quota_blocked —
-	// including a reset hint in the runtime's own words, so a caller need not
-	// scrape it out of the evidence prose the way every consumer of this
-	// screen has had to. It is the block of the credential THIS session runs
-	// on (muster #490), named in Quota.Credential; a session on a credential
-	// that still has quota never carries one, whatever another session on the
-	// same machine is told.
+	// Quota carries the account-level block when the session's credential is
+	// refusing work — including a reset hint in the runtime's own words, so a
+	// caller need not scrape it out of the evidence prose the way every
+	// consumer of this screen has had to. It is the block of the credential
+	// THIS session runs on (muster #490), named in Quota.Credential; a session
+	// on a credential that still has quota never carries one, whatever another
+	// session on the same machine is told.
+	//
+	// It is ordinarily present with Status quota_blocked, and there it is the
+	// whole story. It is ALSO present with Status waiting_input when a usage-
+	// limit notice shares the screen with unsent composer text (#625): the
+	// unsent text is the more specific truth observed just now and wins the
+	// status (ComposerDigest), while the notice still rides here so the
+	// credential fact is neither lost nor re-read as idle once the credential
+	// is seen serving again.
 	Quota *QuotaBlock `json:"quota,omitempty"`
 
 	// LastTurn reports how the most recent turn ended, when the screen says
