@@ -89,8 +89,9 @@ func TestReadRecord_ExcludedStayOut(t *testing.T) {
 		jsonLine(t, map[string]any{"type": "system", "subtype": "hook", "timestamp": tsAt(20), "content": leak + " hook"}),
 		jsonLine(t, map[string]any{"type": "attachment", "timestamp": tsAt(21), "attachment": map[string]any{"text": leak}}),
 		jsonLine(t, map[string]any{"type": "queue-operation", "operation": "enqueue", "timestamp": tsAt(22), "content": leak + " queued"}),
-		jsonLine(t, map[string]any{"type": "assistant", "timestamp": tsAt(23), "isApiErrorMessage": true,
-			"message": map[string]any{"role": "assistant", "model": "<synthetic>", "content": []map[string]any{textBlock(leak + " api error")}}}),
+		// the runtime's own placeholder that is NOT an error: still out (#624)
+		jsonLine(t, map[string]any{"type": "assistant", "timestamp": tsAt(23),
+			"message": map[string]any{"role": "assistant", "model": "<synthetic>", "content": []map[string]any{textBlock(leak + " no response requested")}}}),
 		jsonLine(t, map[string]any{"type": "assistant", "timestamp": tsAt(24),
 			"message": map[string]any{"role": "assistant", "model": "model-x", "content": leak + " plain string content"}}),
 		`not json at all ` + leak,
@@ -139,6 +140,42 @@ func TestReadRecord_ExcludedStayOut(t *testing.T) {
 	}
 	if page.Next == "" {
 		t.Error("next is empty; a poller needs a place to resume")
+	}
+}
+
+// #624: the runtime's own refusal is not dropped. A line it flags
+// isApiErrorMessage becomes a `system` entry, role assistant, carrying the
+// runtime's category in `error` and its words in `text` — the entry a person's
+// terminal shows and the record used to end before.
+func TestReadRecord_RefusalIsASystemEntry(t *testing.T) {
+	const refusal = "You've hit your 5-hour limit · resets 1:50pm"
+	lines := []string{
+		user(t, 1, "a question", nil),
+		jsonLine(t, map[string]any{"type": "assistant", "timestamp": tsAt(2), "isApiErrorMessage": true, "error": "rate_limit",
+			"message": map[string]any{"role": "assistant", "model": "<synthetic>", "content": []map[string]any{textBlock(refusal)}}}),
+		// a synthetic placeholder that is not an error stays dropped
+		jsonLine(t, map[string]any{"type": "assistant", "timestamp": tsAt(3),
+			"message": map[string]any{"role": "assistant", "model": "<synthetic>", "content": []map[string]any{textBlock("no response requested")}}}),
+	}
+	page, err := readRecord(writeTurnsRecord(t, lines...), "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Messages) != 2 {
+		t.Fatalf("%d messages, want the person's and the refusal: %q", len(page.Messages), recordTexts(page))
+	}
+	ref := page.Messages[1]
+	if ref.Kind != fleet.RecordKindSystem || ref.Role != fleet.RecordRoleAssistant {
+		t.Errorf("refusal = %+v, want a system entry, role assistant", ref)
+	}
+	if ref.Error != "rate_limit" {
+		t.Errorf("error = %q, want rate_limit", ref.Error)
+	}
+	if ref.Text != refusal {
+		t.Errorf("text = %q, want the runtime's own words", ref.Text)
+	}
+	if ref.Model != "" {
+		t.Errorf("a refusal carries no model: %q", ref.Model)
 	}
 }
 

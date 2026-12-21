@@ -59,6 +59,9 @@ func TestRecordMessage_TextEntryCarriesOnlyItsKeys(t *testing.T) {
 	same(keys(RecordMessage{At: at, Kind: RecordKindTool, Role: RecordRoleAssistant, Parent: "p", Tool: &RecordTool{ID: "i", Name: "n"}}),
 		"at", "kind", "role", "parent", "tool")
 	same(keys(RecordMessage{At: at, Kind: RecordKindImage, Role: RecordRoleUser, Media: "ref"}), "at", "kind", "role", "media")
+	// A runtime refusal (#624): a system entry carrying the runtime's own category.
+	same(keys(RecordMessage{At: at, Kind: RecordKindSystem, Role: RecordRoleAssistant, Text: "x", Error: "rate_limit"}),
+		"at", "kind", "role", "text", "error")
 }
 
 func TestRecordKindsAreTheOnesTheIssueNames(t *testing.T) {
