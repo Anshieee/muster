@@ -269,6 +269,12 @@ type ctlDialer func(ctx context.Context, bin, session string) (ctlConn, error)
 // withCtlDialer injects a fake control-mode transport. Unexported: tests only.
 func withCtlDialer(f ctlDialer) Option { return func(d *Driver) { d.dial = f } }
 
+// withWatchBackend injects a fake file-change watch backend (#650). Unexported:
+// tests only.
+func withWatchBackend(f func() (watchBackend, error)) Option {
+	return func(d *Driver) { d.newWatch = f }
+}
+
 // realCtlConn attaches a control-mode client as a subprocess.
 type realCtlConn struct {
 	cmd   *exec.Cmd
@@ -419,6 +425,19 @@ type eventStream struct {
 	// alone — no lock.
 	recordMarks map[string]recordMark
 
+	// File-change watches (#650, recordwatch.go). watcher is created on first
+	// use; watchPaths maps a session id to the record paths watched for it, and
+	// pathSessions is the reverse so a changed path names the session(s) to
+	// re-read. watchWarned records that the one-time warning was printed, and
+	// watchFailed that no backend is available on this platform. All of it is
+	// owned by run() alone, except seedWatches, which Subscribe runs before
+	// starting run() — no lock.
+	watcher      *recordWatcher
+	watchPaths   map[string]map[string]bool
+	pathSessions map[string]map[string]bool
+	watchWarned  bool
+	watchFailed  bool
+
 	// senders counts the goroutines OTHER than run() that write to out — today
 	// only the lifecycle supervisor. run() owns closing out, and must not do so
 	// while one of them can still send: closing a channel under a concurrent
@@ -504,6 +523,9 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 		trigger:  make(chan struct{}, 1),
 
 		recordMarks: map[string]recordMark{},
+
+		watchPaths:   map[string]map[string]bool{},
+		pathSessions: map[string]map[string]bool{},
 	}
 
 	trigger := s.trigger
@@ -599,6 +621,11 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 	}
 
 	s.seedRecordMarks(seed)
+
+	// And the watches, for the same reason: a watch added after Subscribe
+	// returned would miss an append made in the gap (#650). The engine goroutine
+	// starts below, so the maps it owns are safe to touch here.
+	s.seedWatches(seed)
 
 	go s.run(streamCtx, trigger, seed)
 	return s, nil
@@ -747,6 +774,12 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 	// The last writer out closes the channel — see senders.
 	defer func() {
 		s.senders.Wait()
+		// Stop the record watch's goroutine before out closes: nothing else
+		// reads it, so a watcher left running would block on its own channel
+		// forever (recordwatch.go).
+		if s.watcher != nil {
+			_ = s.watcher.close()
+		}
 		close(s.out)
 	}()
 
@@ -835,7 +868,39 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 	// after a lull waits only for the burst to settle.
 	var nextPass time.Time
 
+	// The record watch's coalescing (#650). watchPending is the set of session
+	// ids a changed path named whose re-read has not run yet; watchArmed is
+	// whether the coalescing timer is running. Both owned here.
+	watchPending := map[string]bool{}
+	watchArmed := false
+	watchTick := make(chan struct{}, 1)
+	var watchTimer *time.Timer
+	defer func() {
+		if watchTimer != nil {
+			watchTimer.Stop()
+		}
+	}()
+	armWatch := func() {
+		if watchArmed || len(watchPending) == 0 {
+			return
+		}
+		watchArmed = true
+		watchTimer = time.AfterFunc(recordWatchWindow, func() {
+			select {
+			case watchTick <- struct{}{}:
+			default:
+			}
+		})
+	}
+
 	for {
+		// Re-read the watch channel every turn: the watcher is created lazily,
+		// the first time a session needs one, so this is nil until then and a
+		// receive on it blocks forever (never selected).
+		var watchChanges <-chan string
+		if s.watcher != nil {
+			watchChanges = s.watcher.changes()
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -853,6 +918,28 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 					delete(settling, id)
 				}
 			}
+		case path := <-watchChanges:
+			// A watched record changed. Name the session(s) and coalesce a
+			// burst, apart from the listing pass — this is the whole point of
+			// the watch: no pass in between (#650).
+			for id := range s.pathSessions[path] {
+				watchPending[id] = true
+			}
+			armWatch()
+			continue
+		case <-watchTick:
+			watchArmed = false
+			// Re-read only the sessions whose record changed, through the same
+			// noteRecord the pass uses, so the cursor and the "did it grow"
+			// question have one answer either way.
+			for id := range watchPending {
+				if sess, ok := known[id]; ok {
+					s.noteRecord(ctx, sess, false)
+					s.syncWatches(sess)
+				}
+			}
+			watchPending = map[string]bool{}
+			continue
 		}
 
 		// Let a burst settle. An agent mid-turn emits many notifications
@@ -1011,6 +1098,10 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 			// After the state diff, so a client sees a session's state change
 			// before the record growth that came with it.
 			s.noteRecord(ctx, sess, !had)
+			// Keep this session's watches in step with its record: a
+			// conversation replaced by a /clear, or a sub-task directory the
+			// runtime just created, changes what should be watched (#650).
+			s.syncWatches(sess)
 			known[sess.ID] = sess
 			if sessionSettled(sess) {
 				delete(settling, sess.ID)
@@ -1032,6 +1123,7 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 			delete(known, id)
 			delete(settling, id)
 			delete(s.recordMarks, id)
+			s.dropWatches(id)
 			s.detachContent(id)
 			// The session is gone, so any re-attach mark for it is stale, and
 			// its futile count must not be carried into a future incarnation.

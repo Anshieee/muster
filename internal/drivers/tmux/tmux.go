@@ -421,6 +421,10 @@ type Driver struct {
 	bareExec        bool
 	run             execFunc
 	dial            ctlDialer
+	// newWatch builds the file-change watch backend the event stream uses to
+	// notice a record growing apart from the listing pass (#650). Nil means the
+	// platform's own; tests inject one (withWatchBackend).
+	newWatch func() (watchBackend, error)
 	// settleDelays overrides defaultSettleDelays for the event stream; tests only.
 	settleDelays []time.Duration
 	// backstopInterval overrides defaultBackstopInterval (#533); negative
@@ -1014,6 +1018,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 		buildsClaudeArgv: true,
 		run:              runReal,
 		dial:             dialReal,
+		newWatch:         newWatchBackend,
 		psBin:            "/bin/ps",
 		psRun:            runReal,
 		now:              time.Now,

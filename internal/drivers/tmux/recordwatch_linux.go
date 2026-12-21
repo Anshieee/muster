@@ -1,0 +1,211 @@
+//go:build linux
+
+package tmux
+
+import (
+	"sync"
+	"syscall"
+	"unsafe"
+)
+
+// The Linux file-change watch (muster #650): inotify, woken by a self-pipe so
+// close is immediate.
+//
+// inotify is chosen over a poll of the file's size because it is the OS's own
+// edge: the kernel says when a watched file changed, this driver never wakes on
+// a timer, and an idle fleet costs nothing. The self-pipe exists only so a
+// blocked select can be interrupted when the stream closes; a plain
+// blocking read on the inotify descriptor would have no way to return.
+
+// recordWatchMask is what counts as a change to a session's record. IN_MODIFY
+// and IN_CLOSE_WRITE catch a write in progress and a writer closing; IN_CREATE,
+// IN_MOVED_TO and IN_MOVED_FROM catch a sub-task file appearing or a
+// conversation being rotated in; IN_DELETE catches one going away. IN_IGNORED
+// is how the kernel says a watch was removed (its file was deleted), which this
+// backend reports like any other change so the stream can re-sync.
+const recordWatchMask = uint32(syscall.IN_MODIFY | syscall.IN_CLOSE_WRITE |
+	syscall.IN_CREATE | syscall.IN_MOVED_TO | syscall.IN_MOVED_FROM |
+	syscall.IN_DELETE | syscall.IN_IGNORED)
+
+// inotifyBackend watches paths with one inotify instance and a wake pipe.
+type inotifyBackend struct {
+	fd  int // inotify descriptor
+	rfd int // read end of the wake pipe
+	wfd int // write end of the wake pipe
+
+	mu     sync.Mutex
+	paths  map[string]int // path -> watch descriptor
+	wdPath map[int]string // watch descriptor -> path
+	once   sync.Once
+}
+
+func newWatchBackend() (watchBackend, error) {
+	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
+	if err != nil {
+		return nil, err
+	}
+	var p [2]int
+	if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	return &inotifyBackend{
+		fd: fd, rfd: p[0], wfd: p[1],
+		paths:  map[string]int{},
+		wdPath: map[int]string{},
+	}, nil
+}
+
+func (b *inotifyBackend) add(path string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.paths[path]; ok {
+		return nil
+	}
+	wd, err := syscall.InotifyAddWatch(b.fd, path, recordWatchMask)
+	if err != nil {
+		return err
+	}
+	b.paths[path] = wd
+	b.wdPath[wd] = path
+	return nil
+}
+
+func (b *inotifyBackend) remove(path string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	wd, ok := b.paths[path]
+	if !ok {
+		return
+	}
+	delete(b.paths, path)
+	delete(b.wdPath, wd)
+	_, _ = syscall.InotifyRmWatch(b.fd, uint32(wd))
+}
+
+func (b *inotifyBackend) wake() {
+	// Best effort: the pipe is non-blocking, so a full pipe is already a
+	// pending wake.
+	_, _ = syscall.Write(b.wfd, []byte{0})
+}
+
+// wait blocks in select until the inotify descriptor is readable or the wake
+// pipe is. The wake pipe yields no change, so the caller can re-check whether
+// it was asked to stop.
+func (b *inotifyBackend) wait() ([]string, error) {
+	for {
+		var rfds syscall.FdSet
+		fdZero(&rfds)
+		fdSet(&rfds, b.fd)
+		fdSet(&rfds, b.rfd)
+		n, err := syscall.Select(fdMax(b.fd, b.rfd)+1, &rfds, nil, nil, nil)
+		if err != nil {
+			if err == syscall.EINTR {
+				continue
+			}
+			return nil, err
+		}
+		if n == 0 {
+			continue
+		}
+		if fdIsSet(&rfds, b.rfd) {
+			b.drainWake()
+			return nil, nil
+		}
+		if fdIsSet(&rfds, b.fd) {
+			return b.parse()
+		}
+	}
+}
+
+// parse drains the inotify descriptor and returns the changed paths, one entry
+// per path however many events named it.
+func (b *inotifyBackend) parse() ([]string, error) {
+	var buf [4096]byte
+	n, err := syscall.Read(b.fd, buf[:])
+	if err != nil {
+		if err == syscall.EAGAIN {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []string
+	seen := map[string]bool{}
+	for off := 0; off+syscall.SizeofInotifyEvent <= n; {
+		raw := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[off]))
+		size := syscall.SizeofInotifyEvent + int(raw.Len)
+		if off+size > n {
+			break
+		}
+		off += size
+
+		b.mu.Lock()
+		path, ok := b.wdPath[int(raw.Wd)]
+		if ok && raw.Mask&syscall.IN_IGNORED != 0 {
+			// The kernel removed the watch: its file is gone. Forget it here
+			// and report it, so the stream re-syncs and drops the path.
+			delete(b.paths, path)
+			delete(b.wdPath, int(raw.Wd))
+		}
+		b.mu.Unlock()
+		if !ok || seen[path] {
+			continue
+		}
+		seen[path] = true
+		out = append(out, path)
+	}
+	return out, nil
+}
+
+// drainWake empties the wake pipe. It is non-blocking, so the read returns
+// EAGAIN once there is nothing left.
+func (b *inotifyBackend) drainWake() {
+	var buf [64]byte
+	for {
+		n, err := syscall.Read(b.rfd, buf[:])
+		if n <= 0 || err != nil {
+			return
+		}
+	}
+}
+
+func (b *inotifyBackend) close() error {
+	b.once.Do(func() {
+		b.mu.Lock()
+		for _, wd := range b.paths {
+			_, _ = syscall.InotifyRmWatch(b.fd, uint32(wd))
+		}
+		b.paths = map[string]int{}
+		b.wdPath = map[int]string{}
+		b.mu.Unlock()
+		_ = syscall.Close(b.fd)
+		_ = syscall.Close(b.rfd)
+		_ = syscall.Close(b.wfd)
+	})
+	return nil
+}
+
+// fdMax is the higher of two descriptors.
+func fdMax(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// The fd-set helpers below exist because syscall.FdSet's element type is not
+// the same on every platform, and select is called only on this one.
+
+func fdZero(set *syscall.FdSet) {
+	for i := range set.Bits {
+		set.Bits[i] = 0
+	}
+}
+
+func fdSet(set *syscall.FdSet, fd int) {
+	set.Bits[fd/64] |= 1 << (uint(fd) % 64)
+}
+
+func fdIsSet(set *syscall.FdSet, fd int) bool {
+	return set.Bits[fd/64]&(1<<(uint(fd)%64)) != 0
+}
