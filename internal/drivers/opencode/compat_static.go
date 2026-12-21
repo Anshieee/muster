@@ -174,34 +174,48 @@ func opencodeCompatEnv(dir string, getenv func(string) string) []string {
 }
 
 // opencodeCompatBaseEnv is the minimal environment `<candidate> --version` is
-// run under: enough for the process to start, and the variable that stops it
+// run under: a HOME, TMPDIR and XDG_* inside the probe's own scratch directory
+// (dir), so a runtime that writes a cache or a config while answering cannot
+// touch the caller's home, plus the system PATH and the variable that stops it
 // trying to update the very binary being checked. Nothing else is inherited — a
 // check must not be able to pick up a variable the caller happened to have set.
-func opencodeCompatBaseEnv(getenv func(string) string) []string {
-	home := getenv("HOME")
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
-	env := []string{
-		"HOME=" + home,
-		"PATH=" + strings.Join(systemPath(), string(os.PathListSeparator)),
-		"TMPDIR=" + firstNonEmpty(getenv("TMPDIR"), os.TempDir()),
-		"OPENCODE_DISABLE_AUTOUPDATE=1",
-		"OPENCODE_DISABLE_CLAUDE_CODE=1",
-	}
+func opencodeCompatBaseEnv(dir string, getenv func(string) string) []string {
+	m := scopedEnv(dir)
+	m["PATH"] = strings.Join(systemPath(), string(os.PathListSeparator))
+	m["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+	m["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
 	if lang := getenv("LANG"); lang != "" {
-		env = append(env, "LANG="+lang)
+		m["LANG"] = lang
 	}
-	return env
+	out := make([]string, 0, len(m))
+	for k, v := range m {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
 }
 
-// opencodeVersion runs `<candidate> --version` under the minimal environment.
+// opencodeVersion runs `<candidate> --version` in a scratch directory of its
+// own, under the minimal environment. The scratch directory is the probe's own
+// HOME and XDG_*: a runtime that writes a cache or a config on --version must
+// not touch the caller's home, which docs/compat.md promises a run leaves
+// alone.
 func opencodeVersion(ctx context.Context, resolved string, getenv func(string) string) (string, error) {
+	dir, err := os.MkdirTemp("", "muster-opencode-version-")
+	if err != nil {
+		return "", fmt.Errorf("creating the version probe's scratch directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	for _, sub := range sessionSubdirs() {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			return "", fmt.Errorf("creating the version probe's scratch directory: %w", err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, opencodeCompatVersionTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, resolved, "--version")
-	cmd.Env = opencodeCompatBaseEnv(getenv)
-	cmd.Dir = os.TempDir()
+	cmd.Env = opencodeCompatBaseEnv(dir, getenv)
+	cmd.Dir = dir
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -212,29 +226,18 @@ func opencodeVersion(ctx context.Context, resolved string, getenv func(string) s
 		}
 		return "", fmt.Errorf("--version: %w", err)
 	}
-	v := parseVersionLine(out.String())
-	if v == "" {
-		return "", errors.New("--version printed nothing")
-	}
-	return v, nil
+	return parseVersionOutput(out.String())
 }
 
-// parseVersionLine takes the first token of the first non-empty line: the
-// runtime prints its version there.
-func parseVersionLine(s string) string {
-	line := trimLine(s)
-	if line == "" {
-		return ""
+// parseVersionOutput reads the version out of a `--version` probe's output with
+// the package's own parseRuntimeVersion, which skips a program name before the
+// number and a leading `v`: `1.19.6`, `opencode v2.6.6` and `opencode 1.19.6`
+// all read as the number. Output carrying no version at all is an error — a
+// certification report must name the build it is about.
+func parseVersionOutput(out string) (string, error) {
+	v := parseRuntimeVersion(out)
+	if !v.set {
+		return "", errors.New("--version printed no version")
 	}
-	return strings.Fields(line)[0]
-}
-
-// firstNonEmpty returns the first argument that is not empty.
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
+	return v.String(), nil
 }

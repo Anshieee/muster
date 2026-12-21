@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -103,6 +105,74 @@ func TestOpencodeCompatRunFailsOnAChangedShape(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("O-SESSION did not fail on the retyped field; checks: %+v", rep.Checks)
+	}
+}
+
+// TestParseVersionOutputReadsTheVersionTheRuntimePrints covers the shapes a
+// real `--version` line comes in: a bare number, the program name before it, a
+// leading `v`, and output carrying no version at all, which must stay an error
+// so a certification report never names the wrong build.
+func TestParseVersionOutputReadsTheVersionTheRuntimePrints(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want string
+	}{
+		{"bare version", "1.19.6\n", "1.19.6"},
+		{"program name and v", "opencode v2.6.6\n", "2.6.6"},
+		{"program name", "opencode 1.19.6\n", "1.19.6"},
+		{"no version", "opencode\n", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseVersionOutput(tc.out)
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("parseVersionOutput(%q) = %q, want an error", tc.out, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseVersionOutput(%q): %v", tc.out, err)
+			}
+			if got != tc.want {
+				t.Errorf("parseVersionOutput(%q) = %q, want %q", tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestOpencodeVersionRunsInItsOwnHome is the isolation half: a candidate that
+// writes a cache under $HOME while answering --version must not reach the
+// caller's home, because docs/compat.md promises a run leaves it alone. The
+// stand-in also prints `opencode v2.6.6`, so the same run proves the version is
+// read from a line carrying a program name and a leading `v`.
+func TestOpencodeVersionRunsInItsOwnHome(t *testing.T) {
+	skipOnWindows(t, "the stand-in is a #!/bin/sh script")
+	callerHome := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "fake-opencode")
+	script := "#!/bin/sh\n" +
+		"mkdir -p \"$HOME/.cache/opencode\"\n" +
+		": > \"$HOME/.cache/opencode/marker\"\n" +
+		"echo opencode v2.6.6\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing the stand-in: %v", err)
+	}
+	getenv := func(name string) string {
+		if name == "HOME" {
+			return callerHome
+		}
+		return ""
+	}
+	got, err := opencodeVersion(context.Background(), bin, getenv)
+	if err != nil {
+		t.Fatalf("opencodeVersion: %v", err)
+	}
+	if got != "2.6.6" {
+		t.Errorf("version = %q, want 2.6.6", got)
+	}
+	if _, err := os.Stat(filepath.Join(callerHome, ".cache", "opencode", "marker")); err == nil {
+		t.Fatal("the candidate wrote into the caller's home; the probe did not isolate HOME")
 	}
 }
 

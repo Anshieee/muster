@@ -171,6 +171,10 @@ never the service's own:
   for the run — a session `HOME`, `TMPDIR` and `XDG_*` inside the scratch
   directory, a bare `PATH`, and `OPENCODE_DISABLE_AUTOUPDATE=1`, so a check can
   never update the binary it is checking. Nothing else is inherited.
+- **The version probe is isolated too.** `<candidate> --version` is run in a
+  scratch directory of its own, with `HOME`, `TMPDIR` and `XDG_*` pointing inside
+  it, so a runtime that writes a cache or a config while answering the probe
+  cannot touch the caller's home.
 - **The candidate by its resolved path**, as the first word of the serve command —
   never `opencode` looked up on `PATH`.
 - **The service's own server is never addressed.** The harness only ever talks to

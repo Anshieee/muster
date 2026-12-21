@@ -742,13 +742,3 @@ func containsArg(args []string, want string) bool {
 func compatUsagef(format string, a ...any) error {
 	return fmt.Errorf(format, a...)
 }
-
-// trimLine returns the first non-empty line of s, trimmed.
-func trimLine(s string) string {
-	for _, l := range strings.Split(s, "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			return l
-		}
-	}
-	return ""
-}
