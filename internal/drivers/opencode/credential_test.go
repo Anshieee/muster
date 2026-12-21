@@ -279,7 +279,7 @@ func TestCredential_ARelaunchUnderAChangedRuleRemovesTheSignInAnEarlierStartWrot
 	}
 
 	d := &Driver{providers: providerPolicy{}, grants: g} // isolated mode, policy open: the rule applies
-	if err := d.applyCredential(dir, credentialPlan{kind: fleet.CredentialAPIKey}); err != nil {
+	if err := d.applyCredential(dir, credentialPlan{kind: fleet.CredentialAPIKey}, wire1); err != nil {
 		t.Fatalf("applyCredential: %v", err)
 	}
 	if hasSignIn(t, dir) {
@@ -290,8 +290,45 @@ func TestCredential_ARelaunchUnderAChangedRuleRemovesTheSignInAnEarlierStartWrot
 		t.Fatalf("another entry was lost: %v", kept)
 	}
 	// And a directory with no auth file at all is not an error.
-	if err := d.applyCredential(t.TempDir(), credentialPlan{}); err != nil {
+	if err := d.applyCredential(t.TempDir(), credentialPlan{}, wire1); err != nil {
 		t.Fatalf("applyCredential on a fresh directory: %v", err)
+	}
+}
+
+// The 2.x line reads the sign-in file once and keeps the value in its own
+// database (muster #702, docs/adr/575), so the file is not the channel there: a
+// start must neither write a new one into it nor remove one it already holds. The
+// credential is moved over the routes by the start hook (wire2_credential.go),
+// and applyCredential writing the file as well would leave the server and the file
+// disagreeing.
+func TestCredential_OnThe2xLineTheSignInFileIsNeitherWrittenNorRemoved(t *testing.T) {
+	g := newFakeGrants("ACCESS-ONE")
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(authPath(dir)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// An entry an earlier 1.x launch wrote into this directory.
+	if err := writeSessionAuth(dir, grant.Access{Token: "OLD", ExpiresAt: time.Now().Add(time.Hour)}, true); err != nil {
+		t.Fatal(err)
+	}
+	d := &Driver{providers: providerPolicy{}, grants: g} // isolated mode, policy open
+
+	// A subscription on 2.x: delivered over the routes, not into the file.
+	plan := credentialPlan{kind: fleet.CredentialSubscription, access: grant.Access{Token: "NEW", ExpiresAt: time.Now().Add(time.Hour)}}
+	if err := d.applyCredential(dir, plan, wire2); err != nil {
+		t.Fatalf("applyCredential on the 2.x line: %v", err)
+	}
+	access, _ := authOf(t, dir)
+	if access.Access != "OLD" {
+		t.Fatalf("the 2.x start rewrote the file: the openai entry holds %q, want the old %q", access.Access, "OLD")
+	}
+
+	// A key session on 2.x: the removal is the hook's job too, so the file stays.
+	if err := d.applyCredential(dir, credentialPlan{kind: fleet.CredentialAPIKey}, wire2); err != nil {
+		t.Fatalf("applyCredential on the 2.x line (api key): %v", err)
+	}
+	if !hasSignIn(t, dir) {
+		t.Fatal("the 2.x start removed the file; it was not told to, and the runtime has already read it")
 	}
 }
 

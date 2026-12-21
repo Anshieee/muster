@@ -521,7 +521,7 @@ func TestV2Wire_AFailedSigninHookStopsTheStart(t *testing.T) {
 	sentinel := errors.New("wire2 start hook refused")
 	startedPid := 0
 	restore := wire2StartHook
-	wire2StartHook = func(_ context.Context, srv *server) error {
+	wire2StartHook = func(_ context.Context, _ *Driver, srv *server) error {
 		startedPid = srv.proc.pid()
 		return sentinel
 	}

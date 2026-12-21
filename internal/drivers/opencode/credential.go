@@ -201,8 +201,17 @@ func (d *Driver) boundForOpenAI(spec fleet.SessionSpec) bool {
 // starts. The subscription gets the sign-in's access token; anything else gets no
 // sign-in, including none left by an earlier launch of the same directory (a
 // relaunch under a changed rule).
-func (d *Driver) applyCredential(dir string, p credentialPlan) error {
+//
+// muster #702: a 2.x server reads the sign-in file only once and then keeps it in
+// its own database (docs/adr/575), so a file written here would be ignored and a
+// removal here would not take one out. The whole credential is delivered, renewed
+// and removed over the 2.x routes instead, from the start hook (wire2_credential.go),
+// and nothing is written to the file on that line.
+func (d *Driver) applyCredential(dir string, p credentialPlan, wire wireProtocol) error {
 	if !d.credentialApplies() {
+		return nil
+	}
+	if wire == wire2 {
 		return nil
 	}
 	if p.kind == fleet.CredentialSubscription {
