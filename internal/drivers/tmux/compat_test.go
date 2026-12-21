@@ -552,7 +552,8 @@ func topLevelIdentifiers(t *testing.T, path string) map[string]bool {
 
 // The suite implements exactly the catalogue: a catalogued check with no
 // evaluator would be silently absent from every report, and an evaluator with no
-// catalogue row could not be gated or documented.
+// catalogue row could not be gated or documented. The tmux suite implements the
+// claude runtime's entries; the opencode entries belong to that driver's suite.
 func TestCompatSuiteCoversTheCatalogue(t *testing.T) {
 	suite := newCompatSuite(&compatHarness{})
 	if err := suite.Validate(); err != nil {
@@ -562,7 +563,7 @@ func TestCompatSuiteCoversTheCatalogue(t *testing.T) {
 	for _, c := range suite.Checks {
 		have[c.ID] = true
 	}
-	for _, s := range compat.Catalogue() {
+	for _, s := range compat.CatalogueFor("") {
 		if !have[s.ID] {
 			t.Errorf("%s is in the catalogue and has no check in the suite", s.ID)
 		}

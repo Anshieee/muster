@@ -141,6 +141,15 @@ type SessionStatePayload struct {
 	// Session.pins; the agent is still only ever the observed one.
 	Agent AgentId     `json:"agent,omitempty"`
 	Pins  *PinOutcome `json:"pins,omitempty"`
+
+	// Reason and Principal say WHY a session.closed was sent, when this service
+	// ended the session itself (muster #694): Reason is `done` or `idle-lease`
+	// and Principal is `muster`. Both are absent on every other frame, and on a
+	// close somebody else asked for — the API's close names its caller in the
+	// audit line, not here — so a client reads absence as "not closed by the
+	// service's own closer", never as a claim about who closed it.
+	Reason    string `json:"reason,omitempty"`
+	Principal string `json:"principal,omitempty"`
 }
 
 // SessionLabelsPayload is session.labels' payload (muster #153): the

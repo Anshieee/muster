@@ -781,6 +781,10 @@ func handleHealth(svc *Service) http.HandlerFunc {
 		if left := svc.recreationSnapshot(); left != nil {
 			body["needsRecreation"] = left
 		}
+		// muster #694: the closer's mode and, in a dry run, what it would close.
+		if rep := svc.closerReport(); rep != nil {
+			body["closer"] = rep
+		}
 		writeJSON(w, http.StatusOK, body)
 	}
 }
@@ -2352,19 +2356,47 @@ func handleClose(svc *Service) http.HandlerFunc {
 			return
 		}
 		if via != resolvedPeer {
-			svc.labels.remove(resolvedRuntime, id)
-			// muster #485: the figure the driver kept as it removed the session, taken
-			// before the record is written. Everything drained is stashed, not only
-			// this id's: another session the runtime removed a moment ago has its
-			// figure waiting too, and its tombstone is written by a later listing.
-			if fr, ok := d.(driver.FinalUsageReporter); ok {
-				svc.history.stashFinal(resolvedRuntime, fr.DrainFinalUsage())
-			}
-			svc.history.closedByRequest(resolvedRuntime, id)
-			svc.endSessionHolds(id)
+			svc.afterLocalClose(d, resolvedRuntime, id)
 		}
 		writeJSON(w, http.StatusAccepted, ack)
 	}
+}
+
+// afterLocalClose is what this service keeps up after a driver accepted the
+// close of one of its own sessions: the labels, the final usage figure, the
+// history record and the held sends. The API's close and the closer (muster
+// #694) both end here.
+func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string) {
+	s.labels.remove(runtime, id)
+	// muster #485: the figure the driver kept as it removed the session, taken
+	// before the record is written. Everything drained is stashed, not only
+	// this id's: another session the runtime removed a moment ago has its
+	// figure waiting too, and its tombstone is written by a later listing.
+	if fr, ok := d.(driver.FinalUsageReporter); ok {
+		s.history.stashFinal(runtime, fr.DrainFinalUsage())
+	}
+	s.history.closedByRequest(runtime, id)
+	s.endSessionHolds(id)
+}
+
+// closeLocalSession closes one of this machine's own sessions on behalf of the
+// service itself (the closer, muster #694), through the same driver call and the
+// same bookkeeping as the API's close.
+func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
+	d, runtime, via, rerr := s.resolveSessionDriver(ctx, req, s.self, id, runtimeHint, 0)
+	if rerr != nil {
+		return rerr
+	}
+	if via == resolvedPeer {
+		return errors.New("not a local session")
+	}
+	cctx, cancel := context.WithTimeout(ctx, effectiveDeadline(d.Capabilities().DeadlineMs, 0))
+	defer cancel()
+	if _, err := d.Close(cctx, req, fleet.SessionRef{Machine: s.self, ID: id}); err != nil {
+		return err
+	}
+	s.afterLocalClose(d, runtime, id)
+	return nil
 }
 
 func handleDiscard(svc *Service) http.HandlerFunc {

@@ -258,6 +258,13 @@
 //	                       comma-separated environment names forwarded to a module
 //	                       child; nothing else is, beyond PATH HOME USER LANG
 //	                       TMPDIR FLEET_STATE_DIR, and a FLEET_ name never is.
+//	FLEET_AUTO_CLOSE       `on` (default), `off` or `dry-run`: whether this
+//	                       service closes a session that carries `done` and has
+//	                       been quiet for FLEET_DONE_IDLE, or `idle-close=<minutes>`
+//	                       and has been quiet that long. `dry-run` closes nothing
+//	                       and lists what it would on GET /v1/health. muster #694.
+//	FLEET_DONE_IDLE        how long a `done` session must be quiet before it is
+//	                       closed. A Go duration of at least 1m; absent means 5m.
 //	FLEET_STALL_AFTER      how long a session that reads `working` may show
 //	                       the identical screen before it reads stalled
 //	                       (`state.stalled`, and a send to it is answered
@@ -306,13 +313,13 @@
 //	                                  directory, peers (doctor.go,
 //	                                  muster #160). Run it under the service
 //	                                  unit's environment.
-//	muster compat --claude PATH check a candidate build of the agent runtime
+//	muster compat --claude PATH     check a candidate terminal-runtime build
+//	muster compat --opencode PATH   check a candidate HTTP-runtime build
 //	                                  against the assumptions this service makes
-//	                                  about it, in an isolated multiplexer
-//	                                  server, and print a versioned report
-//	                                  (compat.go, docs/compat.md, muster
-//	                                  #183). Reports only; never installs,
-//	                                  pins or promotes a build.
+//	                                  about it, each in its own isolated runtime,
+//	                                  and print a versioned report (compat.go,
+//	                                  docs/compat.md, muster #183). Reports only;
+//	                                  never installs, pins or promotes a build.
 //	muster serve                      start the service
 //	muster --version                  print the release tag (when stamped) and the build, exit 0
 //	muster -h | --help          print usage and exit 0
@@ -1097,6 +1104,14 @@ func main() {
 		log.Printf("muster: deferred sends kept %d hours (#588)", cfgFile.DeferredExpiryHours)
 	}
 
+	// muster #694: the closer. On by default; it acts only on a session that carries
+	// `done` or `idle-close`, so a fleet that never sets either sees no change.
+	closerCfg, closerNotes := parseCloser(os.Getenv("FLEET_AUTO_CLOSE"), os.Getenv("FLEET_DONE_IDLE"))
+	for _, n := range closerNotes {
+		log.Print("muster: " + n)
+	}
+	svc.SetCloser(closerCfg)
+
 	// #565: the key lists whose signed human proofs make an input the user's own
 	// turn. Each file is re-read when it changes, so only the list of files is
 	// fixed here.
@@ -1537,7 +1552,7 @@ func usageTop() string {
 	return strings.Join([]string{
 		"usage: muster serve                    start the service (configured by FLEET_* environment only)",
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
-		"       muster compat --claude PATH     check a candidate runtime build (muster compat --help)",
+		"       muster compat --claude|--opencode PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service install|status|uninstall  set up this binary as a per-user service (muster service -h)",
 		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",

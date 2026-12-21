@@ -1,5 +1,10 @@
 package compat
 
+// RuntimeOpencode names the checks that exercise the HTTP driver. The empty
+// Runtime means the claude (terminal) runtime, which is the one `muster compat`
+// shipped with.
+const RuntimeOpencode = "opencode"
+
 // Spec describes one check: what it asserts and which driver code depends on
 // it. It is the single source for three things that must not drift apart —
 // the "relied on by" suffix in every report detail, the additive reliedOn
@@ -9,6 +14,11 @@ type Spec struct {
 	// ID is stable once shipped. Renaming or removing one is a schema bump.
 	ID   string
 	Gate Gate
+	// Runtime names the driver runtime this check exercises: empty for the
+	// claude (terminal) runtime, RuntimeOpencode for the HTTP driver. It
+	// decides which suite must implement the check and which candidate the
+	// report describes.
+	Runtime string
 	// Asserts says, in one sentence, what the check asserts about the
 	// candidate.
 	Asserts string
@@ -225,6 +235,65 @@ var catalogue = []Spec{
 		Asserts:  "A send into a session delivers while a read-only client is attached to the multiplexer, as the service's own control clients are and as a person's read-only watch is. On tmux 3.7c a send that names no client of its own is refused with \"client is read-only\" whenever one is attached, which is every send to every session (#543). This judges the multiplexer, not the candidate, so run it against each multiplexer the service is deployed on, with `FLEET_TMUX_BIN` pointing at it.",
 		ReliedOn: []string{"internal/drivers/tmux/cmdchannel.go#withoutTargetClient"},
 	},
+	// The opencode runtime is reached over HTTP, not a terminal, so its checks
+	// pin the shapes the driver's wire types decode. Runtime selects the suite
+	// that must implement each of them (internal/drivers/opencode/compat.go).
+	{
+		ID:       "O-SESSION",
+		Runtime:  RuntimeOpencode,
+		Gate:     GateMust,
+		Asserts:  "The candidate's session record still carries the fields this driver reads — id, directory, title, agent, parentID and the created and updated times — on the create response and on a read-back, so a session can be created and joined to its directory.",
+		ReliedOn: []string{"internal/drivers/opencode/client.go#wireSession", "internal/drivers/opencode/client.go#wireTime"},
+	},
+	{
+		ID:       "O-STATUS",
+		Runtime:  RuntimeOpencode,
+		Gate:     GateMust,
+		Asserts:  "The candidate's session-status map still answers with the shape this driver reads — an object keyed by session id, each value a type string with the retry fields beside it — so a supervisor can tell a running turn from an idle one.",
+		ReliedOn: []string{"internal/drivers/opencode/client.go#wireStatus", "internal/drivers/opencode/client.go#statusMap"},
+	},
+	{
+		ID:       "O-MESSAGE",
+		Runtime:  RuntimeOpencode,
+		Gate:     GateMust,
+		Asserts:  "The candidate's message list still answers with the {info, parts} envelope this driver reads — each info carrying id, role, times, an optional error, the provider and model, the agent, cost and tokens, and each part a type with optional cost and tokens — so delivery confirmation and usage can be read from the runtime's own record.",
+		ReliedOn: []string{"internal/drivers/opencode/client.go#wireMessage", "internal/drivers/opencode/client.go#wireMessageInfo", "internal/drivers/opencode/client.go#wirePart"},
+	},
+	{
+		ID:       "O-PERMISSION",
+		Runtime:  RuntimeOpencode,
+		Gate:     GateMust,
+		Asserts:  "The candidate's permission list still answers with the ask shape this driver reads — id, sessionID, permission and patterns — so a session parked on a tool ask can be told apart from one that is merely busy.",
+		ReliedOn: []string{"internal/drivers/opencode/permission.go#wirePermissionAsk"},
+	},
+	{
+		ID:       "O-AGENT",
+		Runtime:  RuntimeOpencode,
+		Gate:     GateMust,
+		Asserts:  "The candidate's agent list still answers with the entry shape this driver reads — a name, and a model pin of providerID and modelID when the agent carries one — so an agent pin can be judged before a session is created.",
+		ReliedOn: []string{"internal/drivers/opencode/agents.go#wireAgent"},
+	},
+	{
+		ID:       "O-CONFIG",
+		Runtime:  RuntimeOpencode,
+		Gate:     GateMust,
+		Asserts:  "The candidate's provider catalog and merged configuration still answer with the shapes this driver reads — a providers list of id and models with a per-provider default, and a configuration object that may name a model — so a create can be checked against what the runtime would accept.",
+		ReliedOn: []string{"internal/drivers/opencode/catalog.go#wireProviders", "internal/drivers/opencode/catalog.go#wireConfig"},
+	},
+	{
+		ID:       "O-EVENT",
+		Runtime:  RuntimeOpencode,
+		Gate:     GateWarn,
+		Asserts:  "The candidate's event stream still frames each event as a type and a properties object, so the driver's subscription can read what the runtime emits. Warn-only: an event arrives only when something happens, and none may arrive within a check's window.",
+		ReliedOn: []string{"internal/drivers/opencode/subscribe.go#busEvent"},
+	},
+	{
+		ID:       "O-SESSIONCONFIG",
+		Runtime:  RuntimeOpencode,
+		Gate:     GateMust,
+		Asserts:  "The configuration this driver writes for a session is still accepted by the candidate: opencode.json under the session's own config directory carries the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers this driver writes, and a bypass session's serve command carries --pure and no --mdns.",
+		ReliedOn: []string{"internal/drivers/opencode/permission.go#writeSessionConfig", "internal/drivers/opencode/permission.go#bypassArgs"},
+	},
 }
 
 // Catalogue returns a copy of the catalogue, in report order.
@@ -233,6 +302,21 @@ func Catalogue() []Spec {
 	for i, s := range catalogue {
 		s.ReliedOn = append([]string(nil), s.ReliedOn...)
 		out[i] = s
+	}
+	return out
+}
+
+// CatalogueFor returns the catalogue entries for one runtime, in report order.
+// The empty runtime is the claude (terminal) runtime, so a suite can assert it
+// implements exactly the entries that name it and no others.
+func CatalogueFor(runtime string) []Spec {
+	var out []Spec
+	for _, s := range catalogue {
+		if s.Runtime != runtime {
+			continue
+		}
+		s.ReliedOn = append([]string(nil), s.ReliedOn...)
+		out = append(out, s)
 	}
 	return out
 }
