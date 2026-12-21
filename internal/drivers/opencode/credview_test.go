@@ -334,3 +334,46 @@ func TestCredentials_TheSignInRowAndTheGrantsRowAgree(t *testing.T) {
 		t.Fatalf("an unknown grant state reads as %s", got)
 	}
 }
+
+// muster #647: a templated key entry names one file per agent, so the view must
+// find the agent files rather than read the raw pattern (which is no file at
+// all) and report a key that one agent holds as missing.
+func TestCredentials_ATemplatedKeyListsWhatAnyAgentHolds(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "sid.key")
+	if err := os.WriteFile(key, []byte("sk-sid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pattern := filepath.Join(dir, sessionenv.AgentPlaceholder+".key")
+	d := credDriver([]sessionenv.Entry{{Name: "OPENAI_API_KEY", FromFile: pattern}})
+
+	// One usable agent file makes the provider usable, with no reason.
+	got := d.Credentials()
+	if len(got) != 1 || got[0].State != fleet.CredentialUsable || got[0].Reason != "" {
+		t.Fatalf("Credentials = %+v, want one usable openai key", got)
+	}
+
+	// Every agent file unusable degrades; the reason names the agents and no path.
+	if err := os.WriteFile(key, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = d.Credentials()
+	if len(got) != 1 || got[0].State != fleet.CredentialDegraded {
+		t.Fatalf("Credentials = %+v, want one degraded openai key", got)
+	}
+	if r := got[0].Reason; !strings.Contains(r, "unusable") || strings.Contains(r, dir) || strings.Contains(r, "sid.key") {
+		t.Fatalf("reason = %q, want it to name the agent files and no path", r)
+	}
+
+	// No agent file present yet: degraded, saying so without a path.
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	got = d.Credentials()
+	if len(got) != 1 || got[0].State != fleet.CredentialDegraded {
+		t.Fatalf("Credentials = %+v, want one degraded openai key", got)
+	}
+	if r := got[0].Reason; !strings.Contains(r, "present") || strings.Contains(r, dir) {
+		t.Fatalf("reason = %q, want it to say no file is present and name no path", r)
+	}
+}

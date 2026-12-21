@@ -44,7 +44,7 @@ A list under `sessionEnv` in the same JSON file `principals`, `peers`,
 | Field | Meaning |
 |---|---|
 | `name` | The variable a session's process will see. Same shape rule every env name in this project follows: letters, digits, underscore, not starting with a digit. |
-| `fromFile` | An absolute path this machine reads **fresh on every create** — see "Restart enables it; rotation needs nothing" below. "Absolute" follows the host's own rule: a leading `/` on Unix; a drive or UNC path on Windows (`C:\\ProgramData\\…\\token` once JSON-escaped). A relative path is refused on every host. |
+| `fromFile` | An absolute path this machine reads **fresh on every create** — see "Restart enables it; rotation needs nothing" below. "Absolute" follows the host's own rule: a leading `/` on Unix; a drive or UNC path on Windows (`C:\\ProgramData\\…\\token` once JSON-escaped). A relative path is refused on every host. It may carry the `{agent}` placeholder, so one entry reads a different file per agent — see "One entry, a file per agent". |
 | `fromSession` | The other source: the created session's own identity, `"ref"` (`<machine>/<id>`) or `"id"` (the bare id). Exactly one of `fromFile` / `fromSession` per entry — see "Exporting the session's own identity" below. |
 | `required` | Fail closed (`true`) or omit the variable (`false`) when the file cannot be used. An omission is quiet only when the file does not exist; a file that is there and unusable is reported — see "A `fromFile` value is one line". Per entry, not machine-wide — see "Fail-closed, per entry". |
 | `appliesTo` | Optional. `runtimes`, `agents` and/or `markers`: `runtimes` is matched against the runtime the session is created on, `agents` / `markers` against `SessionSpec.Agent` / `SessionSpec.Marker`. Absent or all-empty matches every session on every runtime the machine registers — see "Scoping: `appliesTo`". |
@@ -53,7 +53,8 @@ Nothing here is optional to *validate*: every entry is checked once, at daemon
 start, against the same rule set a Go test exercises directly
 (`ValidateSessionEnv` in `internal/drivers/tmux`) — an entry with neither or
 both of `fromFile` / `fromSession`, a relative path, a `fromSession` other than
-`ref` / `id`, a bad variable name, or the same `name` declared twice (unless the
+`ref` / `id`, a brace in `fromFile` that is not the `{agent}` placeholder, a bad
+variable name, or the same `name` declared twice (unless the
 two entries are scoped to disjoint runtimes — see "One variable name, a
 different source per runtime") all fail startup with a message naming the
 entry, rather than becoming a create-time refusal every later caller meets.
@@ -114,6 +115,60 @@ action taken under the wrong identity later, somewhere else — the same failure
 shape this whole feature exists to close. It is not on the table for an optional
 entry whose file is there either: the create succeeds without the variable, so
 the first sign would be a symptom somewhere downstream, hours later.
+
+## One entry, a file per agent: the `{agent}` placeholder
+
+An operator with several agents usually wants the same variable backed by a
+different file per agent — one agent's provider key, one agent's identity file,
+the same shape repeated. A `fromFile` may carry the placeholder `{agent}`, which
+resolves at create time to the session's own agent name, so one entry does the
+work of one-per-agent:
+
+```json
+{"name": "OPENCODE_CONFIG_CONTENT", "fromFile": "/absolute/agents/{agent}/config.json"}
+```
+
+The name it resolves to is the session's agent — `SessionSpec.Agent`, or, when
+the create carried a portable agent definition (`agentSpec`) instead, its
+`name`. That is the same value `appliesTo.agents` matches, so a scope and a
+placeholder that name the same string always agree. A session that names neither
+has no agent, and a `{agent}` entry is then simply not provisioned (below).
+
+**`{agent}` is the only placeholder.** A `fromFile` with any other brace — an
+unknown name, a stray `{` or `}` — is refused at startup, like any other
+malformed entry, rather than becoming a create-time surprise. The placeholder
+may stand for a whole path component (`/absolute/agents/{agent}/key`) or part of
+one (`/absolute/{agent}.key`), and the path must still be absolute on this host
+once the placeholder is filled.
+
+**The agent name must be one safe path segment.** It is letters and digits, dot,
+dash and underscore, beginning with a letter or digit, with no `..` (the shape
+`agentSpec.name` already follows). A caller-supplied name that is anything else
+— a name with a slash, a leading dot, an embedded `..` — is never substituted
+into a path: the entry is **withheld**, and the session starts without it. That
+is deliberate and never a refusal, whatever the entry's `required`: one caller
+must not be able to fail a shared create, and a name that could walk out of the
+folder is the exact thing being refused. Each withholding is one log line that
+names the variable and the reason, never the path.
+
+**A session with no agent is the same case.** With neither an agent nor an
+`agentSpec` name there is no file to read, so the entry is left out — an
+omission, and one that holds **even when `required: true`**. This is the one
+place a required entry may be absent: there is nothing to name in the refusal
+that a caller could fix, and the alternative is refusing every create that does
+not name an agent. The check runs before the required-versus-caller rule, so a
+caller's own value for the name is not refused either — it is left as the
+caller supplied it.
+
+For an agent that **is** named but has no file yet, the ordinary rules apply
+unchanged: an optional entry is omitted quietly, and a required one refuses the
+create, naming the **resolved** path so the operator knows which file to write.
+`muster doctor` finds the same shape before any create: for a templated entry it
+lists the folder, says how many agent files are present and which are unusable,
+naming the **agents** and never the folder. The credentials view follows: a
+provider backed by a templated key is usable when **any** agent's file is, since
+the row is of the runtime and a session in the entry's scope gets its agent's
+key.
 
 ## A `fromFile` value is one line
 
