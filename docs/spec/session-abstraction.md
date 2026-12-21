@@ -380,15 +380,21 @@ sweep already applies still applies; `done` is one more reason to close, never a
 **closer** closes a session carrying `done` once it has been quiet for the server's `doneIdle`
 (default 5 minutes), reason `done`; and a session carrying `idle-close=<minutes>` (a positive whole
 number, given at create or later through `POST …/labels`) once it has been quiet that long, reason
-`idle-lease`. Without either label nothing changes. **Quiet** is measured from the later of the last
-turn's end (`state.usage.lastTurn.at`) and the last input the service accepted; with neither known,
-from the later of the label's last change and the moment the service first followed the session —
-missing turn data is never read as quiet (it is ordinary right after a restart), so a restart costs at
-most one more quiet period. At close time — a single-session read, never a listing — the closer
+`idle-lease`. Without either label nothing changes. **Quiet** starts where one rule says, and a time the service does not know is never read as quiet: (1) *last
+activity* is the later of the last input the service accepted and the last time it saw the session `working`
+or `starting` (an event, or its own reading); (2) a known turn end (`state.usage.lastTurn.at`) that is not
+earlier than the last activity starts the clock, so a session that reports its turns is read exactly so, also
+after a restart; (3) otherwise the clock starts at the first moment after the last activity that the service
+saw the session not working — the current reading counts — and until it has seen that, nothing is closed;
+(4) with no turn end, no input and no work ever seen, it starts at the later of the label's last change and
+the moment the service first followed the session, and not before the session was seen not working;
+(5) `unknown` is neither working nor quiet and never starts the clock. A restart, or a runtime that cannot
+read its turn figures yet, therefore costs at most one more quiet period. At close time — a single-session read, never a listing — the closer
 does **not** close a session that has a `keep` label (any value); input the service holds (`deferred`);
 a pending prompt or permission dialog, or unsent text in the composer; a turn in progress or a status
-it cannot read; or, for `done`, a last turn that ended more than 15 minutes after the label's time (that veto belongs to `done` alone: a session that
-also carries `idle-close` is then judged by its lease). New
+it cannot read; or, for `done`, a last turn that ended — or work the service saw — more than 15 minutes after the label's time
+(someone typing into the session directly; that veto belongs to `done` alone: a session that also carries
+`idle-close` is then judged by its lease). New
 input clears `done` and restarts the clock. The close is announced as `session.closed` with `reason`
 (`done` or `idle-lease`) and `principal: "muster"` (api-http.md §4). It is on by default and cheap
 while there is nothing to close: it runs only while some session carries one of these labels.

@@ -26,18 +26,29 @@ import (
 //     doneIdle is closed, reason `done`.
 //   - A session carrying `idle-close=<minutes>` that has been quiet that long is
 //     closed, reason `idle-lease`. Without the label nothing changes.
-//   - "Quiet" is measured from the later of the last turn's end
-//     (state.usage.lastTurn.at) and the last input this service accepted for the
-//     session. When neither is known, from the later of the label's last change
-//     and the moment this process first followed the session — absence of turn
-//     data is never read as quiet: it is normal right after a restart, when the
-//     activity memory is empty and a runtime may still be scanning a large
-//     record, so a restart costs at most one more quiet period.
+//   - "Quiet" starts where one rule says (quietStart), and a time the service
+//     does not know is never read as quiet:
+//     1. last activity is the later of the last accepted input and the last time
+//     the service saw the session working or starting (an event, or its own
+//     reading);
+//     2. a known turn end (state.usage.lastTurn.at) not earlier than that starts
+//     the clock — a session that reports its turns is read so, restart or not;
+//     3. otherwise it starts at the first moment after the last activity that the
+//     service saw the session not working, and until it has seen that —
+//     the current reading counts — nothing is closed;
+//     4. with no turn end, input or work ever seen, it starts at the later of the
+//     label's last change and the moment this process first followed the
+//     session (and not before the session was seen not working);
+//     5. `unknown` is neither working nor quiet and never starts the clock.
+//     So a restart, or a runtime that cannot read its turn figures yet, costs at
+//     most one more quiet period; it can never close a session a minute after
+//     its work ended.
 //   - Never closed, whatever the labels say, when at close time the session has
 //     a `keep` label; input this service holds; a pending prompt, unsent text or
 //     a permission dialog; work in progress; or (for `done`) a last turn that
-//     ended more than 15 minutes after the `done` time — a person typing into
-//     it directly.
+//     ended, or that the service saw working, more than 15 minutes after the
+//     `done` time — a person typing into it directly (input the service accepts
+//     clears `done`, so work after it is not that).
 //     That last veto belongs to `done` alone: a session that also carries
 //     `idle-close` is then judged by its lease, every other veto still applying.
 //
@@ -133,6 +144,16 @@ type activity struct {
 	firstSeen time.Time
 	lastTurn  time.Time
 	lastInput time.Time
+	// lastWork is the last time this service saw the session `working` or
+	// `starting`, by an event or by the closer's own reading.
+	lastWork time.Time
+	// read is set once a reading of the session has been folded in: until then
+	// nothing is known about its turns, so it is read before it is judged due.
+	read bool
+	// idleSince is the first moment after the last activity (input or work) that
+	// this service saw the session neither working nor `unknown`; zero until it
+	// has. See quietStart.
+	idleSince time.Time
 	// retryAt and backoff throttle the driver reads for a session that was due
 	// and read as not closable.
 	retryAt time.Time
@@ -309,16 +330,64 @@ func (s *Service) closerObserve(ev fleet.Event) {
 			if a == nil {
 				return // not a session the closer follows
 			}
-			c.apply(a, p.State)
+			c.apply(a, p.State, c.now())
 		}
 	}
 }
 
-// apply folds a state reading into an activity record. Callers hold c.mu.
-func (c *closerState) apply(a *activity, st fleet.SessionState) {
+// apply folds a state reading, taken at now, into an activity record. Callers
+// hold c.mu.
+func (c *closerState) apply(a *activity, st fleet.SessionState, now time.Time) {
+	a.read = true
 	if st.Usage != nil && st.Usage.LastTurn != nil && st.Usage.LastTurn.At.After(a.lastTurn) {
 		a.lastTurn = st.Usage.LastTurn.At
 	}
+	switch st.Status {
+	case fleet.StatusWorking, fleet.StatusStarting:
+		a.lastWork = now
+		a.idleSince = time.Time{}
+	case fleet.StatusUnknown:
+		// Neither working nor quiet: it never starts the clock.
+	default:
+		if a.idleSince.IsZero() {
+			a.idleSince = now
+		}
+	}
+}
+
+// quietStart is the one rule for where a session's quiet clock starts; ok is
+// false while it cannot be said yet. A time the service does not know is never
+// read as quiet.
+//
+//  1. Last activity is the later of the last accepted input and the last time
+//     the service saw the session working or starting.
+//  2. A known turn end that is not earlier than the last activity starts the
+//     clock. A session that reports its turns is read exactly so, restart or not.
+//  3. Otherwise the clock starts at the first moment after the last activity
+//     that the service saw the session not working (`unknown` is not that);
+//     until it has, ok is false and nothing is closed.
+//  4. With no turn end, no input and no work ever seen, it starts at the later of
+//     the label's last change and the moment this process first followed the
+//     session — and not before the session has been seen not working.
+//  5. `unknown` is neither working nor quiet: it never starts the clock.
+func (a *activity) quietStart(cand closerCandidate) (start time.Time, ok bool) {
+	lastActivity := latest(a.lastInput, a.lastWork)
+	if lastActivity.IsZero() {
+		if !a.lastTurn.IsZero() {
+			return a.lastTurn, true
+		}
+		if a.idleSince.IsZero() {
+			return time.Time{}, false // only `unknown` so far: it never starts the clock
+		}
+		return latest(latest(cand.updatedAt, a.firstSeen), a.idleSince), true
+	}
+	if !a.lastTurn.IsZero() && !a.lastTurn.Before(lastActivity) {
+		return a.lastTurn, true
+	}
+	if !a.idleSince.IsZero() {
+		return a.idleSince, true
+	}
+	return time.Time{}, false
 }
 
 // noteInput records that this service accepted input for a session: new work,
@@ -336,6 +405,7 @@ func (s *Service) noteInput(id string) {
 		c.act[id] = a
 	}
 	a.lastInput = c.now()
+	a.idleSince = time.Time{}
 	a.retryAt = time.Time{}
 	a.backoff = 0
 }
@@ -491,11 +561,19 @@ func (s *Service) closerConsider(ctx context.Context, cand closerCandidate) {
 		c.mu.Unlock()
 		return
 	}
-	quietSince := latest(a.lastTurn, a.lastInput)
-	c.mu.Unlock()
-	if !quietSince.IsZero() && now.Sub(quietSince) < cand.idle {
+	if !a.read {
+		// Nothing is known about its turns yet: one reading, then it is judged.
+	} else if start, ok := a.quietStart(cand); ok {
+		if now.Sub(start) < cand.idle {
+			c.mu.Unlock()
+			return
+		}
+	} else if now.Sub(latest(a.lastInput, a.lastWork)) < cand.idle {
+		// The clock cannot start before the last activity, so it cannot be due.
+		c.mu.Unlock()
 		return
 	}
+	c.mu.Unlock()
 	s.closerClose(ctx, cand)
 }
 
@@ -555,7 +633,7 @@ func (s *Service) closerBackoff(id string) {
 }
 
 // closerVeto reports why a session may not be closed right now, or "".
-func (s *Service) closerVeto(cand closerCandidate, st fleet.SessionState) string {
+func (s *Service) closerVeto(cand closerCandidate, st fleet.SessionState, a activity) string {
 	// Labels are read again: a `keep` or a cleared `done` that arrived since the
 	// pass began wins.
 	cur := s.labels.get(cand.runtime, cand.id, cand.startedAt)
@@ -582,9 +660,12 @@ func (s *Service) closerVeto(cand closerCandidate, st fleet.SessionState) string
 	case fleet.StatusWorking, fleet.StatusStarting, fleet.StatusUnknown:
 		return "not quiet: " + string(st.Status)
 	}
+	// Someone typing into the session directly: a turn ended, or the service saw
+	// it working, more than 15 minutes after the done time. Input the service
+	// accepted clears `done`, so work after it was not that. A restart alone
+	// never triggers this: it needs a turn end or a sighting of work.
 	if cand.reason == CloseReasonDone && !cand.doneAt.IsZero() &&
-		st.Usage != nil && st.Usage.LastTurn != nil &&
-		st.Usage.LastTurn.At.After(cand.doneAt.Add(doneDirectTyping)) {
+		latest(a.lastTurn, a.lastWork).After(cand.doneAt.Add(doneDirectTyping)) {
 		return vetoDirectTyping
 	}
 	return ""
@@ -604,19 +685,20 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 		a = &activity{firstSeen: c.now()}
 		c.act[cand.id] = a
 	}
-	c.apply(a, st)
-	// The reading may show a turn that ended after what the service had seen: the
-	// quiet clock then restarts from it.
-	quietSince := latest(a.lastTurn, a.lastInput)
-	if quietSince.IsZero() {
-		// No turn and no input is known, which is ordinary right after a restart
-		// (the memory is empty, and a runtime may still be scanning a large
-		// record): that is not quiet. The clock starts at the later of the label's
-		// last change and the moment this process first followed the session.
-		quietSince = latest(cand.updatedAt, a.firstSeen)
-	}
 	now := c.now()
+	c.apply(a, st, now)
+	// The reading may show a turn that ended after what the service had seen, or
+	// work: the clock follows quietStart's one rule.
+	quietSince, known := a.quietStart(cand)
+	snap := *a
 	mode := c.mode
+	if !known {
+		// Work seen, and no moment since it at which the session was seen not
+		// working: nothing is closed on this pass.
+		c.mu.Unlock()
+		s.closerBackoff(cand.id)
+		return
+	}
 	if now.Sub(quietSince) < cand.idle {
 		a.retryAt = quietSince.Add(cand.idle)
 		c.mu.Unlock()
@@ -624,7 +706,7 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 	}
 	c.mu.Unlock()
 
-	veto := s.closerVeto(cand, st)
+	veto := s.closerVeto(cand, st, snap)
 	if veto == vetoDirectTyping && cand.lease > 0 {
 		// Only `done` is stopped by someone typing; the lease still stands, so the
 		// session is judged by it, with every other veto applying as before.
@@ -637,7 +719,7 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 			c.mu.Unlock()
 			return
 		}
-		veto = s.closerVeto(cand, st)
+		veto = s.closerVeto(cand, st, snap)
 	}
 	if veto != "" {
 		s.closerBackoff(cand.id)

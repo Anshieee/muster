@@ -328,6 +328,9 @@ func TestCloser_InputClearsDoneAndResetsTheClock(t *testing.T) {
 	if code, _, raw := sendInput(t, r2.srv, testToken, lid); code != http.StatusOK {
 		t.Fatalf("send = %d %s", code, raw)
 	}
+	// The input starts a turn that ends at once and is reported (rule 2 of
+	// quietStart: a known turn end not earlier than the input starts the clock).
+	r2.drv.set(lid, idleAt(u0.Add(25*time.Minute)))
 	r2.at(u0.Add(30 * time.Minute)) // the lease would have run out, without the input
 	r2.pass()
 	if got := r2.drv.closedIDs(); len(got) != 0 {
@@ -621,5 +624,223 @@ func TestCloser_LeaseFallbackKeepsTheOtherVetoes(t *testing.T) {
 	r.pass()
 	if got := r.drv.closedIDs(); len(got) != 0 {
 		t.Fatalf("closed %v despite held input", got)
+	}
+}
+
+func workingState() fleet.SessionState {
+	return fleet.ObservedState(fleet.StatusWorking, "fixture", nil)
+}
+
+func quietState() fleet.SessionState { return fleet.ObservedState(fleet.StatusIdle, "fixture", nil) }
+
+func (r *closerRig) saw(id string, st fleet.SessionState) {
+	r.svc.closerObserve(fleet.Event{Machine: "test-machine", Kind: fleet.EventSessionState,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}, State: st}})
+}
+
+// grade round 2: input at 0:00, a 59-minute turn, a pass at 1:00, and no turn end
+// readable. The turn's length is not quiet.
+func TestCloser_InputThenLongTurnWithUnreadableTurnEnd(t *testing.T) {
+	t.Run("lease", func(t *testing.T) {
+		r := newCloserRig(t, CloserOn)
+		t0 := r.now
+		id := r.session(map[string]string{fleet.LabelIdleClose: "60"})
+		if code, _, raw := sendInput(t, r.srv, testToken, id); code != http.StatusOK {
+			t.Fatalf("send = %d %s", code, raw)
+		}
+		// The state carries no usage block at all: no turn end is readable.
+		r.at(t0.Add(60 * time.Minute))
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed %v a minute after a 59-minute turn ended", got)
+		}
+		r.at(t0.Add(119 * time.Minute))
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed %v before a full quiet period", got)
+		}
+		r.at(t0.Add(120 * time.Minute))
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 1 {
+			t.Fatalf("closed = %v, want closed one full quiet period after the session was seen quiet", got)
+		}
+		ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+			Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}}})
+		if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != CloseReasonIdleLease {
+			t.Errorf("reason = %q, want idle-lease", p.Reason)
+		}
+	})
+	t.Run("done", func(t *testing.T) {
+		r := newCloserRig(t, CloserOn)
+		t0 := r.now
+		id := r.session(nil)
+		if code, _, raw := sendInput(t, r.srv, testToken, id); code != http.StatusOK {
+			t.Fatalf("send = %d %s", code, raw)
+		}
+		code, raw := labelCall(t, http.MethodPost, r.srv.URL+"/v1/machines/test-machine/sessions/"+id+"/labels", testToken,
+			map[string]any{"labels": map[string]any{fleet.LabelDone: doneLabel(t0.Add(59 * time.Minute))}}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("labels = %d %s", code, raw)
+		}
+		r.at(t0.Add(60 * time.Minute))
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed %v a minute after done was set", got)
+		}
+		r.at(t0.Add(65 * time.Minute))
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 1 {
+			t.Fatalf("closed = %v, want closed after one full doneIdle", got)
+		}
+		ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+			Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}}})
+		if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != CloseReasonDone {
+			t.Errorf("reason = %q, want done", p.Reason)
+		}
+	})
+}
+
+// An old known turn end, then work the service saw that came from no accepted
+// input, and no newer turn end.
+func TestCloser_WorkSeenAfterAnOldTurnEnd(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelIdleClose: "60"})
+	r.drv.set(id, idleAt(t0)) // the only turn end ever readable
+	r.at(t0.Add(10 * time.Minute))
+	r.pass() // followed, read once
+	r.at(t0.Add(20 * time.Minute))
+	r.saw(id, workingState()) // typed into directly: no accepted input
+	r.at(t0.Add(40 * time.Minute))
+	r.saw(id, quietState())
+	r.at(t0.Add(61 * time.Minute)) // 60m after the old turn end
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v by the old turn end although work was seen since", got)
+	}
+	r.at(t0.Add(99 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v before a full quiet period after the work", got)
+	}
+	r.at(t0.Add(100 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want closed 60m after the session was seen quiet", got)
+	}
+}
+
+// done, then work seen 20 minutes later with no readable turn end: someone is
+// typing. `done` holds; a lease still closes.
+func TestCloser_WorkSeenAfterDoneIsDirectTyping(t *testing.T) {
+	for _, withLease := range []bool{false, true} {
+		name := "done only"
+		labels := func(t0 time.Time) map[string]string { return map[string]string{fleet.LabelDone: doneLabel(t0)} }
+		if withLease {
+			name = "done and lease"
+			labels = func(t0 time.Time) map[string]string {
+				return map[string]string{fleet.LabelDone: doneLabel(t0), fleet.LabelIdleClose: "60"}
+			}
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newCloserRig(t, CloserOn)
+			t0 := r.now
+			id := r.session(labels(t0))
+			r.pass() // followed; no usage readable
+			r.at(t0.Add(20 * time.Minute))
+			r.saw(id, workingState())
+			r.at(t0.Add(25 * time.Minute))
+			r.saw(id, quietState())
+			if !withLease {
+				r.at(t0.Add(10 * time.Hour))
+				r.pass()
+				if got := r.drv.closedIDs(); len(got) != 0 {
+					t.Fatalf("done alone closed %v although work was seen after done + 15m", got)
+				}
+				return
+			}
+			r.at(t0.Add(84 * time.Minute)) // done is vetoed; the lease runs 60m from the first quiet reading
+			r.pass()
+			if got := r.drv.closedIDs(); len(got) != 0 {
+				t.Fatalf("closed %v before the lease ran out", got)
+			}
+			r.at(t0.Add(85 * time.Minute))
+			r.pass()
+			if got := r.drv.closedIDs(); len(got) != 1 {
+				t.Fatalf("closed = %v, want the lease to close it", got)
+			}
+			ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+				Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}}})
+			if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != CloseReasonIdleLease {
+				t.Errorf("reason = %q, want idle-lease", p.Reason)
+			}
+		})
+	}
+}
+
+// A session that reports its turn end closes when it always did: at the turn end
+// plus the quiet period, with or without a restart (fresh memory) in between.
+func TestCloser_ReportedTurnEndKeepsItsTimingAcrossARestart(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		name := "no restart"
+		if restart {
+			name = "restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newCloserRig(t, CloserOn)
+			t0 := r.now
+			id := r.session(map[string]string{fleet.LabelIdleClose: "60"})
+			r.drv.set(id, idleAt(t0))
+			if !restart {
+				r.at(t0.Add(time.Minute))
+				r.pass()
+			}
+			r.at(t0.Add(59*time.Minute + 59*time.Second))
+			if restart {
+				r.svc.closer.mu.Lock()
+				r.svc.closer.act = map[string]*activity{}
+				r.svc.closer.mu.Unlock()
+			}
+			r.pass()
+			if got := r.drv.closedIDs(); len(got) != 0 {
+				t.Fatalf("closed %v early", got)
+			}
+			r.at(t0.Add(60 * time.Minute))
+			r.pass()
+			if got := r.drv.closedIDs(); len(got) != 1 {
+				t.Fatalf("closed = %v, want closed at the turn end + 60m", got)
+			}
+		})
+	}
+}
+
+// `unknown` is neither working nor quiet: the clock starts when the session is
+// first read as not working, however long it read unknown.
+func TestCloser_UnknownNeverStartsTheClock(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelIdleClose: "10"})
+	r.drv.set(id, fleet.ObservedState(fleet.StatusUnknown, "fixture", nil))
+	r.pass()
+	r.at(t0.Add(30 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v while the session read unknown", got)
+	}
+	r.drv.set(id, quietState())
+	r.at(t0.Add(31 * time.Minute))
+	r.pass() // first reading as not working: the clock starts here
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v on the reading that first showed it quiet", got)
+	}
+	r.at(t0.Add(40 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v before a full quiet period since idle", got)
+	}
+	r.at(t0.Add(41 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want closed 10m after the first quiet reading", got)
 	}
 }
