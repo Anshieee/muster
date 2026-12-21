@@ -607,6 +607,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		// whatever happens to the process now.
 		srv.persisted.Store(true)
 	}
+	// muster #627: arm the OOM decision BEFORE trackServer starts watchExit, so the
+	// announcers that race the process's end can wait on it. Arming it after (as it
+	// was) let watchExit see no park yet and announce an OOM stop as a death.
+	d.watchOOM(srv) // muster #534: a death by the kernel's OOM kill is told from any other
 	if !d.trackServer(srv) {
 		srv.pauseForShutdown()
 		if fresh {
@@ -620,7 +624,6 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		d.catchUpGrant(ctx, dir)
 	}
 	srv.touch(d.now()) // muster #421: a server that has just started is not idle
-	d.watchOOM(srv)    // muster #534: a death by the kernel's OOM kill is told from any other
 	return srv, nil
 }
 
