@@ -404,8 +404,12 @@ func TestEnumerateRetryCallerCancelledIsAbandoned(t *testing.T) {
 		fakeMux: twoSessions(),
 		// The first invocation expires its own slice, earning the retry; the
 		// retry is the invocation the caller leaves during.
-		stall:     func(n int) bool { return n == 0 || n == 1 },
-		onCapture: func(n int) { if n == 1 { cancel() } },
+		stall: func(n int) bool { return n == 0 || n == 1 },
+		onCapture: func(n int) {
+			if n == 1 {
+				cancel()
+			}
+		},
 	}
 	d := newBudgetDriver(b, 600*time.Millisecond)
 
