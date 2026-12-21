@@ -237,6 +237,18 @@ type sessionTrack struct {
 	recordReading bool
 	recordDirty   bool
 	recordDelay   time.Duration
+
+	// kids maps each sub-task session this session has running to the server it
+	// was last seen running on (muster #700): while it has any, its own turn does
+	// not end the record, so its idle is held and released when the last one ends.
+	// A child counts only on that server: when the driver replaces a runtime
+	// (muster #513), the children of the old server died with it, so an entry
+	// naming another server is stale and is dropped, not held.
+	// heldIdle is true while such an idle is being held. Both are empty until a
+	// session.created or a record read names a sub-task's parent (recordchild.go),
+	// so nothing is held before there is one to hold for.
+	kids     map[string]*server
+	heldIdle bool
 }
 
 type subscription struct {
@@ -467,7 +479,12 @@ func parseBusEvent(data []byte) (busEvent, bool) {
 func (d *Driver) openBus(ctx context.Context, srv *server) (io.ReadCloser, error) {
 	rctx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(d.busConnect, cancel)
-	req, err := http.NewRequestWithContext(rctx, http.MethodGet, srv.baseURL+"/event", nil)
+	// muster #700, docs/adr/575: a 2.x server's stream lives under /api.
+	evPath := "/event"
+	if srv.wire == wire2 {
+		evPath = "/api/event"
+	}
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, srv.baseURL+evPath, nil)
 	if err != nil {
 		timer.Stop()
 		cancel()
@@ -509,13 +526,13 @@ func (d *Driver) openBus(ctx context.Context, srv *server) (io.ReadCloser, error
 		cancel()
 		// A runtime release with no event bus cannot be asked again into
 		// having one: a statement about the substrate (§5.6), not the moment.
-		return nil, fmt.Errorf("%w: this opencode server has no event bus (GET /event answered 404)", driver.ErrUnsupported)
+		return nil, fmt.Errorf("%w: this opencode server has no event bus (GET %s answered 404)", driver.ErrUnsupported, evPath)
 	default:
 		resp.Body.Close()
 		cancel()
 		return nil, &fleet.Error{
 			Kind:      fleet.ErrorUnreachable,
-			Message:   fmt.Sprintf("opencode: GET /event answered %d", resp.StatusCode),
+			Message:   fmt.Sprintf("opencode: GET %s answered %d", evPath, resp.StatusCode),
 			Machine:   d.machine,
 			Retryable: true,
 		}
@@ -544,7 +561,11 @@ type busEvent struct {
 // event type reads only the fields it documents; the rest stay zero.
 type busProps struct {
 	SessionID string `json:"sessionID"`
-	Info      *struct {
+	// ParentID rides a session.created whose session is a sub-task's (muster #700):
+	// 2.x names the parent on the event, where the 1.x stream left it to a record
+	// read to find (recordchild.go).
+	ParentID string `json:"parentID"`
+	Info     *struct {
 		ID string `json:"id"`
 	} `json:"info"`
 	Status *wireStatus         `json:"status"`
@@ -627,6 +648,20 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 	if id == "" {
 		return
 	}
+	// muster #700: a sub-task's session is the parent's own work. 2.x names the
+	// parent on the child's session.created (docs/adr/575), so the parent can be
+	// known without a record read; while the sub-task runs the parent is not idle,
+	// whatever the parent's own turn says, and its idle is held until the sub-task
+	// ends (subagent, holdIdle). A session with no sub-task is untouched, which is
+	// every session until a record read or a session.created has named one.
+	if ev.Type == "session.created" && p.ParentID != "" && p.ParentID != id {
+		s.d.kids.note(id, p.ParentID)
+	}
+	if root, moved := s.d.kids.root(id); moved && id != root {
+		if s.subagent(srv, id, root, ev, p) {
+			return
+		}
+	}
 	known, ok := s.d.wasSeen(id)
 	if !ok && busEventMovesRecord(ev.Type) {
 		// A sub-task's session is not one this driver holds, and its events name only
@@ -649,6 +684,10 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 		}
 		switch p.Status.Type {
 		case "busy", "retry":
+			// A turn that starts supersedes an idle held for a sub-task (muster
+			// #700): the session is working again, so the held idle is stale and
+			// must not be released when the sub-task ends.
+			s.clearHeld(ref)
 			key := p.Status.Type
 			if p.Status.Type == "retry" {
 				key = fmt.Sprintf("retry:%d", p.Status.Attempt)
@@ -658,14 +697,18 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 			s.d.observeStatus(srv, id, true, *p.Status) // muster #458
 			s.state(ref, srv, key, st)
 		case "idle":
-			s.idle(ref, srv)
+			if !s.holdIdle(ref, srv) {
+				s.idle(ref, srv)
+			}
 		default:
 			// A status type this driver does not know is not mapped into a
 			// guessed one; classify would call it unknown, which would claim a
 			// change nobody can name.
 		}
 	case "session.idle":
-		s.idle(ref, srv)
+		if !s.holdIdle(ref, srv) {
+			s.idle(ref, srv)
+		}
 	case "session.error":
 		s.failure(ref, srv, p.Error)
 	case "permission.asked", "permission.updated", "permission.replied":
@@ -689,6 +732,115 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 			Payload: fleet.SessionStatePayload{Ref: ref, State: fleet.InferredState(fleet.StatusDead,
 				"the runtime reported the session deleted", nil), FinalUsage: s.d.finalFor(id)},
 		})
+	}
+}
+
+// subagent handles one event of a sub-task's session, the child of root. The
+// sub-task's running and its end are the parent's business, not its own: the
+// parent's idle is held while it runs and released when its last sub-task ends
+// (muster #700). It reports whether the event was the sub-task's running or its
+// end (true) or one the record-reattach below should still see (false), so a
+// sub-task's own record growth is reported as the parent's, as before (#531).
+func (s *subscription) subagent(srv *server, child, root string, ev busEvent, p busProps) bool {
+	switch ev.Type {
+	case "session.status":
+		if p.Status == nil {
+			return false
+		}
+		switch p.Status.Type {
+		case "busy", "retry":
+			s.mu.Lock()
+			t := s.track[root]
+			if t == nil {
+				t = &sessionTrack{}
+				s.track[root] = t
+			}
+			if t.kids == nil {
+				t.kids = map[string]*server{}
+			}
+			t.kids[child] = srv
+			s.mu.Unlock()
+			return true
+		case "idle":
+			return s.releaseIdle(srv, root, child)
+		}
+	case "session.idle":
+		return s.releaseIdle(srv, root, child)
+	}
+	return false
+}
+
+// releaseIdle drops a sub-task from root's running set and, when it was the last
+// one and root's idle was held for it, releases that idle. A child counts only on
+// the server it was seen on (muster #700): the end of a sub-task on another server
+// releases nothing, and every entry naming another server is dropped, not held. It
+// always reports true: the sub-task's own end is never news of its own.
+func (s *subscription) releaseIdle(srv *server, root, child string) bool {
+	s.mu.Lock()
+	t := s.track[root]
+	release := false
+	if t != nil {
+		if t.kids[child] == srv {
+			delete(t.kids, child)
+		}
+		t.dropStaleKids(srv)
+		if len(t.kids) == 0 && t.heldIdle {
+			t.heldIdle = false
+			release = true
+		}
+	}
+	s.mu.Unlock()
+	if !release {
+		return true
+	}
+	if known, ok := s.d.wasSeen(root); ok && known.srv == srv && s.filter.Matches(root, string(known.cwd)) {
+		s.idle(fleet.SessionRef{Machine: s.d.machine, ID: root, Name: known.name}, srv)
+	}
+	return true
+}
+
+// holdIdle decides whether an idle state for ref must wait: a session with a
+// sub-task still running is not idle, whatever its own turn says, so its idle is
+// held until the sub-task's last session ends (releaseIdle). A sub-task counts
+// only on the server it was seen on, so a child that died with a replaced runtime
+// (muster #513) does not hold the session's idle for ever: entries naming another
+// server are dropped here, and only the ones seen on srv remain (muster #700). It
+// reports false for a session with no sub-task still running on srv, which is every
+// session until a record read or a session.created has named one.
+func (s *subscription) holdIdle(ref fleet.SessionRef, srv *server) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.track[ref.ID]
+	if t == nil {
+		return false
+	}
+	t.dropStaleKids(srv)
+	if len(t.kids) == 0 {
+		return false
+	}
+	t.heldIdle = true
+	return true
+}
+
+// dropStaleKids removes every sub-task this session has that was seen on a server
+// other than srv: those ran on a runtime that is gone, so they cannot be running
+// now and must not hold this session's idle (muster #700). The caller holds s.mu.
+func (t *sessionTrack) dropStaleKids(srv *server) {
+	for child, on := range t.kids {
+		if on != srv {
+			delete(t.kids, child)
+		}
+	}
+}
+
+// clearHeld drops a held idle for ref: its own turn started again, so the idle
+// that was waiting on a sub-task is superseded and must not be released when the
+// sub-task ends (muster #700).
+func (s *subscription) clearHeld(ref fleet.SessionRef) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.track[ref.ID]; t != nil {
+		t.heldIdle = false
 	}
 }
 

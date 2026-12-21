@@ -1,9 +1,11 @@
 package opencode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,6 +214,159 @@ func TestWedge_ASubscriberSeesNoCloseAcrossAReplacement(t *testing.T) {
 	if p := statePayload(t, ev); p.Ref.ID != sess.ID || p.State.Status != fleet.StatusWorking {
 		t.Fatalf("event from the new process = %s %+v, want session.state working", ev.Kind, p)
 	}
+	_ = nsrv
+}
+
+// muster #700, rework: a sub-task runs on the server it was seen on. When the
+// driver replaces a session's runtime (muster #513), a sub-task that was running
+// on the old process dies with it and never sends its own end. A child left in the
+// parent's running set would hold the parent's idle for ever; a child counts only
+// on the server it was seen on, so the replacement's server drops it.
+
+// emitOn posts one raw frame to srv's test-only bus. postTo names a session the
+// driver holds; a sub-task's session is not one, so a test that speaks for it
+// names the server instead (muster #700).
+func emitOn(t *testing.T, srv *server, body string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, srv.baseURL+"/__test/emit", bytes.NewBufferString(body))
+	req.SetBasicAuth(srv.username, srv.password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+}
+
+// statusFrame is one session.status frame for the named session.
+func statusFrame(id, typ string) string {
+	return `{"type":"session.status","properties":{"sessionID":"` + id + `","status":{"type":"` + typ + `"}}}`
+}
+
+// kidOn waits until s has recorded child as a running sub-task of root on srv. The
+// child's busy event travels the bus asynchronously, so the wedge below must not
+// run before the subscription has seen it.
+func kidOn(t *testing.T, s driver.EventStream, root, child string, srv *server) {
+	t.Helper()
+	waitFor(t, "the sub-task to be recorded as running", func() bool {
+		sub := s.(*subscription)
+		sub.mu.Lock()
+		defer sub.mu.Unlock()
+		tr := sub.track[root]
+		return tr != nil && tr.kids[child] == srv
+	})
+}
+
+// drainUntilQuiet reads the stream until nothing arrives for quiet. A replacement
+// publishes the session's own state once by itself (wedge.go), so a test that read
+// straight past this would take that event for the one it is waiting on.
+func drainUntilQuiet(t *testing.T, s driver.EventStream, quiet time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), quiet)
+	defer cancel()
+	for {
+		if _, err := s.Next(ctx); err != nil {
+			return
+		}
+	}
+}
+
+// nextIdle reads until an idle state for id arrives, skipping anything else.
+func nextIdle(t *testing.T, s driver.EventStream, id string) {
+	t.Helper()
+	deadline := time.Now().Add(wait)
+	for {
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		ev, err := s.Next(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("no idle for %s within %s: %v", id, wait, err)
+		}
+		if ev.Kind != fleet.EventSessionState {
+			continue
+		}
+		if p, ok := ev.Payload.(fleet.SessionStatePayload); ok && p.Ref.ID == id && p.State.Status == fleet.StatusIdle {
+			return
+		}
+	}
+}
+
+func TestWedge_ASubTaskOfAReplacedRuntimeDoesNotHoldTheIdle(t *testing.T) {
+	d, _, _, _ := newWedgeDriver(t)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	s := subscribe(t, d, driver.SubscribeFilter{})
+	known, _ := d.wasSeen(sess.ID)
+	old := known.srv
+	waitFor(t, "the bus connection", func() bool {
+		sub := s.(*subscription)
+		sub.mu.Lock()
+		defer sub.mu.Unlock()
+		_, ok := sub.attached[old]
+		return ok
+	})
+
+	// A sub-task of sess is running on the server sess was seen on: the parent's
+	// idle is the sub-task's to hold until it ends (subagent, holdIdle).
+	d.kids.note("ses_child", sess.ID)
+	postTo(t, d, sess.ID, "/__test/emit", statusFrame(sess.ID, "busy"))
+	emitOn(t, old, statusFrame("ses_child", "busy"))
+	kidOn(t, s, sess.ID, "ses_child", old)
+
+	// The runtime is wedged and replaced: the sub-task dies with the old process
+	// and never sends its own end.
+	wedgeServer(t, known.cwd, old, "sqlite")
+	failRead(t, d, sess.SessionRef)
+	failRead(t, d, sess.SessionRef)
+	nsrv := replacedBy(t, d, sess.ID, old)
+
+	// The replacement reports the session's own state once by itself; read past it
+	// so the idle below is the one under test.
+	drainUntilQuiet(t, s, busExitWait+500*time.Millisecond)
+
+	// The parent starts its next turn and it ends. The sub-task of the old server
+	// must not hold this idle: it is not running here.
+	postTo(t, d, sess.ID, "/__test/emit", statusFrame(sess.ID, "busy"))
+	postTo(t, d, sess.ID, "/__test/emit", statusFrame(sess.ID, "idle"))
+	nextIdle(t, s, sess.ID)
+	_ = nsrv
+}
+
+func TestWedge_AHeldIdleIsNotReleasedByAReplacedRuntimesSubTask(t *testing.T) {
+	d, _, _, _ := newWedgeDriver(t)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	s := subscribe(t, d, driver.SubscribeFilter{})
+	known, _ := d.wasSeen(sess.ID)
+	old := known.srv
+	waitFor(t, "the bus connection", func() bool {
+		sub := s.(*subscription)
+		sub.mu.Lock()
+		defer sub.mu.Unlock()
+		_, ok := sub.attached[old]
+		return ok
+	})
+
+	// The sub-task runs; the parent's own turn ends, so its idle is held.
+	d.kids.note("ses_child", sess.ID)
+	emitOn(t, old, statusFrame("ses_child", "busy"))
+	kidOn(t, s, sess.ID, "ses_child", old)
+	postTo(t, d, sess.ID, "/__test/emit", statusFrame(sess.ID, "idle"))
+	silent(t, s, "the parent's idle is held while its sub-task runs")
+
+	wedgeServer(t, known.cwd, old, "sqlite")
+	failRead(t, d, sess.SessionRef)
+	failRead(t, d, sess.SessionRef)
+	nsrv := replacedBy(t, d, sess.ID, old)
+	drainUntilQuiet(t, s, busExitWait+500*time.Millisecond)
+
+	// The parent starts its next turn: the held idle is superseded. It must not
+	// come out afterwards, and the dead sub-task must not hold the next idle.
+	postTo(t, d, sess.ID, "/__test/emit", statusFrame(sess.ID, "busy"))
+	if ev := next(t, s); statePayload(t, ev).State.Status != fleet.StatusWorking {
+		t.Fatalf("the parent's next turn -> %+v, want working", ev)
+	}
+	silent(t, s, "no idle held for the old server's sub-task comes out after the parent starts again")
+
+	postTo(t, d, sess.ID, "/__test/emit", statusFrame(sess.ID, "idle"))
+	nextIdle(t, s, sess.ID)
 	_ = nsrv
 }
 

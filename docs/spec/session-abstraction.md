@@ -2745,8 +2745,8 @@ inside its scoped directory under the session root, which a create cannot overri
 is resumed, a process that runs `serve --port N --hostname 127.0.0.1` as the leader of its own
 process group and carries a `TMPDIR` of `<session root>/muster-opencode-<digits>/tmp` is stopped,
 with one log line per process (pid, port and the scoped directory's name — never environment
-content, which includes the server's credential). The sweep runs only with a state directory, only
-reads the environment of the service user's own processes, and leaves a process alone whenever any
+content, which includes the server's credential). The sweep runs only with a state directory, looks
+only at processes owned by that directory's own user, and leaves a process alone whenever any
 part of that identity could not be seen. It needs a platform that can read another process's
 environment (macOS, Linux); elsewhere it does nothing. `muster doctor` reports the same processes, as
 the count in the `runtime.opencode.servers` row.
@@ -2787,7 +2787,9 @@ directory's own time does not move when a file deeper in it is written); and **i
 is a session's own** — every file in it lies under `tmp/`, `xdg/cache/`, `xdg/state/` or
 `xdg/config/`. A file under `home/` or `xdg/data/` (where the database is), or anywhere this list
 does not know, means the directory is kept. It removes nothing at all while a record file cannot be
-read or a process that looks like a server cannot be inspected, because either could be the holder, and
+read or a process of the state directory's own user that looks like a server cannot be inspected,
+because either could be the holder; a process of another user is neither — it cannot hold a directory
+under the state root — so it is not counted and does not hold a removal back (#678). It removes
 nothing where the platform cannot list processes. Each removal is one log line (the directory's name
 and size, never a path). A directory that fails only the last check is **never removed
 automatically**; `muster doctor` counts it, in the `runtime.opencode.dirs` row, apart from the
