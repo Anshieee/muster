@@ -1,0 +1,158 @@
+# Running the live suite
+
+`e2e/live` is an end-to-end suite for a real, deployed fleet. Unlike the rest of
+the Go suite — which is hermetic and runs on every push — it talks to a live
+service over HTTP and creates real sessions on real machines. It is therefore
+behind the `live` build tag and never compiles into an ordinary `go build ./...`
+or `go test ./...`.
+
+Everything below is written as `<ID>` (a machine id) and `<RUNTIME>` (a runtime
+id) that the service reports. The harness derives an environment key from each:
+upper-case, with every character that is not a letter or digit replaced by `_`.
+
+## What it checks
+
+Two layers, both reported:
+
+- **Preflight** (`P1`–`P7`) — runs first, contacts nothing that creates a
+  session: health of every machine, the peer back-reference, the runtimes and
+  their sandbox mechanism, the credentials a cell needs, the grants the suite
+  principal holds, whether the unattended posture is enforceable, and a sweep of
+  sessions a previous run left behind.
+- **Lifecycle** (`L1`–`L10`) and **fixture export** (`FX1`) — the cells that
+  create, prompt, read back, rename, label, switch, interrupt, close, and
+  re-check a session directory for orphaned processes.
+
+Tiers:
+
+| Tier | Cells |
+|---|---|
+| `smoke` (default) | `L1` `L2` `L3` `L8` for each runtime on the entry machine and through each peer |
+| `full` | all of the lifecycle cells plus `FX1` |
+
+## Prerequisites
+
+The run is an operator's act, not the build's. Before a run, on the entry
+machine:
+
+- **A principal for the suite.** A token file the harness reads
+  (`MUSTER_E2E_TOKEN_FILE`, default `~/.config/muster/agents/muster-e2e.token`).
+- **Its grants.** The core four — `read`, `create`, `send`, `close` — must be
+  present or the run stops at `P5`: nothing can be tested without them.
+  - `relay` is needed to exercise any peer; without it every peer's cells are
+    skipped with that reason.
+  - `interrupt`, `model` and `effort` are needed for `L7`, `L6` and the switch
+    cases in `full`; a missing one skips just that case.
+  - `record`, `rename` and `label` are needed for `L4`, `L5a` and `L5b`.
+- **The peer's principals.** The entry reads each peer's `grantsToMe` and only
+  trusts it when it is not `assumed`. An `assumed` peer is one the entry could
+  not vouch for — not one that refused — so it skips nothing: the peer's calls
+  decide, and a relayed call whose grant is refused skips with the service's own
+  message. A peer that has listed the suite principal and is missing a core
+  grant has the cells that need it skipped.
+- **Same user as the service.** The scratch directories and the process probe
+  read the service user's own processes; run it as that user.
+- **`ssh` to each peer** for the checks that look at a remote machine's
+  processes, working directory and files (`MUSTER_E2E_<ID>_SSH`). The identity
+  must work non-interactively.
+- **Both shipped runtimes on the entry**, each enabled with a usable
+  credential, and a model named for each with a credential
+  (`MUSTER_E2E_MODEL_<RUNTIME>` when the alias search cannot pick one).
+
+## Environment
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `MUSTER_E2E_LIVE` | The gate. `1` runs; anything else exits 0 after printing one line | unset |
+| `MUSTER_E2E_URL` | The entry machine's own service | required |
+| `MUSTER_E2E_TOKEN_FILE` | The suite principal's token file | `~/.config/muster/agents/muster-e2e.token` |
+| `MUSTER_E2E_REPORT_DIR` | Where the report is written | the user cache's `muster-e2e/<run id>` |
+| `MUSTER_E2E_TIER` | `smoke` or `full` | `smoke` |
+| `MUSTER_E2E_EXPECT` | Comma-separated peer ids to require; empty means all | empty |
+| `MUSTER_E2E_SWEEP_AGE` | Age at which a leftover session is swept | `90m` |
+| `MUSTER_E2E_<ID>_CWD` | An existing, writable scratch base on that machine | the service user's cache |
+| `MUSTER_E2E_<ID>_URL` | That machine's own service (so the harness can read its runtimes directly) | unset |
+| `MUSTER_E2E_<ID>_TOKEN_FILE` | That machine's own token file | unset |
+| `MUSTER_E2E_<ID>_SSH` | An ssh destination for that machine | unset |
+| `MUSTER_E2E_<ID>_OS` | `linux` or `darwin` | asked for where possible |
+| `MUSTER_E2E_MODEL_<RUNTIME>` | The model id to use for that runtime | the cheapest usable alias |
+| `MUSTER_E2E_VERSION_<ID>_<RUNTIME>` | The runtime version, for a fixture filename | `unknown` |
+
+A missing per-machine value degrades a check to a reasoned skip rather than a
+failure. Two machine ids that normalise to the same key is a configuration
+error and stops the run — their settings cannot be told apart.
+
+## Running it
+
+Smoke, with a live token on the entry machine:
+
+```sh
+MUSTER_E2E_LIVE=1 go test -tags live -count=1 -v -timeout 20m ./e2e/live/
+```
+
+`full` is the same command with `MUSTER_E2E_TIER=full` and `-timeout 60m`.
+
+Both flags are load-bearing:
+
+- **`-count=1`** disables the test cache. A cached `ok` would claim a live run
+  that never happened. The harness refuses to run without it.
+- **`-timeout`** must cover the whole suite, because it makes real calls with
+  real waits. The harness reads it and reserves three minutes to clean up; too
+  short a budget exits non-zero *before* contacting the service, naming the
+  tier's minimum.
+
+Without `MUSTER_E2E_LIVE=1` the same command compiles and exits 0 after printing
+one line, so a stray `-tags live` in a script is harmless.
+
+## Reading the report
+
+Two files are written under the report directory:
+
+- **`report.json`** — the full record, in a machine- and credential-carrying
+  shape. **It stays on the machine.** It is rewritten incomplete after every
+  case and completed at the end, so a killed run still leaves what it learned.
+- **`report.md`** — the same findings with machine ids reduced to `machine-a`,
+  `machine-b`, and URLs, ssh destinations, home directories and scratch paths
+  removed. **This is the file safe to attach to an issue.**
+
+The exit status is non-zero iff any case `fail`ed or an `xfail` unexpectedly
+passed (an `xpass`), or a fatal preflight check stopped the run. A run where no
+cell reached a real pass prints its own failure rather than a green tick.
+
+## Ledger
+
+`e2e/live/ledger.json` records known failures so they do not have to fail the
+run while they are understood and tracked. Each entry names a `case` (a
+five-segment key, one `*` per segment), a `kind`, and either an `issue`
+(`xfail`) or an `owner`, `since`, `until` and `reason` (`quarantine`):
+
+- `xfail` — expects a failure: a failure is reported as `xfail #<issue>`, a
+  pass as `xpass`.
+- `quarantine` — a failure is reported as quarantined and does not fail the
+  run; a pass is a normal pass; past its `until` (inclusive) it fails again as
+  `quarantine expired`.
+
+The first matching entry in file order wins. A malformed entry is a
+configuration error, not a silent ignore.
+
+## Fixtures
+
+`FX1` (only in `full`) opens one session and exports what a runtime actually
+produced: a `record` and a `turns` file per runtime and version, under
+`<report>/fixtures/`. They go through the kit normaliser, which keeps a small
+allow-list of fields and replaces everything else, then a guard that fails the
+case if the output still carries the run's nonce, the scratch directory, the
+home directory or the token. The result is meant to be a language-independent
+comparison point ("these bytes, at this version"), not a transcript.
+
+The version in the filename comes from
+`MUSTER_E2E_VERSION_<ID>_<RUNTIME>`, else `unknown`; a runtime launched through
+an interpreter reads `unknown` until the variable is set.
+
+## Cost
+
+Every cell opens one or more real sessions and sends real prompts, so a run
+spends real tokens and creates real state. `full` exercises interrupt, model and
+effort and is the expensive one. The suite closes what it opens and sweeps
+sessions a previous run left behind, but it does not delete the runtime's own
+per-directory records (trust, transcripts).

@@ -232,6 +232,7 @@ Which of these you are building decides where to start in
 | Install it on a new machine | [`docs/install.md`](docs/install.md) — from nothing to a running service, ending with `muster doctor` |
 | Deploy it | [`docs/deploy.md`](docs/deploy.md) — from a merged commit to a service that already runs |
 | Release it | [`docs/release-host.md`](docs/release-host.md) — how a final reaches the release host as well as npm, and the one-time setup |
+| Run the live end-to-end suite | [`docs/live-suite.md`](docs/live-suite.md) — prerequisites, tiers, environment, reading the report |
 | Read what changed between releases | [`docs/release-notes.md`](docs/release-notes.md) — deprecations and behaviour changes, by version |
 | Declare a machine-wide session identity | [`docs/session-identity.md`](docs/session-identity.md) — `sessionEnv`, precedence against a caller, verification |
 | See what this is positioned against | [`docs/positioning.md`](docs/positioning.md) — a survey of comparable projects: category, what turned out rare, trajectory |
