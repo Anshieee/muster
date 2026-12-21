@@ -214,7 +214,7 @@ func TestRelaunch_OneXDoesNotCallTheWire2Hooks(t *testing.T) {
 	restoreStart, restoreRelaunch := wire2StartHook, wire2RelaunchHook
 	// Return nil, so the absence of a call is what the assertions test, not a
 	// failure the hook happened to cause.
-	wire2StartHook = func(context.Context, *server) error {
+	wire2StartHook = func(context.Context, *Driver, *server) error {
 		startCalls++
 		return nil
 	}

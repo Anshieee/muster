@@ -410,3 +410,67 @@ func TestIntegration_ARealRuntimeAcceptsTheWrittenSignInAndTheFileFollowsARenewa
 		t.Fatalf("after the renewal %+v", e)
 	}
 }
+
+// A renewal reaches a live 2.x session over the credential routes, not the file
+// (muster #702): a 2.x server read the sign-in file once and keeps the value in
+// its own database (docs/adr/575), so a rewrite would not reach it. The renewed
+// token is stored as a new active credential and the one it replaces is deleted,
+// the same shape a start's delivery leaves — asserted here without a runtime
+// process, since what is under test is the wire the renewal sends.
+func TestGrant_ARenewalIsStoredOnALive2xSession(t *testing.T) {
+	g := newFakeGrants("ACCESS-ONE")
+	rec := &credentialRecorder{reply: func(method, path string) (int, string) {
+		switch {
+		case method == "GET" && path == "/api/credential":
+			return 200, `{"data":[{"id":"` + oldCredentialID + `","integrationID":"openai","active":true}]}`
+		case method == "POST" && path == "/api/credential":
+			return 200, `{"data":{"id":"accepted","active":true}}`
+		case method == "DELETE" && path == "/api/credential/"+oldCredentialID:
+			return 204, ""
+		}
+		t.Errorf("the driver asked %s %s, which the test script does not answer", method, path)
+		return 500, `{}`
+	}}
+	d, srv := newCredentialRig(t, g, rec, nil)
+	srv.credential = fleet.CredentialSubscription
+	// A live 2.x session, tracked the way a start tracks one but with no process.
+	d.mu.Lock()
+	d.live[srv] = struct{}{}
+	d.mu.Unlock()
+	t.Cleanup(func() { d.mu.Lock(); delete(d.live, srv); d.mu.Unlock() })
+
+	g.rotate("ACCESS-TWO")
+
+	calls := rec.recorded()
+	var posted string
+	replacedDeleted := false
+	for _, c := range calls {
+		switch {
+		case c.method == "POST" && c.path == "/api/credential":
+			posted = c.body
+		case c.method == "DELETE" && c.path == "/api/credential/"+oldCredentialID:
+			replacedDeleted = true
+		}
+	}
+	if posted == "" {
+		t.Fatalf("the renewal stored nothing on the live 2.x session: %+v", calls)
+	}
+	var sent struct {
+		Value struct {
+			Access  string `json:"access"`
+			Refresh string `json:"refresh"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(posted), &sent); err != nil {
+		t.Fatalf("the store body is not JSON: %q (%v)", posted, err)
+	}
+	if sent.Value.Access != "ACCESS-TWO" {
+		t.Errorf("stored access = %q, want the renewed token", sent.Value.Access)
+	}
+	if sent.Value.Refresh != grant.Placeholder {
+		t.Errorf("stored refresh = %q, want the placeholder: a session is never handed a refresh token", sent.Value.Refresh)
+	}
+	if !replacedDeleted {
+		t.Errorf("the credential the renewal replaced was not deleted: %+v", calls)
+	}
+}

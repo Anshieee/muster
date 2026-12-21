@@ -157,35 +157,56 @@ func writeAuthFile(path string, entries map[string]json.RawMessage) error {
 }
 
 // pushAccess is the subscription: the access token changed, so every live
-// session's file is rewritten in place. A failure on one session is said and does
+// session is given the new one in place. A failure on one session is said and does
 // not stop the others; a session that missed it keeps a token that is good until
 // its own expiry, and the next change reaches it.
+//
+// muster #702: how a session is reached depends on its wire — a 1.x server is sent
+// a rewritten file, a 2.x one a store over the credential routes
+// (renewSessionGrant). Both are collected under the lock, then reached one at a
+// time outside it.
 func (d *Driver) pushAccess(a grant.Access) {
 	if !d.grantUsable() {
 		return
 	}
 	d.mu.RLock()
-	dirs := make([]string, 0, len(d.live))
+	servers := make([]*server, 0, len(d.live))
 	for s := range d.live {
 		// muster #458: only a session the service put on the subscription holds its
 		// token. One on an API key was given no sign-in, and a rewrite here would
 		// hand it the other account.
 		if s.dir != "" && s.credential == fleet.CredentialSubscription {
-			dirs = append(dirs, s.dir)
+			servers = append(servers, s)
 		}
 	}
 	d.mu.RUnlock()
 	wrote := 0
-	for _, dir := range dirs {
-		if err := writeSessionAuth(dir, a, false); err != nil {
+	for _, s := range servers {
+		if err := d.renewSessionGrant(s, a); err != nil {
 			d.say("opencode: could not update a session's openai sign-in: %v", err)
 			continue
 		}
 		wrote++
 	}
-	if len(dirs) > 0 {
-		d.say("opencode: the openai access token was renewed; %d of %d live sessions have it", wrote, len(dirs))
+	if len(servers) > 0 {
+		d.say("opencode: the openai access token was renewed; %d of %d live sessions have it", wrote, len(servers))
 	}
+}
+
+// renewSessionGrant gives one live session a current access token. On 1.x the
+// session's file is rewritten in place — its server reads the file before every
+// request. On 2.x the file is read only once (docs/adr/575), so the token is
+// stored over the credential routes instead, bounded so a runtime that accepts and
+// never answers cannot hold the refresher goroutine. The 2.x path re-reads the
+// machine's current token inside the server's credential lock (storeWire2SignIn),
+// so the a this caught is only what the 1.x path writes.
+func (d *Driver) renewSessionGrant(s *server, a grant.Access) error {
+	if s.wire != wire2 {
+		return writeSessionAuth(s.dir, a, false)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wire2CredentialTimeout)
+	defer cancel()
+	return d.storeWire2SignIn(ctx, s)
 }
 
 // catchUpGrant closes the window between a start writing its auth file and the

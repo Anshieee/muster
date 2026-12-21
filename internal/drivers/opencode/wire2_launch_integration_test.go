@@ -20,6 +20,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/grant"
 	"github.com/futurelastic/muster/internal/sandbox"
 )
 
@@ -253,6 +254,37 @@ func v2StubEnv(t *testing.T, stub *v2Stub, allowShell bool) map[string]string {
 				"limit": map[string]any{"context": 100000, "output": 4000}}},
 		}},
 		"model": "stub/m", "small_model": "stub/m",
+	}
+	if allowShell {
+		cfg["permission"] = map[string]any{"bash": "allow"}
+	}
+	raw, _ := json.Marshal(cfg)
+	return map[string]string{
+		"OPENCODE_CONFIG_CONTENT":     string(raw),
+		"OPENCODE_DISABLE_AUTOUPDATE": "1",
+	}
+}
+
+// v2OpenAIStubEnv points the runtime's OWN `openai` provider at the stub, so a
+// turn on the subscription's provider reaches the stub and its Authorization
+// header carries whatever credential the server holds (muster #702). No key is
+// set: the credential the driver stores is the only one, which is the point. It
+// declares no other provider, so a turn that cannot be sent to the stub fails
+// visibly rather than quietly running on some other provider.
+//
+// The runtime may refuse to move `openai` off its own base URL — a signed-in
+// session was measured serving from the codex URL (docs/adr/575 §3) — in which
+// case no request reaches the stub and the caller falls back to the credential
+// list, saying what it tried.
+func v2OpenAIStubEnv(t *testing.T, stub *v2Stub, allowShell bool) map[string]string {
+	t.Helper()
+	cfg := map[string]any{
+		"provider": map[string]any{"openai": map[string]any{
+			"options": map[string]any{"baseURL": stub.URL + "/v1"},
+			"models": map[string]any{"m": map[string]any{"name": "m", "tool_call": true,
+				"limit": map[string]any{"context": 100000, "output": 4000}}},
+		}},
+		"model": "openai/m", "small_model": "openai/m",
 	}
 	if allowShell {
 		cfg["permission"] = map[string]any{"bash": "allow"}
@@ -521,7 +553,7 @@ func TestV2Wire_AFailedSigninHookStopsTheStart(t *testing.T) {
 	sentinel := errors.New("wire2 start hook refused")
 	startedPid := 0
 	restore := wire2StartHook
-	wire2StartHook = func(_ context.Context, srv *server) error {
+	wire2StartHook = func(_ context.Context, _ *Driver, srv *server) error {
 		startedPid = srv.proc.pid()
 		return sentinel
 	}
@@ -962,5 +994,314 @@ func TestV2Wire_OperatorAgentPermissionOrderSurvivesTheMarker(t *testing.T) {
 	}
 	if allow > deny {
 		t.Errorf("the `shell *` deny rule (at %d) comes before the `shell git push *` allow rule (at %d): the readiness marker reordered the agent's permission map, and the last match wins, so this grants the push the operator refused", deny, allow)
+	}
+}
+
+// ---- 15. the credential delivery on a live 2.x server (muster #702) ------------
+//
+// These drive the driver's own start against the REAL 2.x binary and then read the
+// server's own credential routes, so what is asserted is what the runtime holds,
+// not what the driver says it stored. The sign-in file is read too: on 2.x it is
+// only ever removed, never written (applyCredential).
+
+// v2CodexURL is where a signed-in `openai` serves from (docs/adr/575 §3). After a
+// delivered sign-in the runtime reports it; after the sign-in is removed it should
+// stop.
+const v2CodexURL = "https://chatgpt.com/backend-api/codex"
+
+// v2ProviderCodex reports whether an /api/provider answer has openai serving from
+// the codex base URL the store's method and account id make it use.
+func v2ProviderCodex(raw []byte) bool { return strings.Contains(string(raw), v2CodexURL) }
+
+// v2StoredAccess is the access token of the openai credential the running server
+// holds, and whether it holds one. The list carries every stored secret in clear
+// (docs/adr/575 §3), so it is decoded here and never printed; the active credential
+// wins when more than one is listed.
+func v2StoredAccess(t *testing.T, srv *server) (string, bool) {
+	t.Helper()
+	code, raw, err := v2Call(srv, "GET", "/api/credential", nil)
+	if err != nil {
+		t.Fatalf("GET /api/credential: %v", err)
+	}
+	if code != 200 {
+		t.Fatalf("GET /api/credential: status %d", code)
+	}
+	var listed struct {
+		Data []struct {
+			IntegrationID string `json:"integrationID"`
+			Active        bool   `json:"active"`
+			Value         struct {
+				Access string `json:"access"`
+			} `json:"value"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		t.Fatalf("GET /api/credential is not the `{data:[...]}` object the driver decodes: %v", err)
+	}
+	var anyOpenai string
+	for _, c := range listed.Data {
+		if c.IntegrationID != wire2ProviderIntegration {
+			continue
+		}
+		if c.Active {
+			return c.Value.Access, true
+		}
+		anyOpenai = c.Value.Access
+	}
+	if anyOpenai != "" {
+		return anyOpenai, true
+	}
+	return "", false
+}
+
+// v2WaitFor GETs path until ok accepts an answer or limit runs out. Unlike v2Poll it
+// does not fail on timeout, so a caller can report what it saw instead of aborting.
+func v2WaitFor(t *testing.T, srv *server, path string, ok func([]byte) bool, limit time.Duration) ([]byte, bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	var last []byte
+	for time.Now().Before(deadline) {
+		code, raw, err := v2Call(srv, "GET", path, nil)
+		if err == nil && code == 200 {
+			last = raw
+			if ok(raw) {
+				return raw, true
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return last, false
+}
+
+// v2WaitStubHits waits until the stub has seen atLeast provider requests.
+func v2WaitStubHits(t *testing.T, stub *v2Stub, atLeast int, limit time.Duration) bool {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		if stub.requests() >= atLeast {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
+}
+
+// A renewal reaches a live session's server, and the renewed token is the one the
+// next turn uses — not only a value in the credential list. On 1.x the file is
+// rewritten and the runtime reads it again before every request (grant.go); on 2.x
+// the file is read once (docs/adr/575 §3), so the token has to be STORED, and this
+// is the test that the store takes effect on the turn after it.
+func TestV2Wire_ARenewedTokenIsUsedOnTheNextTurn(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+
+	stub := newV2Stub(t)
+	g := newFakeGrants("ACCESS-ONE")
+	// The driver's log is silenced here; the last test asserts no token reaches it.
+	d, _ := v2LaunchDriver(t, bin, WithGrant(g), WithLogf(func(string, ...any) {}))
+
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "renewed token",
+		Env:  v2OpenAIStubEnv(t, stub, true),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	if srv.credential != fleet.CredentialSubscription {
+		t.Fatalf("the session runs on %q, want the subscription", srv.credential)
+	}
+	if got, ok := v2StoredAccess(t, srv); !ok || got != "ACCESS-ONE" {
+		t.Fatalf("the started server does not hold the token as delivered (ok=%v)", ok)
+	}
+
+	// A first turn on the token as delivered. It is not required to reach the stub,
+	// but when it does it carries the token the server held then.
+	id := v2Create2x(t, srv, cwd)
+	v2Prompt2x(t, srv, id, "first turn")
+	firstHit := v2WaitStubHits(t, stub, 1, 45*time.Second)
+
+	// The renewal: pushAccess stores the new token over the credential routes, the
+	// same path a live renewal takes.
+	g.rotate("ACCESS-TWO")
+	v2Poll(t, srv, "/api/credential", 30*time.Second, func(raw []byte) bool {
+		return strings.Contains(string(raw), "ACCESS-TWO")
+	})
+	if got, ok := v2StoredAccess(t, srv); !ok || got != "ACCESS-TWO" {
+		t.Fatalf("the server holds %q after the renewal, want ACCESS-TWO (ok=%v)", got, ok)
+	}
+
+	// The next turn must carry the renewed token to the provider.
+	before := stub.requests()
+	v2Prompt2x(t, srv, id, "second turn")
+	if !v2WaitStubHits(t, stub, before+1, 45*time.Second) {
+		what := "no turn after the renewal reached the stub"
+		if !firstHit {
+			what = "no turn at all reached the stub"
+		}
+		t.Logf("%s: the runtime could not be pointed at the stub for openai (tried "+
+			"provider.openai.options.baseURL=%s/v1 with model openai/m), so this asserts the credential "+
+			"list only — the renewed token is stored and current there", what, stub.URL)
+		return
+	}
+	if got := stub.lastAuthToken(); got != "ACCESS-TWO" {
+		t.Errorf("the turn after the renewal carried %q to the provider, want the renewed token: the running "+
+			"server kept the token the renewal replaced", got)
+	}
+}
+
+// A session off the subscription holds no sign-in: the start removes every openai
+// credential the server has, and openai stops serving from the codex base URL the
+// sign-in made it use.
+func TestV2Wire_ARemovedSignInIsGone(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+
+	stub := newV2Stub(t)
+	g := newFakeGrants("ACCESS-ONE")
+	d, _ := v2LaunchDriver(t, bin, WithGrant(g), WithLogf(func(string, ...any) {}))
+
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "removed sign-in",
+		Env:  v2OpenAIStubEnv(t, stub, false),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	if _, ok := v2StoredAccess(t, srv); !ok {
+		t.Fatal("the sign-in was not delivered, so there is nothing for the removal to take away")
+	}
+	// The delivered sign-in really took effect, so the revert below is the removal's
+	// doing and not a provider that never used the credential. `location` is an
+	// object: `?location=<dir>` is refused (`400 Expected object at ["location"]`),
+	// `?location[directory]=<dir>` is the form that answers 200 (measured on 2.6.6).
+	providerPath := "/api/provider?location[directory]=" + url.QueryEscape(cwd)
+	if _, ok := v2WaitFor(t, srv, providerPath, v2ProviderCodex, 30*time.Second); !ok {
+		t.Fatalf("the delivered sign-in never made openai serve from %s, so the revert below proves nothing", v2CodexURL)
+	}
+
+	// The start a session off the subscription makes: srv.credential is what the plan
+	// decides for the kind, and the hook removes every sign-in for a kind that is not
+	// the subscription (deliverWire2Credential).
+	srv.credential = fleet.CredentialAPIKey
+	if err := deliverWire2Credential(ctx, d, srv); err != nil {
+		t.Fatalf("deliverWire2Credential (removal): %v", err)
+	}
+	if _, ok := v2StoredAccess(t, srv); ok {
+		t.Error("the server still holds an openai credential after the removal")
+	}
+	if _, ok := v2WaitFor(t, srv, providerPath, func(raw []byte) bool { return !v2ProviderCodex(raw) }, 30*time.Second); !ok {
+		t.Errorf("openai still serves from %s after the sign-in was removed", v2CodexURL)
+	}
+}
+
+// A 1.19.x subscription session relaunched on 2.x off the subscription leaves no
+// token behind: the file's stale entry is removed (the 2.x server reads the file
+// only once, so a sign-in left there would be read by a server that started before
+// the wire changed, docs/adr/575 §3), and the running server holds none.
+func TestV2Wire_RelaunchOffTheSubscriptionHoldsNoToken(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// No grant: this driver runs the session on an API key, off the subscription.
+	d, root := v2LaunchDriver(t, bin)
+
+	// The directory a 1.19.x subscription session left, carrying the sign-in in its
+	// auth.json — the file 2.x reads only once.
+	dir, err := sessionDirs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSessionAuth(dir, grant.Access{Token: "STALE-ACCESS", AccountID: "acct-1", ExpiresAt: time.Now().Add(time.Hour)}, true); err != nil {
+		t.Fatalf("writing the fixture sign-in: %v", err)
+	}
+	if _, ok := readSessionAccess(dir); !ok {
+		t.Fatal("the fixture did not leave a sign-in in the session's auth.json")
+	}
+
+	srv, err := d.startServerIn(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(t.TempDir()),
+		Name: "relaunch off the subscription",
+		Env:  map[string]string{"OPENAI_API_KEY": "sk-test-key"},
+	}, dir, "")
+	if err != nil {
+		t.Fatalf("startServerIn (relaunch): %v", err)
+	}
+	if srv.credential != fleet.CredentialAPIKey {
+		t.Fatalf("the relaunched session runs on %q, want an API key (off the subscription)", srv.credential)
+	}
+	// The 1.x sign-in is gone from the file as well as absent from the server.
+	if access, ok := readSessionAccess(dir); ok {
+		t.Errorf("the relaunch off the subscription left a sign-in in the session's auth.json (present=%v)", access != "")
+	}
+	if _, ok := v2StoredAccess(t, srv); ok {
+		t.Error("the server holds an openai credential for a session off the subscription")
+	}
+}
+
+// The credential list and the store body both carry the access token in clear
+// (docs/adr/575 §3), and the driver's log and its errors must never carry it: a
+// secret in a log line is a secret on a disk the operator never chose.
+func TestV2Wire_NoSecretInLogsOrErrors(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	stub := newV2Stub(t)
+	const token = "ACCESS-SECRET-0123456789abcdef"
+	g := newFakeGrants(token)
+	var mu sync.Mutex
+	var logged bytes.Buffer
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		fmt.Fprintf(&logged, format+"\n", args...)
+		mu.Unlock()
+	}
+	d, _ := v2LaunchDriver(t, bin, WithGrant(g), WithLogf(logf))
+
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "no secret in logs",
+		Env:  v2OpenAIStubEnv(t, stub, false),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	// The control: the token really reached the running server, so its absence
+	// from the logs below is the logs leaving it out and not the token never
+	// having been in play.
+	if got, ok := v2StoredAccess(t, srv); !ok || got != token {
+		t.Fatalf("the delivered token is not on the running server, so its absence from the logs proves nothing (ok=%v)", ok)
+	}
+
+	// The runtime's own log, at this point of the run.
+	logPath := filepath.Join(runtimeLogDir(srv.dir), runtimeLogName)
+	if raw, err := os.ReadFile(logPath); err == nil && strings.Contains(string(raw), token) {
+		t.Errorf("the runtime log holds the access token the credential list carries in clear")
+	}
+
+	// A failure while the secret is in play: the store the driver would make against
+	// a server that is gone. Its error must not carry the token either.
+	srv.teardown()
+	err = d.storeWire2SignIn(ctx, srv)
+	if err == nil {
+		t.Fatal("the store against a stopped server did not fail, so the error path was not exercised")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Errorf("the error from a failed store carries the access token: %v", err)
+	}
+
+	mu.Lock()
+	out := logged.String()
+	mu.Unlock()
+	if strings.Contains(out, token) {
+		t.Errorf("the driver's log carries the access token:\n%s", out)
 	}
 }
