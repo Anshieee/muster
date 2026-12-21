@@ -2770,6 +2770,13 @@ title sync, finishing a stranded delivery, remote control) is not caller input a
 The client-side half of the contract — when a sweep may act on `done` — is session-abstraction.md
 §2.1.
 
+`done`, `idle-close=<minutes>` and `keep` are also read by the service's **closer** (muster #694),
+which closes a session that is `done` and quiet, or past its idle lease, unless it is kept or one of
+the vetoes in session-abstraction.md §2.1 holds. `GET /v1/health` carries a `closer` block
+(`mode`, `doneIdle`, `closed`, and in `dry-run` the sessions it `wouldClose`) while the closer is not
+off; the operator sets it with `FLEET_AUTO_CLOSE` (`on` — the default — `off` or `dry-run`) and
+`FLEET_DONE_IDLE`.
+
 It needs the **`label` grant** (§5), not `rename`. Rename changes the handle
 every other caller addresses a session by; a label changes nothing anyone
 addresses anything by, and a session labelling *itself* once it knows its work
@@ -3921,7 +3928,7 @@ resumption needs no client code. The server honours that header when no
 |---|---|
 | `session.created` | full session |
 | `session.state` | ref + `SessionState` — fired on any **material** change, not only a change of `status`. It is also fired when a session's `agent` is first observed or changes (muster #573) even though nothing in `state` moved: the runtime shows its `--agent` only once it is running, some moments after the session appears. That frame (and a state frame sent at the same moment) adds `agent` and `pins`, the same values as the session's own fields; they are **absent, never empty, on every other frame** — absent means "not stated here", not "none" |
-| `session.closed` | ref + final state, plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read |
+| `session.closed` | ref + final state, plus `reason` (`done` or `idle-lease`) and `principal` (`muster`) when this service's own closer ended the session (muster #694; absent on any other close), plus `finalUsage` (muster #485) when the driver read a figure: the same object as a closed record's `usage`, so a consumer summing spend off the feed does not wait for a listing. It is a separate key from `state.usage` on purpose — that block is a live sample, this is the last word — and is absent, never zero, when nothing was read |
 | `session.renamed` | `{ "machine", "from", "to", "startedAt"?, "corroboration" }` — a session's **id** changed (session-abstraction.md §3's `rename`); a subscriber filtering by id must re-key on `to` or it silently stops matching a session that is still alive |
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
 | `session.record` | `{ "ref", "startedAt"?, "cursor" }` — a session's **record** grew (muster #444). A reference and the cursor `GET …/record` would answer as `next` at that moment; **never content**, and these are the only keys |
