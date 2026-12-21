@@ -84,7 +84,10 @@ func TestIntegration_The2xCredentialRoutes(t *testing.T) {
 	// base URL and carries the account header for this session's directory. Both are
 	// waited for — the runtime may publish the change a moment after the store.
 	const codexURL = "https://chatgpt.com/backend-api/codex"
-	providerPath := "/api/provider?location=" + session
+	// `location` is an object: `?location=<dir>` is refused with
+	// `400 Expected object at ["location"]`, `?location[directory]=<dir>` is the
+	// form that answers 200 (measured on 2.6.6).
+	providerPath := "/api/provider?location[directory]=" + session
 	providerWanted := func(raw []byte) bool {
 		return strings.Contains(string(raw), codexURL) && strings.Contains(string(raw), "chatgpt-account-id")
 	}

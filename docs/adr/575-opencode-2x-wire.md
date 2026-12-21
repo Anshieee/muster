@@ -154,8 +154,10 @@ restart (the first value stays in the server's database). The 2.x routes:
 - remove: `DELETE /api/credential/{id}` → `204`; the list is empty after.
 - measured effect: a stored sign-in makes `openai` appear with base URL
   `https://chatgpt.com/backend-api/codex` and a `chatgpt-account-id` request header; the
-  provider and integration routes report it against the project's directory
-  (`location`). Removing the credential takes both away.
+  provider and integration routes report it against the project's directory. The provider
+  route's `location` is an **object**: `GET /api/provider?location=<dir>` is refused with
+  `400 Expected object at ["location"]`, while `GET /api/provider?location[directory]=<dir>`
+  answers `200`. Removing the credential takes both away.
 - **`GET /api/credential` returns every stored secret in clear** to whoever holds the server
   password. The password is the driver's own, but a driver that logs this route's body, or a
   second client of the server, reads the tokens.

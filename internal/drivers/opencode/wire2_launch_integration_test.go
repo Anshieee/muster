@@ -1177,8 +1177,10 @@ func TestV2Wire_ARemovedSignInIsGone(t *testing.T) {
 		t.Fatal("the sign-in was not delivered, so there is nothing for the removal to take away")
 	}
 	// The delivered sign-in really took effect, so the revert below is the removal's
-	// doing and not a provider that never used the credential.
-	providerPath := "/api/provider?location=" + url.QueryEscape(cwd)
+	// doing and not a provider that never used the credential. `location` is an
+	// object: `?location=<dir>` is refused (`400 Expected object at ["location"]`),
+	// `?location[directory]=<dir>` is the form that answers 200 (measured on 2.6.6).
+	providerPath := "/api/provider?location[directory]=" + url.QueryEscape(cwd)
 	if _, ok := v2WaitFor(t, srv, providerPath, v2ProviderCodex, 30*time.Second); !ok {
 		t.Fatalf("the delivered sign-in never made openai serve from %s, so the revert below proves nothing", v2CodexURL)
 	}
