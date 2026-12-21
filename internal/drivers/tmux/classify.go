@@ -1651,7 +1651,9 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	// screen report one question and one nonce. A capture that itself cuts the
 	// dialog off above its opening rule keeps the last few rows as it always did
 	// — except for a tool-permission dialog, whose own footer anchors the
-	// question from the top of the capture and marks it partial (muster#581).
+	// question from the top of the capture and marks it partial (muster#581),
+	// and a dialog with no header or divider but a known opening rule, which is
+	// anchored at that rule (muster#661, below).
 	keep := unanchoredQuestionRows
 	if headerRow >= 0 {
 		keep = maxQuestionRows
@@ -1669,6 +1671,18 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		if ruleSeen {
 			question = question[min(bodyStart, len(question)):]
 		}
+		keep = maxQuestionRows
+	} else if ruleSeen && structural && !hasPane && (!footer || footerAdjacent) {
+		// A dialog with an opening rule but no header, dashed divider or
+		// tool-permission footer still knows where its question starts
+		// (muster#661). Its contiguous numbered run is the structure licence
+		// the parser already accepts; a footer read on the screen must be the
+		// run's own (directly under it, #382) or there is nothing that says
+		// this run is the live dialog. The rows from the opening rule down to
+		// the options are the question, so a bound of three no longer reports
+		// it from part-way through a wrapped paragraph. Rows above the rule are
+		// transcript and stay out (#322, #358).
+		question = question[min(bodyStart, len(question)):]
 		keep = maxQuestionRows
 	}
 	if n := len(question); n > keep {
@@ -2099,20 +2113,31 @@ func unnumberedMenu(lines []string) *fleet.SessionPrompt {
 	}
 
 	// The question: the last few non-blank rows above the block, stopping at
-	// a rule — the same "last couple of lines" parsePrompt keeps.
+	// a rule — the same "last couple of lines" parsePrompt keeps. A row still
+	// standing above the three kept is a question the reader cut, so the
+	// prompt says so rather than presenting the tail as the whole ask
+	// (muster#661).
 	var question []string
-	for i := start - 1; i >= 0 && len(question) < 3; i-- {
+	partial := false
+	for i := start - 1; i >= 0; i-- {
 		if isRule(lines[i]) {
 			break
 		}
-		if line := strings.TrimSpace(lines[i]); line != "" {
-			question = append([]string{line}, question...)
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
 		}
+		if len(question) == unanchoredQuestionRows {
+			partial = true
+			break
+		}
+		question = append([]string{line}, question...)
 	}
 	p.Question = strings.Join(question, " ")
 	if len(question) > 0 {
 		p.QuestionLines = append([]string(nil), question...)
 	}
+	p.QuestionPartial = partial
 	return p
 }
 
