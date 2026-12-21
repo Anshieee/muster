@@ -223,7 +223,7 @@ func TestCreate_ARuntimeThatKeepsDyingIsRetryable(t *testing.T) {
 	}
 	// Answers the startup version probe, then dies on every `serve`.
 	bin := filepath.Join(t.TempDir(), "opencode")
-	script := "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.0.0; exit 0; }\nexit 3\n"
+	script := "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.19.6; exit 0; }\nexit 3\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +390,7 @@ func TestCreate_ARuntimeThatCannotBeRunIsUnsupported(t *testing.T) {
 		t.Skip("the stand-in runtime is a shell script")
 	}
 	bin := filepath.Join(t.TempDir(), "opencode")
-	script := "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.0.0; exit 0; }\nexit 3\n"
+	script := "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.19.6; exit 0; }\nexit 3\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

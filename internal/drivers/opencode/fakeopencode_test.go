@@ -64,7 +64,15 @@ func TestMain(m *testing.M) {
 					time.Sleep(10 * time.Millisecond)
 				}
 			}
-			fmt.Println("fake-opencode 0.0.0")
+			// muster #667: the version the stand-in reports is a supported one
+			// by default, so every other test goes on as it did. A test that is
+			// about an unsupported runtime sets FAKE_OPENCODE_VERSION, the same
+			// way a real binary's version is a property of the install.
+			version := os.Getenv("FAKE_OPENCODE_VERSION")
+			if version == "" {
+				version = "1.19.6"
+			}
+			fmt.Println("fake-opencode " + version)
 			os.Exit(0)
 		case sandbox.LauncherArg:
 			// muster #439: this test binary is the sandbox launcher on Linux, as the

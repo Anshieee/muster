@@ -821,11 +821,13 @@ func addToUnit(t *testing.T, f *svcFixture, vars ...operatorVar) {
 }
 
 // fakeOpencode is a binary that answers the version probe the way the runtime's
-// driver asks, so a start with the runtime switched on finds it installed.
+// driver asks, so a start with the runtime switched on finds it installed. The
+// version is one the driver supports (muster #667): an unsupported one would be
+// refused by name and never listed available.
 func fakeOpencode(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "opencode")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 1.2.3\n"), 0o755); err != nil {
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 1.19.6\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return bin

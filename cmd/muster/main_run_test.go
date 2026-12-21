@@ -38,6 +38,10 @@ func TestMain(m *testing.M) {
 	// And whether it has the agent CLI: runtime.agent-program is tested on its own
 	// with answers it is handed.
 	doctorAgentProgram = func(context.Context, string) (bool, bool) { return true, true }
+	// And what version of opencode it has: runtime.opencode.version runs the
+	// binary, so it is not asked here — the row is tested on its own with answers
+	// it is handed.
+	doctorOpencodeVersion = func(context.Context, string) (string, error) { return "opencode 1.19.6", nil }
 	// And what the host can offer as a sandbox: the real check starts a confined child
 	// on Linux and applies a profile on macOS. sandbox.host is tested on its own with
 	// reports it is handed.
