@@ -283,6 +283,16 @@ func versionSkew(m *Machines) []string {
 	return out
 }
 
+// RuntimeAvailable reports whether a runtime row's status means the runtime can
+// be used. The service writes `available`; anything else it reports (typically
+// `unavailable`) means the row's cells skip. An empty status means the service
+// reported none, which the checks have always read as fine. Both the kit's
+// CheckP3 and the preflight's own per-cell blocking read this one predicate, so
+// the word the service uses lives in exactly one place.
+func RuntimeAvailable(status string) bool {
+	return status == "" || status == "available"
+}
+
 // CheckP3 checks runtime rows: a known OS whose runtime sandbox mechanism
 // differs from what that OS confines with is fatal for the confined cells; a
 // runtime that cannot confine at all is a warning (its confined cells skip)
@@ -291,7 +301,7 @@ func versionSkew(m *Machines) []string {
 func CheckP3(rows []RuntimeRow, osByMachine map[MachineID]string) []Finding {
 	var out []Finding
 	for _, row := range rows {
-		if row.Status != "" && row.Status != "available" {
+		if !RuntimeAvailable(row.Status) {
 			out = append(out, Finding{Check: "P3", Machine: row.Machine, Runtime: row.Runtime, Warning: true,
 				Detail: "runtime unavailable: " + firstNonEmpty(row.Reason, row.Cause, row.Status)})
 			continue

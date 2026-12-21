@@ -189,6 +189,23 @@ func TestWireRuntimes(t *testing.T) {
 	}
 }
 
+// TestWireRuntimeAvailable pins the availability predicate to the service's own
+// words: what the kit calls usable must be exactly the service's `available`,
+// and its `unavailable` must not be. The preflight's per-cell blocking reads
+// this predicate, so a drift here would skip every healthy cell or run every
+// absent one.
+func TestWireRuntimeAvailable(t *testing.T) {
+	if !kit.RuntimeAvailable(string(fleet.RuntimeAvailable)) {
+		t.Errorf("kit.RuntimeAvailable(%q) = false, want true", fleet.RuntimeAvailable)
+	}
+	if kit.RuntimeAvailable(string(fleet.RuntimeUnavailable)) {
+		t.Errorf("kit.RuntimeAvailable(%q) = true, want false", fleet.RuntimeUnavailable)
+	}
+	if !kit.RuntimeAvailable("") {
+		t.Errorf("kit.RuntimeAvailable(%q) = false, want true (no status reported)", "")
+	}
+}
+
 // TestWireSession checks the session object: an open prompt is an OBJECT with a
 // question (not a bare string), and usage carries the token figures.
 func TestWireSession(t *testing.T) {

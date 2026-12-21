@@ -285,7 +285,7 @@ func (h *harness) p3() {
 		h.addFinding(f)
 	}
 	for _, row := range rows {
-		if row.Status != "" && row.Status != "ok" {
+		if !kit.RuntimeAvailable(row.Status) {
 			h.blockCell(row.Machine, row.Runtime,
 				"P3: runtime unavailable: "+firstNonEmpty(row.Reason, row.Cause, row.Status))
 		}
