@@ -323,6 +323,14 @@ type server struct {
 	// for memory. Written once, before the server is tracked.
 	oomBase   int64
 	oomBaseOK bool
+	// oomSettled is closed once this driver has decided whether this server's process
+	// was killed by the kernel for memory (muster #627). watchOOM is the one place
+	// that makes that decision, and it arms the channel before the server is tracked,
+	// so the two announcing paths (watchExit, busSettled) can wait on it and an OOM
+	// kill is parked before either reports the session gone. Nil for a server no
+	// decision will be made about — an adopted runtime, or a driver with no record
+	// store — and a waiter then does not wait.
+	oomSettled chan struct{}
 }
 
 // teardown stops the server's process group and removes its session-scoped
