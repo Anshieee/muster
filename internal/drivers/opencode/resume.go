@@ -245,6 +245,17 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	if err := d.checkRelaunchable(rec); err != nil {
 		return nil, nil, err
 	}
+	// muster #696: a session is relaunched onto the line of the runtime it ran
+	// on, and a session that ran on the 2.x line is NOT relaunched on a 1.19.x
+	// runtime: the two lines do not share a session store, and a start on the
+	// wrong one would hand the runtime an id its own store does not name. The
+	// refusal is one-directional (see relaunchLineRefusal): a session that ran on
+	// 1.19.x MOVES to 2.x at its first relaunch there, which is the upgrade the
+	// feature exists for. A record from before the field existed is the 1.x line,
+	// so every session created before #696 relaunches exactly as it always did.
+	if err := relaunchLineRefusal(rec, d.runtimeWireFor(ctx)); err != nil {
+		return nil, nil, err
+	}
 	// A server the previous service left running holds this database too; it was
 	// stopped by resumeOne before this was called (muster #398).
 
@@ -267,6 +278,19 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 			return nil, nil, errRuntimeLostSession
 		}
 		return nil, nil, fmt.Errorf("the runtime restarted but the session could not be read back: %w", err)
+	}
+	// muster #696: the seam a 2.x runtime's rules are re-applied through on a
+	// relaunch, after the session is read back and before the record that names
+	// this process is stamped, exactly like checkToolServers above: a failure
+	// stops the relaunch (the server is stopped and the caller does not get it).
+	// Declared in launch.go, filled by the part that owns the rules (#697). Only a
+	// 2.x server has rules to re-apply — a 1.x relaunch must never call it — so it
+	// is gated on the wire, exactly like the start hook in afterStart.
+	if wire2RelaunchHook != nil && srv.wire == wire2 {
+		if err := wire2RelaunchHook(ctx, d, srv, rec); err != nil {
+			srv.pauseForShutdown()
+			return nil, nil, err
+		}
 	}
 	d.stampProcess(rec, srv)
 	// muster #423: a process serves the session now, so the record no longer says
@@ -334,6 +358,24 @@ func (r *sessionRecord) spec() fleet.SessionSpec {
 		s.AgentSpec = &fleet.AgentSpec{Name: r.AgentSpec.Name, Access: r.AgentSpec.Access}
 	}
 	return s
+}
+
+// relaunchLineRefusal is the refusal (or nil) when rec's session is relaunched
+// by a runtime that speaks `now` (muster #696). The refusal is ONE-DIRECTIONAL:
+// a session that ran on 2.x is refused by a 1.19.x runtime — the 2.x store is
+// not the one that runtime reads, so it would not find the session — but a
+// session that ran on 1.19.x is allowed to move to 2.x, which is the upgrade
+// this feature exists for. A record from before the field existed reads as the
+// 1.x line, so every older session moves the same way. Kept a pure function of
+// the two lines so the one direction that must refuse is unit-tested without
+// starting anything.
+func relaunchLineRefusal(rec *sessionRecord, now wireProtocol) error {
+	from := wireFromRecordName(rec.Wire)
+	if from == wire2 && now != wire2 {
+		return fmt.Errorf("its record says this session ran on the %s line of the runtime, and this machine's runtime speaks the %s line; "+
+			"a session is not relaunched on the other line", from, now)
+	}
+	return nil
 }
 
 // checkRelaunchable is what a start of rec's session needs to be true before any
@@ -432,6 +474,10 @@ func (d *Driver) serverShellFor(rec *sessionRecord) *server {
 		return nil
 	}
 	srv := &server{dir: rec.Dir, credential: d.credentialOfRecord(spec, env)}
+	// muster #696: a session read back from disk speaks the wire its record kept,
+	// so a state read, an adoption probe or a revive translates against the right
+	// line. A record from before the field existed reads as the 1.x line.
+	srv.wire = wireFromRecordName(rec.Wire)
 	if spec.PermissionMode == fleet.PermissionModeBypass {
 		srv.permission = fleet.PermissionModeBypass
 	}
@@ -474,12 +520,28 @@ func (d *Driver) interruptedTurn(ctx context.Context, srv *server, id string) *f
 	}
 }
 
-// stampProcess records which process serves rec's session now.
+// stampProcess records which process serves rec's session now: its binary, its
+// pid, its port, and (muster #696) the line of the runtime it is running on. It
+// is called by both the create path and the relaunch path, so the record comes
+// to say 2.x exactly when a 2.x server is serving the session — including a
+// 1.19.x session moved to 2.x at its first relaunch there (#696), which is why
+// the line is set here and not only at create.
 func (d *Driver) stampProcess(rec *sessionRecord, srv *server) {
 	rec.Bin = d.bin
 	rec.Pid = srv.proc.pid()
 	if _, port, ok := strings.Cut(strings.TrimPrefix(srv.baseURL, "http://"), ":"); ok {
 		rec.Port, _ = strconv.Atoi(port)
+	}
+	if srv.wire == wire2 {
+		// The record comes to say 2.x exactly when a 2.x server serves the
+		// session — including a 1.19.x session moved to 2.x at its first relaunch
+		// there (#696), which is why the line is set here and not only at create.
+		rec.Wire = wire2RecordName
+	} else {
+		// A 1.x server keeps the 1.x name, so the record is explicit about the
+		// line it ran on rather than leaving the field absent for the reader to
+		// infer (the absent field still reads as 1.x for records from before #696).
+		rec.Wire = wire1RecordName
 	}
 }
 

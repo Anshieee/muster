@@ -129,9 +129,43 @@ var bypassPermissions = map[string]string{
 	"webfetch": "allow",
 }
 
-// bypassArgs are the command-line arguments a bypass session's server is started
-// with, beyond the ones every session gets.
+// bypassArgs are the command-line arguments a 1.x bypass session's server is
+// started with, beyond the ones every session gets.
 func bypassArgs() []string { return []string{pureFlag} }
+
+// disableProjectConfigEnv is how the 2.x line keeps a pre-approved session free
+// of the project's own configuration (docs/adr/575): 2.x has no --pure flag, so a
+// bypass session there is started with the project config disabled instead. The
+// runtime reads this variable as `config.project` being off, which stops it
+// loading a project's `opencode.json` — and with it any plugin or agent the
+// project names — while the session's own configuration (its permission posture
+// and the readiness marker) is still read. It is an environment variable rather
+// than an argument because 2.x decides this at startup from its environment.
+const disableProjectConfigEnv = "OPENCODE_DISABLE_PROJECT_CONFIG"
+
+// bypassSessionArgs are the extra command-line arguments a pre-approved
+// (bypass) session's server is started with on this wire (muster #283): --pure on
+// the 1.x line, nothing on the 2.x line, which has no such flag and gets its
+// guarantee from bypassSessionEnv instead. Passed on every start — a create and a
+// relaunch alike.
+func bypassSessionArgs(wire wireProtocol) []string {
+	if wire == wire1 {
+		return bypassArgs()
+	}
+	return nil
+}
+
+// bypassSessionEnv is the environment a pre-approved session's server is started
+// with beyond every session's (muster #283): the 2.x line disables the project's
+// own configuration in place of 1.x's --pure, so a plugin the project names — or
+// an agent or instruction it names — cannot load into a session whose tools are
+// already approved. The 1.x line needs nothing here: --pure is the argument.
+func bypassSessionEnv(wire wireProtocol) map[string]string {
+	if wire == wire2 {
+		return map[string]string{envKey(disableProjectConfigEnv): "1"}
+	}
+	return nil
+}
 
 // externalDirectoryRule is one pattern of the `external_directory` permission and
 // the action taken for a path it matches.

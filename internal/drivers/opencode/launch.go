@@ -16,6 +16,26 @@ import (
 // from ops.go (muster #669) so a change to how a runtime is started does not
 // collide with a change to what a session does once it is running.
 
+// wire2StartHook is the seam a runtime whose configuration must be loaded into a
+// running server — not merely written to a file before it starts — hooks into,
+// for every credential kind (muster #696). It is declared here, in launch.go, so
+// the part that owns the sign-in or the rules (#697, #702) can fill it from its
+// own file without editing the start path; the start path runs it on the 2.x
+// line after the configuration-loaded wait and stops the start if it fails
+// (afterStart below). It is nil until such a part fills it, which is the
+// ordinary case for a build that has no 2.x work in it: an unset hook is a start
+// that needs no hook, not a missing step.
+var wire2StartHook func(ctx context.Context, srv *server) error
+
+// wire2RelaunchHook is the seam a runtime whose 2.x session must be re-applied
+// to its server hooks into on a relaunch (muster #696): the rules a park-and-wake
+// drops, written back into the sense the running server reads. It is declared
+// here and run by relaunchWith (resume.go) AFTER the session is read back and
+// BEFORE the record is stamped, so a failure stops the relaunch the same way
+// checkToolServers does; the part that owns the rules (#697) fills it from
+// wire2_create.go. Nil until then, exactly like wire2StartHook above.
+var wire2RelaunchHook func(ctx context.Context, d *Driver, srv *server, rec *sessionRecord) error
+
 // startSessionServer starts the one server a session will live on: resolves
 // the session's environment (refusing before any side effect), makes its
 // scoped directory, and execs the server. The directory is removed again if
@@ -88,6 +108,23 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// is refused here, before any side effect.
 	if err := d.requireSupportedRuntime(ctx); err != nil {
 		return nil, err
+	}
+	// muster #696: which wire this start will speak. requireSupportedRuntime has
+	// already let a 2.x runtime through only under the test seam, so this is the
+	// 2.x line exactly when the version read as 2.x; otherwise the 1.x line. It
+	// is fixed once here and carried onto the server, the argv, the environment
+	// and the readiness wait, so no later step has to choose again.
+	wire := d.runtimeWireFor(ctx)
+	// muster #696 item 5: on the 2.x line the readiness route reports a version,
+	// so the version the binary reported is remembered here and checked against
+	// it once the server answers — the process listening must be the one this
+	// start resolved, not another that took the port. 1.x has no version on its
+	// readiness route, so there is nothing to compare and wantVersion stays empty.
+	wantVersion := ""
+	if wire == wire2 {
+		if v, _ := d.runtimeGate.checkForStart(ctx, d.bin, d.probeTimeout); v.set {
+			wantVersion = v.String()
+		}
 	}
 	extra, err := d.sessionEnvFor(spec)
 	if err != nil {
@@ -268,6 +305,20 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		cleanup()
 		return nil, d.invalidStart(err)
 	}
+	// muster #696: a 2.x server answers before it has loaded the configuration
+	// just written, so a start that returned there would race the window. The
+	// marker rule written into that configuration — and waited for below, once
+	// the server is up — is how the start knows the runtime is running with it.
+	// 1.x has no window and needs no marker.
+	var wireToken string
+	if wire == wire2 {
+		wireToken, err = writeWire2ReadinessMarker(dir)
+		if err != nil {
+			driver.NotePhase(ctx, phaseConfig, configuring)
+			cleanup()
+			return nil, d.invalidStart(err)
+		}
+	}
 	// muster #451: the machine's provider sign-in, as an access token only, before
 	// the server starts — the runtime decides at its start whether the provider is
 	// usable. Written on a relaunch too, so a parked session wakes with a token that
@@ -287,10 +338,24 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		cleanup()
 		return nil, d.invalidStart(err)
 	}
+	// muster #283: a pre-approved (bypass) session must not run a plugin the
+	// project it works in names — a plugin loads with every tool already
+	// approved. Which line keeps that out, and how, is the wire's own decision
+	// (permission.go): the 1.x line adds --pure, the 2.x line (no such flag)
+	// disables the project's own configuration in the environment. The tool
+	// posture itself rides in the session's own configuration either way, and
+	// the session's own config is still read, so the pre-approval is untouched.
 	if bypass {
-		args = bypassArgs()
+		args = append(args, bypassSessionArgs(wire)...)
+		for k, v := range bypassSessionEnv(wire) {
+			extra[k] = v
+		}
 	}
-	srv, err := startServer(ctx, d.bin, string(spec.Cwd), d.username, d.buildEnv(dir, extra), launch, args...)
+	// muster #696: a 2.x server authenticates as `opencode`, always, whatever
+	// user it was started with; the 1.x line uses the driver's own name. The
+	// name the process is started with and the one presented are the same.
+	user := usernameForWire(wire, d.username)
+	srv, err := startServerWire(ctx, wire, wantVersion, d.bin, string(spec.Cwd), user, d.buildEnvFor(wire, dir, extra), launch, args...)
 	if err != nil {
 		cleanup()
 		return nil, d.startFailure(err)
@@ -305,6 +370,9 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	srv.credential = cred.kind
 	srv.toolServers = toolServers.names()
 	srv.dir = dir
+	// muster #696: the marker afterStart will wait for. startServerWire already
+	// put the wire on srv.
+	srv.wireToken = wireToken
 	if !fresh {
 		// A directory that already held a session is not this call's to remove,
 		// whatever happens to the process now.
@@ -321,7 +389,16 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		}
 		return nil, &fleet.Error{Kind: fleet.ErrorUnreachable, Message: "create: this driver has been shut down", Machine: d.machine}
 	}
-	d.afterStart(ctx, srv, cred.kind, dir)
+	if err := d.afterStart(ctx, srv, cred.kind, dir); err != nil {
+		// The hook refused the start after the process was tracked. Stopped and
+		// unlisted like every other failed start; a directory that already held a
+		// session is left for the next try, a fresh one is removed.
+		srv.pauseForShutdown()
+		if fresh {
+			_ = privfs.RemoveAll(dir)
+		}
+		return nil, d.startFailure(err)
+	}
 	srv.touch(d.now()) // muster #421: a server that has just started is not idle
 	return srv, nil
 }
@@ -329,13 +406,42 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 // afterStart is the one step taken after a started server is tracked, for every
 // credential kind the session runs on. It is the seam a runtime whose sign-in
 // reaches the running server, rather than a file written before the start, hooks
-// into. For the runtime this driver supports today it does exactly what the
-// start did before it was a hook: a subscription's token is read again and
-// written if it moved; any other kind has nothing to catch up.
-func (d *Driver) afterStart(ctx context.Context, srv *server, kind fleet.CredentialKind, dir string) {
-	// muster #451: a renewal between the write above and the tracking just done
-	// reached nobody; read the token again and write it if it moved.
+// into (wire2StartHook), and the seam a runtime that needs its own configuration
+// loaded into the running server hooks into too (muster #696). It runs inside
+// startServerIn, so a create and a relaunch both gate on it: a non-nil error
+// stops the start (the caller stops the process and does not return the server),
+// which is what the relaunch path needs as much as the create path.
+//
+// muster #451: on 1.x a subscription's token is read again and written if it
+// moved, because a renewal between the write before the start and the tracking
+// just done reached nobody. Any other kind has nothing to catch up. muster #696:
+// on 2.x the same hook runs for EVERY credential kind — the runtime's own
+// configuration window has to be closed for any of them — and a hook that fails
+// stops the start.
+func (d *Driver) afterStart(ctx context.Context, srv *server, kind fleet.CredentialKind, dir string) error {
+	if srv != nil && srv.wire == wire2 {
+		// muster #696: a 2.x server answers HTTP before it has loaded this start's
+		// configuration, so a create or a turn sent now would race the window. Wait
+		// for the marker the launch wrote into that configuration to appear in what
+		// the runtime reports its agents hold. A server with no marker (a shared one)
+		// waits for nothing.
+		if srv.wireToken != "" {
+			if err := waitForConfigLoaded(ctx, srv, srv.wireToken, srv.proc.done); err != nil {
+				return err
+			}
+		}
+		// The every-kind start hook, for the part that fills it (#697, #702). A
+		// failure there is a start that must stop, the same as a failed window wait.
+		if wire2StartHook != nil {
+			if err := wire2StartHook(ctx, srv); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// muster #451: 1.x keeps today's subscription-only catch-up.
 	if kind == fleet.CredentialSubscription {
 		d.catchUpGrant(ctx, dir)
 	}
+	return nil
 }

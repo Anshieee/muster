@@ -182,20 +182,36 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 	// Every call this driver makes to one of its engines, by method and path with
 	// the ids and the query left out of the key by engineCallName (#555).
 	defer telemetry.Loop(engineCallName(method, path))()
+	// muster #696: a server on the 2.x line speaks a different wire. The request
+	// and its answer are translated at this one seam, so every call site above
+	// keeps the 1.x shapes it was written against. The telemetry key stays the
+	// 1.x path, so a call reads the same whichever line answered it.
+	sendPath, sendBody := path, body
+	if srv.wire == wire2 {
+		// muster #696: a 1.x route no part has registered is answered
+		// `unsupported`, naming the route, before any HTTP call is made. An
+		// untranslated request sent on as it was could be answered with a valid
+		// 1.x-looking shape and read as the truth, which is worse than a refusal.
+		p, b, err := wire2Request(method, path, body)
+		if err != nil {
+			return d.unsupportedRoute(err)
+		}
+		sendPath, sendBody = p, b
+	}
 	var rdr io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
+	if sendBody != nil {
+		raw, err := json.Marshal(sendBody)
 		if err != nil {
 			return fmt.Errorf("opencode: encoding request: %w", err)
 		}
 		rdr = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, srv.baseURL+path, rdr)
+	req, err := http.NewRequestWithContext(ctx, method, srv.baseURL+sendPath, rdr)
 	if err != nil {
 		return fmt.Errorf("opencode: building request: %w", err)
 	}
 	req.SetBasicAuth(srv.username, srv.password)
-	if body != nil {
+	if sendBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
@@ -268,6 +284,23 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 	if out == nil {
 		return nil
 	}
+	if srv.wire == wire2 {
+		// muster #696: the 2.x answer is unwrapped and reshaped into the 1.x
+		// shape out decodes, here, because this is the one place every answer
+		// passes.
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fmt.Errorf("opencode: reading response from %s %s: %w", method, path, err)
+		}
+		mapped, err := wire2Response(method, path, raw)
+		if err != nil {
+			return d.unsupportedRoute(err)
+		}
+		if err := json.Unmarshal(mapped, out); err != nil {
+			return fmt.Errorf("opencode: decoding response from %s %s: %w", method, path, err)
+		}
+		return nil
+	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 		return fmt.Errorf("opencode: decoding response from %s %s: %w", method, path, err)
 	}
@@ -304,6 +337,17 @@ func pathOnly(path string) string {
 		return path[:i]
 	}
 	return path
+}
+
+// unsupportedRoute is the typed refusal a 2.x seam miss becomes on the wire
+// (muster #696): the 1.x route the caller asked for has no translation
+// registered, so nothing was sent. Any other error is handed back as it is.
+func (d *Driver) unsupportedRoute(err error) error {
+	var missing *wire2UnsupportedRoute
+	if errors.As(err, &missing) {
+		return &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine, Message: err.Error()}
+	}
+	return err
 }
 
 // isNotFound reports whether err is the ErrorNotFound this driver's own do
@@ -349,9 +393,17 @@ func sourceStateFor(err error) fleet.SourceState {
 func engineCallName(method, path string) string {
 	segs := strings.Split(strings.TrimPrefix(pathOnly(path), "/"), "/")
 	for i, s := range segs {
-		if i > 0 && (strings.HasPrefix(s, "ses_") || strings.HasPrefix(s, "msg_") || strings.HasPrefix(s, "prt_") || len(s) > 20) {
+		if i > 0 && idSegment(s) {
 			segs[i] = ":id"
 		}
 	}
 	return "opencode.engine " + method + " /" + strings.Join(segs, "/")
+}
+
+// idSegment reports whether a path segment is an id rather than a route word
+// (muster #555, #696): the runtime's ids carry a typed prefix (ses_, msg_,
+// prt_) or are long enough that no route word is, which is what lets the seam
+// table fold `/session/ses_1` and `/session/:id` to the same key.
+func idSegment(s string) bool {
+	return strings.HasPrefix(s, "ses_") || strings.HasPrefix(s, "msg_") || strings.HasPrefix(s, "prt_") || len(s) > 20
 }
