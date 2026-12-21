@@ -427,7 +427,9 @@ order of this page and the order of its output are the same.
    `env.overrides` judges the `FLEET_*` variables the environment sets against
    the binary's own table (`cmd/muster/envkeys.go`, muster #675). It `warn`s on
    three things and lists none of them as a machine fault: a **temporary escape
-   hatch** (the row names the value and the issue the workaround is for), a
+   hatch** (the row names the value and the issue the workaround is for, and, once
+   that issue is already fixed, the release that fixed it, so the row reads as a
+   reason to remove the setting rather than to keep it), a
    **retired** variable the binary no longer reads (only its name, with the
    release that dropped it), and any `FLEET_*` name the binary does not know at
    all — usually a typo or a leftover. Otherwise it `pass`es and lists the

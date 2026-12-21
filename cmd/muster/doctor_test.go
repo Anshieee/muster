@@ -839,6 +839,41 @@ func TestDoctorOpencodeServersRow(t *testing.T) {
 	}
 }
 
+// muster #678: a doctor run by a user who cannot read the service's state
+// directory must not pass without having looked. The state directory is mode
+// 0700, so from another user the stat of it is "permission denied", not "does
+// not exist"; an unenterable parent stands in, and the row must say it could not
+// tell. Before the fix ownerUIDOfRoot fell back to the caller's own uid, the
+// scan skipped every server of the real owner, and the row passed.
+func TestDoctorOpencodeServersRowUnreadableOwner(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("the process scan reads the environment of another process, which only macOS and Linux offer")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root traverses a directory whatever its mode")
+	}
+	parent := t.TempDir()
+	state := filepath.Join(parent, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+	row := checkOpencodeServers(true, state, opencode.OrphanServers)
+	if row.Status == statusPass {
+		t.Fatalf("row = %+v, want not a pass: the owner could not be read", row)
+	}
+	if row.Status != statusUnknown {
+		t.Errorf("row = %+v, want unknown", row)
+	}
+	if strings.Contains(row.Summary+row.Detail, state) {
+		t.Errorf("row names a directory: %+v", row)
+	}
+}
+
 // muster #399: the runtime.opencode.dirs row counts the session directories no
 // record names, and says which of them the service removes by itself.
 func TestDoctorOpencodeDirsRow(t *testing.T) {

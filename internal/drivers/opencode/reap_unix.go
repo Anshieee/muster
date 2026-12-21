@@ -4,6 +4,8 @@ package opencode
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,17 +102,33 @@ func scanServers(root string) (found []serverProc, uninspected int, err error) {
 // ownerUIDOfRoot is the uid that owns the state directory — the user whose
 // sessions this is. Processes of any other uid are not servers of root, whatever
 // their command line. It is a variable so a test can stand in another owner
-// without a second account; when the directory does not exist yet (a first
-// start) the current user is the owner it will have.
-var ownerUIDOfRoot = func(root string) int {
+// without a second account. When the directory does not exist yet (a first start)
+// the current user is the owner it will have. Any other stat error is returned;
+// in particular the state directory is mode 0700, so a doctor run by another user
+// gets "permission denied", not "does not exist" — falling back to the caller's
+// own uid there would skip every server of the real owner and turn a warning into
+// a silent pass (muster #678). The error carries no path: a doctor row names none.
+var ownerUIDOfRoot = func(root string) (int, error) {
 	info, err := os.Stat(root)
 	if err != nil {
-		return os.Getuid()
+		if os.IsNotExist(err) {
+			return os.Getuid(), nil
+		}
+		return 0, fmt.Errorf("the state directory's owner could not be read: %w", statCause(err))
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		return int(st.Uid)
+		return int(st.Uid), nil
 	}
-	return os.Getuid()
+	return os.Getuid(), nil
+}
+
+// statCause drops the path a *os.PathError carries, keeping the underlying reason
+// so a row can say why without naming a directory.
+func statCause(err error) error {
+	if cause := errors.Unwrap(err); cause != nil {
+		return cause
+	}
+	return err
 }
 
 // inspectServer reads one process again and reports it when it is a server of
@@ -132,13 +150,16 @@ func inspectServer(pid int, root string) (serverProc, bool) {
 // that listing is cheap and holds no secrets — and reads the environment of the
 // few that run a server's command line, one `ps -E` each.
 func scanWithPS(root string) ([]serverProc, int, error) {
+	owner, err := ownerUIDOfRoot(root)
+	if err != nil {
+		return nil, 0, err
+	}
 	out, err := exec.Command("ps", "-axww", "-o", "pid=,pgid=,uid=,command=").Output()
 	if err != nil {
 		return nil, 0, err
 	}
 	var found []serverProc
 	uninspected := 0
-	owner := ownerUIDOfRoot(root)
 	for _, line := range strings.Split(string(out), "\n") {
 		pid, pgid, uid, cmd, ok := splitPSLine(line)
 		if !ok {
@@ -221,13 +242,16 @@ func splitPSLine(line string) (pid, pgid, uid int, cmd string, ok bool) {
 // ---- Linux: /proc -----------------------------------------------------------
 
 func scanProc(root string) ([]serverProc, int, error) {
+	owner, err := ownerUIDOfRoot(root)
+	if err != nil {
+		return nil, 0, err
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, 0, err
 	}
 	var found []serverProc
 	uninspected := 0
-	owner := ownerUIDOfRoot(root)
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 1 {

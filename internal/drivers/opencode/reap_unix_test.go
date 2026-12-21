@@ -4,6 +4,7 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -447,7 +448,7 @@ func TestScan_SkipsProcessesOfAnotherOwner(t *testing.T) {
 
 	t.Run("a process of another owner is skipped, not counted", func(t *testing.T) {
 		restore := ownerUIDOfRoot
-		ownerUIDOfRoot = func(string) int { return 1 << 22 }
+		ownerUIDOfRoot = func(string) (int, error) { return 1 << 22, nil }
 		t.Cleanup(func() { ownerUIDOfRoot = restore })
 
 		found, uninspected, err := scanServers(root)
@@ -466,6 +467,40 @@ func TestScan_SkipsProcessesOfAnotherOwner(t *testing.T) {
 			t.Error("the scan stopped a process")
 		}
 	})
+}
+
+// muster #678: a doctor run as a user who cannot read the service's directory
+// must say it could not tell, not fall back to its own uid and pass. The state
+// directory is mode 0700, so from another user the stat of it is "permission
+// denied", not "does not exist"; an unenterable parent stands in for that here.
+// Before the fix such a run counted nothing and reported a pass.
+func TestScan_UnreadableOwnerIsAnError(t *testing.T) {
+	needsProcessScan(t)
+	if os.Getuid() == 0 {
+		t.Skip("root traverses a directory whatever its mode")
+	}
+	parent := t.TempDir()
+	state := filepath.Join(parent, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, root := stateLayout(state)
+	if err := os.Chmod(parent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+	_, _, err := scanServers(root)
+	if err == nil {
+		t.Fatal("scanServers returned no error for an owner it cannot read: a row would pass without having looked")
+	}
+	if errors.Is(err, ErrScanUnsupported) {
+		t.Fatalf("err = %v; the platform can list processes, so this is not unsupported", err)
+	}
+	// A doctor row names no path, so the error must not carry one.
+	if strings.Contains(err.Error(), parent) {
+		t.Errorf("err %q names a directory", err.Error())
+	}
 }
 
 func TestSplitPSLine(t *testing.T) {

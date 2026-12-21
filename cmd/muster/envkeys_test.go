@@ -81,13 +81,18 @@ func TestDoctorEnvOverridesRow(t *testing.T) {
 		return checkEnvOverrides(doctorEnv{Environ: func() []string { return pairs }})
 	}
 
-	t.Run("an escape hatch warns and names its issue and value", func(t *testing.T) {
+	t.Run("a fixed escape hatch warns and names its value, issue and version", func(t *testing.T) {
 		r := row("FLEET_TMUX_COMMAND_CHANNEL=off")
 		if r.ID != "env.overrides" || r.Status != statusWarn {
 			t.Fatalf("row = %+v, want a warn", r)
 		}
 		if !strings.Contains(r.Detail, "FLEET_TMUX_COMMAND_CHANNEL=off") || !strings.Contains(r.Detail, "#543") {
 			t.Errorf("detail %q does not name the key, its value and #543", r.Detail)
+		}
+		// #543 was fixed in v0.23.2, so the row says the setting is no longer
+		// needed — an operator must not read it as a reason to keep the setting.
+		if !strings.Contains(r.Detail, "v0.23.2") || !strings.Contains(r.Detail, "no longer needed") {
+			t.Errorf("detail %q does not say the setting is no longer needed since v0.23.2", r.Detail)
 		}
 		if len(r.Refs) != 1 || r.Refs[0] != 543 {
 			t.Errorf("refs = %v, want [543]", r.Refs)
