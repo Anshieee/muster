@@ -328,11 +328,6 @@ type Driver struct {
 	wedgeBusySpan time.Duration
 	cpuOf         func(pid int) (time.Duration, bool)
 
-	// wedgeUpstreamWait is how long a silent runtime with a request in flight is left
-	// alone: the runtime's own upstream request timeout, which this driver cannot read
-	// (wedge.go, muster #626). A field, so a test does not spend minutes on it.
-	wedgeUpstreamWait time.Duration
-
 	// catalogSettle and catalogPoll bound the re-read of the runtime's model list
 	// before a model is refused as unlisted (muster #384). Fields, not constants,
 	// so a test does not spend seconds on every refusal.
@@ -910,7 +905,6 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 	d.busKeep, d.busConnect = defaultBusKeep, busConnectTimeout
 	d.wedgeTimeoutRun, d.wedgeTimeoutSpan, d.wedgeAnswerWait = wedgeTimeoutRun, wedgeTimeoutSpan, wedgeAnswerWait
 	d.wedgeBusySpan = wedgeBusySpan
-	d.wedgeUpstreamWait = wedgeUpstreamWait
 	d.statusTTL = statusTTLs{bus: statusTTLBus, bare: statusTTLBare}
 	for _, o := range opts {
 		o(d)

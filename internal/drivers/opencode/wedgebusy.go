@@ -95,7 +95,7 @@ func (h *wedgeHealth) cpuShare() (share float64, over time.Duration, ok bool) {
 
 // resetBusy forgets the run's CPU samples and what was said about it.
 func (h *wedgeHealth) resetBusy() {
-	h.cpu, h.busyNoted, h.waitingNoted = nil, false, false
+	h.cpu, h.busyNoted = nil, false
 }
 
 // sampleCPU reads the CPU time of srv's process at now into its run's samples.
