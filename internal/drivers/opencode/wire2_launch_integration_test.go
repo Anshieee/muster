@@ -372,9 +372,8 @@ func TestV2Wire_StartsAndStops(t *testing.T) {
 
 func TestV2Wire_TenStartedTogetherAllAnswer(t *testing.T) {
 	bin := requireV2Probe(t)
-	// The plan's part test says twenty starts made together; this machine runs one
-	// test process at a time and ten real servers is what the recorded run used.
-	// The count is a recorded deviation (see the hand-off report).
+	// Ten starts made together, which is this test's own number (the plan's
+	// twenty-of-twenty belongs to the operator-agent test below).
 	const starts = 10
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
@@ -414,35 +413,71 @@ func TestV2Wire_TenStartedTogetherAllAnswer(t *testing.T) {
 
 func TestV2Wire_OperatorAgentAndToolServerReadyBeforeChecks(t *testing.T) {
 	bin := requireV2Probe(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	// The plan's part test: "an operator agent and one tool server ready in 20 of
+	// 20 starts made together". Twenty real servers at once is fine for this one
+	// test. Each start returns only if afterStart waited out the configuration
+	// window, so the reads below are made ONCE, immediately after each start
+	// returns — a poll here would hide a start that never waited.
+	const starts = 20
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
 	defer cancel()
 
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
+	agents := writeAgentsFile(t, operatorAgentsFile)
 	report := filepath.Join(t.TempDir(), "mcp-report.json")
-	servers, err := ParseOperatorToolServers(json.RawMessage(fmt.Sprintf(
+	defs, err := ParseOperatorToolServers(json.RawMessage(fmt.Sprintf(
 		`{"probesrv":{"type":"local","command":[%q,"__mcp",%q],"timeout":10000}}`, exe, report)))
 	if err != nil {
 		t.Fatalf("parsing the operator tool server: %v", err)
 	}
-	d, _ := v2LaunchDriver(t, bin,
-		WithOperatorAgents(writeAgentsFile(t, operatorAgentsFile)),
-		WithOperatorToolServers(servers),
-	)
-	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "operator ready"})
-	if err != nil {
-		t.Fatalf("startSessionServer: %v", err)
+	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(agents), WithOperatorToolServers(defs))
+	// cwds are made here, in the one goroutine that may call t.TempDir.
+	cwds := make([]string, starts)
+	for i := range cwds {
+		cwds[i] = t.TempDir()
 	}
-	// The start returned only because afterStart waited for the configuration
-	// window, so both are read now, from the server itself: the operator's agent is
-	// in the runtime's agent list, and the tool server has reached "connected".
-	raw := v2Poll(t, srv, "/api/agent", 30*time.Second, func(raw []byte) bool { return v2Names(raw)["persona"] })
-	if !v2Names(raw)["persona"] {
-		t.Fatal("the operator's agent never appeared in the runtime's agent list")
+	servers := make([]*server, starts)
+	errs := make([]error, starts)
+	var wg sync.WaitGroup
+	for i := 0; i < starts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			servers[i], errs[i] = d.startSessionServer(ctx,
+				fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwds[i]), Name: fmt.Sprintf("operator-%d", i)})
+		}(i)
 	}
-	v2Poll(t, srv, "/api/mcp", 30*time.Second, func(raw []byte) bool { return v2MCPStatus(raw)["probesrv"] == "connected" })
+	wg.Wait()
+
+	ready := 0
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("start %d: %v", i, err)
+			continue
+		}
+		// ONE read of each, straight after the start returned. The operator's agent
+		// must already be in the runtime's list, and the tool server must already be
+		// listed; running the check here is what fails if the start did not wait.
+		if !v2Names(v2OK(t, servers[i], "GET", "/api/agent", nil))["persona"] {
+			t.Errorf("start %d: the operator's agent was not in the runtime's list on the first read after the start returned", i)
+			continue
+		}
+		if _, listed := v2MCPStatus(v2OK(t, servers[i], "GET", "/api/mcp", nil))["probesrv"]; !listed {
+			t.Errorf("start %d: the operator's tool server was not listed on the first read after the start returned", i)
+			continue
+		}
+		ready++
+		// Its connection may still be on its way to "connected" — that is what
+		// checkToolServers polls for today — so that one part is allowed to poll.
+		v2Poll(t, servers[i], "/api/mcp", 30*time.Second,
+			func(raw []byte) bool { return v2MCPStatus(raw)["probesrv"] == "connected" })
+	}
+	if ready != starts {
+		t.Fatalf("%d of %d starts held the operator's agent and tool server the moment they returned; the plan needs all %d", ready, starts, starts)
+	}
 }
 
 // ---- 4. a failing sign-in hook stops the start ---------------------------------

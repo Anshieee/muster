@@ -283,8 +283,10 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	// relaunch, after the session is read back and before the record that names
 	// this process is stamped, exactly like checkToolServers above: a failure
 	// stops the relaunch (the server is stopped and the caller does not get it).
-	// Declared in launch.go, filled by the part that owns the rules (#697).
-	if wire2RelaunchHook != nil {
+	// Declared in launch.go, filled by the part that owns the rules (#697). Only a
+	// 2.x server has rules to re-apply — a 1.x relaunch must never call it — so it
+	// is gated on the wire, exactly like the start hook in afterStart.
+	if wire2RelaunchHook != nil && srv.wire == wire2 {
 		if err := wire2RelaunchHook(ctx, d, srv, rec); err != nil {
 			srv.pauseForShutdown()
 			return nil, nil, err

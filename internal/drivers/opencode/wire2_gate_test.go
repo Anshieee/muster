@@ -196,3 +196,42 @@ func TestServerShellFor_KeepsTheRecordWire(t *testing.T) {
 		t.Errorf("a 2.x shell authenticates as %q, want %q", got, wire2Username)
 	}
 }
+
+// muster #696 rework: the relaunch hook is for the 2.x line only. A 1.x relaunch
+// has no 2.x rules to re-apply, so neither wire2 hook may run for it — otherwise
+// the day #697 fills the relaunch hook, every 1.19.x relaunch would call it. The
+// stand-in runtime is the 1.x line, so this runs ungated.
+func TestRelaunch_OneXDoesNotCallTheWire2Hooks(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	state := t.TempDir()
+	d1 := newStateDriver(t, state)
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Prompt: "one"})
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	startCalls, relaunchCalls := 0, 0
+	restoreStart, restoreRelaunch := wire2StartHook, wire2RelaunchHook
+	// Return nil, so the absence of a call is what the assertions test, not a
+	// failure the hook happened to cause.
+	wire2StartHook = func(context.Context, *server) error {
+		startCalls++
+		return nil
+	}
+	wire2RelaunchHook = func(context.Context, *Driver, *server, *sessionRecord) error {
+		relaunchCalls++
+		return nil
+	}
+	t.Cleanup(func() { wire2StartHook, wire2RelaunchHook = restoreStart, restoreRelaunch })
+
+	// The restart resumes and relaunches the 1.x session; the hooks must not run.
+	d2 := newStateDriver(t, state)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	got, ok := listed(t, d2)[sess.ID]
+	if !ok || got.State.Status != fleet.StatusIdle {
+		t.Fatalf("the 1.x session was not relaunched, so the hooks were never given the chance: %+v (listed %v)", got.State, ok)
+	}
+	if startCalls != 0 || relaunchCalls != 0 {
+		t.Fatalf("a wire2 hook ran on a 1.x relaunch: start %d, relaunch %d", startCalls, relaunchCalls)
+	}
+}
