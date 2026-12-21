@@ -1734,11 +1734,17 @@ func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bo
 					len(chunkRows), chunkIdx+1, len(chunks),
 					roundMs(att.wall), roundMs(att.slice), att.cause)
 			} else {
-				d.counters.incr(counterCaptureChunkFailed)
 				detail := fmt.Sprintf("wall %v of %v slice (call budget left %v, listing took %v); "+
 					"cause: %s; exit error: %v",
 					roundMs(att.wall), roundMs(att.slice), roundMs(att.remaining), roundMs(listWall),
 					att.cause, att.err)
+				// muster#546: the same-size retry below can be the invocation the
+				// caller leaves during, so the retry's own cause decides what this
+				// chunk was — the way recoverUnreadPanes decides its pass. When it
+				// is caller-cancelled the chunk is an abandonment: it is counted
+				// on its own, logged as what it was, and counted as neither
+				// chunk_failed nor retry_failed.
+				abandoned := false
 				retryNote := ""
 				switch {
 				case att.cause != captureSliceExpired:
@@ -1761,15 +1767,29 @@ func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bo
 						chunkCaptures = retryCaptures
 						break
 					}
+					if retry.cause == captureCallerCancelled {
+						d.counters.incr(counterCaptureAbandoned)
+						log.Printf("tmux: batched capture abandoned for %d pane(s) "+
+							"(chunk %d/%d of this enumeration) — the caller went away during the retry "+
+							"before they could be read, so those sessions are left unread, not counted as "+
+							"a capture failure; retry wall %v of %v slice (cause: %s)",
+							len(chunkRows), chunkIdx+1, len(chunks),
+							roundMs(retry.wall), roundMs(retry.slice), retry.cause)
+						abandoned = true
+						break
+					}
 					d.counters.incr(counterCaptureRetryFailed)
 					retryNote = fmt.Sprintf("failed after %v of %v slice (cause: %s; exit error: %v)",
 						roundMs(retry.wall), roundMs(retry.slice), retry.cause, retry.err)
 				}
-				if retryNote != "" {
-					log.Printf("tmux: batched capture returned nothing parseable for %d pane(s) "+
-						"(chunk %d/%d of this enumeration) — every session in this chunk will "+
-						"classify as a driver malfunction, not as an observation; %s; retry: %s",
-						len(chunkRows), chunkIdx+1, len(chunks), detail, retryNote)
+				if !abandoned {
+					d.counters.incr(counterCaptureChunkFailed)
+					if retryNote != "" {
+						log.Printf("tmux: batched capture returned nothing parseable for %d pane(s) "+
+							"(chunk %d/%d of this enumeration) — every session in this chunk will "+
+							"classify as a driver malfunction, not as an observation; %s; retry: %s",
+							len(chunkRows), chunkIdx+1, len(chunks), detail, retryNote)
+					}
 				}
 			}
 		} else if att.err == nil {
