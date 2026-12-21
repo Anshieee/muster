@@ -44,7 +44,20 @@ import (
 type wire2Route struct {
 	toRequest    func(method, path string, body any) (wpath string, wbody any)
 	fromResponse func(path string, raw []byte) ([]byte, error)
+	// pages is set on a route whose 1.x answer is paged on 2.x (only the message
+	// list, muster #699). page issues one more 2.x GET and returns its body; it is
+	// the one route allowed more than one request, and it is the only place that
+	// knows which of the caller's 2.x request fields mean "another page". path and
+	// sendPath are the ORIGINAL 1.x path and the FIRST 2.x request (with its
+	// query), and raw is the first answer, so a route can ask for the rest of the
+	// list and merge it. A route with pages nil is sent and reshaped once.
+	pages func(page wire2PageGetter, path, sendPath string, raw []byte) ([]byte, error)
 }
+
+// wire2PageGetter issues one more 2.x GET during a paged read and returns its raw
+// answer. An error fails the whole read: a partial list is never returned
+// (muster #699). The sendPath is already the 2.x path (under /api, query set).
+type wire2PageGetter func(sendPath string) ([]byte, error)
 
 // wire2Routes is the table, keyed by wire2RouteKey. Package scope and filled by
 // init, so every route a part registers is present before any exchange runs.
@@ -85,12 +98,24 @@ func (e *wire2UnsupportedRoute) Error() string {
 	return "the 2.x seam has no translation registered for " + e.method + " " + pathOnly(e.path)
 }
 
+// wire2RouteFor is the route registered for a 1.x method and path, or a
+// wire2UnsupportedRoute when no part has registered one. wire2Request,
+// wire2Response and the exchange seam all go through it, so the "is this route
+// translated at all" answer is one place.
+func wire2RouteFor(method, path string) (wire2Route, error) {
+	r, ok := wire2Routes[wire2RouteKey(method, path)]
+	if !ok {
+		return wire2Route{}, &wire2UnsupportedRoute{method: method, path: path}
+	}
+	return r, nil
+}
+
 // wire2Request is the 2.x request for a 1.x one, or a wire2UnsupportedRoute when
 // no part has registered the route. The caller turns that into the typed refusal.
 func wire2Request(method, path string, body any) (string, any, error) {
-	r, ok := wire2Routes[wire2RouteKey(method, path)]
-	if !ok {
-		return "", nil, &wire2UnsupportedRoute{method: method, path: path}
+	r, err := wire2RouteFor(method, path)
+	if err != nil {
+		return "", nil, err
 	}
 	p, b := r.toRequest(method, path, body)
 	return p, b, nil
@@ -102,9 +127,9 @@ func wire2Request(method, path string, body any) (string, any, error) {
 // became. A route that registered no fromResponse — and so decodes nothing — is
 // handed back as it is.
 func wire2Response(method, path string, raw []byte) ([]byte, error) {
-	r, ok := wire2Routes[wire2RouteKey(method, path)]
-	if !ok {
-		return nil, &wire2UnsupportedRoute{method: method, path: path}
+	r, err := wire2RouteFor(method, path)
+	if err != nil {
+		return nil, err
 	}
 	if r.fromResponse == nil {
 		return raw, nil

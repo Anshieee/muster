@@ -88,6 +88,12 @@ type recordPart struct {
 	hasResult  bool
 	attachment []fleet.RecordMessage
 
+	// background is the translator's mark (muster #699) on a sub-task call it
+	// holds running because the child has not reported back yet. Such a call is
+	// carried past its message rather than closed as interrupted when the message
+	// finishes. It is false for every call 1.x records.
+	background bool
+
 	// child is the id the runtime's `task` tool recorded for the session of the
 	// sub-task it started (muster #531), or "". It is never emitted: it is what the
 	// walk uses to find the child, which it then verifies before reading anything.
@@ -213,7 +219,13 @@ type wireRecordTime struct {
 
 // wireRecordState is a tool part's state: one of four shapes, told apart by Status.
 type wireRecordState struct {
-	Status      string            `json:"status"`
+	Status string `json:"status"`
+	// Background is a private mark the 2.x translator sets on a sub-task call it
+	// holds running because its child has not reported back yet (muster #699). It
+	// is never written by 1.x, so a 1.x record reads it as false. The reader
+	// carries a background call past its message; a call without the mark is read
+	// as every other unfinished call is.
+	Background  bool              `json:"background"`
 	Input       json.RawMessage   `json:"input"`
 	Output      string            `json:"output"`
 	Error       string            `json:"error"`
@@ -476,10 +488,11 @@ func classifyToolPart(wp wireRecordPart, info wireRecordInfo, sc recordScope, id
 	}
 	input, cut := recordToolInput(wp.State.Input)
 	p := recordPart{
-		kind:    partTool,
-		settled: wp.State.Status != "pending", // a call is only a call once its input is in
-		callID:  wp.CallID,
-		status:  wp.State.Status,
+		kind:       partTool,
+		settled:    wp.State.Status != "pending", // a call is only a call once its input is in
+		callID:     wp.CallID,
+		status:     wp.State.Status,
+		background: wp.State.Background,
 		tool: fleet.RecordMessage{
 			At: msAt(start), Kind: fleet.RecordKindTool, Role: fleet.RecordRoleAssistant, Model: info.ModelID,
 			Truncated: cut, Tool: &fleet.RecordTool{ID: wp.CallID, Name: wp.Tool, Input: input}},
