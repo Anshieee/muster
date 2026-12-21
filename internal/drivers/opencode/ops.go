@@ -272,9 +272,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// prevent — so it is refused and its server torn down, before any session is
 	// announced. A 1.x answer carries no such field.
 	if srv.wire == wire2 {
-		if n := len(sess.Permissions); n > 0 {
+		if err := wire2RefuseStoredRules(&sess, "the create"); err != nil {
 			d.discardServer(srv)
-			return fleet.Session{}, &wire2RulesStoredError{where: "the create", n: n}
+			return fleet.Session{}, err
 		}
 	}
 	if _, dup := d.wasSeen(sess.ID); dup && d.shared == nil {

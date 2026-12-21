@@ -60,6 +60,17 @@ func init() {
 		toRequest:    wire2AgentRequest,
 		fromResponse: wire2AgentListRoute,
 	})
+	// The configuration document, read for the `default_agent` a create that names
+	// no agent runs as (docs/adr/575 section 2, ruling condition 2): the agent whose
+	// rules the proof must find the marker in. 2.x has no 1.x spelling for this raw
+	// route, so it is registered under its own name and its answer is unwrapped for
+	// the caller to read. It is a DIFFERENT key from the config part's `/config`
+	// seam route (muster #701, `GET /config`), which serves the 1.x call sites, so
+	// the two never collide.
+	registerWire2Route("GET", "/api/config", wire2Route{
+		toRequest:    wire2ConfigRequest,
+		fromResponse: wire2ConfigUnwrap,
+	})
 	// The session update a relaunch clears the stored rule list through. The
 	// answer is not decoded (a 204), so no fromResponse.
 	registerWire2Route("PATCH", "/session/:id", wire2Route{
@@ -105,16 +116,116 @@ func wire2RequestBody(body any, dir string) any {
 func wire2AgentRequest(method, path string, body any) (string, any) {
 	p, q := splitPath(path)
 	if dir := q.Get("directory"); dir != "" {
-		q.Del("directory")
-		q.Set("location[directory]", dir)
+		return "/api" + p + wire2LocationQuery(q, dir), body
 	}
 	return "/api" + p + querySuffix(q), body
+}
+
+// wire2ConfigRequest is the 2.x configuration request, under its raw 2.x name
+// (`/api/config`, already under `/api` — NOT the 1.x spelling the other routes
+// are written in), so only its bare `directory` is moved to the object 2.x wants;
+// the path itself is kept. Like the agent list, it takes the directory as
+// `location[directory]`.
+func wire2ConfigRequest(method, path string, body any) (string, any) {
+	p, q := splitPath(path)
+	if dir := q.Get("directory"); dir != "" {
+		return p + wire2LocationQuery(q, dir), body
+	}
+	return path, body
+}
+
+// wire2LocationQuery renders a request query with the session directory written
+// the way 2.x takes it: `location[directory]=<dir>`, an object where 1.x sent a
+// bare `directory` (docs/adr/575 measured on 2.6.6; `?location=<dir>` is refused
+// `400 Expected object at ["location"]`). The brackets are written LITERALLY, not
+// through url.Values, which would percent-encode them
+// (`location%5Bdirectory%5D`) — the form measured is the literal one (muster #697
+// landing review). Any other member of q is kept, after the location.
+func wire2LocationQuery(q url.Values, dir string) string {
+	q.Del("directory")
+	q.Del("location[directory]")
+	loc := "location[directory]=" + url.QueryEscape(dir)
+	if rest := q.Encode(); rest != "" {
+		loc += "&" + rest
+	}
+	return "?" + loc
+}
+
+// wire2ConfigUnwrap strips the `{data: ...}` wrapper from a raw 2.x
+// configuration answer, leaving the list of directory and document entries for
+// the caller to read. It names no 1.x shape because 2.x has no 1.x spelling for
+// this route.
+func wire2ConfigUnwrap(path string, raw []byte) ([]byte, error) {
+	return wire2Unwrap(raw), nil
 }
 
 // wire2AgentListRoute is a 2.x agent list unwrapped to the bare array the 1.x
 // caller (and wireAgent) decodes.
 func wire2AgentListRoute(path string, raw []byte) ([]byte, error) {
 	return wire2Unwrap(raw), nil
+}
+
+// wire2BuildAgent is the agent a 2.x create runs as when neither the create nor
+// the configuration names one (docs/adr/575 section 2: "The default agent is the
+// configuration's own default, and `build` only when the configuration names
+// none"). 2.6.6 lists it as `id:"build"`, `name:"Build"`, so it is required by
+// the same id a create would name (muster #697 landing review).
+const wire2BuildAgent = "build"
+
+// wire2ConfigEntry is one entry of the 2.x configuration answer: a directory or a
+// document carrying the configuration it resolves to under `info` (docs/adr/575;
+// muster #701 reads the same list for the configured model).
+type wire2ConfigEntry struct {
+	Type string          `json:"type"`
+	Info json.RawMessage `json:"info"`
+}
+
+// wire2ConfigDefaultAgent reads the `default_agent` a 2.x configuration names
+// (docs/adr/575 section 2): the agent a create that names none runs as, and so
+// the agent whose listing the proof must find (ruling condition 2). The answer is
+// a list of directory and document entries; the documents are in precedence order
+// with later entries taking over earlier ones (the same order #701 reads the
+// configured model in), so the LAST document that names a non-empty
+// `default_agent` is the one in force. A document that is not readable, or names
+// no agent, is skipped; ok is false when no document names one, so the caller
+// falls back to wire2BuildAgent.
+func wire2ConfigDefaultAgent(entries []wire2ConfigEntry) (string, bool) {
+	agent, found := "", false
+	for _, e := range entries {
+		if e.Type != "document" || len(e.Info) == 0 {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(e.Info, &fields); err != nil {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(fields["default_agent"], &s); err != nil || s == "" {
+			continue
+		}
+		agent, found = s, true
+	}
+	return agent, found
+}
+
+// wire2DefaultAgent is the agent a 2.x create that named none runs as: the
+// configuration's own `default_agent`, or wire2BuildAgent when the configuration
+// names none (docs/adr/575 section 2). The read failing — an older server with no
+// configuration route, an unreadable answer — also falls back to
+// wire2BuildAgent: this is only the agent the proof requires to be LISTED, while
+// the marker itself must be in EVERY listed agent's rules
+// (wire2ProveRulesInForce), so a wrong fallback cannot let a session through with
+// unchecked rules.
+func (d *Driver) wire2DefaultAgent(ctx context.Context, srv *server, cwd fleet.AbsolutePath) string {
+	var entries []wire2ConfigEntry
+	path := "/api/config?directory=" + url.QueryEscape(string(cwd))
+	if err := d.do(ctx, srv, "GET", path, nil, &entries); err != nil {
+		return wire2BuildAgent
+	}
+	if agent, ok := wire2ConfigDefaultAgent(entries); ok {
+		return agent
+	}
+	return wire2BuildAgent
 }
 
 // wire2NoMarkerError is the refusal when the 2.x server holds no readiness marker
@@ -198,13 +309,28 @@ func (e *wire2RulesStoredError) Error() string {
 		"than run it under rules it cannot account for", e.n, e.where)
 }
 
+// wire2RefuseStoredRules is condition 3 of the #575 ruling as one check: a
+// session that came back holding any stored rule list is refused. A create body
+// must carry no list, and a list the runtime stored anywhere else (a 1.x-era
+// update, a list re-added after the relaunch's empty PATCH) is the same fact. The
+// create and the relaunch both go through here so a gated test can exercise the
+// exact predicate they run (muster #697). where names the check that found it.
+func wire2RefuseStoredRules(sess *wireSession, where string) error {
+	if n := len(sess.Permissions); n > 0 {
+		return &wire2RulesStoredError{where: where, n: n}
+	}
+	return nil
+}
+
 // wire2ProveRulesInForce is the proof a 2.x create and a relaunch both make before
 // a session exists (muster #697, the #575 ruling's option A). It reads the agent
 // list WITH the session's own directory — the same read checkAgent makes — and
 // requires this start's readiness marker in every listed agent's rules. requiredAgent,
 // when non-empty, is the agent a create named: it must be listed, matched on its
-// ID. A relaunch passes "" (the session already has an agent; the proof there is
-// the marker).
+// ID. When it is empty — a create that named no agent, or a relaunch of a session
+// that recorded none — it resolves to the configuration's own default agent
+// (wire2DefaultAgent, `build` only when none is named), so the agent the session
+// will actually run as is the one required to be listed.
 //
 // The marker is the start-unique `external_directory` pattern #696 wrote into the
 // session's configuration (wire2_readiness.go). Finding it in an agent's rules is
@@ -217,6 +343,9 @@ func (e *wire2RulesStoredError) Error() string {
 func (d *Driver) wire2ProveRulesInForce(ctx context.Context, srv *server, cwd fleet.AbsolutePath, requiredAgent string) error {
 	if srv.wireToken == "" {
 		return &wire2NoMarkerError{}
+	}
+	if requiredAgent == "" {
+		requiredAgent = d.wire2DefaultAgent(ctx, srv, cwd)
 	}
 	var wire []wireAgent
 	path := "/agent?directory=" + url.QueryEscape(string(cwd))
@@ -286,7 +415,14 @@ func agentLabel(a wireAgent) string {
 // (the marker is in every listed agent's rules), clears the stored list with an
 // empty update, reads the session back, and stops if any rule is left.
 func wire2ReapplyRules(ctx context.Context, d *Driver, srv *server, rec *sessionRecord) error {
-	if err := d.wire2ProveRulesInForce(ctx, srv, fleet.AbsolutePath(rec.Cwd), ""); err != nil {
+	// The agent the session will run as: the one the runtime reported at create,
+	// or, when it recorded none, the one the create asked for. Either empty means
+	// the session runs as the configuration's default, which the proof resolves.
+	agent := rec.Agent
+	if agent == "" {
+		agent = rec.SpecAgent
+	}
+	if err := d.wire2ProveRulesInForce(ctx, srv, fleet.AbsolutePath(rec.Cwd), agent); err != nil {
 		return err
 	}
 	path := "/session/" + url.PathEscape(rec.ID)
@@ -297,8 +433,5 @@ func wire2ReapplyRules(ctx context.Context, d *Driver, srv *server, rec *session
 	if err := d.do(ctx, srv, "GET", path, nil, &sess); err != nil {
 		return err
 	}
-	if n := len(sess.Permissions); n > 0 {
-		return &wire2RulesStoredError{where: "the relaunch update", n: n}
-	}
-	return nil
+	return wire2RefuseStoredRules(&sess, "the relaunch update")
 }

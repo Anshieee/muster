@@ -40,6 +40,19 @@ func agentListAnswer(id, name string, rules ...string) string {
 	return `{"data":[{"id":"` + id + `","name":"` + name + `","permissions":[` + strings.Join(rules, ",") + `]}]}`
 }
 
+// configAnswer is a 2.x configuration answer (docs/adr/575, muster #701): a list
+// of directory and document entries, the documents in precedence order. Each
+// field is passed already quoted, as `"default_agent":"plan"`.
+func configAnswer(docs ...string) string {
+	var b strings.Builder
+	b.WriteString(`{"data":[{"type":"directory","info":{}}`)
+	for _, d := range docs {
+		b.WriteString(`,{"type":"document","info":{` + d + `}}`)
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
+
 // newProvenWire2Driver is the stand-in 2.x server set up the way the proof needs:
 // this start wrote a readiness marker (its token held on the server), and the
 // caller's reply gives every agent it lists the marker in its rules.
@@ -70,8 +83,8 @@ func TestWire2Create_AgentRouteMovesTheDirectoryToLocation(t *testing.T) {
 	if s.lastPath != "/api/agent" {
 		t.Errorf("the request path reached the server as %q", s.lastPath)
 	}
-	if s.lastQuery != "location%5Bdirectory%5D=%2Fw" {
-		t.Errorf("the directory reached the server as %q, want location[directory]=/w (a bare location is answered 400)", s.lastQuery)
+	if s.lastQuery != "location[directory]=%2Fw" {
+		t.Errorf("the directory reached the server as %q, want location[directory]=%%2Fw (the literal brackets the runtime is measured to accept; a bare location is answered 400)", s.lastQuery)
 	}
 	if len(got) != 1 || got[0].ID != "build" || got[0].Name != "Build" || len(got[0].Permissions) != 1 {
 		t.Fatalf("the unwrapped list decoded as %+v", got)
@@ -145,6 +158,106 @@ func TestWire2Create_ProofRefusesAnAgentWithoutTheMarker(t *testing.T) {
 	}
 }
 
+// TestWire2Create_ProofResolvesTheConfiguredDefaultAgent pins condition 2's other
+// half: a create that named no agent runs as the configuration's own default
+// agent (docs/adr/575 section 2), so the proof requires THAT agent to be listed —
+// not `build`. Here the configuration names `plan` and only `plan` is listed; a
+// fallback to `build` would refuse, so passing proves the configured default was
+// read. The configuration is read with the session's own directory, as the agent
+// list is.
+func TestWire2Create_ProofResolvesTheConfiguredDefaultAgent(t *testing.T) {
+	var configQuery string
+	s := &wire2StandIn{}
+	s.reply = func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			configQuery = s.lastQuery
+			w.Write([]byte(configAnswer(`"default_agent":"plan"`)))
+		case "/api/agent":
+			w.Write([]byte(agentListAnswer("plan", "Plan", markerRule(wire2TestToken))))
+		default:
+			t.Errorf("the 2.x server was asked %q", path)
+		}
+	}
+	d, srv := newProvenWire2Driver(t, s)
+
+	if err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), ""); err != nil {
+		t.Fatalf("the configured default agent was refused: %v", err)
+	}
+	if configQuery != "location[directory]=%2Fw" {
+		t.Errorf("the configuration was read with %q, want location[directory]=%%2Fw", configQuery)
+	}
+}
+
+// TestWire2Create_ProofRefusesAConfigDefaultThatIsNotListed pins that the agent
+// the configuration names as its default must be one the runtime lists: a session
+// that will run as it would otherwise run under an agent the proof never checked.
+func TestWire2Create_ProofRefusesAConfigDefaultThatIsNotListed(t *testing.T) {
+	s := &wire2StandIn{}
+	s.reply = func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(configAnswer(`"default_agent":"plan"`)))
+		case "/api/agent":
+			w.Write([]byte(agentListAnswer("build", "Build", markerRule(wire2TestToken))))
+		default:
+			t.Errorf("the 2.x server was asked %q", path)
+		}
+	}
+	d, srv := newProvenWire2Driver(t, s)
+
+	err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), "")
+	var notListed *wire2AgentNotListedError
+	if !errors.As(err, &notListed) {
+		t.Fatalf("proof = %v (%T), want *wire2AgentNotListedError", err, err)
+	}
+	if notListed.agent != "plan" {
+		t.Errorf("the refusal names %q, want plan (the configuration's default)", notListed.agent)
+	}
+}
+
+// TestWire2Create_ProofFallsBackToBuildWhenNoDefaultAgentIsNamed pins the
+// fallback: when no document in the configuration names a default agent, the
+// session runs as `build` (docs/adr/575 section 2), which the proof then requires
+// to be listed.
+func TestWire2Create_ProofFallsBackToBuildWhenNoDefaultAgentIsNamed(t *testing.T) {
+	s := &wire2StandIn{}
+	s.reply = func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			// A document that names a model but no default agent.
+			w.Write([]byte(configAnswer(`"model":"a/b"`)))
+		case "/api/agent":
+			w.Write([]byte(agentListAnswer("build", "Build", markerRule(wire2TestToken))))
+		default:
+			t.Errorf("the 2.x server was asked %q", path)
+		}
+	}
+	d, srv := newProvenWire2Driver(t, s)
+
+	if err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), ""); err != nil {
+		t.Fatalf("the build fallback was refused: %v", err)
+	}
+}
+
+// TestWire2ConfigDefaultAgent_TakesTheLastDocumentThatNamesOne pins the read of
+// the configuration list itself: only document entries count, and the documents
+// are in precedence order, so the last that names a non-empty default agent wins.
+func TestWire2ConfigDefaultAgent_TakesTheLastDocumentThatNamesOne(t *testing.T) {
+	entries := []wire2ConfigEntry{
+		{Type: "directory", Info: json.RawMessage(`{"default_agent":"ignored"}`)},
+		{Type: "document", Info: json.RawMessage(`{"model":"a/b"}`)},
+		{Type: "document", Info: json.RawMessage(`{"default_agent":"first"}`)},
+		{Type: "document", Info: json.RawMessage(`{"default_agent":"last"}`)},
+	}
+	if got, ok := wire2ConfigDefaultAgent(entries); !ok || got != "last" {
+		t.Fatalf("default agent = %q, %v; want last, true", got, ok)
+	}
+	if _, ok := wire2ConfigDefaultAgent([]wire2ConfigEntry{{Type: "document", Info: json.RawMessage(`{"model":"a/b"}`)}}); ok {
+		t.Errorf("a document naming no default agent reported one was found")
+	}
+}
+
 // TestWire2Create_ProofRefusesAnUnreadableList pins condition 2's other half: a
 // runtime that lists no agents this driver can read gives no proof, so the
 // create is refused rather than run under rules nobody checked.
@@ -210,8 +323,8 @@ func TestWire2Create_SendsNoRuleListOnTheCreateBody(t *testing.T) {
 		t.Errorf("Create returned %+v", sess)
 	}
 	// The proof read the agent list with the session's own directory.
-	if agentQuery != "location%5Bdirectory%5D=%2Fw" {
-		t.Errorf("the agent list was read with %q, want location[directory]=/w", agentQuery)
+	if agentQuery != "location[directory]=%2Fw" {
+		t.Errorf("the agent list was read with %q, want location[directory]=%%2Fw", agentQuery)
 	}
 	// The create body carries no rule list: a list there is what makes a subagent
 	// run under its parent's rules (the #575 ruling), so none may ride.
