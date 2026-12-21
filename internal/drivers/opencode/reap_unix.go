@@ -4,6 +4,8 @@ package opencode
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,8 +80,12 @@ func stopGroups(pids []int) (survivors []int) {
 // that are the leader of their own process group, run `serve --port N
 // --hostname 127.0.0.1`, and carry a TMPDIR inside a scoped directory directly
 // under root (orphans.go says why that is the identity). uninspected counts
-// processes that run the same command but could not be read — another user's, or
-// gone unreadable — which a caller must not mistake for "none".
+// processes of the state directory's owner that run the same command but could
+// not be read — gone unreadable since the command was read — which a caller must
+// not mistake for "none". A process owned by another user is skipped, not
+// counted: it cannot hold a scoped directory under our state root, so it is not
+// a server of root and not a reason to hold back the removal of one (muster
+// #678).
 //
 // Where the platform has no way to read another process's environment the answer
 // is ErrScanUnsupported, not an empty list.
@@ -91,6 +97,38 @@ func scanServers(root string) (found []serverProc, uninspected int, err error) {
 		return scanProc(root)
 	}
 	return nil, 0, ErrScanUnsupported
+}
+
+// ownerUIDOfRoot is the uid that owns the state directory — the user whose
+// sessions this is. Processes of any other uid are not servers of root, whatever
+// their command line. It is a variable so a test can stand in another owner
+// without a second account. When the directory does not exist yet (a first start)
+// the current user is the owner it will have. Any other stat error is returned;
+// in particular the state directory is mode 0700, so a doctor run by another user
+// gets "permission denied", not "does not exist" — falling back to the caller's
+// own uid there would skip every server of the real owner and turn a warning into
+// a silent pass (muster #678). The error carries no path: a doctor row names none.
+var ownerUIDOfRoot = func(root string) (int, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return os.Getuid(), nil
+		}
+		return 0, fmt.Errorf("the state directory's owner could not be read: %w", statCause(err))
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return int(st.Uid), nil
+	}
+	return os.Getuid(), nil
+}
+
+// statCause drops the path a *os.PathError carries, keeping the underlying reason
+// so a row can say why without naming a directory.
+func statCause(err error) error {
+	if cause := errors.Unwrap(err); cause != nil {
+		return cause
+	}
+	return err
 }
 
 // inspectServer reads one process again and reports it when it is a server of
@@ -112,13 +150,16 @@ func inspectServer(pid int, root string) (serverProc, bool) {
 // that listing is cheap and holds no secrets — and reads the environment of the
 // few that run a server's command line, one `ps -E` each.
 func scanWithPS(root string) ([]serverProc, int, error) {
+	owner, err := ownerUIDOfRoot(root)
+	if err != nil {
+		return nil, 0, err
+	}
 	out, err := exec.Command("ps", "-axww", "-o", "pid=,pgid=,uid=,command=").Output()
 	if err != nil {
 		return nil, 0, err
 	}
 	var found []serverProc
 	uninspected := 0
-	self := os.Getuid()
 	for _, line := range strings.Split(string(out), "\n") {
 		pid, pgid, uid, cmd, ok := splitPSLine(line)
 		if !ok {
@@ -127,8 +168,7 @@ func scanWithPS(root string) ([]serverProc, int, error) {
 		if _, isServe := servePort(cmd); !isServe {
 			continue
 		}
-		if uid != self {
-			uninspected++
+		if uid != owner {
 			continue
 		}
 		p, ok, hidden := inspectWithPS(pid, pgid, root)
@@ -202,13 +242,16 @@ func splitPSLine(line string) (pid, pgid, uid int, cmd string, ok bool) {
 // ---- Linux: /proc -----------------------------------------------------------
 
 func scanProc(root string) ([]serverProc, int, error) {
+	owner, err := ownerUIDOfRoot(root)
+	if err != nil {
+		return nil, 0, err
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, 0, err
 	}
 	var found []serverProc
 	uninspected := 0
-	self := os.Getuid()
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 1 {
@@ -223,8 +266,7 @@ func scanProc(root string) ([]serverProc, int, error) {
 		}
 		if info, err := os.Stat(filepath.Join("/proc", e.Name())); err != nil {
 			continue
-		} else if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != self {
-			uninspected++
+		} else if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != owner {
 			continue
 		}
 		if p, ok := inspectProc(pid, root); ok {

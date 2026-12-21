@@ -151,6 +151,11 @@ type doctorEnv struct {
 	Principal string
 	Skip      map[string]bool
 	Timeout   time.Duration
+	// Environ lists the whole environment as NAME=value, so the env.overrides
+	// row can see FLEET_* names nothing reads — Getenv cannot enumerate. Nil
+	// means os.Environ; a test stubs it so the row never depends on the machine
+	// it runs on.
+	Environ func() []string
 	// LookPath resolves the multiplexer when FLEET_TMUX_BIN is unset, and git
 	// and gitleaks for the hooks.pre-commit row.
 	LookPath func(string) (string, error)
@@ -212,6 +217,7 @@ func runDoctorAt(dir string, args []string, getenv func(string) string, stdout, 
 	}
 	env := doctorEnv{
 		Getenv:   getenv,
+		Environ:  os.Environ,
 		Skip:     map[string]bool{},
 		Timeout:  3 * time.Second,
 		LookPath: exec.LookPath,
@@ -349,6 +355,13 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 			c.add(checkReloadStatus(getenv("FLEET_STATE_DIR"), cfgPath))
 		}
 	}
+
+	// --- the environment's own overrides (muster #675) ---------------------
+	// Every FLEET_* the service reads is listed in envkeys.go; this row reports
+	// the ones an operator set that are temporary (an escape hatch), retired, or
+	// read by nothing at all. It lives here, right after config, because it is
+	// about the environment the service is handed rather than any one subsystem.
+	c.add(checkEnvOverrides(env))
 
 	// --- trust roots (muster #469) -----------------------------------------
 	// After config because the roots may come from it. No row on a machine that
@@ -729,6 +742,110 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	}
 
 	return c.rows
+}
+
+// checkEnvOverrides judges the environment against envkeys.go (muster #675).
+//
+// A set escape hatch and a set retired key warn, and so does any FLEET_* name
+// the table does not carry — a typo, or a leftover from an older release. It is
+// a warn and never a fail: none of these stops the service, and the row exists
+// to say so before a reader spends an afternoon on it. Otherwise it passes,
+// listing the non-layout names that are set so a reader sees the whole
+// environment at a glance. A value is printed only for an escape hatch, whose
+// class the table's own comment says holds nothing sensitive.
+func checkEnvOverrides(env doctorEnv) doctorRow {
+	environ := env.Environ
+	if environ == nil {
+		environ = os.Environ
+	}
+	set := map[string]string{}
+	for _, kv := range environ() {
+		name, val, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(name, "FLEET_") {
+			continue
+		}
+		set[name] = val
+	}
+
+	var escapes, retired, unknown, listed []string
+	var refKeys []envKey
+	for name, val := range set {
+		k, known := envKeyByName[name]
+		switch {
+		case !known:
+			unknown = append(unknown, name)
+		case k.Class == envEscape:
+			escapes = append(escapes, envEscapeLine(name, val, k))
+			refKeys = append(refKeys, k)
+		case k.Class == envRetired:
+			retired = append(retired, envRetiredLine(name, k))
+			refKeys = append(refKeys, k)
+		case k.Class == envLayout:
+			// The install owns these values (docs/install.md), so the row does
+			// not list them and an ordinary install stays quiet.
+		default:
+			listed = append(listed, name)
+		}
+	}
+	sort.Strings(escapes)
+	sort.Strings(retired)
+	sort.Strings(unknown)
+	sort.Strings(listed)
+
+	if len(escapes)+len(retired)+len(unknown) > 0 {
+		lines := append(append(append([]string{}, escapes...), retired...), unknown...)
+		return doctorRow{
+			ID:      "env.overrides",
+			Status:  statusWarn,
+			Summary: envOverrideSummary(len(escapes), len(retired), len(unknown)),
+			Detail:  strings.Join(lines, "; "),
+			Refs:    envRefs(refKeys),
+		}
+	}
+	if len(listed) == 0 {
+		return doctorRow{ID: "env.overrides", Status: statusPass,
+			Summary: "only the layout's variables are set"}
+	}
+	return doctorRow{ID: "env.overrides", Status: statusPass,
+		Summary: fmt.Sprintf("%d FLEET_* setting(s) beyond the layout", len(listed)),
+		Detail:  strings.Join(listed, ", ")}
+}
+
+// envEscapeLine renders one set escape hatch, printing its value (the one class
+// that may). muster #676 reads the same fields from envkeys.go to say the same.
+func envEscapeLine(name, val string, k envKey) string {
+	if k.Issue == 0 {
+		return fmt.Sprintf("%s=%s — a temporary workaround; remove it when it is no longer needed", name, val)
+	}
+	if k.Fixed != "" {
+		return fmt.Sprintf("%s=%s — no longer needed since %s, remove it (#%d)", name, val, k.Fixed, k.Issue)
+	}
+	return fmt.Sprintf("%s=%s — a temporary escape hatch; the problem it works around is tracked in #%d", name, val, k.Issue)
+}
+
+// envRetiredLine renders one set retired key: it is not read any more, and the
+// row says the release that stopped reading it.
+func envRetiredLine(name string, k envKey) string {
+	line := fmt.Sprintf("%s — set but ignored since %s, remove it", name, k.Since)
+	if k.Issue != 0 {
+		line += fmt.Sprintf(" (#%d)", k.Issue)
+	}
+	return line
+}
+
+// envOverrideSummary is the warn row's one-line headline.
+func envOverrideSummary(escapes, retired, unknown int) string {
+	var parts []string
+	if escapes > 0 {
+		parts = append(parts, fmt.Sprintf("%d escape hatch(es)", escapes))
+	}
+	if retired > 0 {
+		parts = append(parts, fmt.Sprintf("%d retired", retired))
+	}
+	if unknown > 0 {
+		parts = append(parts, fmt.Sprintf("%d unrecognised", unknown))
+	}
+	return "FLEET_* variables to review: " + strings.Join(parts, ", ")
 }
 
 type checker struct {
@@ -1806,12 +1923,12 @@ func checkOpencodeServers(enabled bool, stateDir string, scan func(string) ([]in
 			"Restarting the service stops them (its start-up sweep does), or stop those process groups by hand. "+
 			"A server whose create is still in flight is counted for a moment before its record is written", joinInts(pids))
 		if uninspected > 0 {
-			row.Detail += fmt.Sprintf("; %d more look like servers but could not be inspected (run the doctor as the service user)", uninspected)
+			row.Detail += fmt.Sprintf("; %d more are the service user's own but could not be read (run the doctor as the service user)", uninspected)
 		}
 	case uninspected > 0:
 		row.Status = statusWarn
 		row.Summary = fmt.Sprintf("%d process(es) look like opencode servers but could not be inspected", uninspected)
-		row.Detail = "another user's process, or one whose environment cannot be read — run the doctor as the service user"
+		row.Detail = "one of the service user's own processes whose environment cannot be read — run the doctor as the service user"
 	default:
 		row.Status = statusPass
 		row.Summary = "no opencode server runs without a session"

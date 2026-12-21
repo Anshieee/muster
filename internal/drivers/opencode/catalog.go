@@ -189,6 +189,13 @@ func (d *Driver) readCatalog(ctx context.Context, srv *server) (ans catalogAnswe
 // without recording it: readCatalog records every usable answer, and the start-up
 // read (catalogstore.go) records the ones it chooses to.
 func (d *Driver) fetchCatalog(ctx context.Context, srv *server) (ans catalogAnswer, read catalogRead, err error) {
+	// muster #701: 2.x has no route that lists a provider the configuration
+	// defines, so the catalog is not a route swap — it is read from three
+	// sources (the configuration document, and the provider and model routes)
+	// and merged. See fetchCatalogWire2 and docs/adr/575.
+	if srv.wire == wire2 {
+		return d.fetchCatalogWire2(ctx, srv)
+	}
 	var wire wireProviders
 	if err := d.do(ctx, srv, "GET", "/config/providers", nil, &wire); err != nil {
 		if isUnreachable(err) {
