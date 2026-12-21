@@ -78,12 +78,16 @@ each is true of.**
   status a copy of the block again, which is the bug. Narrowing the status to the
   session and offering the block as a field asks each question at the level it
   belongs.
-- **`state.quota != null` is the compatibility bridge.** A client written against
+- **`state.quota` is the compatibility bridge.** A client written against
   the old build read `quota_blocked` for the account. That read is now
   `state.quota` (or `sources[].quotas`), which is set on every session on the
   blocked credential — a wider set, not a different one. A client that never
   moves keeps working for the case it was written for; it just stops pinning the
-  status to the account.
+  status to the account. The bridge carries one refinement the old build could
+  not: a block is in force only while `state.quota` is present **and not
+  `lifted`**. A cut-off session whose account has recovered keeps the field with
+  `lifted: true`, so a client must **not** send while the block is in force and
+  **must** send to a `lifted` session — that send is how the cut-off resumes.
 - **A send ends a cut-off, though it does not end the account block.** The two
   cannot use the same evidence, because a caller's send is not proof the account
   serves — it may fail. What it does prove is that nothing further is waiting on
@@ -98,7 +102,9 @@ each is true of.**
 ## Consequences
 
 - **A scheduler reading `quota_blocked` per session must read `state.quota`.** The
-  migration is one predicate; the release notes name it and this is a minor bump.
+  migration is one predicate — `state.quota != null && !state.quota.lifted`, "is a
+  block in force" — and it is the test a client should use before sending; the
+  release notes name it and this is a minor bump.
 - **Account truth and session truth can now differ visibly**, which is the point:
   97 sessions on one blocked account, 2 of them refused, reads as one block and
   two statuses rather than 97 copies of a fact that was only true of the account.

@@ -52,7 +52,10 @@ was first written: 97 sessions reported `quota_blocked`, and 2 had been refused.
 A consumer reading the status as "the account is out" got the right answer 97
 times and the wrong shape once; one reading it as "this session is stuck" was
 wrong 95 times. Stating a fact at the level it is true of is why a client asks
-the account with `state.quota` and the session with `quota_blocked`.
+the account with `state.quota` and the session with `quota_blocked` — and, since
+a cut-off session keeps `state.quota` with `lifted` set after the account
+recovers, treats the block as in force only while that field is present and not
+lifted: sending to a `lifted` session is how its cut-off resumes.
 
 ### Sending a prompt is not fire-and-forget
 

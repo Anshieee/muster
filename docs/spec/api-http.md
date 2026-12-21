@@ -3274,8 +3274,10 @@ session the runtime refused that is *also* holding unsent text reports
 truth of that screen, and `waitingOn` then still discriminates it from a prompt.
 Where the account block is in force but this session was not itself refused, the
 session keeps its own status and carries the block as `state.quota` — so
-`state.quota != null`, not `quota_blocked`, is how a caller asks whether a
-session's credential is refusing work.
+`state.quota != null && !state.quota.lifted`, not `quota_blocked`, is how a
+caller asks whether a session's credential is refusing work. A `lifted` block is
+not in force: the account has recovered, and sending to the cut-off session is
+how it resumes.
 
 `state.lastTurn` — when present — says how the most recent turn **ended**:
 `{"outcome":"failed","reason":"…","retryable":true}`, or — for a session a

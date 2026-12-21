@@ -320,6 +320,14 @@ const (
 // other session on the credential keeps its own status (idle, working,
 // waiting_input) and carries the block as a credential annotation. See
 // CutOffAt and Lifted.
+//
+// # How a client asks whether to send
+//
+// `state.quota != null` alone is NOT the test, because a cut-off session keeps
+// the field with Lifted set once the account has recovered. The test for a block
+// in force is `state.quota != null && !state.quota.lifted`. A client must not
+// send while a block is in force, and must send to a session whose block is
+// lifted: that send is how the session's own cut-off resumes.
 type QuotaBlock struct {
 	// Credential names the credential this block belongs to (muster #490): an
 	// opaque identity, comparable for equality and good for nothing else. It

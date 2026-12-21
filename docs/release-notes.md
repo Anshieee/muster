@@ -17,10 +17,13 @@ every entry sits under the release that actually carries it.
   its own screen shows (`idle`, `working`, `waiting_input`) and carries the block
   beside it. Measured on the machine that prompted this, 97 sessions read
   `quota_blocked` while 2 had been refused. **A client that read a session's
-  `quota_blocked` to mean "the account is blocked" must read `state.quota != null`**
-  (equivalently the credential in `sources[].quotas`); `state.quota.cutOffAt` is
-  present on a session that was itself refused, and `state.quota.lifted` says the
-  account recovered while that session's own refusal stands. A cut-off session's
+  `quota_blocked` to mean "the account is blocked" must read `state.quota` and
+  check `state.quota.lifted`** (equivalently the credential in
+  `sources[].quotas`); `state.quota.cutOffAt` is present on a session that was
+  itself refused, and `state.quota.lifted` says the account recovered while that
+  session's own refusal stands. A block is in force only while `state.quota` is
+  present and not `lifted`: **do not send while one is in force, and send to a
+  `lifted` session — that is how its cut-off resumes.** A cut-off session's
   status still clears only on a recorded answer dated after the refusal, or on a
   send the caller submits to it — never on a session merely seen working. See
   `docs/client-guide.md`, `docs/spec/session-abstraction.md` (F65) and ADR 622.

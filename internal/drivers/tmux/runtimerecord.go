@@ -687,7 +687,15 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 			if f.at.After(newestRefusal) {
 				newestRefusal = f.at
 			}
-			if f.at.After(refusal) {
+			// This session shows the notice, and its own record dates the
+			// refusal behind it. An undated time is only an upper bound for
+			// its refusal — the first moment this driver saw the notice — so
+			// the record's own time replaces it even when it is EARLIER
+			// (#621 ship-grade finding 4): the record is normally written
+			// just before the notice is first listed, so the recorded time is
+			// normally the earlier one. A refusal already the record's own is
+			// never moved backwards here.
+			if f.at.After(refusal) || !refusalObserved {
 				refusal = f.at
 				refusalObserved = true
 			}

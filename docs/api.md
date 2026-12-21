@@ -2558,12 +2558,15 @@ on the same blocked credential keeps the status its own screen shows — `idle`,
 `working`, `waiting_input` — and carries the account block as `state.quota`
 instead, with `state.quota.lifted` false. **A client that used to read a
 session's `quota_blocked` to mean "the account is blocked" must now read
-`state.quota != null`** (equivalently the credential in `sources[].quotas`); the
-per-session status answers a narrower question — *was this session refused?* —
-and the two disagree the moment one account covers many sessions. `state.quota`
-is present on a cut-off session too (with `state.quota.cutOffAt` set), so
-`state.quota != null` is the single test for "there is a block in force on this
-session's credential". A cut-off ends on evidence, never on a clock: a turn the
+`state.quota`** (equivalently the credential in `sources[].quotas`) **and check
+`state.quota.lifted`**; the per-session status answers a narrower question — *was
+this session refused?* — and the two disagree the moment one account covers many
+sessions. `state.quota` is present on a cut-off session too (with
+`state.quota.cutOffAt` set), so the single test for "there is a block in force on
+this session's credential" is `state.quota != null && !state.quota.lifted`. **Do
+not send while `state.quota` is present and not `lifted`**: a `lifted` block means
+the account has recovered, and sending to the session is how its cut-off resumes.
+A cut-off ends on evidence, never on a clock: a turn the
 account served after the refusal, recorded in this session, or a send the caller
 submits to it — a session merely seen working does not end it, because a spinner
 is a turn that only just started and a retry a still-refusing account will fail

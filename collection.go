@@ -74,7 +74,11 @@ type SourceStatus struct {
 	// a blocked credential that was not itself refused keeps its own status
 	// and carries this block as state.quota. So a client that used to read
 	// "quota_blocked" to mean "the account is blocked" reads this field (or a
-	// session's `quota`, which is always set while a block is in force).
+	// session's `quota`). A session's `quota` can outlive the block: a session
+	// the runtime itself refused keeps it with `lifted: true` once the account
+	// serves again, and sending to that session is how its cut-off resumes. So
+	// a block is in force only while `quota` is present and not `lifted`, and a
+	// client should not send while one is.
 	//
 	// Deliberately a field of its own, not folded into Status. A machine can
 	// be reachable and answering (Status: SourceOK) while every session on

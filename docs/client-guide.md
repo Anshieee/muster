@@ -367,14 +367,17 @@ Two rules that will save you an incident:
   credential as `state.quota`, and is listed machine-wide as `sources[].quotas`
   (and on `machine.quota`). The **`quota_blocked` status** is narrower: it means
   *this* session's own record shows the runtime refused it. So **read
-  `state.quota != null`, not `quota_blocked`, to ask whether this session's
-  credential is refusing work** — the two disagreed by 95 sessions on the
+  `state.quota`, not `quota_blocked`, to ask whether this session's credential is
+  refusing work — a block is in force only while `state.quota` is present and not
+  `lifted`** — the two disagreed by 95 sessions on the
   machine that prompted this, where 97 sessions carried a blocked account and 2
   had actually been refused. A session on a blocked credential that was not
   itself refused keeps its own status (`idle`, `working`, `waiting_input`) and
   carries the block beside it; `state.quota.cutOffAt` tells you which case a read
   is: present means this session was refused, and `state.quota.lifted` means the
-  account recovered while this session's own refusal still stands.
+  account recovered while this session's own refusal still stands. **Do not send
+  while a block is in force; send to a `lifted` session — that is how its cut-off
+  resumes.**
 
   A machine can run sessions on several credentials at once (the sign-in the
   service runs under, plus any token a create or the machine's declared
@@ -399,7 +402,9 @@ Two rules that will save you an incident:
   clears with time or a different sign-in, not with anything you send. A send to
   it does count as an attempt and stops the *status* reporting `quota_blocked`
   (the entry no longer stands once a fresh turn is tried), but the account is
-  still out, so read `state.quota` before sending more.
+  still out, so read `state.quota` before sending more — do not send while it is
+  present and not `lifted`, and send to a `lifted` session, because that is how
+  its own cut-off resumes.
 - **`waiting_input` has two causes — branch on `waitingOn`, never on the
   evidence text.** `prompt` (a question is on screen, answer it) and
   `unsent-input` (the composer holds text nobody submitted — do NOT send more;

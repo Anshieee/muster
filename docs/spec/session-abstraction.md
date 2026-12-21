@@ -964,10 +964,13 @@ Stall {
 > that session's own record shows the newest entry is the refusal (or, where no
 > record store can be read, while its own screen still shows the notice). Every
 > other session on the blocked credential keeps the status its own screen shows
-> and carries the block as an annotation, so `quota != null` is no longer
+> and carries the block as an annotation, so `quota` is no longer
 > implied by, and does not imply, `status: quota_blocked`. A client that read
 > per-session `quota_blocked` as "the account is blocked" reads `quota`
-> (`sources[].quotas`) instead. A cut-off ends on the same evidence the account
+> (`sources[].quotas`) instead — and must test `quota.lifted`, because a block is
+> in force only while `quota` is present and not lifted. **Do not send while a
+> block is in force; send to a `lifted` session, because that is how its cut-off
+> resumes.** A cut-off ends on the same evidence the account
 > block does (#621) applied to this session's own record, plus one thing a
 > session has that the account does not: a **send** the caller submits to it,
 > whose start is a deliberate attempt at the account — the entry stops counting

@@ -226,10 +226,23 @@ func cutOffNext(prev *quotaCutOff, credential string, created time.Time, st flee
 			}
 			if prev != nil {
 				next.endedAt = prev.endedAt
-				if prev.refusal.After(next.refusal) {
+				switch {
+				case !prev.observed:
+					// The previous entry was the screen's first sighting, only
+					// an upper bound on the refusal. The record's own time is
+					// authoritative for the same notice and replaces it even
+					// when earlier (#621 ship-grade finding 4); keep the
+					// screen's best-effort reset words only if the record
+					// carried none.
+					if next.hint == "" {
+						next.hint = prev.hint
+					}
+				case prev.refusal.After(next.refusal):
 					next.refusal, next.hint, next.observed = prev.refusal, prev.hint, prev.observed
-				} else if next.hint == "" {
-					next.hint = prev.hint
+				default:
+					if next.hint == "" {
+						next.hint = prev.hint
+					}
 				}
 			}
 			return next
@@ -383,19 +396,48 @@ func applyQuotaFacts(st fleet.SessionState, credential string, block *fleet.Quot
 	// remembered fact — a cut-off session seen working stays working (its work
 	// is still real) — but everything else is the refusal.
 	switch st.Status {
-	case fleet.StatusWorking, fleet.StatusWaitingInput:
+	case fleet.StatusWorking:
+		// A session seen working is never shown a cut-off: its work is the
+		// truth of the moment. With no block in force it carries no quota at
+		// all — the plan's table, and the field comment on Lifted, both say a
+		// working session carries the block only when one is in force (#622
+		// finding 2). With a block in force it carries that block, without
+		// cutOffAt or lifted.
+		if block == nil {
+			st.Quota = nil
+			return st
+		}
+		b := *block
+		b.Credential = credential
+		b.CutOffAt = nil
+		b.Lifted = false
+		st.Quota = &b
+		st.Evidence = accountBlockEvidence(b, sinceObserved)
+		return st
+	case fleet.StatusWaitingInput:
 		// keep the observed status; the prompt or the draft is the truth of
 		// the moment
 	default:
 		st.Status = fleet.StatusQuotaBlocked
 	}
 
-	b := fleet.QuotaBlock{Credential: credential, Since: cut.refusal, ResetHint: cut.hint}
+	// Start from a copy of the block in force, so its Cause survives a cut-off
+	// session on a refused credential (#622 finding 3): building a fresh block
+	// dropped credential-refused and could show the old limit's reset hint, a
+	// reset that will never come. With no block in force, the cut-off's own
+	// refusal dates the lifted block.
+	var b fleet.QuotaBlock
 	if block != nil {
-		b.Since = block.Since
-		if block.ResetHint != "" {
-			b.ResetHint = block.ResetHint
-		}
+		b = *block
+		b.Credential = credential
+	} else {
+		b = fleet.QuotaBlock{Credential: credential, Since: cut.refusal}
+	}
+	// The cut-off's own reset words are prose about the LIMIT. Use them only
+	// when the block is a usage limit (or lifted): a credential-refused block
+	// is not a usage limit and has no reset to report.
+	if b.Cause != fleet.QuotaCauseCredentialRefused && cut.hint != "" {
+		b.ResetHint = cut.hint
 	}
 	b.Lifted = block == nil
 	if st.Status != fleet.StatusWorking {

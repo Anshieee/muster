@@ -3,6 +3,7 @@ package tmux
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -586,4 +587,372 @@ func (p *rcQuotaPort) Send(_ context.Context, _ fleet.Request, _ fleet.SessionRe
 
 func (p *rcQuotaPort) Respond(context.Context, fleet.Request, fleet.SessionRef, fleet.Response) (fleet.DeliveryReceipt, error) {
 	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeSubmitted}, nil
+}
+
+// probeRef names the fixture's first session, alpha💬.
+func probeRef() fleet.SessionRef {
+	return fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
+}
+
+// TestProbeRecordCorrectsAScreenDatedBlock is the #621 review's own probe, the
+// block half: a refusal first seen on the screen dates the block "now", which
+// is only an upper bound. When the session's own record then dates the same
+// refusal earlier, the block must take the recorded time and become observed.
+func TestProbeRecordCorrectsAScreenDatedBlock(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart, map[string]any{"type": "mode", "mode": "normal", "sessionId": "conv-alpha"})
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+		t.Fatal(err)
+	}
+	at := sessionStart.Add(2*time.Hour - time.Minute)
+	appendRecordLine(t, root, "/work/alpha", "conv-alpha", rateLimitEntry("conv-alpha", at, "9:50pm (Asia/Saigon)"))
+	if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+		t.Fatal(err)
+	}
+	q, obs := d.quotaBlockFor(credentialDefault)
+	if q == nil || !q.Since.Equal(at) || !obs {
+		t.Errorf("block %+v observed=%v, want since %v observed", q, obs, at)
+	}
+}
+
+// TestProbeRecordCorrectsAScreenDatedCutOff is the review's cut-off probe: a
+// notice seen before its record line, where cutOffAt must be corrected to the
+// record's time and the entry marked observed so it survives a restart.
+func TestProbeRecordCorrectsAScreenDatedCutOff(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeRecord(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart)
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+		t.Fatal(err)
+	}
+	at := sessionStart.Add(2*time.Hour - time.Minute)
+	appendRecordLine(t, root, "/work/alpha", "conv-alpha", rateLimitEntry("conv-alpha", at, "9:50pm (Asia/Saigon)"))
+	col, err := d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := sessionOf(t, col, "alpha💬").State.Quota
+	if q == nil || q.CutOffAt == nil || !q.CutOffAt.Equal(at) {
+		t.Errorf("quota = %+v (cutOffAt %v), want cutOffAt %v", q, q.CutOffAt, at)
+	}
+	if c := d.cutOffFor("alpha💬"); !c.observed {
+		t.Error("still not observed: it will not be persisted")
+	}
+	if q != nil && !q.Since.Equal(at) {
+		t.Errorf("since %v want %v", q.Since, at)
+	}
+}
+
+// TestProbeWorkingAfterLiftCarriesNoQuota is the review's probe for finding 2:
+// a refused session seen working after the account recovered carries no quota
+// when no block is in force.
+func TestProbeWorkingAfterLiftCarriesNoQuota(t *testing.T) {
+	s := newServedFixture(t)
+	s.list(t)
+	appendRecordLine(t, s.root, "/work/beta", "conv-beta", cleanTurnEntry("conv-beta", s.refusedAt.Add(20*time.Minute)))
+	s.list(t)
+	s.f.setCapture("%1", fixtureWorking)
+	st := sessionOf(t, s.list(t), "alpha💬").State
+	if st.Status != fleet.StatusWorking {
+		t.Fatalf("setup: %s", st.Status)
+	}
+	if st.Quota != nil {
+		t.Errorf("List: working, no block in force, quota = %+v, want absent", st.Quota)
+	}
+	got, err := s.d.State(context.Background(), testCaller, probeRef())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Quota != nil {
+		t.Errorf("State: quota = %+v, want absent", got.Quota)
+	}
+}
+
+// TestProbeCutOffKeepsTheBlocksCause is the review's probe for finding 3: a
+// cut-off session on a refused credential keeps the block's own cause.
+func TestProbeCutOffKeepsTheBlocksCause(t *testing.T) {
+	at := sessionStart
+	block := &fleet.QuotaBlock{Credential: "c", Since: at.Add(time.Hour), Cause: fleet.QuotaCauseCredentialRefused}
+	st := applyQuotaFacts(fleet.SessionState{Status: fleet.StatusIdle}, "c", block, false,
+		&quotaCutOff{credential: "c", refusal: at, observed: true, hint: "9pm"})
+	if st.Quota == nil || st.Quota.Cause != fleet.QuotaCauseCredentialRefused {
+		t.Errorf("quota = %+v, want cause credential-refused", st.Quota)
+	}
+}
+
+// draftOverStaleNotice is a screen holding a human's draft above a notice that
+// is history now.
+const draftOverStaleNotice = "transcript\nYou've hit your weekly limit · resets Thu 9:00\n" +
+	quotaServedRule + "\n❯ a draft I typed\n" + quotaServedRule + "\n"
+
+// TestACommandRelayedToACutOffSessionLeavesItCutOff is oracle item 4: a command
+// meant for the runtime is not an ordinary message, so relaying it (or having
+// the remote-control grant) must not end a cut-off. A shell line is refused even
+// for a relay, so nothing is typed; the rest are delivered but leave the entry
+// standing and the next listing still shows the cut-off.
+func TestACommandRelayedToACutOffSessionLeavesItCutOff(t *testing.T) {
+	ctx := context.Background()
+	s := newServedFixture(t)
+	s.list(t)
+	if !s.liveCutOff("alpha💬") {
+		t.Fatal("setup: alpha is not cut off")
+	}
+	send := func(t *testing.T, text string) fleet.DeliveryReceipt {
+		t.Helper()
+		got, err := s.d.Send(ctx, testCaller, probeRef(), text, driver.SendOptions{Submit: true, HumanRelay: true})
+		if err != nil {
+			t.Fatalf("Send(%q): %v", text, err)
+		}
+		return got
+	}
+
+	// A shell line is runtime syntax, refused in any hands: nothing is typed.
+	if got := send(t, "!ls"); got.Outcome != fleet.OutcomeRefused {
+		t.Errorf("a relayed !ls = %s (%s), want refused: runtime syntax is not a message even from a relay",
+			got.Outcome, got.Reason)
+	}
+	// Everything else is delivered — a relay means it — but asks the runtime for
+	// no turn, so it cannot end the cut-off.
+	for _, text := range []string{"/clear", "/model sonnet", "/effort high", "/remote-control"} {
+		got := send(t, text)
+		if got.Outcome == fleet.OutcomeRefused {
+			t.Errorf("a relayed %q was refused: %s", text, got.Reason)
+		}
+		if !s.liveCutOff("alpha💬") {
+			t.Fatalf("the relayed command %q ended the cut-off; only an ordinary message may", text)
+		}
+	}
+	col := s.list(t)
+	st := sessionOf(t, col, "alpha💬").State
+	if st.Status != fleet.StatusQuotaBlocked || st.Quota == nil || st.Quota.CutOffAt == nil {
+		t.Errorf("alpha reads %s with quota %+v after relayed commands, want it still cut off", st.Status, st.Quota)
+	}
+}
+
+// TestADraftOverAnOldNoticeLosesItsQuotaWhenTheAccountServes is oracle item 8:
+// a session holding a draft over an old notice is not cut off once its own
+// record shows it served; it carries the account block while the account is
+// blocked and loses it when the account serves again.
+func TestADraftOverAnOldNoticeLosesItsQuotaWhenTheAccountServes(t *testing.T) {
+	ctx := context.Background()
+	f := twoSessions()
+	f.captures["%1"] = draftOverStaleNotice
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	t1 := sessionStart.Add(5 * time.Minute)
+	t2 := sessionStart.Add(10 * time.Minute)
+	t3 := sessionStart.Add(20 * time.Minute)
+	// alpha's own record served a turn; the account was refused later, on
+	// beta's record.
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		cleanTurnEntry("conv-alpha", t1))
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		rateLimitEntry("conv-beta", t2, "9:50pm (Asia/Saigon)"))
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+
+	col, err := d.List(ctx, testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := sessionOf(t, col, "alpha💬").State
+	if st.Status != fleet.StatusWaitingInput {
+		t.Fatalf("alpha reads %s, want waiting_input on its draft", st.Status)
+	}
+	if st.Quota == nil {
+		t.Fatalf("alpha carried no block, want the account block while the account is blocked")
+	}
+	if st.Quota.CutOffAt != nil || st.Quota.Lifted {
+		t.Fatalf("alpha's block = %+v, want the account block with no cut-off of its own", st.Quota)
+	}
+
+	// beta serves a turn after the refusal: the account block ends.
+	appendRecordLine(t, root, "/work/beta", "conv-beta", cleanTurnEntry("conv-beta", t3))
+	col, err = d.List(ctx, testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := sessionOf(t, col, "alpha💬").State; st.Status != fleet.StatusWaitingInput || st.Quota != nil {
+		t.Errorf("alpha reads %s with quota %+v, want its draft and no block once the account serves", st.Status, st.Quota)
+	}
+}
+
+// TestStateAndListAgreeOnACutOff is oracle item 9: a one-session read and a
+// listing must report the same cut-off (#10).
+func TestStateAndListAgreeOnACutOff(t *testing.T) {
+	ctx := context.Background()
+	s := newServedFixture(t)
+	col := s.list(t)
+	want := sessionOf(t, col, "alpha💬").State
+	if want.Status != fleet.StatusQuotaBlocked || want.Quota == nil || want.Quota.CutOffAt == nil {
+		t.Fatalf("setup: alpha = %s with quota %+v, want a cut-off", want.Status, want.Quota)
+	}
+	got, err := s.d.State(ctx, testCaller, probeRef())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != want.Status {
+		t.Errorf("State status = %s, List status = %s", got.Status, want.Status)
+	}
+	if got.Quota == nil || got.Quota.CutOffAt == nil || !got.Quota.CutOffAt.Equal(*want.Quota.CutOffAt) {
+		t.Errorf("State quota = %+v, List quota = %+v; the two must agree on the cut-off", got.Quota, want.Quota)
+	}
+}
+
+// TestARenameKeepsTheCutOff is oracle item 10: the cut-off follows the session
+// to its new id, does not follow a recycled id, and is not dropped by a
+// filtered listing.
+func TestARenameKeepsTheCutOff(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("the entry follows the session to its new id", func(t *testing.T) {
+		s := newServedFixture(t)
+		s.list(t)
+		if !s.liveCutOff("alpha💬") {
+			t.Fatal("setup: alpha is not cut off")
+		}
+		req := testCaller
+		req.Expect.StartedAt = &sessionStart
+		if _, err := s.d.Rename(ctx, req, probeRef(), "alpha-2"); err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+		if s.d.cutOffFor("alpha💬") != nil {
+			t.Error("the cut-off stayed under the old id after the rename")
+		}
+		c := s.d.cutOffFor("alpha-2")
+		if c == nil || !c.live() {
+			t.Fatalf("cut-off = %+v, want it to follow the session to its new id", c)
+		}
+		if !c.refusal.Equal(s.refusedAt) {
+			t.Errorf("the moved cut-off holds refusal %v, want %v", c.refusal, s.refusedAt)
+		}
+	})
+
+	t.Run("a recycled id does not inherit the entry", func(t *testing.T) {
+		d := newTestDriver(twoSessions())
+		d.setCutOff("alpha💬", &quotaCutOff{
+			credential: credentialDefault, created: sessionStart,
+			refusal: refusedAtOf(), observed: true,
+		})
+		// The same id now holds a session that started an hour later.
+		d.pruneCutOffs([]paneRow{{session: "alpha💬", created: sessionStart.Add(time.Hour)}})
+		if d.cutOffFor("alpha💬") != nil {
+			t.Error("a cut-off survived onto a session that recycled the id")
+		}
+		// Control: the same process keeps it.
+		kept := sessionStart.Add(time.Hour)
+		d.setCutOff("beta", &quotaCutOff{
+			credential: credentialDefault, created: kept,
+			refusal: refusedAtOf(), observed: true,
+		})
+		d.pruneCutOffs([]paneRow{{session: "beta", created: kept}})
+		if d.cutOffFor("beta") == nil {
+			t.Error("prune dropped a cut-off whose session is still live")
+		}
+	})
+
+	t.Run("a filtered listing drops no entry", func(t *testing.T) {
+		s := newServedFixture(t)
+		s.list(t)
+		if !s.liveCutOff("alpha💬") {
+			t.Fatal("setup: alpha is not cut off")
+		}
+		if _, err := s.d.List(ctx, testCaller, driver.ListFilter{ID: "beta"}); err != nil {
+			t.Fatal(err)
+		}
+		if !s.liveCutOff("alpha💬") {
+			t.Error("a listing filtered to another session dropped alpha's cut-off")
+		}
+	})
+}
+
+// TestACutOffSessionHoldingADraftStillRefusesTheVerbs is oracle item 11: a
+// session cut off while holding a draft reads waiting_input, not quota_blocked,
+// so the verbs that type into a session are still refused — and nothing is
+// written.
+func TestACutOffSessionHoldingADraftStillRefusesTheVerbs(t *testing.T) {
+	ctx := context.Background()
+	f := twoSessions()
+	f.captures["%1"] = draftOverStaleNotice
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		rateLimitEntry("conv-beta", refusedAtOf(), "9:50pm (Asia/Saigon)"))
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+
+	if st, err := d.State(ctx, testCaller, probeRef()); err != nil || st.Status != fleet.StatusWaitingInput ||
+		st.Quota == nil || st.Quota.CutOffAt == nil {
+		t.Fatalf("setup: state = %+v, err = %v; want waiting_input under a live cut-off", st, err)
+	}
+
+	got, err := d.SwitchModel(ctx, testCaller, probeRef(), "opus")
+	if err != nil {
+		t.Fatalf("SwitchModel: %v", err)
+	}
+	if got.Outcome != fleet.OutcomeRefused || !strings.Contains(got.Reason, "not idle") {
+		t.Errorf("SwitchModel = %s (%s), want a not-idle refusal", got.Outcome, got.Reason)
+	}
+	if pastesIn(f.callsSnapshot()) != 0 {
+		t.Error("a refused model switch still typed into the session")
+	}
+
+	p := &rcQuotaPort{state: fleet.InferredState(fleet.StatusWaitingInput, "draft", nil)}
+	p.state.ControlChannel = &fleet.ControlChannel{State: fleet.ControlChannelOff}
+	if _, err := (rcToggler{p: p, window: 60 * time.Millisecond, interval: 5 * time.Millisecond}).
+		set(ctx, testCaller, probeRef(), true); err == nil || !strings.Contains(err.Error(), "not idle") {
+		t.Errorf("the toggle = %v, want a not-idle conflict", err)
+	}
+	if len(p.sends) != 0 {
+		t.Errorf("a refused toggle sent %v", p.sends)
+	}
+}
+
+// TestAQuietListingOpensNoRecord is oracle item 13: a listing with no block in
+// force, no notice on any screen and no remembered cut-off has nothing to read,
+// so it must not open a single record — the same discipline the credential's own
+// settlement keeps.
+func TestAQuietListingOpensNoRecord(t *testing.T) {
+	ctx := context.Background()
+	f := twoSessions()
+	f.captures["%1"] = idleFixtureFor("alpha")
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	// Both sessions have a record, one ending in a refusal — but no screen holds
+	// a notice and no block is in force, so nothing should look.
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		rateLimitEntry("conv-alpha", refusedAtOf(), "9:50pm (Asia/Saigon)"))
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		cleanTurnEntry("conv-beta", sessionStart.Add(5*time.Minute)))
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+
+	var reads atomic.Int64
+	d.quotaProbe.read = func(path string) (apiErrorFact, recordVerdict) {
+		reads.Add(1)
+		return latestServedEntry(path)
+	}
+
+	col, err := d.List(ctx, testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := reads.Load(); n != 0 {
+		t.Errorf("the listing opened a record %d time(s); with no block, no notice and no remembered cut-off there is nothing to read", n)
+	}
+	if q := quotaOnlyOf(col); q != nil {
+		t.Errorf("the quiet listing reported a block: %+v", q)
+	}
+	if st := sessionOf(t, col, "alpha💬").State; st.Quota != nil {
+		t.Errorf("alpha carried quota %+v on a quiet listing", st.Quota)
+	}
 }
