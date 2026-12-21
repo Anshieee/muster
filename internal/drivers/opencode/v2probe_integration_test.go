@@ -257,7 +257,11 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 		spec := strings.TrimSpace(last[strings.Index(last, "TOOL:")+len("TOOL:"):])
 		name, arg, _ := strings.Cut(spec, " ")
 		var args any = map[string]any{"command": arg, "description": "probe"}
-		if name == "question" || name == "subagent" {
+		if name == "question" || name == "subagent" || name == "write" {
+			// These call a tool whose arguments are JSON (a question's options, a
+			// subagent's agent/description/prompt, the file-writing tool's
+			// filePath/content), so the marker after `TOOL:name ` is the whole
+			// argument object, not one shell word.
 			var q map[string]any
 			_ = json.Unmarshal([]byte(arg), &q)
 			args = q

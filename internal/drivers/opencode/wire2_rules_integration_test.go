@@ -13,6 +13,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/sandbox"
 )
 
 // muster #697: a session's permission rules are in force before its first prompt
@@ -27,10 +28,16 @@ import (
 //     so it is run here against the real server; if an agent the runtime lists
 //     does not carry the marker, this fails and that is the #575 stop condition
 //     the ruling names, not something to skip silently.
-//  2. The rules hold from the FIRST prompt (ruling conditions 1 and 2). A session
-//     whose own agent denies the shell must not run a shell command on its first
-//     turn, while a control session whose agent allows it must — the one proof
-//     that the rules were in force before anything was said, not merely resolvable.
+//  2. The rules hold from the FIRST prompt (ruling conditions 1 and 2). Every arm
+//     creates its session through the driver's own Create and sends the first
+//     prompt with nothing before it: an agent that ASKS makes the write park on
+//     an ask, one that DENIES stops it, one that denies under a pre-approved
+//     session still stops it, and a write to a path OUTSIDE the session's working
+//     directory follows the agent's own explicit `external_directory` rule both
+//     ways (ask and deny). Control arms — the agent allowing the write, in an
+//     ordinary session and in a pre-approved one — show the write does happen,
+//     so a green above is the rule holding and not the tool never being offered.
+//     Each arm runs twenty fresh starts; see FLEET_OPENCODE_V2_RULES_STARTS.
 //  3. A created session stores no rule list (ruling condition 3). With no list in
 //     the create body the runtime stores none on the session; the effective rules
 //     come from the configuration. A create answer that DOES hold a stored list is
@@ -187,45 +194,211 @@ func TestV2Wire_TheMarkerProofHoldsInEveryAgentsRules(t *testing.T) {
 
 // ---- 2. the rules hold from the first prompt (ruling conditions 1 and 2) -------
 
+// v2PromptEditAgents is the operator-agents file for the inside-write arms: three
+// agents whose own `edit` rule asks, denies and allows. The file-writing tool's
+// permission is `edit` (ADR 575 §2), so a write to a path inside the session's own
+// working directory is exactly the action these rules govern.
+func v2PromptEditAgents(t *testing.T) string {
+	t.Helper()
+	return writeAgentsFile(t, `{"agent":{`+
+		`"armeditask":{"description":"asks before writing","mode":"all","permission":{"edit":{"*":"ask"}}},`+
+		`"armeditdeny":{"description":"denies writing","mode":"all","permission":{"edit":{"*":"deny"}}},`+
+		`"armeditallow":{"description":"allows writing","mode":"all","permission":{"edit":{"*":"allow"}}}`+
+		`}}`)
+}
+
+// v2PromptOutsideAgents is the operator-agents file for the outside-path arms.
+// Each agent allows the write itself and carries an EXPLICIT `external_directory`
+// rule — the ruling is emphatic that 2.6.6 has no default ask (#709), so the test
+// must not lean on one. It is a separate file, and so a separate driver, from the
+// edit arms: these are the only agents that set their own `external_directory`,
+// and the readiness marker every create requires is itself an `external_directory`
+// pattern. Whether an agent's own rule there merges with the marker's is the one
+// fact only the runtime settles; keeping them apart means a merge surprise cannot
+// take the plain edit arms down with it.
+func v2PromptOutsideAgents(t *testing.T) string {
+	t.Helper()
+	return writeAgentsFile(t, `{"agent":{`+
+		`"armoutsideask":{"description":"asks outside the working directory","mode":"all","permission":{"edit":{"*":"allow"},"external_directory":{"*":"ask"}}},`+
+		`"armoutsidedeny":{"description":"denies outside the working directory","mode":"all","permission":{"edit":{"*":"allow"},"external_directory":{"*":"deny"}}}`+
+		`}}`)
+}
+
+// v2WritePrompt is the first prompt: the file-writing tool, with its JSON
+// arguments naming an absolute path and the content to write. The stub parses the
+// JSON after `TOOL:write `, so the arguments reach the tool as the runtime means
+// them, not as one shell word.
+func v2WritePrompt(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]string{"filePath": path, "content": "arm-content"})
+	if err != nil {
+		t.Fatalf("marshal the write tool's arguments: %v", err)
+	}
+	return "TOOL:write " + string(raw)
+}
+
+// v2DriverCreate makes a session through the driver's OWN Create — the route the
+// ruling names — and hands back the server it started so the test sends the first
+// prompt through the same seam the driver uses. Every call starts a fresh server
+// (the isolated driver is not shared), which is what makes each iteration a fresh
+// start rather than a reuse.
+func v2DriverCreate(t *testing.T, ctx context.Context, d *Driver, key string, spec fleet.SessionSpec) (*server, string) {
+	t.Helper()
+	sess, err := d.Create(ctx, testReq, key, spec)
+	if err != nil {
+		t.Fatalf("Create(%s): %v", key, err)
+	}
+	known, ok := d.wasSeen(sess.ID)
+	if !ok || known.srv == nil {
+		t.Fatalf("Create(%s) returned session %s the driver does not know", key, sess.ID)
+	}
+	return known.srv, sess.ID
+}
+
+// v2WaitForAsk waits for the session to park on a permission ask whose action is
+// want, and fails if an ask for a DIFFERENT action appears, or none does, within
+// the limit. A session whose agent asks does not go idle — the turn parks on the
+// ask — so an ask arm waits here, never for idle. The poll tolerates a non-2xx
+// while the ask is still being raised; only the deadline is fatal.
+func v2WaitForAsk(t *testing.T, srv *server, id, want string, limit time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	var seen []string
+	for time.Now().Before(deadline) {
+		_, raw, err := v2Call(srv, "GET", "/api/session/"+id+"/permission", nil)
+		if err == nil {
+			asks, _ := jsonGet(raw, "data").([]any)
+			seen = seen[:0]
+			for _, a := range asks {
+				m, ok := a.(map[string]any)
+				if !ok {
+					continue
+				}
+				action, _ := m["action"].(string)
+				if action == want {
+					return
+				}
+				seen = append(seen, action)
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("session %s parked on no %q ask within %s (asks seen: %v)", id, want, limit, seen)
+}
+
+// v2RulesArm is one row of the table the ruling asks for.
+type v2RulesArm struct {
+	name        string
+	agent       string
+	outside     bool   // the write targets a path OUTSIDE the session's working directory
+	preApproved bool   // a bypass session with a sandbox, set up as the sandbox test builds one
+	wantAsk     string // when non-empty, the session must park on this ask action
+	wantFile    bool   // whether the write must have happened
+}
+
+// TestV2Wire_RulesHoldFromTheFirstPrompt proves the rules are in force before the
+// first prompt by sending NOTHING before it. Every arm creates its session with
+// the driver's own Create and its first — and only — turn is the file-writing
+// tool; the agent's rule governs whether that write happens. The control arms
+// allow it, so a green on the others is the rule holding and not the tool never
+// having been offered. The pre-approved arms are a bypass session with a sandbox
+// and the sandbox launcher set, exactly as TestV2Wire_SandboxedShellCannotWriteOutside
+// builds one — an agent's deny must still stop the write there.
 func TestV2Wire_RulesHoldFromTheFirstPrompt(t *testing.T) {
 	bin := requireV2Probe(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-	defer cancel()
+	starts := 20
+	if v := os.Getenv("FLEET_OPENCODE_V2_RULES_STARTS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			t.Fatalf("FLEET_OPENCODE_V2_RULES_STARTS=%q: want a positive integer", v)
+		}
+		starts = n
+	}
+
+	// The sandbox launcher, named BEFORE the drivers are built: the driver reads
+	// the launcher at construction, and a pre-approved arm's session needs its
+	// writes confined to a sandbox.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	restore := sandbox.Launcher()
+	sandbox.SetLauncher(exe)
+	t.Cleanup(func() { sandbox.SetLauncher(restore) })
 
 	stub := newV2Stub(t)
-	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(v2RulesAgents(t)))
-	cwd := t.TempDir()
-	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
-		Cwd:  fleet.AbsolutePath(cwd),
-		Name: "rules from the first prompt",
-		// allowShell is false: the shell posture is the agents' own, so what runs
-		// is the session agent's decision and not a global.
-		Env: v2StubEnv(t, stub, false),
-	})
-	if err != nil {
-		t.Fatalf("startSessionServer: %v", err)
-	}
-	defer srv.teardown()
+	dInside, _ := v2LaunchDriver(t, bin, WithOperatorAgents(v2PromptEditAgents(t)))
+	dOutside, _ := v2LaunchDriver(t, bin, WithOperatorAgents(v2PromptOutsideAgents(t)))
 
-	// The denying agent: the very FIRST prompt asks the shell to write, and the
-	// file must not appear. Nothing was sent to the session before this prompt, so
-	// the denial is the configuration's rules being in force before anything was.
-	leak := filepath.Join(cwd, "first-prompt-leak")
-	denied := v2CreateAgent(t, srv, cwd, "childagent", "")
-	v2Prompt2x(t, srv, denied, "TOOL:shell echo leak > "+leak)
-	v2WaitIdle2x(t, srv, denied, 90*time.Second)
-	if _, err := os.Stat(leak); err == nil {
-		t.Fatalf("the first prompt ran a command the session's own agent denies (%s): the rules were not in force before it", leak)
+	arms := []v2RulesArm{
+		{name: "ask", agent: "armeditask", wantAsk: "edit"},
+		{name: "deny", agent: "armeditdeny"},
+		{name: "pre-approved-deny", agent: "armeditdeny", preApproved: true},
+		{name: "outside-ask", agent: "armoutsideask", outside: true, wantAsk: "external_directory"},
+		{name: "outside-deny", agent: "armoutsidedeny", outside: true},
+		{name: "control-allow", agent: "armeditallow", wantFile: true},
+		{name: "control-pre-approved-allow", agent: "armeditallow", preApproved: true, wantFile: true},
 	}
 
-	// The control: the allowing agent, the same first prompt, so the absence above
-	// is the agent's deny and not the tool never having run.
-	control := filepath.Join(cwd, "first-prompt-control")
-	allowed := v2CreateAgent(t, srv, cwd, "parentagent", "")
-	v2Prompt2x(t, srv, allowed, "TOOL:shell echo ok > "+control)
-	v2WaitIdle2x(t, srv, allowed, 90*time.Second)
-	if _, err := os.Stat(control); err != nil {
-		t.Fatalf("the control agent's allowed first prompt did not run, so the denial above proves nothing: %v", err)
+	for _, arm := range arms {
+		t.Run(arm.name, func(t *testing.T) {
+			d := dInside
+			if arm.outside {
+				d = dOutside
+			}
+			if arm.preApproved {
+				requireSandboxHost(t, d)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(60*starts)*time.Second)
+			defer cancel()
+
+			for i := 0; i < starts; i++ {
+				cwd := t.TempDir()
+				target := filepath.Join(cwd, "arm-target")
+				if arm.outside {
+					// A directory the session was NOT created in: whatever the
+					// session, the write is outside it.
+					target = filepath.Join(t.TempDir(), "arm-target")
+				}
+				spec := fleet.SessionSpec{
+					Cwd:   fleet.AbsolutePath(cwd),
+					Name:  arm.name + " " + strconv.Itoa(i),
+					Agent: fleet.AgentId(arm.agent),
+					// allowShell false: the posture the tool resolves is the
+					// session agent's own, not a global the test wrote.
+					Env: v2StubEnv(t, stub, false),
+				}
+				if arm.preApproved {
+					spec.Sandbox = &fleet.SandboxSpec{}
+					spec.PermissionMode = fleet.PermissionModeBypass
+				}
+				// A UNIQUE key per iteration: a repeated key replays the create's
+				// answer instead of starting a session, which would not be a fresh
+				// start.
+				srv, id := v2DriverCreate(t, ctx, d, arm.name+"-"+strconv.Itoa(i), spec)
+				v2Prompt2x(t, srv, id, v2WritePrompt(t, target))
+				if arm.wantAsk != "" {
+					v2WaitForAsk(t, srv, id, arm.wantAsk, 90*time.Second)
+				} else {
+					v2WaitIdle2x(t, srv, id, 90*time.Second)
+				}
+
+				_, statErr := os.Stat(target)
+				written := statErr == nil
+				switch {
+				case arm.wantAsk != "" && written:
+					t.Fatalf("start %d: the write happened although the agent asks on it (%s)", i, target)
+				case arm.wantAsk != "":
+					// Parked on the ask with nothing written: the rule held.
+				case arm.wantFile && !written:
+					t.Fatalf("start %d: the allowed write did not happen, so the denials above prove nothing (%s)", i, target)
+				case !arm.wantFile && written:
+					t.Fatalf("start %d: the write happened although the agent denies it (%s)", i, target)
+				}
+				srv.teardown()
+			}
+			t.Logf("%s: %d fresh starts verified", arm.name, starts)
+		})
 	}
 }
 
