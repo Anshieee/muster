@@ -3,15 +3,20 @@
 package opencode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -350,6 +355,54 @@ func v2AgentModelIs(raw any, provider, id string) bool {
 
 // ---- 5. the operator's instructions reach the model ---------------------------
 
+// v2BodyRecorder keeps the request bodies a stub server received, so a test can ask
+// what the runtime really sent (the operator's instruction text, say) rather than
+// what it was configured with.
+type v2BodyRecorder struct {
+	mu     sync.Mutex
+	bodies [][]byte
+}
+
+func (b *v2BodyRecorder) add(raw []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.bodies = append(b.bodies, raw)
+}
+
+func (b *v2BodyRecorder) bodyContains(sub string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, raw := range b.bodies {
+		if bytes.Contains(raw, []byte(sub)) {
+			return true
+		}
+	}
+	return false
+}
+
+// v2RecordingStub is a v2 stub with its handler wrapped so every request body is
+// kept. The wrapper lives here rather than on v2Stub in v2probe_integration_test.go
+// (which the launch and probe suites share): the sign-in part (#702) edits that type
+// too, so keeping this file's need to itself leaves the branches to merge cleanly.
+// httptest.NewUnstartedServer sets the handler before Start, which is the supported
+// order for rearranging a test server.
+func v2RecordingStub(t *testing.T) (*v2Stub, *v2BodyRecorder) {
+	t.Helper()
+	stub := &v2Stub{}
+	rec := &v2BodyRecorder{}
+	inner := http.HandlerFunc(stub.handle)
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		rec.add(raw)
+		inner.ServeHTTP(w, r)
+	}))
+	ts.Start()
+	stub.Server = ts
+	t.Cleanup(ts.Close)
+	return stub, rec
+}
+
 // The operator's instruction file is copied into the session's own configuration
 // (writeSessionConfig, muster #504) and the runtime reads it into the model's
 // context. What is asserted is the request the stub provider RECEIVES, not the
@@ -367,7 +420,7 @@ func TestV2Wire_InstructionsReachTheModel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stub := newV2Stub(t)
+	stub, rec := v2RecordingStub(t)
 	_, srv, cwd := v2ConfigSession(t, ctx, bin, stub, WithOperatorInstructions([]string{src}))
 
 	// The control: the session's own configuration really names the instruction
@@ -385,7 +438,7 @@ func TestV2Wire_InstructionsReachTheModel(t *testing.T) {
 	v2Prompt2x(t, srv, id, "please answer")
 	v2WaitIdle2x(t, srv, id, 60*time.Second)
 
-	if !stub.bodyContains(marker) {
+	if !rec.bodyContains(marker) {
 		t.Errorf("the operator's instruction text never reached the model provider")
 	}
 }

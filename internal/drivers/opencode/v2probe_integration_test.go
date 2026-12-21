@@ -124,9 +124,8 @@ func v2Sum(t *testing.T, bin string) string {
 // call is two provider requests, as with a real model.
 type v2Stub struct {
 	*httptest.Server
-	mu     sync.Mutex
-	hits   int
-	bodies [][]byte // every request body received, in order
+	mu   sync.Mutex
+	hits int
 }
 
 func newV2Stub(t *testing.T) *v2Stub {
@@ -143,25 +142,9 @@ func (s *v2Stub) requests() int {
 	return s.hits
 }
 
-// bodyContains reports whether any request body the stub received holds sub. It is
-// how a test asks what the runtime really sent (the operator's instruction text,
-// say) rather than what it was configured with.
-func (s *v2Stub) bodyContains(sub string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, b := range s.bodies {
-		if bytes.Contains(b, []byte(sub)) {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
-	raw, _ := io.ReadAll(r.Body)
 	s.mu.Lock()
 	s.hits++
-	s.bodies = append(s.bodies, raw)
 	s.mu.Unlock()
 	var body struct {
 		Messages []struct {
@@ -169,7 +152,7 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
-	_ = json.Unmarshal(raw, &body)
+	_ = json.NewDecoder(r.Body).Decode(&body)
 	last, hasToolResult := "", false
 	for _, m := range body.Messages {
 		switch m.Role {
