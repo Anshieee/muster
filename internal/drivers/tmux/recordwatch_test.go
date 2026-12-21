@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"os"
 	"runtime"
 	"sync"
 	"testing"
@@ -259,6 +260,9 @@ func TestRecordWatcherReportsAddedAndRemovedPaths(t *testing.T) {
 func writeTempRecord(t *testing.T) string {
 	t.Helper()
 	path := t.TempDir() + "/conv.jsonl"
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	appendRecord(t, path, user(t, 1, "seed", nil))
 	return path
 }
