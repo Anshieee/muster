@@ -32,7 +32,10 @@ import (
 // message, so the create body alone pins nothing — muster #362) and refuses one
 // the runtime does not list; it carries Model in the create body and reports it
 // unresolved until a turn's own record names the model it ran on (muster #373);
-// and it REFUSES rather than silently drops Effort, McpConfig,
+// it carries Effort as the model's `variant` in the create body (muster #657),
+// refusing one the model's own catalog does not take and requiring a model for
+// it, and reports the effort pin unresolved because no record of a turn names
+// the effort it ran at. It REFUSES rather than silently drops McpConfig,
 // Settings (muster #247), Resume and ConversationId (muster #224) — none of which
 // this substrate has an honest mechanism for. ContextRef is honoured (muster
 // #371): the file is read here, before anything starts, and its text rides on
@@ -98,7 +101,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		spec.Agent = fleet.AgentId(spec.AgentSpec.Name)
 	}
 	refused := map[string]bool{
-		"effort":    spec.Effort != "",
 		"mcpConfig": len(spec.McpConfig) > 0,
 		// muster #247: launch-time CLI settings have no meaning for a runtime
 		// with no CLI to hand them to.
@@ -166,6 +168,18 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			}
 		}
 	}
+	// muster #657: this runtime takes a reasoning effort as the model's own
+	// `variant`, so an effort with no model has nothing to apply to. Refused
+	// `invalid` here, before a process exists, rather than sent to a runtime that
+	// would ignore it.
+	if spec.Effort != "" && spec.Model == "" {
+		return fleet.Session{}, &fleet.Error{
+			Kind: fleet.ErrorInvalid,
+			Message: "create: effort needs a model to apply to — this runtime takes the effort as the model's variant; " +
+				"name the model the effort belongs to",
+			Machine: d.machine,
+		}
+	}
 
 	// muster #371: the brief is read and validated before a process exists, so an
 	// unreadable one costs nothing.
@@ -190,7 +204,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				Machine: d.machine,
 			}
 		}
-		body["model"] = map[string]string{"providerID": providerID, "id": modelID}
+		model := map[string]string{"providerID": providerID, "id": modelID}
+		// muster #657: the reasoning effort rides as the model's variant. The
+		// runtime stores a variant it was given without validating it at create,
+		// so the effort is checked against the model's own catalog below.
+		if spec.Effort != "" {
+			model["variant"] = spec.Effort
+		}
+		body["model"] = model
 		// muster #293: before a process exists, so a refusal costs nothing.
 		if err := d.checkModelProvider(spec.Model); err != nil {
 			return fleet.Session{}, err
@@ -217,7 +238,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// read for every create, with or without a model. Refused before any session
 	// exists, and the process started for it is torn down again.
 	cataloging := time.Now()
-	err = d.checkProviders(ctx, srv, spec.Model, spec.Cwd)
+	err = d.checkProviders(ctx, srv, spec.Model, spec.Effort, spec.Cwd)
 	driver.NotePhase(ctx, phaseCatalog, cataloging)
 	if err != nil {
 		d.discardServer(srv)
@@ -262,7 +283,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		cwd = spec.Cwd
 	}
 	created := knownSession{
-		srv: srv, cwd: cwd, name: sess.Title, agent: sess.Agent, specAgent: string(spec.Agent), specModel: spec.Model, startedAt: startedAt,
+		srv: srv, cwd: cwd, name: sess.Title, agent: sess.Agent, specAgent: string(spec.Agent), specModel: spec.Model,
+		specEffort: spec.Effort, startedAt: startedAt,
 		contextRef: spec.ContextRef, context: contextText,
 		// muster #378: the runtime named this session's id in its create response.
 		conversation: capturedAtCreate(sess.ID),
@@ -272,7 +294,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// can see but a restart cannot find would make SupportsResume a lie.
 		rec := &sessionRecord{
 			ID: sess.ID, Cwd: string(cwd), Name: sess.Title, Agent: sess.Agent,
-			SpecAgent: string(spec.Agent), SpecMarker: spec.Marker, SpecModel: spec.Model,
+			SpecAgent: string(spec.Agent), SpecMarker: spec.Marker, SpecModel: spec.Model, SpecEffort: spec.Effort,
 			StartedAtMs: sess.Time.Created, Dir: srv.dir, EnvNames: callerEnvNames,
 			Sandbox: spec.Sandbox, PermissionMode: recordedPermissionMode(spec.PermissionMode),
 			// The path, never the text: a restart reads the file again (muster #371).
@@ -361,20 +383,21 @@ func (d *Driver) idemEnd(key string) {
 // asked for (or on the model that was), and applied names the one it did run as —
 // the model as "provider/model", the spelling a create asks for.
 //
-// The two resolve apart: an assistant message that names the model and not the
+// The three resolve apart: an assistant message that names the model and not the
 // agent resolves the model pin and leaves the agent pin unresolved, and the other
-// way round. Effort refuses at Create rather than reaching here at all (§2.1), so
-// it never appears.
+// way round. An effort pin (muster #657) is carried as the model's variant and is
+// reported unresolved — no record of a turn names the effort it ran at — with its
+// own standing reason.
 func pinOutcomeForAgent(spec fleet.SessionSpec, ev turnEvidence) *fleet.PinOutcome {
-	return pinOutcomeFrom(string(spec.Agent), spec.Model, ev, "")
+	return pinOutcomeFrom(string(spec.Agent), spec.Model, spec.Effort, ev, "")
 }
 
-// pinOutcomeFrom is pinOutcomeForAgent for the requested agent and model as plain
-// strings, which is all a session read has (muster #437: the spec itself is not
-// kept). unread, when set, is why no turn record was consulted by this report: it
-// replaces the standing "no turn has run yet" reason of an unresolved pin, which
-// would be false for a read that simply did not look.
-func pinOutcomeFrom(agent, model string, ev turnEvidence, unread string) *fleet.PinOutcome {
+// pinOutcomeFrom is pinOutcomeForAgent for the requested agent, model and effort
+// as plain strings, which is all a session read has (muster #437: the spec itself
+// is not kept). unread, when set, is why no turn record was consulted by this
+// report: it replaces the standing "no turn has run yet" reason of an unresolved
+// pin, which would be false for a read that simply did not look.
+func pinOutcomeFrom(agent, model, effort string, ev turnEvidence, unread string) *fleet.PinOutcome {
 	out := &fleet.PinOutcome{}
 	why := func(standing string) string {
 		if unread != "" {
@@ -398,7 +421,15 @@ func pinOutcomeFrom(agent, model string, ev turnEvidence, unread string) *fleet.
 			out.Model = fleet.PinUnresolved(model, why(pinModelUnresolvedEvidence))
 		}
 	}
-	if out.Agent == nil && out.Model == nil {
+	if effort != "" {
+		// Never resolved: the effort is the model's variant, which the runtime
+		// stores and echoes but does not name on any turn's own record (measured,
+		// muster #657 — the user message carries the model's provider and id and
+		// not its variant). An echo is not an answer (§2.12), so this stays the
+		// honest middle state.
+		out.Effort = fleet.PinUnresolved(effort, why(pinEffortUnresolvedEvidence))
+	}
+	if out.Agent == nil && out.Model == nil && out.Effort == nil {
 		return nil
 	}
 	return out

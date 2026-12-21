@@ -29,8 +29,8 @@ func TestCapabilities_DeclaresObservedStateAndItsRealLimits(t *testing.T) {
 	if !caps.SupportsPin.Agent {
 		t.Error("SupportsPin.Agent = false; Create genuinely honours an agent hint")
 	}
-	if caps.SupportsPin.Effort {
-		t.Error("SupportsPin.Effort = true; there is no analogous parameter and Create refuses it")
+	if !caps.SupportsPin.Effort {
+		t.Error("SupportsPin.Effort = false; Create honours an effort hint as the model's variant and checks it against the model's catalog (muster #657)")
 	}
 	if !caps.ValidatesModel {
 		t.Error("ValidatesModel = false; Create checks a model against the runtime's own catalog (#287)")

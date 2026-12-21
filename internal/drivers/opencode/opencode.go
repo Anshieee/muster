@@ -574,7 +574,12 @@ type knownSession struct {
 	// without it kept here — and in the session's record, across a restart — a read
 	// could not say what was asked for. Empty is a session that asked for none.
 	specModel string
-	startedAt time.Time
+	// specEffort is the reasoning effort the create asked for (muster #657),
+	// carried as the model's variant. What a read reports as the effort pin's
+	// request; kept here — and in the session's record, across a restart — so a
+	// read can say what was asked for. Empty is a session that asked for none.
+	specEffort string
+	startedAt  time.Time
 
 	// dir is the session's scoped directory, kept for a session with no server
 	// so closing it can remove what it left (muster #282).
@@ -1161,12 +1166,13 @@ var _ driver.Driver = (*Driver)(nil)
 // returns a structured three-variant union, not a screen a classifier
 // pattern-matches. DeliversRawKeys is false because this substrate has no
 // screen for a raw key to land on — degrade, not emulate (§5.6). SupportsPin
-// reflects Create's own refusals: Model and Agent are genuinely honoured
-// (opencode's create body carries both), Effort is not — there is no
-// analogous parameter, and Create refuses rather than silently drop it.
-// ValidatesModel is true: Create checks a requested model against the
-// runtime's own catalog (catalog.go) — though where a runtime offers no usable
-// catalog the create proceeds unchecked, as before.
+// reflects Create's own handling: Model and Agent are genuinely honoured
+// (opencode's create body carries both) and Effort is too (muster #657: it is
+// carried as the model's variant, checked against the model's own catalog),
+// though an effort pin is reported unresolved because no record of a turn names
+// the effort it ran at. ValidatesModel is true: Create checks a requested model
+// against the runtime's own catalog (catalog.go) — though where a runtime offers
+// no usable catalog the create proceeds unchecked, as before.
 func (d *Driver) Capabilities() fleet.DriverCapabilities {
 	// Read once: the support and its reason are one answer, and a second read could
 	// land on either side of a refresh.
@@ -1181,7 +1187,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		SupportsResume: d.store != nil,
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
-			Effort: false,
+			Effort: true,
 			Agent:  true,
 		},
 		ValidatesModel: true,

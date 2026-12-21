@@ -63,6 +63,37 @@ func TestCreate_PinsReportsModelUnresolved(t *testing.T) {
 	}
 }
 
+// muster #657: an effort rides as the model's variant. The runtime stores and
+// echoes it without validating it at create, and its record of a turn names the
+// model and not the effort, so no record shows which effort a turn ran at — the
+// effort pin is reported unresolved with its own reason, and never honoured on
+// the strength of the create's echo.
+func TestCreate_PinsReportsEffortUnresolved(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"anthropic": {"claude"}}
+	f.catalogVariants = map[string]map[string][]string{"anthropic": {"claude": {"low", "high"}}}
+	d := newTestDriver(t, f)
+
+	sess, err := d.Create(context.Background(), fleet.RequestFrom(fleet.Caller{Principal: "test"}), "key-1",
+		fleet.SessionSpec{Cwd: "/work/x", Name: "t", Model: "anthropic/claude", Effort: "high"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if sess.Pins == nil || sess.Pins.Effort == nil {
+		t.Fatalf("Pins = %+v, want an Effort entry", sess.Pins)
+	}
+	e := sess.Pins.Effort
+	if e.Requested != "high" {
+		t.Errorf("Requested = %q, want high", e.Requested)
+	}
+	if e.Honoured != nil || e.Source != "" || e.Applied != "" {
+		t.Errorf("effort pin = %+v, want unresolved with no source or applied value", e)
+	}
+	if e.Evidence == "" {
+		t.Error("Evidence is empty; an unresolved pin must say why")
+	}
+}
+
 // muster #373: the model pin resolves the way the agent pin does — from the
 // runtime's own record of a turn that ran, never from the create. The newest
 // assistant message names the provider and model the turn ran on; a user message

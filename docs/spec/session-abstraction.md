@@ -114,6 +114,16 @@ placed on a command line, and the exact validation each one gets — lives in `s
 cannot honour one must say so at creation rather than silently substituting a
 default; see §4.3. `remoteControl` is a hint in the same family.
 
+**An `effort` on a runtime that takes a reasoning effort as the model's own
+property is a request that needs a `model` to apply to** (muster #657). Such a
+driver carries the effort alongside the model, and — where its catalogue names
+the effort values a model accepts, as the models block reports (api-http.md
+§3.1) — refuses `unsupported` an effort the model does not take and `invalid` an
+effort with no model at all, before anything starts. Where the catalogue could
+not be read the effort is carried unchecked, like any other model hint. The
+effort pin is reported **unresolved** (§2.12), with its own reason, because the
+runtime's record of a turn names the model and not the effort it ran with.
+
 **`conversationId` asks a create to START a new conversation under a
 caller-chosen id, `resume` asks it to CONTINUE one — the same question
 answered two incompatible ways** (muster #224). Sending both is refused
@@ -1931,6 +1941,14 @@ nothing to refuse, which is what `pins` exists to make answerable: a driver
 that passes a pin on a command line and has no channel back from the runtime
 reports `honoured` unresolved rather than asserting success it never
 confirmed.
+
+**An effort pin is unresolved by construction on a runtime that takes the
+effort as the model's `variant`** (muster #657). Measured on such a runtime: the
+create stores and echoes the variant it was given — including one it cannot run,
+so the echo is not even a validation — and the record of a turn names the model
+(provider and id) and not the variant it ran with. No record therefore says
+which effort a turn ran at, and the effort pin reports `honoured` unresolved
+with a reason of its own rather than take the create's echo for an answer.
 
 **`Session.agent`/`.model` are the APPLIED values now**, reported only when
 the driver observed them — the same real-answer rule `startedAt` already

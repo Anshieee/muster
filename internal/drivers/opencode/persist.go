@@ -62,6 +62,10 @@ type sessionRecord struct {
 	// so a record from before it existed reads as "no model pin recorded" and the
 	// record's version is unchanged; a build that does not know the field ignores it.
 	SpecModel string `json:"specModel,omitempty"`
+	// SpecEffort is the reasoning effort the create asked for (muster #657),
+	// carried as the model's variant, kept so a read after a restart can still say
+	// what the effort pin requested. Optional, like SpecModel.
+	SpecEffort string `json:"specEffort,omitempty"`
 	// StartedAtMs is the runtime's own creation time, which Close corroborates.
 	StartedAtMs int64 `json:"startedAtMs"`
 	// Dir is the session's scoped directory (HOME, TMPDIR, XDG_*).

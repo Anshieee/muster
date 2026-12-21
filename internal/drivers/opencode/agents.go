@@ -287,11 +287,11 @@ const (
 //
 // live says the session's runtime is up and its status read succeeded.
 func (d *Driver) pinsOfRead(ctx context.Context, info knownSession, id string, byID, live bool) (*fleet.PinOutcome, string) {
-	if info.specAgent == "" && info.specModel == "" {
+	if info.specAgent == "" && info.specModel == "" && info.specEffort == "" {
 		return nil, ""
 	}
 	unread := func(why string) (*fleet.PinOutcome, string) {
-		return pinOutcomeFrom(info.specAgent, info.specModel, turnEvidence{}, why), ""
+		return pinOutcomeFrom(info.specAgent, info.specModel, info.specEffort, turnEvidence{}, why), ""
 	}
 	switch {
 	case !byID:
@@ -307,7 +307,7 @@ func (d *Driver) pinsOfRead(ctx context.Context, info knownSession, id string, b
 	if ev.modelRan {
 		model = ev.modelUsed
 	}
-	return pinOutcomeFrom(info.specAgent, info.specModel, ev, ""), model
+	return pinOutcomeFrom(info.specAgent, info.specModel, info.specEffort, ev, ""), model
 }
 
 // pinAgentUnresolvedEvidence is the standing reason an agent pin is not resolved:
@@ -321,3 +321,14 @@ const pinAgentUnresolvedEvidence = "every message this driver sends names the ag
 // has run yet whose record shows which one it ran on.
 const pinModelUnresolvedEvidence = "the model is sent in the create body, but the runtime's create response does not name " +
 	"which model it is using; no turn has run yet whose own record shows which model it ran on"
+
+// pinEffortUnresolvedEvidence is the standing reason an effort pin is not
+// resolved (muster #657). This runtime takes a reasoning effort as the model's
+// `variant`, which it stores and echoes without validating it at create, and its
+// record of a turn names the model (provider and id) but not the variant it ran
+// with — measured: the newest user message's model carries providerID and modelID
+// and no variant. So no record of a turn says which effort it ran at, and the
+// echo of the create response is not an answer (§2.12).
+const pinEffortUnresolvedEvidence = "the effort is sent as the model's variant in the create body, but the runtime's " +
+	"create response only echoes it and its record of a turn names the model and not the effort; no record shows which " +
+	"effort a turn ran at"

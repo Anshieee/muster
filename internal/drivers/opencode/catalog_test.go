@@ -791,3 +791,125 @@ func TestFetchCatalog_Wire2DoesNotAskTheConfigProvidersRoute(t *testing.T) {
 		}
 	}
 }
+
+// createWithEffort is createWithModel plus a reasoning effort (muster #657).
+func createWithEffort(t *testing.T, d *Driver, model, effort string) (fleet.Session, error) {
+	t.Helper()
+	return d.Create(context.Background(), fleet.RequestFrom(fleet.Caller{}), "key-"+model+"-"+effort,
+		fleet.SessionSpec{Cwd: "/work/x", Model: model, Effort: effort})
+}
+
+// muster #657: the effort rides to the runtime as the model's `variant` in the
+// create body — the one place this runtime takes a reasoning effort.
+func TestCreate_EffortRidesAsTheModelVariant(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"deepseek-v4-pro"}}
+	f.catalogVariants = map[string]map[string][]string{"deepseek": {"deepseek-v4-pro": {"low", "high", "max"}}}
+	d := newTestDriver(t, f)
+
+	sess, err := createWithEffort(t, d, "deepseek/deepseek-v4-pro", "high")
+	if err != nil {
+		t.Fatalf("Create with an effort the model takes: %v", err)
+	}
+	model, ok := f.createBody["model"].(map[string]any)
+	if !ok {
+		t.Fatalf("the create body's model = %#v, want an object", f.createBody["model"])
+	}
+	if got := model["variant"]; got != "high" {
+		t.Errorf("the create body's model.variant = %#v, want \"high\"", got)
+	}
+	if model["providerID"] != "deepseek" || model["id"] != "deepseek-v4-pro" {
+		t.Errorf("the create body's model = %#v, want providerID deepseek and id deepseek-v4-pro", model)
+	}
+	// The effort pin is reported unresolved: no record of a turn names the effort
+	// it ran at, so the create's own response is not an answer (§2.12).
+	if sess.Pins == nil || sess.Pins.Effort == nil {
+		t.Fatalf("pins = %+v, want an effort pin", sess.Pins)
+	}
+	if sess.Pins.Effort.Requested != "high" || sess.Pins.Effort.Honoured != nil {
+		t.Errorf("effort pin = %+v, want requested \"high\" and unresolved", sess.Pins.Effort)
+	}
+}
+
+// muster #657: a model the runtime lists with no effort variants takes none, so
+// an effort on it is refused `unsupported` — before anything starts.
+func TestCreate_EffortOnAModelThatTakesNoneIsRefused(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"deepseek-flash"}}
+	d := newTestDriver(t, f)
+
+	_, err := createWithEffort(t, d, "deepseek/deepseek-flash", "high")
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("err = %v, want an unsupported fleet error", err)
+	}
+	if !strings.Contains(fe.Message, "deepseek/deepseek-flash") || !strings.Contains(fe.Message, "takes no reasoning effort") {
+		t.Errorf("message %q does not say the model takes no effort", fe.Message)
+	}
+	if len(f.sessions) != 0 {
+		t.Errorf("sessions = %d, want none left behind", len(f.sessions))
+	}
+	for _, r := range f.requests {
+		if r.method == "POST" && r.path == "/session" {
+			t.Error("the runtime was asked to create a session for a refused effort")
+		}
+	}
+}
+
+// muster #657: an effort the model does not name is refused `unsupported`, and
+// the message lists what it does take.
+func TestCreate_EffortNotInTheModelValuesIsRefused(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"deepseek-v4-pro"}}
+	f.catalogVariants = map[string]map[string][]string{"deepseek": {"deepseek-v4-pro": {"low", "high"}}}
+	d := newTestDriver(t, f)
+
+	_, err := createWithEffort(t, d, "deepseek/deepseek-v4-pro", "max")
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("err = %v, want unsupported", err)
+	}
+	if !strings.Contains(fe.Message, `"max"`) || !strings.Contains(fe.Message, "low") || !strings.Contains(fe.Message, "high") {
+		t.Errorf("message %q does not name the refused value and the ones it takes", fe.Message)
+	}
+	if len(f.sessions) != 0 {
+		t.Errorf("sessions = %d, want none left behind", len(f.sessions))
+	}
+}
+
+// muster #657: this runtime takes an effort as the model's variant, so an effort
+// with no model has nothing to apply to and is refused `invalid`.
+func TestCreate_EffortWithoutAModelIsRefusedInvalid(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"deepseek-v4-pro"}}
+	d := newTestDriver(t, f)
+
+	_, err := d.Create(context.Background(), fleet.RequestFrom(fleet.Caller{}), "key-effort",
+		fleet.SessionSpec{Cwd: "/work/x", Effort: "high"})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorInvalid {
+		t.Fatalf("err = %v, want invalid", err)
+	}
+	if len(f.sessions) != 0 {
+		t.Errorf("sessions = %d, want none left behind", len(f.sessions))
+	}
+}
+
+// muster #657, §5.7: a catalog this driver could not read is "could not tell",
+// never "takes none" — the effort is carried rather than refused, as the create
+// proceeded unchecked before.
+func TestCreate_EffortWithNoUsableCatalogProceedsUnchecked(t *testing.T) {
+	for name, setup := range map[string]func(f *fakeServer){
+		"endpoint absent": func(f *fakeServer) {},
+		"endpoint errors": func(f *fakeServer) { f.catalogStatus = 500 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeServer(t)
+			setup(f)
+			d := newTestDriver(t, f)
+			if _, err := createWithEffort(t, d, "anthropic/anything", "high"); err != nil {
+				t.Fatalf("Create: %v, want the effort carried unchecked", err)
+			}
+		})
+	}
+}
