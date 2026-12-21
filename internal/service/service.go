@@ -130,6 +130,9 @@ type Service struct {
 	holds *holdStore
 	// strands finishes this service's own stranded deliveries (muster #589) — see strands.go.
 	strands *strandStore
+	// closer closes a session that is done or past its idle lease (muster #694)
+	// — see closer.go.
+	closer *closerState
 
 	// humanProof verifies the Fleet-Human-Proof header on /input (muster #565).
 	// Nil means no key list is trusted here, so no proof verifies.
@@ -394,6 +397,7 @@ func newService(self fleet.MachineId) *Service {
 		inputAudit: newInputAuditStore(),
 		holds:      newHoldStore(),
 		strands:    newStrandStore(),
+		closer:     newCloserState(),
 		lists:      newListSnapshots(),
 		metrics:    telemetry.Default(),
 		peerKeys:   newPeerKeyStore(),
@@ -415,6 +419,7 @@ func newService(self fleet.MachineId) *Service {
 // is crash-shaped and every subscriber resyncs, which is announced and
 // recoverable. It is returned so the caller can say so, not so it can retry.
 func (s *Service) Close() error {
+	s.stopCloser()
 	s.stopHolds()
 	s.stopStrands()
 	if s.state == nil {
@@ -982,6 +987,8 @@ func (s *Service) publishLabels(machine fleet.MachineId, sess fleet.Session) {
 			Ref: ref, StartedAt: sess.StartedAt, Labels: fleet.CopyLabels(sess.Labels),
 		},
 	})
+	// A label the closer reads may have just appeared (muster #694).
+	s.kickCloser()
 }
 
 // clearDoneOnAcceptedInput clears the `done` label when this service accepts
@@ -995,6 +1002,8 @@ func (s *Service) publishLabels(machine fleet.MachineId, sess fleet.Session) {
 // finishing a stranded delivery, remote control) never pass through the input
 // handler at all, so they cannot reach here.
 func (s *Service) clearDoneOnAcceptedInput(machine fleet.MachineId, runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp) {
+	// Accepted input is also what restarts the closer's quiet clock (muster #694).
+	s.noteInput(id)
 	labels, changed := s.labels.clear(runtime, id, startedAt, fleet.LabelDone)
 	if !changed {
 		return
