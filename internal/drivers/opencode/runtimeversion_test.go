@@ -266,6 +266,84 @@ func TestRuntimeRefusal_ASwapIsJudgedAgainWithoutARestart(t *testing.T) {
 	}
 }
 
+// A read the CALLER cancelled says nothing about the binary, so it must not
+// open a retry window an unsupported start can slip through (muster #667): a
+// 1.19.6 binary swapped for 2.6.6 is refused by the very next start even though
+// a list read was cancelled in between. The window this closes is the one
+// gap-probe.go.txt at the rework review demonstrated.
+func TestRuntimeRefusal_ACancelledReadDoesNotOpenAStartWindow(t *testing.T) {
+	skipOnWindows(t, "the stand-in binary is a shell script")
+	dir := t.TempDir()
+	bin := writeVersionStandIn(t, dir, "#!/bin/sh\necho fake-opencode 1.19.6\n")
+
+	d, _ := newIsolatedDriver(t, WithBinary(bin))
+	if _, _, refused := d.RuntimeRefusal(context.Background()); refused {
+		t.Fatal("a supported runtime was refused at start-up")
+	}
+
+	writeVersionStandIn(t, dir, "#!/bin/sh\n# swapped for an unsupported build\necho fake-opencode 2.6.6\n")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, refused := d.RuntimeRefusal(ctx); refused {
+		t.Fatal("a read made with a cancelled context reported a refusal")
+	}
+
+	_, err := d.Create(context.Background(), testReq, "cancelled-read-window",
+		fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != fleet.ReasonRuntimeUnavailable {
+		t.Fatalf("Create = %v, want an unsupported refusal right after a cancelled read", err)
+	}
+	if !strings.Contains(fe.Message, "2.6.6") {
+		t.Errorf("message = %q, want it to name the unsupported version", fe.Message)
+	}
+	if len(d.live) != 0 {
+		t.Errorf("a refused create started %d engines", len(d.live))
+	}
+}
+
+// A probe that timed out by ITSELF is a real failure, remembered so a list does
+// not re-exec a broken binary on every ask — but a start must not be answered
+// "unknown" because of that memory, or a 2.x binary would start for the retry
+// window (muster #667). The stand-in hangs on its first run and answers on the
+// next, so the read times out and the start can still read the version.
+func TestRuntimeRefusal_ASelfTimedOutProbeDoesNotOpenAStartWindow(t *testing.T) {
+	skipOnWindows(t, "the stand-in binary is a shell script")
+	dir := t.TempDir()
+	bin := writeVersionStandIn(t, dir, "#!/bin/sh\necho fake-opencode 1.19.6\n")
+
+	d, _ := newIsolatedDriver(t, WithBinary(bin), WithProbeTimeout(time.Second))
+	if _, _, refused := d.RuntimeRefusal(context.Background()); refused {
+		t.Fatal("a supported runtime was refused at start-up")
+	}
+
+	marker := dir + "/ran"
+	writeVersionStandIn(t, dir, "#!/bin/sh\n"+
+		"if [ ! -e '"+marker+"' ]; then\n"+
+		"  : > '"+marker+"'\n"+
+		"  exec sleep 30\n"+
+		"fi\n"+
+		"echo fake-opencode 2.6.6\n")
+
+	if _, _, refused := d.RuntimeRefusal(context.Background()); refused {
+		t.Fatal("a probe that did not answer was read as a refusal")
+	}
+
+	_, err := d.Create(context.Background(), testReq, "self-timeout-window",
+		fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != fleet.ReasonRuntimeUnavailable {
+		t.Fatalf("Create = %v, want an unsupported refusal right after a self-timed-out probe", err)
+	}
+	if !strings.Contains(fe.Message, "2.6.6") {
+		t.Errorf("message = %q, want it to name the unsupported version", fe.Message)
+	}
+	if len(d.live) != 0 {
+		t.Errorf("a refused create started %d engines", len(d.live))
+	}
+}
+
 // writeVersionStandIn writes an executable stand-in at dir/opencode and returns
 // its path. Each call rewrites the same path, so a caller can change the file a
 // gate was seeded against.

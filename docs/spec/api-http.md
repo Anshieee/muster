@@ -569,11 +569,14 @@ runtime nobody had ever configured. Now:
   is open on read:** a client must treat a `cause` it does not know as
   "unavailable, reason unstated". `reason` is a sentence for people and never
   carries a path.
-- **Only `probe-timeout` is retried.** The service tries again in the
-  background, with a doubling wait, without an attempt limit; when the check
-  answers, the runtime is registered and its row becomes `available` — no
-  restart. Every other cause waits for somebody to change something, and the
-  row stays until the service restarts.
+- **Only `probe-timeout` is retried by the service on its own.** The service
+  tries again in the background, with a doubling wait, without an attempt
+  limit; when the check answers, the runtime is registered and its row becomes
+  `available` — no restart. The other causes need somebody to change something,
+  and the row stays until they do — but not until the service restarts: the
+  causes read from the machine, the agent program a session runs and the
+  runtime's version, are judged again when what they read changes (the program
+  is installed, the binary is replaced), as the next bullets say.
 - **`available` means a session can start** (muster #342). A runtime whose
   driver registers without the program each session runs — the terminal
   runtime needs only its multiplexer — is listed `unavailable` with

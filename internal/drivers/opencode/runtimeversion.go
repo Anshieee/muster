@@ -154,9 +154,11 @@ const versionRetryGap = 10 * time.Second
 //
 // check costs one os.Stat while the binary is unchanged — the common case for
 // every list, health read and start — and re-runs the probe only when the file
-// moved. A probe that did not answer (a timeout, a failure) is NOT remembered:
-// the next check past versionRetryGap tries again, so a slow machine is not
-// turned into a version refusal and a verdict is never drawn from a bad day.
+// moved. A probe that did not answer is NOT stored as a verdict: a list or a
+// health read waits out versionRetryGap before trying again, so a broken binary
+// is not exec'd on every ask, while a start ignores the gap so a refusal cannot
+// hide behind it. A probe the caller cancelled is not even a failed probe, and
+// never defers the next one.
 type versionGate struct {
 	mu      sync.Mutex // guards the verdict held for probed
 	probed  runtimeFingerprint
@@ -178,9 +180,26 @@ func (g *versionGate) seed(fingerprint runtimeFingerprint, v semver) {
 	g.probed, g.version, g.judged = fingerprint, v, fingerprint.ok
 }
 
-// check reports the binary's version and whether it was read. It is the only
-// place a probe is run for this gate.
+// check reports the binary's version and whether it was read, for a list or a
+// health read. A probe that failed a moment ago is not retried before
+// versionRetryGap, so an unreachable binary is not exec'd on every ask.
 func (g *versionGate) check(ctx context.Context, bin string, timeout time.Duration) (semver, bool) {
+	return g.judge(ctx, bin, timeout, false)
+}
+
+// checkForStart is check for a caller that is about to start a session. It
+// ignores the retry gap: a start must have a verdict for the file it is about
+// to run, so a file with no verdict is probed now however recently a probe
+// failed (muster #667). A probe of its own that does not answer is still not a
+// verdict — the caller's rule — so this can only make a refusal more likely,
+// never a wrong one.
+func (g *versionGate) checkForStart(ctx context.Context, bin string, timeout time.Duration) (semver, bool) {
+	return g.judge(ctx, bin, timeout, true)
+}
+
+// judge is the one place a probe is run for this gate. ignoreGap is true for a
+// start, which must not be answered "unknown" because of the retry gap.
+func (g *versionGate) judge(ctx context.Context, bin string, timeout time.Duration, ignoreGap bool) (semver, bool) {
 	g.mu.Lock()
 	held := g.judged && fingerprintOf(bin).same(g.probed)
 	v := g.version
@@ -205,15 +224,22 @@ func (g *versionGate) check(ctx context.Context, bin string, timeout time.Durati
 	if held {
 		return v, true
 	}
-	// A probe that failed a moment ago is not retried on every ask.
-	if !last.IsZero() && time.Since(last) < versionRetryGap {
+	// A probe that failed a moment ago is not retried on every ask — except by
+	// a start, which must not accept "unknown" because of that memory.
+	if !ignoreGap && !last.IsZero() && time.Since(last) < versionRetryGap {
 		return semver{}, false
 	}
 	avail := probe(ctx, bin, timeout)
 	if !avail.Installed {
-		g.mu.Lock()
-		g.lastProbe = time.Now()
-		g.mu.Unlock()
+		// A probe the CALLER gave up on is not a failed probe: it says nothing
+		// about the binary, so it must not defer the next one and open a window
+		// for an unsupported start (muster #667). The same distinction
+		// internal/drivers/tmux/agentprogram.go makes for the agent program.
+		if ctx.Err() == nil {
+			g.mu.Lock()
+			g.lastProbe = time.Now()
+			g.mu.Unlock()
+		}
 		return semver{}, false
 	}
 	read := parseRuntimeVersion(avail.Version)
@@ -243,6 +269,13 @@ func (d *Driver) RuntimeRefusal(ctx context.Context) (cause fleet.UnavailableCau
 		return "", "", false
 	}
 	v, ok := d.runtimeGate.check(ctx, d.bin, d.probeTimeout)
+	return d.refuse(v, ok)
+}
+
+// refuse is the reading-to-answer mapping both the reporter and a start use. A
+// reading that could not be made, or a version inside the range, is not a
+// refusal; only a version positively read and outside the range is.
+func (d *Driver) refuse(v semver, ok bool) (fleet.UnavailableCause, string, bool) {
 	if !ok || supportedRuntime.supports(v) {
 		return "", "", false
 	}
@@ -257,8 +290,17 @@ func (d *Driver) RuntimeRefusal(ctx context.Context) (cause fleet.UnavailableCau
 // revive gets (muster #667). The service refuses most creates earlier, from the
 // runtime's row; this catches the rest — a binary swapped while a start is in
 // flight, or a driver asked directly — before any side effect.
+//
+// Unlike the reporter it does NOT honour the retry gap (checkForStart): a start
+// must have a verdict for the file it is about to run, so a probe that failed a
+// moment ago cannot let an unsupported binary start. A start whose own probe
+// does not answer is still not refused.
 func (d *Driver) requireSupportedRuntime(ctx context.Context) error {
-	_, reason, refused := d.RuntimeRefusal(ctx)
+	if d.baseURL != "" {
+		return nil
+	}
+	v, ok := d.runtimeGate.checkForStart(ctx, d.bin, d.probeTimeout)
+	_, reason, refused := d.refuse(v, ok)
 	if !refused {
 		return nil
 	}
