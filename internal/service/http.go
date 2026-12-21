@@ -1546,12 +1546,14 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		}
 		setResolutionHeaders(w, resolvedRuntime, via)
 
-		// muster #342: a registered driver whose agent program is not on this
-		// machine would accept the create and lose the session at once. Refused
-		// here, before any side effect, with the same answer the runtime's row
-		// gives. A relayed create is the owning machine's to judge.
+		// muster #342, #667: a registered driver whose agent program is not on
+		// this machine, or whose runtime binary is a version the service does
+		// not support, would accept the create and lose the session at once.
+		// Refused here, before any side effect, with the same answer the
+		// runtime's row gives. A relayed create is the owning machine's to
+		// judge.
 		if via != resolvedPeer {
-			if u, bad := svc.agentProgramDown(r.Context(), resolvedRuntime, d); bad {
+			if u, bad := svc.registeredRuntimeDown(r.Context(), resolvedRuntime, d); bad {
 				writeError(w, unavailableError(machine, resolvedRuntime, u))
 				return
 			}

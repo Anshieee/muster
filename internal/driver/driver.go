@@ -1093,6 +1093,31 @@ type AgentProgramReporter interface {
 	AgentProgramMissing(ctx context.Context) (program string, missing bool)
 }
 
+// RuntimeRefusalReporter is another OPTIONAL capability, same shape as
+// AgentProgramReporter: a driver whose sessions each start a runtime BINARY on
+// THIS machine can say whether that binary is a version this driver supports
+// (muster #667).
+//
+// Optional because most drivers front a peer, or are the runtime themselves. It
+// is asked on every list and every health read and before every start, so a
+// driver must answer it cheaply and must not remember the answer for the life
+// of the process: a binary replaced under the service must be judged again. The
+// driver is expected to key its verdict to the file itself (a change to its
+// bytes, size or mode), not to time.
+//
+// Refused is true only when the runtime's version was positively read and is
+// outside the range supported. A read that could not be made (the file is gone,
+// the probe timed out or failed) reads as "not refused": the same rule as
+// AgentProgramReporter, because a check's bad day must not take a runtime
+// offline, and a create on such a runtime still reaches the driver's own typed
+// start failure.
+//
+// The reason names the version found and the versions supported, never a path,
+// so a refusal can be shown and quoted without leaking the machine's layout.
+type RuntimeRefusalReporter interface {
+	RuntimeRefusal(ctx context.Context) (cause fleet.UnavailableCause, reason string, refused bool)
+}
+
 // PeerDownReporter is another OPTIONAL capability, same shape as
 // BuildReporter: a driver fronting a PEER machine that remembers its own
 // recent failures and can say, from memory and without a network call, that

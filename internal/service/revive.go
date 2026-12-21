@@ -98,9 +98,11 @@ func handleRevive(svc *Service) http.HandlerFunc {
 
 		spec := driver.ReviveSpec{Env: body.Env, ContextRef: body.ContextRef}
 		if via != resolvedPeer {
-			// muster #342: the program each session runs is not on this machine, so a
-			// revive would start a server that cannot. The same refusal a create gets.
-			if u, bad := svc.agentProgramDown(r.Context(), resolvedRuntime, d); bad {
+			// muster #342, #667: the program each session runs is not on this
+			// machine, or the runtime is a version the service does not support,
+			// so a revive would start a server that cannot. The same refusal a
+			// create gets.
+			if u, bad := svc.registeredRuntimeDown(r.Context(), resolvedRuntime, d); bad {
 				writeError(w, unavailableError(machine, resolvedRuntime, u))
 				return
 			}

@@ -51,6 +51,18 @@ var doctorTmuxVersion = runTmuxVersion
 // machine they run on has the agent CLI. main_run_test.go replaces it.
 var doctorAgentProgram = tmuxdriver.ProbeAgentProgram
 
+// doctorOpencodeVersion runs `<bin> --version` and returns its trimmed output,
+// the text the runtime.opencode.version row judges (muster #667). A variable for
+// the same reason as doctorTmuxVersion: the row RUNS the binary, and the generic
+// doctor tests must not run whatever opencode the machine has. main_run_test.go
+// replaces it; the tests that are about the row pass their own.
+var doctorOpencodeVersion = runOpencodeVersion
+
+func runOpencodeVersion(ctx context.Context, bin string) (string, error) {
+	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	return strings.TrimSpace(string(out)), err
+}
+
 // doctorSandboxHost is the host check the sandbox.host row reads (muster #457). A
 // variable for the same reason as the three above: on Linux the real one starts a
 // confined child, and on macOS it applies a profile, and the generic doctor tests
@@ -404,6 +416,13 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	c.add(checkTmuxVersion(ctx, runtime, getenv("FLEET_TMUX_BIN"), env))
 	c.add(checkAgentProgram(ctx, runtime, env.Timeout))
 	c.add(checkOpencodeRuntime(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_OPENCODE_BIN")))
+	// The version row runs the binary, so a row named in --skip is not computed at
+	// all (muster #667). Every other runtime row stays non-executing.
+	if c.skipped("runtime.opencode.version") {
+		c.add(doctorRow{ID: "runtime.opencode.version"})
+	} else {
+		c.add(checkOpencodeVersion(ctx, getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_OPENCODE_BIN"), env.Timeout))
+	}
 	c.add(checkOpencodeProviders(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_OPENCODE_PROVIDERS")))
 	c.add(checkOpencodeGrant(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), getenv("FLEET_OPENCODE_PROVIDERS"), time.Now()))
 	var credRules credrule.Rules
@@ -1496,6 +1515,63 @@ func checkOpencodeRuntime(enabled bool, bin string) doctorRow {
 		row.Status = statusFail
 		row.Summary = "opencode runtime enabled, but its binary was not found (not-installed)"
 		row.Detail = "install opencode on the service's PATH or set FLEET_OPENCODE_BIN to its absolute path; the runtime is listed as unavailable on GET /v1/runtimes until then"
+	}
+	return row
+}
+
+// checkOpencodeVersion is the runtime.opencode.version row (muster #667): the
+// version `opencode --version` reports, and whether this service supports it.
+//
+// Unlike runtime.opencode, which answers only the half of the question that is a
+// property of the install (found, runnable) and deliberately does NOT run the
+// binary, this row DOES run it, because the version is what decides whether a
+// session can start — the check's own word for it is the service's, not a copy.
+// The supported range comes from the driver (opencode.JudgeRuntimeVersion), so
+// this row and the running service cannot disagree, and it is gated like the
+// measuring rows: a row named in --skip is not computed at all.
+//
+// A version line it cannot read is `unknown`, not a failure: the same rule the
+// service follows (a runtime it could not read is not refused).
+//
+// Like every row here it names the variable, never the path.
+func checkOpencodeVersion(ctx context.Context, enabled bool, bin string, timeout time.Duration) doctorRow {
+	row := doctorRow{ID: "runtime.opencode.version", Refs: []int{667}}
+	if !enabled {
+		row.Status = statusSkip
+		row.Summary = "FLEET_RUNTIME_OPENCODE is not 1 — the opencode runtime is not enabled"
+		return row
+	}
+	path, _, err := opencode.Locate(bin)
+	if err != nil {
+		row.Status = statusSkip
+		row.Summary = "no opencode to ask — the runtime.opencode row says why"
+		return row
+	}
+	vctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out, err := doctorOpencodeVersion(vctx, path)
+	if err != nil {
+		row.Status = statusUnknown
+		row.Summary = "could not run the opencode binary to read its version"
+		row.Detail = redact(err.Error(), path, "FLEET_OPENCODE_BIN")
+		return row
+	}
+	version, supported, known := opencode.JudgeRuntimeVersion(out)
+	switch {
+	case !known:
+		row.Status = statusUnknown
+		row.Summary = fmt.Sprintf("opencode version line not recognised (%q)", out)
+		row.Detail = "the version is what decides whether a session can start; a build that does not answer `--version` " +
+			"with a recognisable number cannot be judged from here"
+	case supported:
+		row.Status = statusPass
+		row.Summary = fmt.Sprintf("opencode %s is a supported version", version)
+		row.Detail = "this service supports opencode " + opencode.SupportedRuntimeRange()
+	default:
+		row.Status = statusFail
+		row.Summary = fmt.Sprintf("opencode %s is outside the supported range (%s)", version, opencode.SupportedRuntimeRange())
+		row.Detail = "install a supported opencode, or set FLEET_OPENCODE_BIN to one; the runtime is listed as unavailable " +
+			"(`unsupported-version`) on GET /v1/runtimes and a create on it is refused until then"
 	}
 	return row
 }

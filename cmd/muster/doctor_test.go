@@ -712,7 +712,9 @@ func TestDoctorJSONShape(t *testing.T) {
 }
 
 // muster #297 (o): the runtime.opencode row names what the install can be
-// asked without running it, and never runs the binary.
+// asked without running it, and never runs the binary. (The runtime.opencode.version
+// row, added by #667, is the one row that DOES run it; TestMain stubs it out, so
+// any execution seen here is the row under test.)
 func TestDoctorOpencodeRuntimeRow(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "was-run")

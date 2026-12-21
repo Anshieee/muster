@@ -807,6 +807,18 @@ retention after very large strings. Any runtime built on Bun 1.4.2 or later has
 both fixes; the 2.x line adds a bounded per-subscriber queue and is the target
 after 1.19.6 (muster #561).
 
+The driver **enforces** that range since muster #667: a runtime below 1.19.4 or on
+the 2.x line is refused by name. `GET /v1/runtimes` lists it as `unavailable` with
+cause `unsupported-version` and a reason naming the version found and the range
+supported, a create or revive on it is refused before any side effect, and the
+`runtime.opencode.version` row of `muster doctor` shows the same verdict. The
+verdict is keyed to the binary file itself, so replacing it with a supported build
+clears the refusal without a restart, and an already-running engine and its
+adoption are untouched. The one place the range lives is the driver's
+`supportedRuntime`; a binary that reports no version this service can read is not
+refused on that account, so a stand-in that does not answer `--version` cleanly is
+never mistaken for an unsupported build.
+
 The statements elsewhere in this page that name opencode 1.18 (how an operator
 agent merges with a project agent, how the instruction files combine) were
 measured on it and are kept as written. Re-measure them before relying on them for

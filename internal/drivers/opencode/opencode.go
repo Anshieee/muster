@@ -543,6 +543,11 @@ type Driver struct {
 	idemMu   sync.Mutex
 	idem     map[string]idemEntry
 	inflight map[string]chan struct{} // idempotency key -> closed when the create holding it finishes
+
+	// runtimeGate holds the last verdict on whether the binary is a supported
+	// version, keyed to the file it was made against so a binary swapped under
+	// a running service is judged again (runtimeversion.go, muster #667).
+	runtimeGate versionGate
 }
 
 // knownSession is what this driver remembers locally about a session it has
@@ -948,7 +953,19 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 	if d.stateDir != "" && !filepath.IsAbs(d.stateDir) {
 		return nil, fmt.Errorf("opencode: the state directory %q must be an absolute path", d.stateDir)
 	}
-	avail := probe(ctx, d.bin, d.probeTimeout)
+	// muster #667: resolve the binary first, so the version verdict taken here
+	// can be paired with the file it was read from — the fingerprint is taken
+	// BEFORE the probe, so a swap between the two is caught by the next check
+	// rather than believed.
+	bin, cause, err := Locate(d.bin)
+	if err != nil {
+		return nil, &driver.UnavailableError{
+			Cause: cause,
+			Err:   fmt.Errorf("opencode: not available on this machine: %w", err),
+		}
+	}
+	fingerprint := fingerprintOf(bin)
+	avail := probe(ctx, bin, d.probeTimeout)
 	if !avail.Installed {
 		// Typed, so the caller can tell a binary that was slow from one that
 		// is not there: only the first is worth trying again.
@@ -958,6 +975,17 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		}
 	}
 	d.bin = avail.Path
+	// A version outside the supported range does NOT refuse the driver here:
+	// the row must say so with a cause and a reason, and a create must be
+	// refused there (muster #667). The gate is seeded so every later ask costs
+	// only an os.Stat while the file is unchanged, and adoption (d.resume
+	// below) runs as it always did.
+	read := parseRuntimeVersion(avail.Version)
+	d.runtimeGate.seed(fingerprint, read)
+	if !supportedRuntime.supports(read) {
+		d.say("opencode: the runtime on this machine is version %s, outside the %s this service supports; "+
+			"creates and revives are refused, and already-running engines are still adopted", read, supportedRuntime)
+	}
 	if d.stateDir != "" {
 		storeDir, stateRoot := stateLayout(d.stateDir)
 		d.store = &recordStore{dir: storeDir}

@@ -511,9 +511,10 @@ Local to the machine: never relayed. See `docs/spec/api-http.md` §3.1.3.
 
 A runtime the operator enabled is listed **even when it has no working driver**
 (#297). Its row has `status: "unavailable"`, a `cause` (`not-installed`,
-`not-executable`, `probe-timeout`, `probe-failed` or `start-failed` — an open
-set, so treat one you do not know as "unavailable, reason unstated") and a
-`reason` sentence; its `capabilities` are the unconfirmed floor
+`not-executable`, `probe-timeout`, `probe-failed`, `start-failed` or
+`unsupported-version` — an open set, so treat one you do not know as
+"unavailable, reason unstated") and a `reason` sentence; its `capabilities` are
+the unconfirmed floor
 (`source: "assumed"`) and describe nothing the runtime can do. A row with **no**
 `status` comes from a build that predates the field and is available.
 `probe-timeout` is retried in the background until the runtime answers, and the
@@ -521,6 +522,15 @@ row then becomes `available` with no restart; every other cause waits for
 somebody to change something. A create naming such a runtime answers
 `reason: "runtime-unavailable"` — 504 and `retryable: true` while it is being
 retried, 501 otherwise — and not the 404 an id nobody enabled gets.
+
+A **registered** runtime whose binary is a version outside the range its driver
+supports (#667) is listed the same way, with `cause: "unsupported-version"` and
+a reason naming the version found and the versions supported. The verdict is
+keyed to the binary file, so a binary replaced under a running service is judged
+again and the next create is refused the same way; a version that could not be
+read is not refused, and that create still reaches the driver's own typed start
+failure. The range is one variable in the driver, and `muster doctor`'s
+`runtime.opencode.version` row reports the same answer.
 
 **`available` means a session can start, not only that a driver answers**
 (#342). The terminal runtime needs its multiplexer to register, and the agent
