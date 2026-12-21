@@ -78,8 +78,12 @@ func stopGroups(pids []int) (survivors []int) {
 // that are the leader of their own process group, run `serve --port N
 // --hostname 127.0.0.1`, and carry a TMPDIR inside a scoped directory directly
 // under root (orphans.go says why that is the identity). uninspected counts
-// processes that run the same command but could not be read — another user's, or
-// gone unreadable — which a caller must not mistake for "none".
+// processes of the state directory's owner that run the same command but could
+// not be read — gone unreadable since the command was read — which a caller must
+// not mistake for "none". A process owned by another user is skipped, not
+// counted: it cannot hold a scoped directory under our state root, so it is not
+// a server of root and not a reason to hold back the removal of one (muster
+// #678).
 //
 // Where the platform has no way to read another process's environment the answer
 // is ErrScanUnsupported, not an empty list.
@@ -91,6 +95,22 @@ func scanServers(root string) (found []serverProc, uninspected int, err error) {
 		return scanProc(root)
 	}
 	return nil, 0, ErrScanUnsupported
+}
+
+// ownerUIDOfRoot is the uid that owns the state directory — the user whose
+// sessions this is. Processes of any other uid are not servers of root, whatever
+// their command line. It is a variable so a test can stand in another owner
+// without a second account; when the directory does not exist yet (a first
+// start) the current user is the owner it will have.
+var ownerUIDOfRoot = func(root string) int {
+	info, err := os.Stat(root)
+	if err != nil {
+		return os.Getuid()
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return int(st.Uid)
+	}
+	return os.Getuid()
 }
 
 // inspectServer reads one process again and reports it when it is a server of
@@ -118,7 +138,7 @@ func scanWithPS(root string) ([]serverProc, int, error) {
 	}
 	var found []serverProc
 	uninspected := 0
-	self := os.Getuid()
+	owner := ownerUIDOfRoot(root)
 	for _, line := range strings.Split(string(out), "\n") {
 		pid, pgid, uid, cmd, ok := splitPSLine(line)
 		if !ok {
@@ -127,8 +147,7 @@ func scanWithPS(root string) ([]serverProc, int, error) {
 		if _, isServe := servePort(cmd); !isServe {
 			continue
 		}
-		if uid != self {
-			uninspected++
+		if uid != owner {
 			continue
 		}
 		p, ok, hidden := inspectWithPS(pid, pgid, root)
@@ -208,7 +227,7 @@ func scanProc(root string) ([]serverProc, int, error) {
 	}
 	var found []serverProc
 	uninspected := 0
-	self := os.Getuid()
+	owner := ownerUIDOfRoot(root)
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 1 {
@@ -223,8 +242,7 @@ func scanProc(root string) ([]serverProc, int, error) {
 		}
 		if info, err := os.Stat(filepath.Join("/proc", e.Name())); err != nil {
 			continue
-		} else if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != self {
-			uninspected++
+		} else if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != owner {
 			continue
 		}
 		if p, ok := inspectProc(pid, root); ok {

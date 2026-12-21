@@ -423,6 +423,51 @@ func TestOrphanServers_CountsServersNoRecordNames(t *testing.T) {
 	}
 }
 
+// muster #678: the server scan must not count a process that belongs to another
+// user — one that cannot own a scoped directory under our state root — as a
+// server of ours it could not inspect. Counting it made the doctor warn on a
+// machine nothing was wrong with, and held back the removal of directories that
+// are ours. ownerUIDOfRoot stands in for the second account, named here by a uid
+// no process on the test machine has.
+func TestScan_SkipsProcessesOfAnotherOwner(t *testing.T) {
+	needsProcessScan(t)
+	state := t.TempDir()
+	_, root := stateLayout(state)
+	p := spawnStandIn(t, standIn{tmpdir: scopedTmp(root, 7), leader: true})
+
+	t.Run("a process of the state directory's owner is found", func(t *testing.T) {
+		found, _, err := scanServers(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(found) != 1 || found[0].pid != p.pid {
+			t.Fatalf("found = %+v; want the one server under the root", found)
+		}
+	})
+
+	t.Run("a process of another owner is skipped, not counted", func(t *testing.T) {
+		restore := ownerUIDOfRoot
+		ownerUIDOfRoot = func(string) int { return 1 << 22 }
+		t.Cleanup(func() { ownerUIDOfRoot = restore })
+
+		found, uninspected, err := scanServers(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(found) != 0 {
+			t.Errorf("found = %+v; want none: the process under the root is another user's", found)
+		}
+		// A process of a uid that owns nothing here must not be read as one of
+		// ours that failed to be inspected.
+		if uninspected != 0 {
+			t.Errorf("uninspected = %d; want 0: another user's process is not ours to count", uninspected)
+		}
+		if !alive(p.pid) {
+			t.Error("the scan stopped a process")
+		}
+	})
+}
+
 func TestSplitPSLine(t *testing.T) {
 	cases := []struct {
 		line           string

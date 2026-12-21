@@ -78,11 +78,23 @@ func testGetenv(vars map[string]string) func(string) string {
 func testDoctorEnv(vars map[string]string) doctorEnv {
 	return doctorEnv{
 		Getenv:   testGetenv(vars),
+		Environ:  func() []string { return envList(vars) },
 		Skip:     map[string]bool{},
 		Timeout:  2 * time.Second,
 		HTTP:     &http.Client{Timeout: 2 * time.Second},
 		LookPath: func(string) (string, error) { return "tmux", nil },
 	}
+}
+
+// envList renders vars as NAME=value for env.overrides, so a test's environment
+// is exactly what the test named rather than whatever the machine the suite runs
+// on happens to hold.
+func envList(vars map[string]string) []string {
+	out := make([]string, 0, len(vars))
+	for k, v := range vars {
+		out = append(out, k+"="+v)
+	}
+	return out
 }
 
 func rowByID(t *testing.T, rows []doctorRow, id string) doctorRow {
