@@ -61,7 +61,11 @@ load.
   comment argues for.
 
 Configuration: on in the composition root; `FLEET_TMUX_COMMAND_CHANNEL=off` puts
-every read back on its own process. The library default is off, so a driver built
+every read back on its own process. It is an *escape hatch*, not a settled
+setting: the binary's key table (`cmd/muster/envkeys.go`, muster #675) classes it
+as one, so `muster doctor`'s `env.overrides` row warns while it is set. The
+problem it works around (#543) was fixed in v0.23.2, so the row reads as a reason
+to remove the setting, not to keep it. The library default is off, so a driver built
 for a test never starts a client. Counters: `cmdchannel.*` (requests, dials,
 poisoned, late replies, fallbacks) and `exec.mux.<command>` for the processes
 that are still started, so the remaining rate can be read from the health

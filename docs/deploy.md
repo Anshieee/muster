@@ -528,7 +528,10 @@ likely to be declared dead. One measured case came back **98 seconds** after
 the restart and was healthy from then on; the single-probe script had already
 printed the most alarming message it has ("the service did not come back up")
 and exited 1, inviting a rollback of a deploy that was already fine. (Since muster #508
-the service opens its port before that reconciliation rather than after it, so a probe
+the service opens its port before that reconciliation rather than after it, and
+since #679 the start-up trust-seed pass — previously one of the fixed steps, and
+able to hold the port closed for minutes on a contended disk — runs in the
+background after the port opens too, so a probe
 is answered about as soon as the fixed start-up steps have run; until the reconciliation
 has finished, a call that changes a session is refused with a retryable `504` whose
 reason is `reconciling`. The startup log says when: `reconciled — … took=<ms>`, then

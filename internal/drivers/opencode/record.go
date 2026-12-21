@@ -68,6 +68,23 @@ import (
 // (recordchild.go says how the child is found and checked). The cursor then holds a
 // position inside the child, `x`, nested the same way for a sub-task of a sub-task.
 // While the call runs it is owed (`w`) and carries that position there.
+//
+// # A call carried past its message (muster #699)
+//
+// On the 2.x wire the runtime stamps a delegated sub-task's call completed the moment
+// it is handed off, before the child has answered. The translator holds such a call
+// running and marks it (`background`), and because the runtime also finishes the
+// parent's message then, the reader meets the open call inside a message the runtime
+// has already finished — the shape a remnant has, which everywhere else is closed as
+// interrupted. These calls are instead CARRIED past their message: the cursor names
+// the message (recordPending.Msg, which a call of a live message does not) and keeps
+// the call, and a later read resolves it from the whole list, wherever the cursor has
+// moved, so a call of an older message still completes. The read's window must then
+// hold the carried call's message, not only the cursor's own. A call whose child can
+// no longer report (its session is gone, or it named none) ends as an interrupted
+// call and is let go, never carried for ever. Only a call the translator marked is
+// carried: every other unfinished call in a finished message is an interrupted
+// remnant, exactly as before.
 
 const (
 	recordCursorVersion = "o1"
@@ -175,7 +192,7 @@ func (d *Driver) recordPage(ctx context.Context, srv *server, ref fleet.SessionR
 		cur = c
 	}
 
-	recs, whole, err := d.readRecordMessages(ctx, srv, sc, q.Since != "", cur.M, limit)
+	recs, whole, err := d.readRecordMessages(ctx, srv, sc, q.Since != "", cur, limit)
 	if err != nil {
 		return fleet.RecordPage{}, err
 	}
@@ -381,15 +398,23 @@ func (d *Driver) openRead(ctx context.Context, req fleet.Request, ref fleet.Sess
 
 // readRecordMessages reads the smallest tail of the session's message record that
 // answers the query, classified. For a read from a cursor that is a tail holding the
-// cursor's message; for a read of the most recent entries it is a tail holding enough
-// of them; a read from the start of the record needs all of it. The window widens until
-// it does, and a record that does not hold the cursor's message even when read whole
-// is the caller's stale belief.
-func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordScope, fromCursor bool, anchor string, limit int) ([]recordMessage, bool, error) {
+// cursor's message and every message a carried call belongs to; for a read of the
+// most recent entries it is a tail holding enough of them; a read from the start of
+// the record needs all of it. The window widens until it does, and a record that does
+// not hold the cursor's message even when read whole is the caller's stale belief.
+//
+// A carried call (muster #699) names its message, which may be OLDER than the
+// cursor's own — the read has moved past it while the call is still open. Missing it
+// from a window that is not the whole record would drop the call as if its message
+// were deleted, so the window must hold every message a carried call belongs to. One
+// that the whole record no longer holds is let go, not an error: the record moved on.
+func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordScope, fromCursor bool, cur recordCursor, limit int) ([]recordMessage, bool, error) {
 	// A cursor with no anchor is "from the start", which the tail window answers when
 	// the record is short, and which widens to the whole record only when it is not
 	// (muster #562): a poll with a cursor minted on an empty record, in the first turn
 	// of a session, no longer reads everything on every call.
+	anchor := cur.M
+	held := carriedMessages(cur)
 	window := turnsWindowStart
 	for {
 		path := "/session/" + url.PathEscape(sc.session) + "/message"
@@ -410,14 +435,19 @@ func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordS
 		whole := window == 0 || len(raw) < window
 
 		switch {
-		case fromCursor && anchor != "":
-			if indexOfRecord(recs, anchor) >= 0 {
+		case fromCursor && (anchor != "" || len(held) > 0):
+			if recordHolds(recs, anchor) && recordHoldsAll(recs, held) {
 				return recs, whole, nil
 			}
 			if whole {
-				return nil, false, fmt.Errorf(
-					"%w: the cursor points at a message this session's record no longer holds (it was deleted or reverted since); read without `since` to start again",
-					fleet.ErrAmbiguousTarget)
+				if anchor != "" && !recordHolds(recs, anchor) {
+					return nil, false, fmt.Errorf(
+						"%w: the cursor points at a message this session's record no longer holds (it was deleted or reverted since); read without `since` to start again",
+						fleet.ErrAmbiguousTarget)
+				}
+				// The cursor's message is here (or the cursor is from the start);
+				// only a carried call's message it named is gone. Let the call go.
+				return recs, whole, nil
 			}
 		case whole:
 			return recs, whole, nil
@@ -434,6 +464,34 @@ func (d *Driver) readRecordMessages(ctx context.Context, srv *server, sc recordS
 			window = 0
 		}
 	}
+}
+
+// recordHolds reports whether the window holds the message with this id. An empty
+// id is not a message, so it is not one the window must hold.
+func recordHolds(recs []recordMessage, id string) bool {
+	return id == "" || indexOfRecord(recs, id) >= 0
+}
+
+// recordHoldsAll reports whether the window holds every message in ids.
+func recordHoldsAll(recs []recordMessage, ids []string) bool {
+	for _, id := range ids {
+		if !recordHolds(recs, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// carriedMessages is every message a cursor's carried calls belong to, at the
+// cursor's own level: what readRecordMessages must keep in its window (muster #699).
+func carriedMessages(c recordCursor) []string {
+	var out []string
+	for i := range c.W {
+		if c.W[i].Msg != "" {
+			out = append(out, c.W[i].Msg)
+		}
+	}
+	return out
 }
 
 // indexOfRecord is the position of the message with this id, or -1.
@@ -468,6 +526,12 @@ type recordCursor struct {
 type recordPending struct {
 	ID string `json:"i"`
 	K  int    `json:"k,omitempty"`
+	// Msg is the message the call belongs to, set only for a call the translator
+	// marked as an open sub-task (muster #699, part.background): such a call is
+	// carried PAST its message and resolved on a later read, because 2.x stamps the
+	// parent's call completed before the child answers. Empty for every call a 1.x
+	// message holds, and for a call of a message still being written.
+	Msg string `json:"m,omitempty"`
 	// X is how far the call's sub-task has been sent, while the call runs.
 	X *recordCursor `json:"x,omitempty"`
 }
@@ -524,7 +588,7 @@ func validRecordCursor(c *recordCursor) bool {
 	}
 	for i := range c.W {
 		p := &c.W[i]
-		if p.ID == "" || len(p.ID) > maxCallIDBytes || p.K < 0 {
+		if p.ID == "" || len(p.ID) > maxCallIDBytes || p.K < 0 || len(p.Msg) > maxCallIDBytes {
 			return false
 		}
 		if p.X != nil && (p.X.M == "" || !validRecordCursor(p.X)) {
@@ -602,6 +666,17 @@ func (w *recordWalker) emit(group []fleet.RecordMessage, k int) int {
 // sub-task are once its call has an outcome. done reports that everything there is
 // was consumed; full that the page ran out of room.
 func (w *recordWalker) messages(recs []recordMessage, pos *recordCursor, force bool, marks *[]recordMark) (done, full bool, err error) {
+	// A call carried past its message (muster #699) is resolved from the whole
+	// list, before the walk resumes: a call of an older message must be able to
+	// complete even when the walk has moved on past it. It is resolved here, and
+	// not from `start`, so a completed call and the child's remaining entries go
+	// out ahead of what is new.
+	if resolved, err := w.resolveCarried(recs, pos); err != nil {
+		return false, false, err
+	} else if resolved == pageFull {
+		return false, true, nil
+	}
+
 	start := 0
 	if pos.M != "" {
 		i := indexOfRecord(recs, pos.M)
@@ -628,7 +703,8 @@ func (w *recordWalker) messages(recs []recordMessage, pos *recordCursor, force b
 			continue
 		}
 		if pos.M != m.id {
-			*pos = recordCursor{M: m.id}
+			pos.M, pos.P, pos.K, pos.X = m.id, 0, 0, nil
+			pos.W = carriedPends(pos.W) // a call carried past its own message goes with us
 		}
 		// An unfinished assistant message is a remnant when a later assistant message
 		// exists, and in flight when it is the last one.
@@ -643,9 +719,119 @@ func (w *recordWalker) messages(recs []recordMessage, pos *recordCursor, force b
 		if msgFull || !msgDone {
 			return false, msgFull, nil
 		}
-		*pos = recordCursor{M: m.id, P: -1}
+		pos.M, pos.P, pos.K, pos.X = m.id, -1, 0, nil
+		pos.W = carriedPends(pos.W) // ...and past the message after it, until it resolves
 	}
 	return true, false, nil
+}
+
+// pageFull and pageOpen are what resolveCarried reports: whether the page ran out
+// of room while resolving a carried call.
+type pageState bool
+
+const (
+	pageOpen pageState = false
+	pageFull           = true
+)
+
+// resolveCarried acts on the calls a cursor carries past their message (muster
+// #699): a sub-task call the 2.x translator held running, because the runtime had
+// stamped the parent's call completed before the child answered. Each is looked up
+// by its message id — not by the cursor's own message — so a call of a message the
+// read has already moved past still resolves.
+//
+// A call whose message or part the record no longer holds is let go: the record
+// moved on, and it can never resolve. A call whose child can no longer report (its
+// session is gone, or it named none) ends as interrupted, the same answer an
+// interrupted call gets everywhere else. One whose child is still there and still
+// working stays carried, and what its sub-task has done since goes out now.
+func (w *recordWalker) resolveCarried(recs []recordMessage, pos *recordCursor) (pageState, error) {
+	for i := 0; i < len(pos.W); {
+		pend := &pos.W[i]
+		if pend.Msg == "" {
+			i++ // not carried: the message's own walk owns it
+			continue
+		}
+		m := findRecord(recs, pend.Msg)
+		var part *recordPart
+		if m != nil {
+			part = findCall(m, pend.ID)
+		}
+		if part == nil {
+			w.dropPending(pos, i) // the record no longer holds it: let it go
+			continue
+		}
+		if !part.terminal() {
+			can, err := w.res.reports(w.session, part, w.depth)
+			if err != nil {
+				return pageOpen, err
+			}
+			if !can {
+				// The child can no longer report: the call ends interrupted, as a
+				// remnant's does, and is not carried for ever.
+				if !w.room() {
+					return pageFull, nil
+				}
+				w.emit([]fleet.RecordMessage{part.interrupted()}, 0)
+				w.dropPending(pos, i)
+				continue
+			}
+			// Still working: send what its sub-task has done since, and carry on.
+			if _, subFull, err := w.subtask(part, &pend.X, false); err != nil {
+				return pageOpen, err
+			} else if subFull {
+				return pageFull, nil
+			}
+			i++
+			continue
+		}
+		group := part.group()
+		if !w.room() {
+			return pageFull, nil
+		}
+		pend.K = w.emit(group, pend.K)
+		if pend.K < len(group) {
+			return pageFull, nil
+		}
+		if _, subFull, err := w.subtask(part, &pend.X, true); err != nil {
+			return pageOpen, err
+		} else if subFull {
+			return pageFull, nil
+		}
+		w.dropPending(pos, i)
+	}
+	return pageOpen, nil
+}
+
+// findRecord returns the message with this id, or nil.
+func findRecord(recs []recordMessage, id string) *recordMessage {
+	if i := indexOfRecord(recs, id); i >= 0 {
+		return &recs[i]
+	}
+	return nil
+}
+
+// carriedPends keeps only the calls a cursor carries past their message; a call of
+// the message itself is the message's own walk to resolve.
+func carriedPends(pends []recordPending) []recordPending {
+	var out []recordPending
+	for _, p := range pends {
+		if p.Msg != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// blockingPending reports whether the cursor holds a call that keeps its message
+// open: one that is not carried past it. A carried call does not hold its message.
+func blockingPending(pends []recordPending) bool {
+	for _, p := range pends {
+		if p.Msg == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // subtask walks the entries of the session of a `task` call from *x, after the
@@ -700,6 +886,12 @@ func (w *recordWalker) message(m *recordMessage, final bool, pos *recordCursor) 
 	// the sub-task has done since, first.
 	for i := 0; i < len(pos.W); {
 		pend := &pos.W[i]
+		if pend.Msg != "" {
+			// Carried past its message: resolveCarried owns it (muster #699). It is
+			// not this message's call to complete or interrupt.
+			i++
+			continue
+		}
 		part := findCall(m, pend.ID)
 		if part == nil {
 			w.dropPending(pos, i) // the record no longer holds it: let it go
@@ -758,14 +950,47 @@ func (w *recordWalker) message(m *recordMessage, final bool, pos *recordCursor) 
 			w.emit([]fleet.RecordMessage{part.entry}, 0)
 		case partTool:
 			switch {
-			case part.terminal() || final:
+			case part.terminal():
 				// The call, complete (or, for a remnant, closed), then its sub-task.
-				var group []fleet.RecordMessage
-				if part.terminal() {
-					group = part.group()
-				} else {
-					group = []fleet.RecordMessage{part.interrupted()}
+				group := part.group()
+				if pos.K > len(group) {
+					return false, false, staleRecordCursor()
 				}
+				pos.K = w.emit(group, pos.K)
+				if pos.K < len(group) {
+					return false, true, nil
+				}
+				if _, subFull, err := w.subtask(part, &pos.X, true); err != nil {
+					return false, false, err
+				} else if subFull {
+					return false, true, nil
+				}
+			case part.background:
+				// A sub-task whose child has not reported back, held running by the
+				// translator (muster #699). 2.x stamps the parent's call completed
+				// before the child answers, so the call may already be in a finished
+				// message; it is CARRIED past the message rather than closed as
+				// interrupted, whether the message has finished or is still being
+				// written, and a later read resolves it (resolveCarried).
+				if w.total >= recordMaxPending {
+					return false, false, nil // more calls at once than a cursor can carry: wait
+				}
+				w.emit([]fleet.RecordMessage{part.running()}, 0)
+				pos.W = append(pos.W, recordPending{ID: part.callID, Msg: m.id})
+				w.total++
+				pos.P, pos.K, pos.X = pos.P+1, 0, nil
+				// What its sub-task has done so far follows at once, so that a read
+				// of the head of the record and a read from a cursor agree.
+				if _, subFull, err := w.subtask(part, &pos.W[len(pos.W)-1].X, false); err != nil {
+					return false, false, err
+				} else if subFull {
+					return false, true, nil
+				}
+				continue
+			case final:
+				// A call the runtime wrote no outcome for, in a finished message:
+				// interrupted, as a remnant's is.
+				group := []fleet.RecordMessage{part.interrupted()}
 				if pos.K > len(group) {
 					return false, false, staleRecordCursor()
 				}
@@ -801,8 +1026,9 @@ func (w *recordWalker) message(m *recordMessage, final bool, pos *recordCursor) 
 		pos.P, pos.K, pos.X = pos.P+1, 0, nil
 	}
 	// Every part is consumed. A message the runtime has not finished stays the
-	// position, and so does one with a call still owed.
-	return final && len(pos.W) == 0, false, nil
+	// position, and so does one with a call still owed — but a call carried past
+	// its message (muster #699) does not hold the message open.
+	return final && !blockingPending(pos.W), false, nil
 }
 
 // findCall returns the tool part of m with this call id, or nil.

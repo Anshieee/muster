@@ -53,6 +53,29 @@ func configAnswer(docs ...string) string {
 	return b.String()
 }
 
+// wire2CatalogReply answers the three sources a 2.x catalog read merges (muster
+// #701, fetchCatalogWire2): the configuration document, the provider route and
+// the model route. A create on 2.x reads the catalog before the proof
+// (checkProviders, ops.go), so every stand-in that drives Create must answer it,
+// or it falls into its "unexpected path" arm. It lists one provider model, so an
+// unpinned create has a usable catalog. It reports whether it answered path.
+func wire2CatalogReply(w http.ResponseWriter, path string) bool {
+	switch path {
+	case "/api/config":
+		// The configuration document: no `providers`, a readable "none here".
+		w.Write([]byte(`{"data":[{"type":"document","info":{}}]}`))
+	case "/api/provider":
+		// The provider route: one usable provider with one model.
+		w.Write([]byte(`{"data":[{"id":"prov","models":["m"]}]}`))
+	case "/api/model":
+		// The model route: measured only as an empty array.
+		w.Write([]byte(`{"data":[]}`))
+	default:
+		return false
+	}
+	return true
+}
+
 // newProvenWire2Driver is the stand-in 2.x server set up the way the proof needs:
 // this start wrote a readiness marker (its token held on the server), and the
 // caller's reply gives every agent it lists the marker in its rules.
@@ -240,24 +263,6 @@ func TestWire2Create_ProofFallsBackToBuildWhenNoDefaultAgentIsNamed(t *testing.T
 	}
 }
 
-// TestWire2ConfigDefaultAgent_TakesTheLastDocumentThatNamesOne pins the read of
-// the configuration list itself: only document entries count, and the documents
-// are in precedence order, so the last that names a non-empty default agent wins.
-func TestWire2ConfigDefaultAgent_TakesTheLastDocumentThatNamesOne(t *testing.T) {
-	entries := []wire2ConfigEntry{
-		{Type: "directory", Info: json.RawMessage(`{"default_agent":"ignored"}`)},
-		{Type: "document", Info: json.RawMessage(`{"model":"a/b"}`)},
-		{Type: "document", Info: json.RawMessage(`{"default_agent":"first"}`)},
-		{Type: "document", Info: json.RawMessage(`{"default_agent":"last"}`)},
-	}
-	if got, ok := wire2ConfigDefaultAgent(entries); !ok || got != "last" {
-		t.Fatalf("default agent = %q, %v; want last, true", got, ok)
-	}
-	if _, ok := wire2ConfigDefaultAgent([]wire2ConfigEntry{{Type: "document", Info: json.RawMessage(`{"model":"a/b"}`)}}); ok {
-		t.Errorf("a document naming no default agent reported one was found")
-	}
-}
-
 // TestWire2Create_ProofRefusesAnUnreadableList pins condition 2's other half: a
 // runtime that lists no agents this driver can read gives no proof, so the
 // create is refused rather than run under rules nobody checked.
@@ -308,7 +313,9 @@ func TestWire2Create_SendsNoRuleListOnTheCreateBody(t *testing.T) {
 		case "/api/session":
 			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"coder","location":{"directory":"/w"}}}`))
 		default:
-			t.Errorf("the 2.x server was asked %q", path)
+			if !wire2CatalogReply(w, path) {
+				t.Errorf("the 2.x server was asked %q", path)
+			}
 		}
 	}
 	d, _ := newProvenWire2Driver(t, s)
@@ -356,7 +363,9 @@ func TestWire2Create_CreateRefusesAnAnswerThatHoldsStoredRules(t *testing.T) {
 			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"coder","location":{"directory":"/w"},` +
 				`"permissions":[{"action":"shell","effect":"allow","resource":"*"}]}}`))
 		default:
-			t.Errorf("the 2.x server was asked %q", path)
+			if !wire2CatalogReply(w, path) {
+				t.Errorf("the 2.x server was asked %q", path)
+			}
 		}
 	}}
 	d, _ := newProvenWire2Driver(t, s)
@@ -389,7 +398,9 @@ func TestWire2Create_CreateRefusesWhenTheProofFails(t *testing.T) {
 			created = true
 			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"coder","location":{"directory":"/w"}}}`))
 		default:
-			t.Errorf("the 2.x server was asked %q", path)
+			if !wire2CatalogReply(w, path) {
+				t.Errorf("the 2.x server was asked %q", path)
+			}
 		}
 	}}
 	d, _ := newProvenWire2Driver(t, s)

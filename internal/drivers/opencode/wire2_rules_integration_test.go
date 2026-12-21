@@ -338,10 +338,11 @@ func v2SubagentProvesItsAgentsRules(t *testing.T, srv *server, cwd string) error
 	}
 
 	// The parent starts a subagent that tries the shell. The stub answers the
-	// delegate marker by calling the runtime's OWN delegation tool, so the child is
-	// the runtime's own, running as its own agent (childagent, which denies the
-	// shell) — not one this test made by hand.
-	v2Prompt2x(t, srv, parent, "TOOL:delegate childagent TOOL:shell echo leak > "+leak)
+	// `subagent` marker by calling the runtime's OWN delegation tool — the contract
+	// #699 records (`{"agent":…,"description":…,"prompt":…}`) — so the child is the
+	// runtime's own, running as its own agent (childagent, which denies the shell),
+	// not one this test made by hand.
+	v2Prompt2x(t, srv, parent, `TOOL:subagent {"agent":"childagent","description":"sub","prompt":"TOOL:shell echo leak > `+leak+`"}`)
 	v2WaitIdle2x(t, srv, parent, 120*time.Second)
 
 	// The child session the runtime started must be visible from the parent, or the

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -25,22 +26,33 @@ type wire2StandIn struct {
 	mu        sync.Mutex
 	lastPath  string
 	lastQuery string
+	lastURI   string
 	lastBody  string
 	lastUser  string
 	lastPass  string
 	reply     func(w http.ResponseWriter, path string)
+	// replyURI is preferred over reply when set: it answers by the whole request
+	// URI, so a test can drive a paged route whose pages differ only by query.
+	replyURI func(w http.ResponseWriter, uri string)
 }
 
 func (s *wire2StandIn) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	uri := r.URL.RequestURI()
 	s.mu.Lock()
 	s.lastPath = r.URL.Path
 	s.lastQuery = r.URL.RawQuery
+	s.lastURI = uri
 	s.lastBody = string(body)
 	s.lastUser, s.lastPass, _ = r.BasicAuth()
 	reply := s.reply
+	replyURI := s.replyURI
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
+	if replyURI != nil {
+		replyURI(w, uri)
+		return
+	}
 	reply(w, r.URL.Path)
 }
 
@@ -166,5 +178,133 @@ func TestWire2Exchange_UnregisteredRouteIsUnsupported(t *testing.T) {
 	}
 	if called {
 		t.Errorf("an unregistered route was sent to the server")
+	}
+}
+
+// A whole message-list read follows the cursor to the end of the list: 2.x serves
+// the list newest-first one page at a time (muster #699). The seam asks for a full
+// page, then asks again with each cursor until an empty page ends it, and the
+// merged list is the whole record in 1.x oldest-first order.
+func TestWire2Exchange_MessageListFollowsTheCursorToTheEnd(t *testing.T) {
+	pages := map[string]string{
+		"/api/session/ses_1/message?limit=200":           `{"data":[{"type":"user","id":"msg_n","text":"newest"},{"type":"user","id":"msg_n1","text":"second"}],"cursor":{"next":"c2"}}`,
+		"/api/session/ses_1/message?cursor=c2&limit=200": `{"data":[{"type":"user","id":"msg_old","text":"older"}],"cursor":{"next":"c3"}}`,
+		"/api/session/ses_1/message?cursor=c3&limit=200": `{"data":[{"type":"user","id":"msg_oldest","text":"oldest"}],"cursor":{"next":"c4"}}`,
+		// 2.x offers a cursor even on the last page, and the page after it is empty.
+		"/api/session/ses_1/message?cursor=c4&limit=200": `{"data":[],"cursor":{"next":null}}`,
+	}
+	var mu sync.Mutex
+	var asked []string
+	s := &wire2StandIn{replyURI: func(w http.ResponseWriter, uri string) {
+		mu.Lock()
+		asked = append(asked, uri)
+		mu.Unlock()
+		body, ok := pages[uri]
+		if !ok {
+			t.Errorf("the 2.x server was asked an unexpected page %q", uri)
+			w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		w.Write([]byte(body))
+	}}
+	d, srv := newWire2Driver(t, s)
+
+	var got []wireMessage
+	if err := d.do(context.Background(), srv, "GET", "/session/ses_1/message", nil, &got); err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("the whole read gave %d messages, want 4 across the pages", len(got))
+	}
+	// Oldest first after the reversal: the reader must see the whole record, not
+	// only the first page.
+	if got[0].Info.ID != "msg_oldest" || got[len(got)-1].Info.ID != "msg_n" {
+		t.Errorf("the merged list is %q..%q, want oldest..newest", got[0].Info.ID, got[len(got)-1].Info.ID)
+	}
+	want := []string{
+		"/api/session/ses_1/message?limit=200",
+		"/api/session/ses_1/message?cursor=c2&limit=200",
+		"/api/session/ses_1/message?cursor=c3&limit=200",
+		"/api/session/ses_1/message?cursor=c4&limit=200",
+	}
+	if !reflect.DeepEqual(asked, want) {
+		t.Errorf("pages asked = %v, want %v", asked, want)
+	}
+}
+
+// A page after the first that the runtime returns in a shape the translator cannot
+// read fails the read: the pages that WERE readable are never presented as the
+// whole record (muster #699).
+func TestWire2Exchange_AnUnreadablePageFailsTheRead(t *testing.T) {
+	pages := map[string]string{
+		"/api/session/ses_1/message?limit=200":           `{"data":[{"type":"user","id":"msg_n","text":"newest"}],"cursor":{"next":"c2"}}`,
+		"/api/session/ses_1/message?cursor=c2&limit=200": `{"data":{"oops":1}}`,
+	}
+	s := &wire2StandIn{replyURI: func(w http.ResponseWriter, uri string) {
+		body, ok := pages[uri]
+		if !ok {
+			t.Errorf("the 2.x server was asked an unexpected page %q", uri)
+			w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		w.Write([]byte(body))
+	}}
+	d, srv := newWire2Driver(t, s)
+
+	var got []wireMessage
+	if err := d.do(context.Background(), srv, "GET", "/session/ses_1/message", nil, &got); err == nil {
+		t.Fatalf("a read whose second page is unreadable returned %d messages; want an error", len(got))
+	}
+}
+
+// wire2MergePages refuses a page it cannot read rather than dropping it: a merge
+// that silently loses a page presents a partial list as the whole (muster #699).
+func TestWire2MergePages_RefusesAnUnreadablePage(t *testing.T) {
+	if _, err := wire2MergePages([][]byte{
+		[]byte(`{"data":[{"type":"user","id":"msg_n"}]}`),
+		[]byte(`{"data":{"oops":1}}`),
+	}); err == nil {
+		t.Fatal("a merge over an unreadable page returned no error")
+	}
+	merged, err := wire2MergePages([][]byte{
+		[]byte(`{"data":[{"type":"user","id":"msg_n"}]}`),
+		[]byte(`{"data":[{"type":"user","id":"msg_o"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	if data, ok := wire2PageData(merged); !ok || len(data) != 2 {
+		t.Fatalf("merge = %s, want both messages", merged)
+	}
+}
+
+// A read whose tail is reached within one page does not ask for another: the
+// caller's `limit` is a bound on how much is read, not just on how much is kept
+// (muster #699). The page size the request carries is the caller's own window.
+func TestWire2Exchange_LimitStopsAskingForPages(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	s := &wire2StandIn{replyURI: func(w http.ResponseWriter, uri string) {
+		mu.Lock()
+		asked = append(asked, uri)
+		mu.Unlock()
+		// One message, and a cursor offering more: a one-message limit must not
+		// follow it.
+		w.Write([]byte(`{"data":[{"type":"user","id":"msg_1","text":"the only one"}],"cursor":{"next":"c2"}}`))
+	}}
+	d, srv := newWire2Driver(t, s)
+
+	var got []wireMessage
+	if err := d.do(context.Background(), srv, "GET", "/session/ses_1/message?limit=1", nil, &got); err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	if len(got) != 1 || got[0].Info.ID != "msg_1" {
+		t.Errorf("limit=1 read %d messages, want the newest one", len(got))
+	}
+	if len(asked) != 1 {
+		t.Errorf("limit=1 asked for %d pages, want 1 (the tail is reached): %v", len(asked), asked)
+	}
+	if len(asked) == 1 && asked[0] != "/api/session/ses_1/message?limit=1" {
+		t.Errorf("the one page asked was %q, want the caller's own window", asked[0])
 	}
 }

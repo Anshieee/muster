@@ -90,9 +90,9 @@ agent**, because any listed agent can become a subagent. If a listed agent never
 marker by design, that is the stop condition on this issue: the driver refuses and reports,
 it does not skip the agent silently.
 
-Rule names are 2.x's own: `bash` is `shell`, `edit`, `read`, `webfetch`, `question`
-are as before, and a `deny` on a tool removes it from the model's tool list (the
-model is then told `No tool named "shell"`).
+Rule names are 2.x's own: `bash` is `shell`, a subagent is `subagent` (the driver's
+`task`), `edit`, `read`, `webfetch`, `question` are as before, and a `deny` on a tool
+removes it from the model's tool list (the model is then told `No tool named "shell"`).
 
 **In the driver (part `rules`, #697).** A create sends no `permissions` at all. Before it,
 the driver runs the marker proof above and refuses the create when the agent list is
@@ -139,15 +139,15 @@ unwrapped.
 | `GET /session/status` | `GET /api/session/active` → `{data:{<id>:{type:"running"}}}` | only running sessions are listed; a session parked on an ask or a form is still `running` |
 | `POST /session/{id}/prompt_async` `{parts, agent, system}` | `POST /api/session/{id}/prompt` `{text, files, agents, skills, metadata, delivery, id, resume}` | **No `agent` and no `system` per prompt.** The agent is a session setting (`POST /api/session/{id}/agent`); the system text is a session instruction entry (`PUT /api/experimental/session/{id}/instructions/entries/{key}`), which lasts, where the 1.x field applied to the one prompt that carried it |
 | `POST /session/{id}/abort` | `POST /api/session/{id}/interrupt` → `{interrupted:true|false}` | `false` means nothing was running |
-| `GET /session/{id}/message[?limit=]` | `GET /api/session/{id}/message` (`limit`, `order`, `cursor`, `type`) | a different shape: newest first, a list of `idle`, `assistant {content:[text|tool|…], finish, tokens, time}` and `user {text}` messages, not `{info, parts}` |
+| `GET /session/{id}/message[?limit=]` | `GET /api/session/{id}/message` (`limit`, `order`, `cursor`, `type`) | a different shape: newest first, a list of `idle`, `assistant {content:[text\|tool\|…], finish, tokens, time}` and `user {text}` messages, not `{info, parts}`. Paged: no `limit` gives 50 a page, `limit` accepts at most `200` (`limit=1000` is `InvalidRequestError: at most 200`), and the answer carries `cursor.next` even on the last page, whose following page is empty. A whole record is read by asking again with each `cursor.next`; a `limit` bounds how much is read, so it is kept on every page. Reading `cursor.next` alongside `limit` is measured (muster #699): a 110-turn session read whole as 220 messages, and `limit` 1, 2, 32, 100, 128, 201 and 512 each returned a page whose newest message is the newest (the driver clamps `limit` to 200 before sending it) |
 | `GET /session/{id}/message/{mid}` | `GET /api/session/{id}/message/{messageID}` | |
 | `GET /permission` | `GET /api/permission/request` and `GET /api/session/{id}/permission` | `{id, sessionID, action, resources, save, source:{type:"tool",messageID,id}}` |
 | `POST /permission/{id}/reply {reply}` | `POST /api/session/{sid}/permission/{rid}/reply {decision, message}` → `204` | `once|always|reject`; the session id moves into the path. `save` carries the pattern an `always` would store (such as `echo *`); `GET /api/permission/saved` lists them (storing was not tried) |
 | `GET /question` | `GET /api/form`, `GET /api/session/{id}/form` | a question is a form with `metadata.kind:"question"` and fields `q0…` with `options` and `custom`. No other form kind was seen |
 | `POST /question/{id}/reply` | `POST /api/session/{sid}/form/{fid}/reply {answer:{q0:"A"}}` → `204` | |
 | reject a question | `DELETE /api/session/{sid}/form/{fid}?message=` → `204` | the tool ends `failed` with that message |
-| `GET /config/providers` | **none that lists a provider the configuration defines** | `GET /api/provider` and `GET /api/model` returned `[]` for a configured provider that served turns; `GET /api/config` returns it under `info.providers`. The catalog needs its own source, not a route swap |
-| `GET /config`, `GET /agent`, `GET /mcp` | `GET /api/config`, `GET /api/agent`, `GET /api/mcp` | directory is `?location=`; `/api/config` is a list of `{type:"directory"}` and `{type:"document", info}` |
+| `GET /config/providers` | **none that lists a provider the configuration defines** | `GET /api/provider` entries carry `id` and no `models`; `GET /api/model` entries carry `id`, `modelID`, `providerID`. Right after start both answered only `opencode`; once a turn loaded the configured provider, both listed it too (`/api/provider` still with no `models`). `GET /api/config` returns it under `info.providers` from the first read. The catalog needs its own source, not a route swap |
+| `GET /config`, `GET /agent`, `GET /mcp` | `GET /api/config`, `GET /api/agent`, `GET /api/mcp` | directory is `?location[directory]=`; a bare `?location=<dir>` is `400 Expected object at ["location"]`. `/api/config` is a list of `{type:"directory"}` and several `{type:"document", info}` entries in precedence order (the service's own file, the project's `opencode.json`, the inline configuration); the document's `model` is an object `{providerID, model}`, and `/api/mcp` is an array of `{name, status:{status, error?}}`. Each `/api/agent` element is `{id, name, mode, hidden, description, system, model:{id, providerID}, request:{body, headers, settings}}`: the prompt is `system` and the temperature is `request.body.temperature`, not top-level `prompt`/`temperature` fields |
 | `GET /event` | `GET /api/event` (SSE, `: heartbeat` lines) | see below |
 | `auth.json` rewritten by the driver | **ignored after the first read** | see *Sign-in* |
 | start flags `--print-logs --log-level WARN --pure` | `--log-level warn` (lower case); `--pure` does not exist | server logs print only with `--standalone` on the CLI; `serve` writes `server listening on …` |
@@ -171,7 +171,7 @@ lines name the session in the payload.
 | `session.created` / `.updated` / `.deleted` | `session.created {slug, version, title, permissions, model, …}` / `session.renamed` / `session.deleted` | |
 | `message.removed`, `message.part.removed` | none seen | 2.x has `session.revert.staged|committed|cleared` |
 | `session.diff` | `GET /api/session/{id}/diff` | no event |
-| part `subtask`, `patch`, `snapshot`, `file`, `compaction` | `session.compaction.*`; a subtask is a child session created with `parentID` that reports to its parent as a `<background-result kind="subagent">` message | **not measured**: the stub does not start a subagent |
+| part `subtask`, `patch`, `snapshot`, `file`, `compaction` | `session.compaction.*`; a subtask is a child session created with `parentID` that reports to its parent as a `<background-result kind="subagent">` message | measured: the parent's call is a `subagent` tool that ends at once as `state.status` `completed` while its `state.metadata.status` stays `running` and `state.metadata.sessionID` names the child — so the call's own content text ("working in the background") is never its output; the child reports back as a `type:"synthetic"` message carrying `metadata.source:"subagent"`, `metadata.childID` and `metadata.state`, its text a `<background-result kind="subagent" sessionID=… state=… description=…>` body. The stub starts a subagent from a `subagent` tool call |
 
 Skipped on purpose, because the stub cannot produce them or they are timing noise:
 `session.inbox.*`, `session.instructions.updated`, `session.tool.progress` (present or
@@ -183,9 +183,19 @@ absent by timing), the many `*.updated` configuration events.
 restart (the first value stays in the server's database). The 2.x routes:
 
 - store: `POST /api/credential {id, integrationID, label, value:{type:"oauth", methodID, refresh, access, expires}, activate}`
+  - measured: `integrationID` is `"openai"` and `methodID` is `"chatgpt-browser"` (the
+    sign-in method the ChatGPT subscription flow registers).
+  - the account id lives at `value.metadata.accountID`, beside `type`/`methodID`/... — not
+    inside `refresh`/`access`. A sign-in with no account id stores no `metadata`.
 - renew: store a second credential with `activate:true` (the first goes `active:false`),
   then `DELETE /api/credential/{id}` the old one. `PATCH` changes only the label.
 - remove: `DELETE /api/credential/{id}` → `204`; the list is empty after.
+- measured effect: a stored sign-in makes `openai` appear with base URL
+  `https://chatgpt.com/backend-api/codex` and a `chatgpt-account-id` request header; the
+  provider and integration routes report it against the project's directory. The provider
+  route's `location` is an **object**: `GET /api/provider?location=<dir>` is refused with
+  `400 Expected object at ["location"]`, while `GET /api/provider?location[directory]=<dir>`
+  answers `200`. Removing the credential takes both away.
 - **`GET /api/credential` returns every stored secret in clear** to whoever holds the server
   password. The password is the driver's own, but a driver that logs this route's body, or a
   second client of the server, reads the tokens.
@@ -310,9 +320,52 @@ The two that need the driver to know it is talking to 2.x:
 **What would overturn this**: an event the driver depends on with no 2.x source. None was
 found among those it reads today (`part.removed` and `message.removed` are used for
 bookkeeping on 1.x and have no 2.x counterpart; whether the driver needs them was not
-checked), and a subagent's record, which was not measured. Both are for the `transcript`
-part to settle; if either needs a decision the transcript reader cannot make from 2.x
-events, that part is where the seam widens.
+checked), and a subagent's record, which is measured in §3 and read by the carry below.
+Both are for the `transcript` part to settle; if either needs a decision the transcript
+reader cannot make from 2.x events, that part is where the seam widens.
+
+## Reading a sub-agent's record on 2.x (muster #699)
+
+The measured sub-task facts in §3 (the last event-table row) put the reader in a shape 1.x
+never produces. The runtime stamps the parent's `subagent` call `completed` the moment it
+is handed off and finishes the parent's message then, while the child still works and
+reports back later as a `<background-result>` message. On 1.x the equivalent call belongs
+to a message still in flight (no completion time), so the record keeps reading it until it
+settles; on 2.x the open call sits inside a message the runtime has already finished, the
+shape a cut-off turn has (#282), which everywhere else the record reads as an interrupted
+remnant.
+
+**Decision.** The translator marks the held call (`background`, a key 1.x never writes)
+and the record CARRIES it past its message: the cursor names the message, and a later
+`since` read resolves the call from the whole list — wherever the cursor has moved — and
+emits the completed call (the same `tool.id`) and the child's remaining entries in front of
+what is new. The rules the carry keeps:
+
+- Only a marked call is carried. Every other unfinished call in a finished message is an
+  interrupted remnant, exactly as before; the 1.x record tests are unchanged, and a cursor
+  issued before the mark still decodes to the same meaning.
+- A carried call counts toward the same limit (64) and passes the same validation as a
+  live one; at the limit the read waits, it never drops a call.
+- The read's window holds the OLDEST carried message, not only the cursor's own, or a
+  carried call looks deleted once its message falls out of the widened tail. A carried
+  call is let go only when the whole record is read and no longer holds it.
+- A carried call whose child can no longer report (its session is gone, or it named none)
+  ends as an interrupted call and is let go; it is never carried for ever.
+- A backward page keeps its rule: a call whose result lies at or after the `before` cursor
+  is not served again as `running`.
+
+**A later page that cannot be decoded** fails the read (`wire2MessagePages`), rather than
+returning the pages before it as the whole list.
+
+**A user prompt's `files`** (`{data, mime, source:{type:"inline"}, name}`, the base64 with
+no data-URL prefix) become a 1.x `file` part after the text part, its `url` rebuilt as
+`data:<mime>;base64,<data>`; a tool's returned image (`state.content` `{type:"file", mime,
+name, uri}`) becomes a `state.attachments` entry, which is what the media read
+(`recordmedia.go`) extracts. The record lists both; the media read returns the bytes.
+
+**A child that failed** reports a `metadata.state` other than `completed`, and the call
+reads as a failed (`error`) tool carrying the child's body as its result, not as a
+completed one.
 
 ## The freeze is not fixed by 2.x
 

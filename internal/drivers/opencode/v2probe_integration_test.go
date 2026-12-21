@@ -115,12 +115,11 @@ func v2Sum(t *testing.T, bin string) string {
 // v2Stub is an OpenAI-compatible chat-completions endpoint on loopback. What it
 // answers is chosen by a marker in the last user message:
 //
-//	TOOL:<name> <arg>            a tool call (the shell tool takes a command; question takes JSON)
-//	TOOL:delegate <agent> <text> call the runtime's own delegation tool, naming <agent> and
-//	                             handing it <text> as the sub-prompt (muster #697)
-//	SLOW                         one word every 500 ms for half a minute, so a turn can be aborted
-//	FAILTURN                     a 400 the runtime does not retry
-//	anything else                the text "done ok"
+//	TOOL:<name> <arg>   a tool call (the shell tool takes a command; question and
+//	                    the runtime's own `subagent` tool — muster #697 — take JSON)
+//	SLOW                one word every 500 ms for half a minute, so a turn can be aborted
+//	FAILTURN            a 400 the runtime does not retry
+//	anything else       the text "done ok"
 //
 // A request that carries a tool result AFTER its last user message gets the text
 // answer, so a turn with a tool call is two provider requests, as with a real
@@ -129,19 +128,19 @@ func v2Sum(t *testing.T, bin string) string {
 // tool again, or a second TOOL: prompt would be answered with text and the call
 // the test asked for would never happen.
 //
-// The delegation case is for the subagent proof: it reads the tool list the
-// runtime offered the model and calls the runtime's OWN delegation tool, so the
-// child session is the one the runtime starts, not one a test made by hand.
+// A marker that names `TOOL:` wins over SLOW and FAILTURN: a `subagent` call's
+// argument may itself contain those words (its child's prompt), and the call must be
+// made rather than the parent's turn being dragged out or refused.
 type v2Stub struct {
 	*httptest.Server
-	t    *testing.T
-	mu   sync.Mutex
-	hits int
+	mu       sync.Mutex
+	hits     int
+	lastAuth string // the Authorization header of the most recent request
 }
 
 func newV2Stub(t *testing.T) *v2Stub {
 	t.Helper()
-	s := &v2Stub{t: t}
+	s := &v2Stub{}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.handle))
 	t.Cleanup(s.Close)
 	return s
@@ -153,16 +152,26 @@ func (s *v2Stub) requests() int {
 	return s.hits
 }
 
+// lastAuthToken is the access token of the most recent provider request, "" when
+// there has been none. It is the token the runtime put in the Authorization
+// header, which is how a provider sign-in reaches a stub (muster #702): the
+// renewed token must be the one on the turn that follows the renewal.
+func (s *v2Stub) lastAuthToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.TrimPrefix(s.lastAuth, "Bearer ")
+}
+
 func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.hits++
+	s.lastAuth = r.Header.Get("Authorization")
 	s.mu.Unlock()
 	var body struct {
 		Messages []struct {
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
-		Tools []json.RawMessage `json:"tools"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	last, toolResultAfter := "", false
@@ -187,7 +196,7 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 			last = text
 		}
 	}
-	if strings.Contains(last, "FAILTURN") {
+	if strings.Contains(last, "FAILTURN") && !strings.Contains(last, "TOOL:") {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, `{"error":{"message":"stub provider refused","type":"invalid_request_error","code":"bad"}}`)
@@ -230,7 +239,7 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
-	case strings.Contains(last, "SLOW"):
+	case strings.Contains(last, "SLOW") && !strings.Contains(last, "TOOL:"):
 		chunk(map[string]any{"role": "assistant", "content": ""}, nil, nil)
 		for i := 0; i < 60; i++ {
 			if !chunk(map[string]any{"content": fmt.Sprintf("w%d ", i)}, nil, nil) {
@@ -244,34 +253,11 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		chunk(map[string]any{}, "stop", usage)
 		done()
-	case strings.Contains(last, "TOOL:delegate") && !toolResultAfter:
-		// The subagent proof (muster #697): call the runtime's OWN delegation
-		// tool, so the child session is the one the runtime starts. The tool's
-		// name and the field that names the agent are read from the tool list
-		// the runtime offered, never assumed.
-		name, selector, ok := v2DelegateTool(body.Tools)
-		if !ok {
-			// Not Fatal: this runs on the httptest handler goroutine, where
-			// FailNow is not allowed. Failing here and answering text makes the
-			// test fail loudly instead of hanging.
-			toolsJSON, _ := json.Marshal(body.Tools)
-			s.t.Errorf("stub: TOOL:delegate asked for but the runtime offered no delegation tool; tools=%s", toolsJSON)
-			chunk(map[string]any{"role": "assistant", "content": "no delegation tool"}, nil, nil)
-			chunk(map[string]any{}, "stop", usage)
-			done()
-			return
-		}
-		spec := strings.TrimSpace(last[strings.Index(last, "TOOL:delegate")+len("TOOL:delegate"):])
-		agent, childPrompt, _ := strings.Cut(spec, " ")
-		if childPrompt == "" {
-			childPrompt = "probe"
-		}
-		emitTool(name, map[string]any{"prompt": childPrompt, "description": "probe", selector: agent})
 	case strings.Contains(last, "TOOL:") && !toolResultAfter:
 		spec := strings.TrimSpace(last[strings.Index(last, "TOOL:")+len("TOOL:"):])
 		name, arg, _ := strings.Cut(spec, " ")
 		var args any = map[string]any{"command": arg, "description": "probe"}
-		if name == "question" {
+		if name == "question" || name == "subagent" {
 			var q map[string]any
 			_ = json.Unmarshal([]byte(arg), &q)
 			args = q
@@ -283,50 +269,6 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 		chunk(map[string]any{}, "stop", usage)
 		done()
 	}
-}
-
-// v2DelegateTool finds the delegation tool in the tool list a provider request
-// carried and returns its name and the JSON-schema property that names the agent
-// to run. The runtime's own name for the tool and its field for the agent are not
-// pinned by any contract the driver reads, so both are discovered here rather
-// than assumed: the name is `subagent` or `task` (the two names seen), and the
-// selector is the first of `subagent_type`, `agent`, `subagent`, `name` present
-// in the tool's parameters. The fallback `subagent_type` matches the tool as it
-// was seen; a test that hits the fallback with a different schema will fail on
-// the tool call the runtime refuses, which is the loud failure wanted.
-func v2DelegateTool(tools []json.RawMessage) (name, selector string, ok bool) {
-	for _, raw := range tools {
-		var tool struct {
-			Type     string `json:"type"`
-			Name     string `json:"name"`
-			Function struct {
-				Name       string          `json:"name"`
-				Parameters json.RawMessage `json:"parameters"`
-			} `json:"function"`
-		}
-		if json.Unmarshal(raw, &tool) != nil {
-			continue
-		}
-		n := tool.Function.Name
-		if n == "" {
-			n = tool.Name
-		}
-		if n != "subagent" && n != "task" && n != "delegate" && n != "agent" {
-			continue
-		}
-		params := tool.Function.Parameters
-		var schema struct {
-			Properties map[string]json.RawMessage `json:"properties"`
-		}
-		_ = json.Unmarshal(params, &schema)
-		for _, cand := range []string{"subagent_type", "agent", "subagent", "name"} {
-			if _, present := schema.Properties[cand]; present {
-				return n, cand, true
-			}
-		}
-		return n, "subagent_type", true
-	}
-	return "", "", false
 }
 
 // ---- one runtime --------------------------------------------------------------
