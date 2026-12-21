@@ -478,6 +478,32 @@ func TestResume_ARecordWithoutAModelReportsNoModelPin(t *testing.T) {
 	}
 }
 
+// muster #657: the effort the create asked for is kept with the session's record,
+// so a session relaunched after a restart still reports its effort pin — requested,
+// and unresolved, because no turn has run yet whose record names the variant it
+// ran with (and this create could not check the effort against a catalog).
+func TestResume_ThePinnedEffortSurvivesARestart(t *testing.T) {
+	state := t.TempDir()
+	d1 := newStateDriver(t, state)
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Name: "pinned", Model: "anthropic/claude", Effort: "high"})
+	if rec := d1.store.load(sess.ID); rec == nil || rec.SpecEffort != "high" {
+		t.Fatalf("the session's record = %+v, want SpecEffort high", rec)
+	}
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	d2 := newStateDriver(t, state)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	got := readOne(t, d2, sess.ID)
+	if got.Pins == nil || got.Pins.Effort == nil {
+		t.Fatalf("after the restart Pins = %+v, want the Effort pin", got.Pins)
+	}
+	if e := got.Pins.Effort; e.Requested != "high" || e.Honoured != nil {
+		t.Errorf("effort pin = %+v, want requested high and unresolved", e)
+	}
+}
+
 // muster #554: a restart paces the process starts. One slot, three sessions: the gap
 // is waited after each of the three starts, in turn, and never while two are starting.
 func TestResume_APacedRestartWaitsAfterEachProcessStart(t *testing.T) {

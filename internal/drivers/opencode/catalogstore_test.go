@@ -69,6 +69,51 @@ func unplantCatalog(t *testing.T, dir string) {
 	}
 }
 
+// plantCatalogWithVariants is plantCatalog with the reasoning-effort variants the
+// stand-in serves for a model: provider id to model id to the effort values that
+// model takes (muster #657).
+func plantCatalogWithVariants(t *testing.T, dir string, providers map[string][]string, defaults map[string]string, variants map[string]map[string][]string) {
+	t.Helper()
+	type provider struct {
+		ID     string         `json:"id"`
+		Models map[string]any `json:"models"`
+	}
+	out := struct {
+		Providers []provider        `json:"providers"`
+		Default   map[string]string `json:"default"`
+	}{Providers: []provider{}, Default: defaults}
+	names := make([]string, 0, len(providers))
+	for p := range providers {
+		names = append(names, p)
+	}
+	sort.Strings(names)
+	for _, p := range names {
+		models := map[string]any{}
+		for _, m := range providers[p] {
+			entry := map[string]any{}
+			if vals := variants[p][m]; len(vals) > 0 {
+				vs := map[string]any{}
+				for _, name := range vals {
+					vs[name] = map[string]any{}
+				}
+				entry["variants"] = vs
+			}
+			models[m] = entry
+		}
+		out.Providers = append(out.Providers, provider{ID: p, Models: models})
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".fake-providers.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // catalogDriver is the service starting over state with the start-up read ON — the
 // production default, which the other tests turn off.
 func catalogDriver(t *testing.T, state string, extra ...Option) *Driver {
@@ -551,12 +596,41 @@ func TestCatalogStore_TheFileHoldsNoCredentialPathOrSession(t *testing.T) {
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	if want := []string{"defaults", "ids", "readAtMs", "version"}; !reflect.DeepEqual(names, want) {
+	if want := []string{"defaults", "efforts", "ids", "readAtMs", "version"}; !reflect.DeepEqual(names, want) {
 		t.Errorf("stored fields = %v, want %v", names, want)
 	}
 	for _, leak := range []string{cwd, state, sess.ID} {
 		if strings.Contains(string(raw), leak) {
 			t.Errorf("the stored catalog names %q", leak)
 		}
+	}
+}
+
+// muster #657: the reasoning-effort values a model takes survive the stored
+// catalog, so a restart still reports them without a fresh read — and a model the
+// runtime listed with no variants reads back as present-and-empty, not absent.
+func TestCatalogStore_EffortValuesSurviveARestart(t *testing.T) {
+	state := t.TempDir()
+	_, root := stateLayout(state)
+	plantCatalogWithVariants(t, root,
+		map[string][]string{"openai": {"gpt-a", "gpt-b"}},
+		map[string]string{"openai": "gpt-a"},
+		map[string]map[string][]string{"openai": {"gpt-a": {"low", "high"}}})
+
+	d := catalogDriver(t, state)
+	waitFor(t, "the start-up read to list the models", func() bool { return d.Models().Source == fleet.ModelsFromRuntime })
+	refreshed(t, d)
+	if err := d.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	unplantCatalog(t, root)
+
+	again := storedDriver(t, state).Models()
+	wantIDs(t, "after a restart", again, "openai/gpt-a", "openai/gpt-b")
+	if got := again.Efforts["openai/gpt-a"]; len(got) != 2 || got[0] != "high" || got[1] != "low" {
+		t.Errorf("openai/gpt-a efforts after a restart = %v, want [high low]", got)
+	}
+	if got, ok := again.Efforts["openai/gpt-b"]; !ok || len(got) != 0 {
+		t.Errorf("openai/gpt-b efforts after a restart = %v (present %v), want present and empty", got, ok)
 	}
 }

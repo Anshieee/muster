@@ -251,3 +251,23 @@ func TestRespondPressesTheDigitOnceWhenThePromptStays(t *testing.T) {
 		t.Errorf("receipt = %q; must still name the option pressed on the quoted prompt", got.Reason)
 	}
 }
+
+// muster#661 comment 1: the cloud-memory opt-in is a numbered dialog. Once its
+// question is read whole and its nonce quoted, respond presses the chosen digit
+// and the session leaves the prompt rather than staying blocked on a question
+// the driver only half reported.
+func TestRespondAnswersTheCloudMemoryOptInDialog(t *testing.T) {
+	raw := strings.Join(cloudMemoryDialogRows(), "\n") + "\n"
+	f := twoSessions()
+	g := newReplayDialog(t, raw)
+	armDialog(f, "%1", g)
+	d := newTestDriver(f)
+
+	got := respondWithNonce(t, d, f, 1)
+	if got.Outcome != fleet.OutcomeSubmitted {
+		t.Fatalf("respond = %q (%s), want submitted", got.Outcome, got.Reason)
+	}
+	if !g.done {
+		t.Error("the dialog was not answered; the session stayed on the prompt")
+	}
+}

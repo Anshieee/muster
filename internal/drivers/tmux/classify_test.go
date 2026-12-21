@@ -532,6 +532,109 @@ func TestNonceTracksTheQuestion(t *testing.T) {
 	}
 }
 
+// muster#661: the cloud-memory opt-in dialog measured on runtime 2.1.353 draws
+// an opening rule, a title, a paragraph that wraps over three rows, the account
+// and a settings hint, then two numbered options and "Enter to select". It has
+// no tab bar, chip header, dashed divider or amend footer, so the parser kept
+// only the last three rows above the options and reported the question from
+// part-way through ("repository. Account: … Turn off or manage memory …").
+//
+// The account address is a placeholder: the measured screen carried personal
+// data.
+const cloudMemoryQuestion = "Turn on cloud memory for local sessions? " +
+	"Keep new and existing local memories in your account, so Claude remembers " +
+	"across devices and cloud sessions. Reading other chat memory needs your " +
+	"permission for each repository. " +
+	"Account: <account address> " +
+	"Turn off or manage memory in Settings."
+
+// cloudMemoryDialogRows is that dialog with no transcript around it.
+func cloudMemoryDialogRows() []string {
+	return []string{
+		rule,
+		"  Turn on cloud memory for local sessions?",
+		"  Keep new and existing local memories in your account, so Claude remembers",
+		"  across devices and cloud sessions. Reading other chat memory needs your",
+		"  permission for each repository.",
+		"  Account: <account address>",
+		"  Turn off or manage memory in Settings.",
+		"",
+		"  ❯ 1. Yes, turn on",
+		"    2. Not now",
+		"",
+		"  Enter to select · ↑/↓ to navigate · Esc to cancel",
+	}
+}
+
+func TestADialogWithNoHeaderOrDividerAnchorsItsQuestionAtItsOpeningRule(t *testing.T) {
+	inside := strings.Join(cloudMemoryDialogRows(), "\n")
+
+	// With enough transcript above it the fixed window starts inside the
+	// dialog, and dialogTop has to find the opening rule above the window. The
+	// rows below the footer are chrome a capture can carry; they keep the
+	// window from reaching the rule.
+	aboveLines := make([]string, 0, 32)
+	for i := 0; i < 5; i++ {
+		aboveLines = append(aboveLines, fmt.Sprintf("  history row %d", i))
+	}
+	aboveLines = append(aboveLines, cloudMemoryDialogRows()...)
+	for i := 0; i < 20; i++ {
+		aboveLines = append(aboveLines, fmt.Sprintf("  status row %d", i))
+	}
+	above := strings.Join(aboveLines, "\n")
+
+	for name, screen := range map[string]string{
+		"opening rule inside the window": inside,
+		"opening rule above the window":  above,
+	} {
+		screen := screen
+		t.Run(name, func(t *testing.T) {
+			p := parsePrompt(newScreen(screen))
+			if p == nil {
+				t.Fatal("the dialog was not recognised as a prompt")
+			}
+			if p.Question != cloudMemoryQuestion {
+				t.Errorf("question = %q\nwant       %q", p.Question, cloudMemoryQuestion)
+			}
+			if len(p.Options) != 2 || p.Options[0] != "Yes, turn on" || p.Options[1] != "Not now" {
+				t.Errorf("options = %q, want [Yes, turn on Not now]", p.Options)
+			}
+			if p.Selected != 1 {
+				t.Errorf("selected = %d, want 1", p.Selected)
+			}
+			if p.QuestionPartial {
+				t.Error("questionPartial = true; the whole question is on screen")
+			}
+		})
+	}
+}
+
+// The same dialog drawn under history must read one question and one nonce:
+// the rows above its opening rule are the transcript it was drawn under.
+func TestADialogWithNoHeaderOrDividerReadsTheSameWithHistoryAbove(t *testing.T) {
+	base := parsePrompt(newScreen(strings.Join(cloudMemoryDialogRows(), "\n")))
+	if base == nil {
+		t.Fatal("the dialog was not recognised as a prompt")
+	}
+	var history []string
+	for i := 0; i < 12; i++ {
+		history = append(history, fmt.Sprintf("  history row %d", i))
+	}
+	withHistory := parsePrompt(newScreen(strings.Join(append(history, cloudMemoryDialogRows()...), "\n")))
+	if withHistory == nil {
+		t.Fatal("the dialog under history was not recognised as a prompt")
+	}
+	if withHistory.Question != base.Question {
+		t.Errorf("question = %q\nwant       %q", withHistory.Question, base.Question)
+	}
+	if withHistory.Nonce != base.Nonce {
+		t.Errorf("nonce = %s, want the same %s", withHistory.Nonce, base.Nonce)
+	}
+	if strings.Contains(withHistory.Question, "history row") {
+		t.Errorf("question %q carries the transcript above the dialog's opening rule", withHistory.Question)
+	}
+}
+
 // Options are found by their numbering, not their wording, so a prompt from a
 // future release enumerates without a new matcher.
 func TestUnknownPromptStillEnumerates(t *testing.T) {
@@ -799,6 +902,52 @@ func TestFooterStillLicensesTheRunDirectlyAboveItWhateverChromeBetween(t *testin
 				t.Fatalf("options = %q, want %d", p.Options, c.options)
 			}
 		})
+	}
+}
+
+// muster#661: an unnumbered menu's question has its own three-row bound. When
+// that bound cuts rows, the prompt says the question is partial rather than
+// presenting its tail as the whole ask. A question that fits, or one the
+// reader stopped at a rule, is not partial.
+func TestAnUnnumberedMenuReportsAQuestionItsBoundCut(t *testing.T) {
+	const footer = "Enter to confirm · Esc to cancel"
+	rows := func(n int) string {
+		var b strings.Builder
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&b, "  question row %d\n", i)
+		}
+		b.WriteString("\n❯ No, exit\n  Yes, I trust this folder\n\n" + footer)
+		return b.String()
+	}
+
+	cut := parsePrompt(newScreen(rows(5)))
+	if cut == nil {
+		t.Fatal("the unnumbered menu was not recognised")
+	}
+	if want := "question row 3 question row 4 question row 5"; cut.Question != want {
+		t.Errorf("question = %q, want %q", cut.Question, want)
+	}
+	if !cut.QuestionPartial {
+		t.Error("questionPartial = false; the bound cut two rows from the question")
+	}
+
+	for _, n := range []int{1, 3} {
+		p := parsePrompt(newScreen(rows(n)))
+		if p == nil {
+			t.Fatalf("%d-row question: the unnumbered menu was not recognised", n)
+		}
+		if p.QuestionPartial {
+			t.Errorf("%d-row question: questionPartial = true; nothing was cut", n)
+		}
+	}
+
+	// A rule above the question bounds it: the reader stopped where the dialog
+	// starts and there is nothing further to report as cut.
+	ruled := rule + "\n  question row 1\n  question row 2\n\n❯ No, exit\n  Yes, I trust this folder\n\n" + footer
+	if p := parsePrompt(newScreen(ruled)); p == nil {
+		t.Fatal("the ruled unnumbered menu was not recognised")
+	} else if p.QuestionPartial {
+		t.Error("questionPartial = true; the question began at a rule, so nothing was cut")
 	}
 }
 
