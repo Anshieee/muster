@@ -68,9 +68,10 @@ func writeRecordHead(t *testing.T, root, cwd, id, title string) string {
 	return path
 }
 
-// appendRecordLine appends one line to a record file, the way the runtime
-// appends as the conversation proceeds.
-func appendRecordLine(t *testing.T, path string, line any) {
+// appendRecordJSONLine appends one line to a record file, the way the runtime
+// appends as the conversation proceeds. (runtimerecord_integration_test.go
+// already has an appendRecordLine with a different signature.)
+func appendRecordJSONLine(t *testing.T, path string, line any) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -272,7 +273,7 @@ func TestConversationUndatedRecordIsReadAgainAndNotResolved(t *testing.T) {
 	// "undated"; a store that re-reads dates the record and rules it out. The
 	// two refusals are told apart by their evidence, which is why this asserts
 	// the elimination, not just that it is unknown.
-	appendRecordLine(t, path, map[string]any{"type": "user", "sessionId": "rec-alpha",
+	appendRecordJSONLine(t, path, map[string]any{"type": "user", "sessionId": "rec-alpha",
 		"timestamp": sessionStart.Add(-time.Hour).UTC().Format(time.RFC3339Nano)})
 	ref := store.derive("/work/alpha", "alpha💬", sessionStart)
 	if ref.Known {
@@ -322,8 +323,8 @@ func TestConversationRecordReadBeforeItsTitleIsReadAgain(t *testing.T) {
 
 	// The title lines arrive: the same store must find them, not a remembered
 	// miss.
-	appendRecordLine(t, path, map[string]any{"type": "custom-title", "customTitle": "alpha💬", "sessionId": "rec-alpha"})
-	appendRecordLine(t, path, map[string]any{"type": "user", "sessionId": "rec-alpha",
+	appendRecordJSONLine(t, path, map[string]any{"type": "custom-title", "customTitle": "alpha💬", "sessionId": "rec-alpha"})
+	appendRecordJSONLine(t, path, map[string]any{"type": "user", "sessionId": "rec-alpha",
 		"timestamp": sessionStart.Add(4 * time.Second).UTC().Format(time.RFC3339Nano)})
 	ref := store.derive("/work/alpha", "alpha💬", sessionStart)
 	if !ref.Known || ref.ID != "rec-alpha" {
