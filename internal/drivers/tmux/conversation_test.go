@@ -3,6 +3,7 @@ package tmux
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -329,5 +330,130 @@ func TestConversationRecordReadBeforeItsTitleIsReadAgain(t *testing.T) {
 	ref := store.derive("/work/alpha", "alpha💬", sessionStart)
 	if !ref.Known || ref.ID != "rec-alpha" {
 		t.Fatalf("after the title lines the record must resolve, got %+v", ref)
+	}
+}
+
+// countConversationOpens counts opens of record files for the rest of the test,
+// the way countOpens counts usage-record opens (#339). It is how #691's Done-when
+// is checked: a listing that remembers its miss opens nothing.
+func countConversationOpens(t *testing.T) *int {
+	t.Helper()
+	n := 0
+	prev := openConversationRecord
+	openConversationRecord = func(name string) (*os.File, error) {
+		n++
+		return prev(name)
+	}
+	t.Cleanup(func() { openConversationRecord = prev })
+	return &n
+}
+
+// writeUntitledRecord lays down a record with the given number of lines that
+// carries no identifier, no title and no date — the shape #691 measured 3,605
+// of on one machine, and the reason its reconcile ran for 554 s. It is never
+// resolvable; the only question is how often it is read.
+func writeUntitledRecord(t *testing.T, dir, name string, lines int) {
+	t.Helper()
+	var b strings.Builder
+	for i := 0; i < lines; i++ {
+		b.WriteString(`{"type":"user","message":{"role":"user","content":"x"}}`)
+		b.WriteString("\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+".jsonl"), []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// #691, the first Done-when. A directory of untitled records that did not
+// change must be read once: a second listing opens none of them. On v0.29.0
+// every listing parsed every one of these again, which is the 9-minute
+// reconcile the issue names.
+func TestConversationUnchangedUntitledRecordsAreNotReadAgain(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, recordDirFor("/work/alpha"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const records = 6
+	for i := 0; i < records; i++ {
+		// Longer than the scan window: such a record can never gain a title,
+		// so its miss is final.
+		writeUntitledRecord(t, dir, fmt.Sprintf("rec-%d", i), recordScanLines+1)
+	}
+	store := newConversationStore(root)
+
+	opens := countConversationOpens(t)
+	if ref := store.derive("/work/alpha", "alpha💬", sessionStart); ref.Known {
+		t.Fatalf("untitled records cannot resolve, got %+v", ref)
+	}
+	first := *opens
+	if first != records {
+		t.Fatalf("the first listing opened %d records, want %d — one read each", first, records)
+	}
+
+	// Same records, unchanged: nothing to read, so nothing is opened.
+	if ref := store.derive("/work/alpha", "alpha💬", sessionStart); ref.Known {
+		t.Fatalf("untitled records still cannot resolve, got %+v", ref)
+	}
+	if *opens != first {
+		t.Fatalf("the second listing opened %d more records, want none", *opens-first)
+	}
+}
+
+// #691, the second Done-when, and #671's behaviour kept. A record whose title
+// is written but whose first dated line is not yet must be read again once that
+// line arrives — the fix for #691 must not remember the undated read as final
+// and keep the record undatable forever.
+func TestConversationTitleWithoutDateIsPickedUpOnceDated(t *testing.T) {
+	root := t.TempDir()
+	path := writeRecordHead(t, root, "/work/alpha", "rec-alpha", "alpha💬")
+	store := newConversationStore(root)
+
+	if ref := store.derive("/work/alpha", "alpha💬", sessionStart); ref.Known {
+		t.Fatalf("a record with no dated line yet is undated and cannot resolve, got %+v", ref)
+	}
+
+	// The dated line arrives, dating the record to THIS session. The store must
+	// read the file again and pick the record up (#671).
+	appendRecordJSONLine(t, path, map[string]any{"type": "user", "sessionId": "rec-alpha",
+		"timestamp": sessionStart.Add(4 * time.Second).UTC().Format(time.RFC3339Nano)})
+	ref := store.derive("/work/alpha", "alpha💬", sessionStart)
+	if !ref.Known || ref.ID != "rec-alpha" {
+		t.Fatalf("once the dated line is written the record must resolve, got %+v", ref)
+	}
+}
+
+// #691, the third Done-when made checkable: 2,000 untitled records in one
+// working directory and 50 sessions there. Before #691 each of the 50 listings
+// parsed all 2,000; after it the first list reads them once and the other 49
+// open none — the difference between the seconds the other installs took and
+// the minutes this machine took.
+func TestConversationManyUntitledRecordsAreReadOnceForAllSessions(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, recordDirFor("/work/alpha"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const records = 2000
+	for i := 0; i < records; i++ {
+		writeUntitledRecord(t, dir, fmt.Sprintf("rec-%04d", i), recordScanLines+2)
+	}
+	store := newConversationStore(root)
+
+	opens := countConversationOpens(t)
+	start := time.Now()
+	for s := 0; s < 50; s++ {
+		if ref := store.derive("/work/alpha", fmt.Sprintf("alpha-%d💬", s), sessionStart); ref.Known {
+			t.Fatalf("untitled records cannot resolve, got %+v", ref)
+		}
+	}
+	if *opens != records {
+		t.Fatalf("50 listings over %d unchanged untitled records opened %d files, want %d — each read once", records, *opens, records)
+	}
+	// Loose ceiling for the shape of the regression, not a benchmark: even a
+	// slow machine finishes 50 passes over a settled directory well inside it,
+	// where re-reading 2,000 records per pass would not.
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("50 listings over %d untitled records took %s, want seconds, not the minutes #691 measured", records, elapsed)
 	}
 }
