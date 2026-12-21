@@ -7,6 +7,7 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **Muster closes a session that is `done` or past its idle lease** (muster #694). A session carrying `done` that has been quiet for `FLEET_DONE_IDLE` (default 5m), or `idle-close=<minutes>` and quiet that long, is closed by the service, and `session.closed` says why (`reason: done|idle-lease`, `principal: muster`). Never closed: a `keep` label, input the service holds, a pending prompt, unsent text, a turn in progress, or (for `done`) a turn that ended 15 minutes after the label. It is **on by default and acts only on those two labels**; `FLEET_AUTO_CLOSE=off` turns it off and `dry-run` reports what it would close on `GET /v1/health` and closes nothing. A client that swept for `done` itself may stop; its sweep stays safe alongside this. See `docs/spec/session-abstraction.md` §2.1.
 - **The `opencode` runtime's file watcher is off by default** (muster #682): the driver starts every runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`, because on runtime 1.19.6 the watcher hung about half of first turns. A `sessionEnv` entry or a create's `env` that sets the variable to `0` turns it back on. See `docs/install.md`.
 
 ## v0.28.1

@@ -1,0 +1,501 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+)
+
+// muster #694: the closer closes a session that is `done`, or past its
+// `idle-close` lease, unless a veto holds at close time.
+
+// closerDriver is a labelDriver whose State is scripted per session and whose
+// reads are counted, so a test can say what the closer asked and what it did not.
+type closerDriver struct {
+	*labelDriver
+	cm     sync.Mutex
+	states map[string]fleet.SessionState
+	closed []string
+
+	lists      atomic.Int64
+	stateReads atomic.Int64
+}
+
+func newCloserDriver() *closerDriver {
+	return &closerDriver{labelDriver: newLabelDriver(), states: map[string]fleet.SessionState{}}
+}
+
+func (d *closerDriver) List(ctx context.Context, req fleet.Request, f driver.ListFilter) (fleet.Collection[fleet.Session], error) {
+	d.lists.Add(1)
+	return d.labelDriver.List(ctx, req, f)
+}
+
+func (d *closerDriver) State(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
+	d.stateReads.Add(1)
+	d.cm.Lock()
+	st, ok := d.states[ref.ID]
+	d.cm.Unlock()
+	if ok {
+		return st, nil
+	}
+	return d.labelDriver.State(ctx, req, ref)
+}
+
+func (d *closerDriver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
+	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeQueued}, nil
+}
+
+func (d *closerDriver) Close(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
+	d.cm.Lock()
+	d.closed = append(d.closed, ref.ID)
+	d.cm.Unlock()
+	return d.labelDriver.Close(ctx, req, ref)
+}
+
+func (d *closerDriver) set(id string, st fleet.SessionState) {
+	d.cm.Lock()
+	d.states[id] = st
+	d.cm.Unlock()
+}
+
+func (d *closerDriver) closedIDs() []string {
+	d.cm.Lock()
+	defer d.cm.Unlock()
+	return append([]string(nil), d.closed...)
+}
+
+// idleAt is a quiet, ordinary session whose last turn ended at t.
+func idleAt(t time.Time) fleet.SessionState {
+	st := fleet.ObservedState(fleet.StatusIdle, "fixture", nil)
+	st.Usage = &fleet.Usage{LastTurn: &fleet.TurnUsage{At: t}}
+	return st
+}
+
+type closerRig struct {
+	t   *testing.T
+	svc *Service
+	drv *closerDriver
+	srv *httptest.Server
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newCloserRig(t *testing.T, mode CloserMode) *closerRig {
+	t.Helper()
+	return newCloserRigLoop(t, mode, true)
+}
+
+// newCloserRigLoop makes a rig; manual means the test runs every pass itself.
+func newCloserRigLoop(t *testing.T, mode CloserMode, manual bool) *closerRig {
+	t.Helper()
+	drv := newCloserDriver()
+	svc, srv := doneServer(t, drv)
+	r := &closerRig{t: t, svc: svc, drv: drv, srv: srv, now: time.Now()}
+	svc.closer.mu.Lock()
+	svc.closer.manual = manual
+	svc.closer.mu.Unlock()
+	svc.SetCloser(CloserConfig{Mode: mode, DoneIdle: 5 * time.Minute, Tick: 10 * time.Millisecond})
+	svc.closer.mu.Lock()
+	svc.closer.now = func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.now }
+	svc.closer.mu.Unlock()
+	t.Cleanup(func() { svc.stopCloser() })
+	return r
+}
+
+func (r *closerRig) at(t time.Time) {
+	r.mu.Lock()
+	r.now = t
+	r.mu.Unlock()
+}
+
+// session creates one labelled session and returns its id.
+func (r *closerRig) session(labels map[string]string) string {
+	r.t.Helper()
+	code, raw := create(r.t, r.srv, testToken, labels)
+	if code != http.StatusCreated {
+		r.t.Fatalf("create = %d %s", code, raw)
+	}
+	return decodeSession(r.t, raw).ID
+}
+
+// pass runs one pass the way the loop does, without waiting on its timer.
+func (r *closerRig) pass() int { return r.svc.closerPass(context.Background()) }
+
+func doneLabel(at time.Time) string { return "wrap@" + at.UTC().Format(time.RFC3339) }
+
+func TestCloser_DoneAndQuietIsClosedWithReason(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+	r.drv.set(id, idleAt(t0))
+
+	r.at(t0.Add(4*time.Minute + 59*time.Second))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed before doneIdle: %v", got)
+	}
+
+	r.at(t0.Add(5 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 || got[0] != id {
+		t.Fatalf("closed = %v, want [%s]", got, id)
+	}
+
+	// The frame the driver publishes for it carries why, and who.
+	ev := r.svc.annotateClosed(fleet.Event{Machine: "test-machine", Kind: fleet.EventSessionClosed,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{Machine: "test-machine", ID: id}}})
+	p := ev.Payload.(fleet.SessionStatePayload)
+	if p.Reason != CloseReasonDone || p.Principal != "muster" {
+		t.Errorf("session.closed carries reason=%q principal=%q, want done / muster", p.Reason, p.Principal)
+	}
+	// And a close nobody wrote a reason for carries none.
+	ev = r.svc.annotateClosed(fleet.Event{Machine: "test-machine", Kind: fleet.EventSessionClosed,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: "other"}}})
+	if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != "" || p.Principal != "" {
+		t.Errorf("an unrelated close got reason=%q principal=%q", p.Reason, p.Principal)
+	}
+	if rep := r.svc.closerReport(); rep == nil || rep.Closed != 1 {
+		t.Errorf("health closer block = %+v, want closed=1", rep)
+	}
+}
+
+func TestCloser_IdleLeaseIsClosedWithReason(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelIdleClose: "60"})
+	r.drv.set(id, idleAt(t0))
+
+	r.at(t0.Add(59 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed before the lease ran out: %v", got)
+	}
+	r.at(t0.Add(60 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want the leased session", got)
+	}
+	ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}}})
+	if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != CloseReasonIdleLease {
+		t.Errorf("reason = %q, want idle-lease", p.Reason)
+	}
+}
+
+// A lease given later, through the labels route, is the same lease.
+func TestCloser_LeaseGivenThroughLabelsRoute(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(nil)
+	r.drv.set(id, idleAt(t0))
+	code, raw := labelCall(t, http.MethodPost, r.srv.URL+"/v1/machines/test-machine/sessions/"+id+"/labels", testToken,
+		map[string]any{"labels": map[string]any{fleet.LabelIdleClose: "10"}}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("labels = %d %s", code, raw)
+	}
+	r.at(t0.Add(10 * time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want the session leased through the labels route", got)
+	}
+}
+
+func TestCloser_Vetoes(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(r *closerRig, id string, t0 time.Time) fleet.SessionState
+	}{
+		{"keep label", func(r *closerRig, id string, t0 time.Time) fleet.SessionState {
+			r.svc.labels.merge("", id, nil, map[string]*string{fleet.LabelKeep: strp("1")})
+			return idleAt(t0)
+		}},
+		{"deferred input held by the service", func(r *closerRig, id string, t0 time.Time) fleet.SessionState {
+			r.svc.holds.add(holdRecord{ID: "hold_1", Session: id, Text: "later", CreatedAt: t0, ExpiresAt: t0.Add(time.Hour)})
+			return idleAt(t0)
+		}},
+		{"pending prompt", func(r *closerRig, id string, t0 time.Time) fleet.SessionState {
+			st := idleAt(t0)
+			st.Status = fleet.StatusWaitingInput
+			st.WaitingOn = fleet.WaitingPrompt
+			st.Prompt = &fleet.SessionPrompt{}
+			return st
+		}},
+		{"unsent text in the composer", func(r *closerRig, id string, t0 time.Time) fleet.SessionState {
+			st := idleAt(t0)
+			st.Status = fleet.StatusWaitingInput
+			st.WaitingOn = fleet.WaitingUnsentInput
+			return st
+		}},
+		{"a turn is running", func(r *closerRig, id string, t0 time.Time) fleet.SessionState {
+			st := idleAt(t0)
+			st.Status = fleet.StatusWorking
+			return st
+		}},
+		{"a person typing directly after done", func(r *closerRig, id string, t0 time.Time) fleet.SessionState {
+			return idleAt(t0.Add(16 * time.Minute))
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newCloserRig(t, CloserOn)
+			t0 := r.now
+			id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+			r.drv.set(id, c.setup(r, id, t0))
+			r.at(t0.Add(16*time.Minute + 5*time.Minute))
+			r.pass()
+			if got := r.drv.closedIDs(); len(got) != 0 {
+				t.Fatalf("closed despite the veto: %v", got)
+			}
+		})
+	}
+
+	// Control: the same fixture without a veto closes, so the cases above prove
+	// the veto and not a fixture that never could close.
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+	r.drv.set(id, idleAt(t0.Add(16*time.Minute)))
+	r.at(t0.Add(16*time.Minute + 5*time.Minute))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("control closed a direct-typing session")
+	}
+	r2 := newCloserRig(t, CloserOn)
+	t1 := r2.now
+	id2 := r2.session(map[string]string{fleet.LabelDone: doneLabel(t1)})
+	r2.drv.set(id2, idleAt(t1))
+	r2.at(t1.Add(5 * time.Minute))
+	r2.pass()
+	if got := r2.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("control did not close: %v", got)
+	}
+}
+
+func strp(s string) *string { return &s }
+
+// A veto is checked at close time: a `keep` that arrives after the session was
+// already due still stops it.
+func TestCloser_KeepArrivingAtCloseTimeWins(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+	r.drv.set(id, idleAt(t0))
+	r.at(t0.Add(time.Hour))
+	cands := r.svc.closerCandidates(5 * time.Minute)
+	if len(cands) != 1 {
+		t.Fatalf("candidates = %d", len(cands))
+	}
+	r.svc.labels.merge("", id, nil, map[string]*string{fleet.LabelKeep: strp("1")})
+	r.svc.closerClose(context.Background(), cands[0])
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed a session kept after the pass began: %v", got)
+	}
+}
+
+// New input clears `done` and restarts the quiet clock.
+func TestCloser_InputClearsDoneAndResetsTheClock(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+	r.drv.set(id, idleAt(t0))
+	code, receipt, raw := sendInput(t, r.srv, testToken, id)
+	if code != http.StatusOK || !receipt.Outcome.Accepted() {
+		t.Fatalf("send = %d %s", code, raw)
+	}
+	if _, ok := getLabels(t, r.srv, id)[fleet.LabelDone]; ok {
+		t.Fatalf("input left done in place")
+	}
+	r.at(t0.Add(time.Hour))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed after new input cleared done: %v", got)
+	}
+
+	// A lease is not a label input clears, but input restarts its clock.
+	r2 := newCloserRig(t, CloserOn)
+	u0 := r2.now
+	lid := r2.session(map[string]string{fleet.LabelIdleClose: "30"})
+	r2.drv.set(lid, idleAt(u0))
+	r2.at(u0.Add(25 * time.Minute))
+	if code, _, raw := sendInput(t, r2.srv, testToken, lid); code != http.StatusOK {
+		t.Fatalf("send = %d %s", code, raw)
+	}
+	r2.at(u0.Add(30 * time.Minute)) // the lease would have run out, without the input
+	r2.pass()
+	if got := r2.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("the input did not restart the lease clock: %v", got)
+	}
+	r2.at(u0.Add(55 * time.Minute))
+	r2.pass()
+	if got := r2.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want the lease to run out 30m after the input", got)
+	}
+}
+
+func TestCloser_DryRunReportsAndClosesNothing(t *testing.T) {
+	r := newCloserRig(t, CloserDryRun)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+	r.drv.set(id, idleAt(t0))
+	r.at(t0.Add(time.Hour))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("dry run closed %v", got)
+	}
+	rep := r.svc.closerReport()
+	if rep == nil || rep.Mode != CloserDryRun || len(rep.WouldClose) != 1 ||
+		rep.WouldClose[0].Session != id || rep.WouldClose[0].Reason != CloseReasonDone {
+		t.Fatalf("report = %+v, want the one candidate", rep)
+	}
+	code, raw := labelCall(t, http.MethodGet, r.srv.URL+"/v1/health", testToken, nil, nil)
+	if code != http.StatusOK || !containsAll(string(raw), `"closer"`, `"dry-run"`, id) {
+		t.Errorf("health = %d %s, want the closer block with the candidate", code, raw)
+	}
+}
+
+func TestCloser_OffNeverCloses(t *testing.T) {
+	r := newCloserRig(t, CloserOff)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0), fleet.LabelIdleClose: "1"})
+	r.drv.set(id, idleAt(t0))
+	r.at(t0.Add(24 * time.Hour))
+	r.svc.kickCloser()
+	time.Sleep(50 * time.Millisecond)
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closer off, closed %v", got)
+	}
+	r.svc.closer.mu.Lock()
+	running := r.svc.closer.running
+	r.svc.closer.mu.Unlock()
+	if running {
+		t.Error("the loop runs with the closer off")
+	}
+	if rep := r.svc.closerReport(); rep != nil {
+		t.Errorf("health reports a closer that is off: %+v", rep)
+	}
+}
+
+// Without either label nothing changes, however long a session is quiet.
+func TestCloser_UnlabelledSessionIsNeverTouched(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{"issue": "694"})
+	r.drv.set(id, idleAt(t0))
+	r.at(t0.Add(72 * time.Hour))
+	if n := r.pass(); n != 0 {
+		t.Errorf("followed %d sessions with no closer label", n)
+	}
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed an unlabelled session: %v", got)
+	}
+}
+
+// The cost does not grow with the fleet: 200 sessions, one of them due, cost one
+// single-session read and no listing at all.
+func TestCloser_CostIsFlatAcrossTwoHundredSessions(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	var due string
+	for i := 0; i < 200; i++ {
+		labels := map[string]string{"n": fmt.Sprint(i)}
+		if i == 123 {
+			labels[fleet.LabelDone] = doneLabel(t0)
+		}
+		id := r.session(labels)
+		if i == 123 {
+			due = id
+			r.drv.set(id, idleAt(t0))
+		}
+	}
+	r.at(t0.Add(10 * time.Minute))
+	lists, reads := r.drv.lists.Load(), r.drv.stateReads.Load()
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 || got[0] != due {
+		t.Fatalf("closed = %v, want [%s]", got, due)
+	}
+	if d := r.drv.lists.Load() - lists; d != 0 {
+		t.Errorf("the closer listed the fleet %d time(s)", d)
+	}
+	if d := r.drv.stateReads.Load() - reads; d > 2 {
+		t.Errorf("the closer read %d session states for one due session", d)
+	}
+}
+
+// The loop runs only while a session carries a label it reads, and ends after.
+func TestCloser_LoopStartsOnLabelAndEndsWhenNothingIsLeft(t *testing.T) {
+	r := newCloserRigLoop(t, CloserOn, false)
+	t0 := r.now
+	// Every default state is already old, so the first pass the label starts
+	// finds the session due.
+	r.at(t0.Add(10 * time.Minute))
+	old := idleAt(t0.Add(-time.Hour))
+	for i := 1; i <= 3; i++ {
+		r.drv.set(fmt.Sprintf("s%d", i), old)
+	}
+	r.session(map[string]string{fleet.LabelDone: doneLabel(t0.Add(-time.Hour))})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(r.drv.closedIDs()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the loop never closed the due session")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for {
+		r.svc.closer.mu.Lock()
+		running := r.svc.closer.running
+		r.svc.closer.mu.Unlock()
+		if !running {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the loop kept running with nothing to follow")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A state frame on the event plane moves the quiet clock without a read.
+func TestCloser_ObservedTurnEndMovesTheClock(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelIdleClose: "10"})
+	r.drv.set(id, idleAt(t0))
+	r.at(t0.Add(9 * time.Minute))
+	r.pass() // reads the session once and learns the turn end; not yet due
+	r.svc.closerObserve(fleet.Event{Machine: "test-machine", Kind: fleet.EventSessionState,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}, State: idleAt(t0.Add(9 * time.Minute))}})
+	r.at(t0.Add(10 * time.Minute))
+	reads := r.drv.stateReads.Load()
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed although a turn ended a minute ago: %v", got)
+	}
+	if d := r.drv.stateReads.Load() - reads; d != 0 {
+		t.Errorf("read the driver %d time(s) for a session the feed said is not due", d)
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}

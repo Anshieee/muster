@@ -44,6 +44,16 @@ const LabelSeparator = ":"
 // docs/spec/session-abstraction.md §2.1 and docs/spec/api-http.md §3.3.
 const LabelDone = "done"
 
+// LabelKeep and LabelIdleClose are the two other keys the service's closer
+// reads (muster #694). `keep` (any value) forbids the closer to close the
+// session; `idle-close=<minutes>` leases the session: once it has been quiet
+// that many minutes the service closes it. Like `done`, they are stored and
+// returned as any label is; only the closer gives them a meaning.
+const (
+	LabelKeep      = "keep"
+	LabelIdleClose = "idle-close"
+)
+
 // LabelLimits is how a service reports the bounds above (GET /v1/health's
 // `labels`). Its presence is also how a relaying service learns that a peer
 // carries labels at all: a peer that omits it predates them, and would

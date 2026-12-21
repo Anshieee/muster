@@ -376,6 +376,20 @@ carrying `done` only once it has been quiet for the sweep's own **done window**,
 covers text typed straight into the terminal, which the service never sees as input. Every veto the
 sweep already applies still applies; `done` is one more reason to close, never an override.
 
+**The service closes by these labels itself** (muster #694), so a client need not sweep for them. The
+**closer** closes a session carrying `done` once it has been quiet for the server's `doneIdle`
+(default 5 minutes), reason `done`; and a session carrying `idle-close=<minutes>` (a positive whole
+number, given at create or later through `POST …/labels`) once it has been quiet that long, reason
+`idle-lease`. Without either label nothing changes. **Quiet** is measured from the later of the last
+turn's end (`state.usage.lastTurn.at`) and the last input the service accepted; with neither known,
+from when the label last changed. At close time — a single-session read, never a listing — the closer
+does **not** close a session that has a `keep` label (any value); input the service holds (`deferred`);
+a pending prompt or permission dialog, or unsent text in the composer; a turn in progress or a status
+it cannot read; or, for `done`, a last turn that ended more than 15 minutes after the label's time. New
+input clears `done` and restarts the clock. The close is announced as `session.closed` with `reason`
+(`done` or `idle-lease`) and `principal: "muster"` (api-http.md §4). It is on by default and cheap
+while there is nothing to close: it runs only while some session carries one of these labels.
+
 **`marker` is also reported back, read-only, as `marker` on `Session`** (muster #165). It is
 the marker this session's create carried **and** the resolved name ended in, recorded by the driver
 at the instant it applied it, so a consumer grouping sessions by type reads a fact instead of running

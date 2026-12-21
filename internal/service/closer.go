@@ -1,0 +1,640 @@
+package service
+
+import (
+	"context"
+	"log"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+)
+
+// The closer — muster #694.
+//
+// A client that drives many sessions used to decide by itself when a finished
+// or forgotten one should be closed: scan the whole list, re-read it to verify
+// each close, refuse the close when the list came back incomplete. This service
+// already owns every session's state and sees each change as it happens, so the
+// rule is applied here and costs no scan.
+//
+// # The rule
+//
+//   - A session carrying `done` (labels.go, LabelDone) that has been quiet for
+//     doneIdle is closed, reason `done`.
+//   - A session carrying `idle-close=<minutes>` that has been quiet that long is
+//     closed, reason `idle-lease`. Without the label nothing changes.
+//   - "Quiet" is measured from the later of the last turn's end
+//     (state.usage.lastTurn.at) and the last input this service accepted for the
+//     session. When neither is known, from when the label last changed.
+//   - Never closed, whatever the labels say, when at close time the session has
+//     a `keep` label; input this service holds; a pending prompt, unsent text or
+//     a permission dialog; work in progress; or (for `done`) a last turn that
+//     ended more than 15 minutes after the `done` time — a person typing into
+//     it directly.
+//
+// # Why it costs nothing while idle, and little when busy
+//
+// The loop exists only while some session carries `done` or `idle-close`: a
+// label change starts it (publishLabels) and a pass that finds no candidate ends
+// it, so a machine with nothing to close runs nothing, the same shape as the
+// holds loop. A pass reads the label store, which is memory, and asks a driver
+// about a session only when that session is DUE by what the service already
+// knows — the activity it saw go by on the event plane, and the input it
+// accepted. A due session costs one single-session State read, and a session
+// that read as not closable is not read again until a backed-off time. Nothing
+// here ever lists the fleet.
+//
+// # Reasons on the feed
+//
+// The driver publishes session.closed when the session disappears and does not
+// know why. The closer writes the reason down before it asks the driver to
+// close, and drainStream stamps it onto the frame (Reason, Principal).
+
+// CloserMode says what the closer does with a session it judges closable.
+type CloserMode string
+
+const (
+	// CloserOff never closes anything; the loop never runs.
+	CloserOff CloserMode = "off"
+	// CloserOn closes.
+	CloserOn CloserMode = "on"
+	// CloserDryRun judges exactly as CloserOn and records what it would close
+	// (GET /v1/health, the log) without closing it.
+	CloserDryRun CloserMode = "dry-run"
+)
+
+// CloserPrincipal is the principal a close made by the closer is attributed to.
+const CloserPrincipal = "muster"
+
+// Closer reasons, the `reason` of the session.closed it causes.
+const (
+	CloseReasonDone      = "done"
+	CloseReasonIdleLease = "idle-lease"
+)
+
+const (
+	// DefaultDoneIdle is how long a `done` session must be quiet.
+	DefaultDoneIdle = 5 * time.Minute
+	// DefaultCloserTick is the coarse timer between passes.
+	DefaultCloserTick = 30 * time.Second
+	// doneDirectTyping is how long after the `done` time a turn may end before it
+	// reads as a person typing into the session directly.
+	doneDirectTyping = 15 * time.Minute
+	// closerRetryMax bounds the back-off after a veto or a failed read.
+	closerRetryMax = 10 * time.Minute
+	// closeNoteTTL is how long a written-down reason waits for its session.closed.
+	closeNoteTTL = 2 * time.Minute
+)
+
+// CloserConfig is the closer's server setting.
+type CloserConfig struct {
+	Mode     CloserMode
+	DoneIdle time.Duration // default DefaultDoneIdle
+	Tick     time.Duration // default DefaultCloserTick
+}
+
+// CloserWouldClose is one session a dry run judged closable.
+type CloserWouldClose struct {
+	Session string    `json:"session"`
+	Reason  string    `json:"reason"`
+	At      time.Time `json:"at"`
+}
+
+// CloserReport is what GET /v1/health says about the closer.
+type CloserReport struct {
+	Mode     CloserMode `json:"mode"`
+	DoneIdle string     `json:"doneIdle"`
+	// WouldClose is filled in dry-run only: the sessions the closer would have
+	// closed, newest first, bounded.
+	WouldClose []CloserWouldClose `json:"wouldClose,omitempty"`
+	// Closed counts the sessions this closer has closed since the service started.
+	Closed int `json:"closed"`
+}
+
+type closeNote struct {
+	reason string
+	at     time.Time
+}
+
+// activity is what the service knows about one session's recent life.
+type activity struct {
+	lastTurn  time.Time
+	lastInput time.Time
+	// retryAt and backoff throttle the driver reads for a session that was due
+	// and read as not closable.
+	retryAt time.Time
+	backoff time.Duration
+}
+
+type closerState struct {
+	mu       sync.Mutex
+	mode     CloserMode
+	doneIdle time.Duration
+	tick     time.Duration
+	now      func() time.Time
+
+	running bool
+	closed  bool
+	// manual stops kickCloser from starting the loop: a test drives passes itself.
+	manual bool
+	done   chan struct{}
+	wake   chan struct{}
+
+	act    map[string]*activity
+	notes  map[string]closeNote
+	would  map[string]CloserWouldClose
+	nclose int
+}
+
+func newCloserState() *closerState {
+	return &closerState{
+		mode:     CloserOff,
+		doneIdle: DefaultDoneIdle,
+		tick:     DefaultCloserTick,
+		now:      time.Now,
+		wake:     make(chan struct{}, 1),
+		act:      map[string]*activity{},
+		notes:    map[string]closeNote{},
+		would:    map[string]CloserWouldClose{},
+	}
+}
+
+// SetCloser configures the closer (muster #694). Call it once at startup, after
+// the label store is loaded: it starts the loop when a session already carries a
+// label the closer reads. A zero Mode means off.
+func (s *Service) SetCloser(cfg CloserConfig) {
+	c := s.closer
+	c.mu.Lock()
+	switch cfg.Mode {
+	case CloserOn, CloserDryRun:
+		c.mode = cfg.Mode
+	default:
+		c.mode = CloserOff
+	}
+	c.doneIdle = DefaultDoneIdle
+	if cfg.DoneIdle > 0 {
+		c.doneIdle = cfg.DoneIdle
+	}
+	c.tick = DefaultCloserTick
+	if cfg.Tick > 0 {
+		c.tick = cfg.Tick
+	}
+	c.mu.Unlock()
+	s.kickCloser()
+}
+
+// closerReport is the health block, nil when the closer is off.
+func (s *Service) closerReport() *CloserReport {
+	c := s.closer
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mode == CloserOff {
+		return nil
+	}
+	r := &CloserReport{Mode: c.mode, DoneIdle: c.doneIdle.String(), Closed: c.nclose}
+	for _, w := range c.would {
+		r.WouldClose = append(r.WouldClose, w)
+	}
+	sort.Slice(r.WouldClose, func(i, j int) bool { return r.WouldClose[i].At.After(r.WouldClose[j].At) })
+	if len(r.WouldClose) > 50 {
+		r.WouldClose = r.WouldClose[:50]
+	}
+	return r
+}
+
+// kickCloser starts the loop, or wakes it. Cheap enough to call on every label
+// change; it does nothing while the closer is off.
+func (s *Service) kickCloser() {
+	c := s.closer
+	c.mu.Lock()
+	if c.closed || c.manual || c.mode == CloserOff {
+		c.mu.Unlock()
+		return
+	}
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+	if c.running {
+		c.mu.Unlock()
+		return
+	}
+	c.running = true
+	c.done = make(chan struct{})
+	c.mu.Unlock()
+	go s.closerLoop()
+}
+
+// stopCloser ends the loop and waits for it, so Close is a real end.
+func (s *Service) stopCloser() {
+	c := s.closer
+	c.mu.Lock()
+	c.closed = true
+	done := c.done
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (s *Service) closerLoop() {
+	c := s.closer
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		n := s.closerPass(context.Background())
+		c.mu.Lock()
+		if c.closed || c.mode == CloserOff || n == 0 {
+			c.running = false
+			if c.done != nil {
+				close(c.done)
+			}
+			c.mu.Unlock()
+			return
+		}
+		tick := c.tick
+		c.mu.Unlock()
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(tick)
+		select {
+		case <-timer.C:
+		case <-c.wake:
+		}
+	}
+}
+
+// closerObserve is fed every event this service stamps. It keeps the activity of
+// sessions that carry a closer label current, at the cost of one map lookup, and
+// forgets a session that closed.
+func (s *Service) closerObserve(ev fleet.Event) {
+	c := s.closer
+	if ev.Machine != "" && ev.Machine != s.self {
+		return
+	}
+	switch p := ev.Payload.(type) {
+	case fleet.SessionStatePayload:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.mode == CloserOff {
+			return
+		}
+		switch ev.Kind {
+		case fleet.EventSessionClosed:
+			delete(c.act, p.Ref.ID)
+			delete(c.would, p.Ref.ID)
+		case fleet.EventSessionState:
+			a := c.act[p.Ref.ID]
+			if a == nil {
+				return // not a session the closer follows
+			}
+			c.apply(a, p.State)
+		}
+	}
+}
+
+// apply folds a state reading into an activity record. Callers hold c.mu.
+func (c *closerState) apply(a *activity, st fleet.SessionState) {
+	if st.Usage != nil && st.Usage.LastTurn != nil && st.Usage.LastTurn.At.After(a.lastTurn) {
+		a.lastTurn = st.Usage.LastTurn.At
+	}
+}
+
+// noteInput records that this service accepted input for a session: new work,
+// so the quiet clock restarts.
+func (s *Service) noteInput(id string) {
+	c := s.closer
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mode == CloserOff {
+		return
+	}
+	a := c.act[id]
+	if a == nil {
+		a = &activity{}
+		c.act[id] = a
+	}
+	a.lastInput = c.now()
+	a.retryAt = time.Time{}
+	a.backoff = 0
+}
+
+// takeCloseNote returns the reason the closer wrote down for a session, once.
+func (s *Service) takeCloseNote(id string) (string, bool) {
+	c := s.closer
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.notes[id]
+	if !ok {
+		return "", false
+	}
+	delete(c.notes, id)
+	return n.reason, true
+}
+
+// annotateClosed stamps the reason onto a local session.closed frame the closer
+// caused. Any other frame passes unchanged.
+func (s *Service) annotateClosed(ev fleet.Event) fleet.Event {
+	if ev.Kind != fleet.EventSessionClosed || (ev.Machine != "" && ev.Machine != s.self) {
+		return ev
+	}
+	p, ok := ev.Payload.(fleet.SessionStatePayload)
+	if !ok {
+		return ev
+	}
+	reason, ok := s.takeCloseNote(p.Ref.ID)
+	if !ok {
+		return ev
+	}
+	p.Reason = reason
+	p.Principal = CloserPrincipal
+	ev.Payload = p
+	return ev
+}
+
+// closerCandidate is one session the closer follows this pass.
+type closerCandidate struct {
+	labelled
+	reason string
+	idle   time.Duration
+	// doneAt is the time the `done` label's value carries, when it parses.
+	doneAt time.Time
+}
+
+// parseDoneAt reads `<signal>@<RFC3339 time>`.
+func parseDoneAt(v string) (time.Time, bool) {
+	i := strings.LastIndex(v, "@")
+	if i < 0 {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(v[i+1:]))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// leaseOf reads the `idle-close` label: whole minutes, positive.
+func leaseOf(v string) (time.Duration, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return time.Duration(n) * time.Minute, true
+}
+
+// closerCandidates picks, from the label store, the sessions the closer follows.
+// A session with `keep` is not followed at all.
+func (s *Service) closerCandidates(doneIdle time.Duration) []closerCandidate {
+	var out []closerCandidate
+	for _, l := range s.labels.carrying(fleet.LabelDone, fleet.LabelIdleClose) {
+		if _, kept := l.labels[fleet.LabelKeep]; kept {
+			continue
+		}
+		cand := closerCandidate{labelled: l}
+		if v, ok := l.labels[fleet.LabelDone]; ok {
+			cand.reason, cand.idle = CloseReasonDone, doneIdle
+			cand.doneAt, _ = parseDoneAt(v)
+		} else if d, ok := leaseOf(l.labels[fleet.LabelIdleClose]); ok {
+			cand.reason, cand.idle = CloseReasonIdleLease, d
+		} else {
+			continue
+		}
+		out = append(out, cand)
+	}
+	return out
+}
+
+// closerPass makes one pass and returns how many sessions it still follows.
+func (s *Service) closerPass(ctx context.Context) int {
+	c := s.closer
+	c.mu.Lock()
+	doneIdle, now := c.doneIdle, c.now()
+	for id, n := range c.notes {
+		if now.Sub(n.at) > closeNoteTTL {
+			delete(c.notes, id)
+		}
+	}
+	c.mu.Unlock()
+
+	cands := s.closerCandidates(doneIdle)
+	following := map[string]bool{}
+	for _, cand := range cands {
+		following[cand.id] = true
+	}
+	// A session that no longer carries a closer label is forgotten.
+	c.mu.Lock()
+	for id := range c.act {
+		if !following[id] {
+			delete(c.act, id)
+		}
+	}
+	for id := range c.would {
+		if !following[id] {
+			delete(c.would, id)
+		}
+	}
+	c.mu.Unlock()
+
+	for _, cand := range cands {
+		if ctx.Err() != nil {
+			break
+		}
+		s.closerConsider(ctx, cand)
+	}
+	return len(cands)
+}
+
+// closerConsider decides about one session. It reads a driver only when the
+// session is due by what the service already knows: a session whose last turn or
+// input is known and recent is skipped without a read.
+func (s *Service) closerConsider(ctx context.Context, cand closerCandidate) {
+	c := s.closer
+	c.mu.Lock()
+	now := c.now()
+	a := c.act[cand.id]
+	if a == nil {
+		a = &activity{}
+		c.act[cand.id] = a
+	}
+	if now.Before(a.retryAt) {
+		c.mu.Unlock()
+		return
+	}
+	quietSince := latest(a.lastTurn, a.lastInput)
+	c.mu.Unlock()
+	if !quietSince.IsZero() && now.Sub(quietSince) < cand.idle {
+		return
+	}
+	s.closerClose(ctx, cand)
+}
+
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// closerRequest is the request a close made by the closer is performed under.
+func (s *Service) closerRequest(cand closerCandidate) fleet.Request {
+	return fleet.Request{
+		Caller: fleet.Caller{Principal: CloserPrincipal},
+		Expect: fleet.Expectation{StartedAt: cand.startedAt},
+	}
+}
+
+// closerRead reads one session's state through its driver. A session that is
+// not resolvable here, or a read that fails, is not closable: absence of an
+// answer is never read as quiet.
+func (s *Service) closerRead(ctx context.Context, cand closerCandidate) (fleet.SessionState, bool) {
+	req := s.closerRequest(cand)
+	d, _, via, rerr := s.resolveSessionDriver(ctx, req, s.self, cand.id, cand.runtime, 0)
+	if rerr != nil || via == resolvedPeer {
+		s.closerBackoff(cand.id)
+		return fleet.SessionState{}, false
+	}
+	cctx, cancel := context.WithTimeout(ctx, effectiveDeadline(d.Capabilities().DeadlineMs, 0))
+	defer cancel()
+	st, err := d.State(cctx, req, fleet.SessionRef{Machine: s.self, ID: cand.id})
+	if err != nil {
+		s.closerBackoff(cand.id)
+		return fleet.SessionState{}, false
+	}
+	return st, true
+}
+
+func (s *Service) closerBackoff(id string) {
+	c := s.closer
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a := c.act[id]
+	if a == nil {
+		return
+	}
+	switch {
+	case a.backoff == 0:
+		a.backoff = c.tick
+	case a.backoff < closerRetryMax:
+		a.backoff *= 2
+		if a.backoff > closerRetryMax {
+			a.backoff = closerRetryMax
+		}
+	}
+	a.retryAt = c.now().Add(a.backoff)
+}
+
+// closerVeto reports why a session may not be closed right now, or "".
+func (s *Service) closerVeto(cand closerCandidate, st fleet.SessionState) string {
+	// Labels are read again: a `keep` or a cleared `done` that arrived since the
+	// pass began wins.
+	cur := s.labels.get(cand.runtime, cand.id, cand.startedAt)
+	if _, kept := cur[fleet.LabelKeep]; kept {
+		return "keep"
+	}
+	switch cand.reason {
+	case CloseReasonDone:
+		if _, ok := cur[fleet.LabelDone]; !ok {
+			return "done cleared"
+		}
+	default:
+		if _, ok := cur[fleet.LabelIdleClose]; !ok {
+			return "lease removed"
+		}
+	}
+	if s.holds.openFor(cand.id) {
+		return "deferred input"
+	}
+	if st.Prompt != nil || st.WaitingOn == fleet.WaitingPrompt || st.WaitingOn == fleet.WaitingUnsentInput {
+		return "pending prompt or unsent input"
+	}
+	switch st.Status {
+	case fleet.StatusWorking, fleet.StatusStarting, fleet.StatusUnknown:
+		return "not quiet: " + string(st.Status)
+	}
+	if cand.reason == CloseReasonDone && !cand.doneAt.IsZero() &&
+		st.Usage != nil && st.Usage.LastTurn != nil &&
+		st.Usage.LastTurn.At.After(cand.doneAt.Add(doneDirectTyping)) {
+		return "turn ended after done: someone is typing"
+	}
+	return ""
+}
+
+// closerClose applies the vetoes against a fresh single-session reading and
+// closes, or records the dry run.
+func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
+	c := s.closer
+	st, ok := s.closerRead(ctx, cand)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	a := c.act[cand.id]
+	if a == nil {
+		a = &activity{}
+		c.act[cand.id] = a
+	}
+	c.apply(a, st)
+	// The reading may show a turn that ended after what the service had seen: the
+	// quiet clock then restarts from it.
+	quietSince := latest(a.lastTurn, a.lastInput)
+	if quietSince.IsZero() {
+		// No turn and no input is known: the quiet clock starts when the label
+		// last changed.
+		quietSince = cand.updatedAt
+	}
+	now := c.now()
+	mode := c.mode
+	if now.Sub(quietSince) < cand.idle {
+		a.retryAt = quietSince.Add(cand.idle)
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
+	if veto := s.closerVeto(cand, st); veto != "" {
+		s.closerBackoff(cand.id)
+		return
+	}
+
+	if mode == CloserDryRun {
+		c.mu.Lock()
+		if _, seen := c.would[cand.id]; !seen {
+			log.Printf("muster: closer (dry run) would close session %q, reason %s (#694)", cand.id, cand.reason)
+		}
+		c.would[cand.id] = CloserWouldClose{Session: cand.id, Reason: cand.reason, At: now}
+		c.mu.Unlock()
+		s.closerBackoff(cand.id)
+		return
+	}
+
+	// Written down before the driver is asked, so the session.closed it causes
+	// carries it.
+	c.mu.Lock()
+	c.notes[cand.id] = closeNote{reason: cand.reason, at: now}
+	c.mu.Unlock()
+	if err := s.closeLocalSession(ctx, s.closerRequest(cand), cand.id, cand.runtime); err != nil {
+		c.mu.Lock()
+		delete(c.notes, cand.id)
+		c.mu.Unlock()
+		log.Printf("muster: closer could not close session %q (%s): %v (#694)", cand.id, cand.reason, err)
+		s.closerBackoff(cand.id)
+		return
+	}
+	c.mu.Lock()
+	c.nclose++
+	delete(c.act, cand.id)
+	c.mu.Unlock()
+	log.Printf("muster: closer closed session %q, reason %s (#694)", cand.id, cand.reason)
+}

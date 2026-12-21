@@ -258,6 +258,13 @@
 //	                       comma-separated environment names forwarded to a module
 //	                       child; nothing else is, beyond PATH HOME USER LANG
 //	                       TMPDIR FLEET_STATE_DIR, and a FLEET_ name never is.
+//	FLEET_AUTO_CLOSE       `on` (default), `off` or `dry-run`: whether this
+//	                       service closes a session that carries `done` and has
+//	                       been quiet for FLEET_DONE_IDLE, or `idle-close=<minutes>`
+//	                       and has been quiet that long. `dry-run` closes nothing
+//	                       and lists what it would on GET /v1/health. muster #694.
+//	FLEET_DONE_IDLE        how long a `done` session must be quiet before it is
+//	                       closed. A Go duration of at least 1m; absent means 5m.
 //	FLEET_STALL_AFTER      how long a session that reads `working` may show
 //	                       the identical screen before it reads stalled
 //	                       (`state.stalled`, and a send to it is answered
@@ -1096,6 +1103,14 @@ func main() {
 		svc.SetHoldExpiry(time.Duration(cfgFile.DeferredExpiryHours) * time.Hour)
 		log.Printf("muster: deferred sends kept %d hours (#588)", cfgFile.DeferredExpiryHours)
 	}
+
+	// muster #694: the closer. On by default; it acts only on a session that carries
+	// `done` or `idle-close`, so a fleet that never sets either sees no change.
+	closerCfg, closerNotes := parseCloser(os.Getenv("FLEET_AUTO_CLOSE"), os.Getenv("FLEET_DONE_IDLE"))
+	for _, n := range closerNotes {
+		log.Print("muster: " + n)
+	}
+	svc.SetCloser(closerCfg)
 
 	// #565: the key lists whose signed human proofs make an input the user's own
 	// turn. Each file is re-read when it changes, so only the list of files is

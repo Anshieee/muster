@@ -239,6 +239,36 @@ func (ls *labelStore) clear(runtime fleet.RuntimeId, id string, startedAt *fleet
 	return next, true
 }
 
+// labelled is one stored record, copied out for a caller that must not hold
+// the store's lock while it works.
+type labelled struct {
+	runtime   fleet.RuntimeId
+	id        string
+	startedAt *fleet.Timestamp
+	labels    map[string]string
+	updatedAt time.Time
+}
+
+// carrying returns a copy of every record that carries at least one of keys.
+// It reads the store only: no driver is asked anything (muster #694).
+func (ls *labelStore) carrying(keys ...string) []labelled {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	var out []labelled
+	for _, r := range ls.recs {
+		for _, k := range keys {
+			if _, ok := r.Labels[k]; ok {
+				out = append(out, labelled{
+					runtime: r.Runtime, id: r.ID, startedAt: r.StartedAt,
+					labels: fleet.CopyLabels(r.Labels), updatedAt: r.UpdatedAt,
+				})
+				break
+			}
+		}
+	}
+	return out
+}
+
 // rekey follows an accepted rename.
 func (ls *labelStore) rekey(runtime fleet.RuntimeId, from, to string) {
 	ls.mu.Lock()
