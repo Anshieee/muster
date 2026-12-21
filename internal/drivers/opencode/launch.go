@@ -25,7 +25,12 @@ import (
 // (afterStart below). It is nil until such a part fills it, which is the
 // ordinary case for a build that has no 2.x work in it: an unset hook is a start
 // that needs no hook, not a missing step.
-var wire2StartHook func(ctx context.Context, srv *server) error
+//
+// It is given the driver as well as the server (muster #702): a part whose
+// configuration lives in the machine's sign-in (or the operator's rules) reads it
+// from the driver, exactly as the relaunch hook below does, rather than reaching
+// for state the server does not carry.
+var wire2StartHook func(ctx context.Context, d *Driver, srv *server) error
 
 // wire2RelaunchHook is the seam a runtime whose 2.x session must be re-applied
 // to its server hooks into on a relaunch (muster #696): the rules a park-and-wake
@@ -324,8 +329,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// usable. Written on a relaunch too, so a parked session wakes with a token that
 	// is current rather than the one it was parked with. Since #458 only a session the
 	// rule (or the default) put on the subscription gets it; any other loses an entry
-	// an earlier launch left.
-	if err := d.applyCredential(dir, cred); err != nil {
+	// an earlier launch left. muster #702: on the 2.x line the sign-in is delivered
+	// over the credential routes instead, from afterStart's hook, because a 2.x server
+	// reads the file only once — applyCredential is told the wire and writes nothing.
+	if err := d.applyCredential(dir, cred, wire); err != nil {
 		driver.NotePhase(ctx, phaseConfig, configuring)
 		cleanup()
 		return nil, d.invalidStart(err)
@@ -433,7 +440,7 @@ func (d *Driver) afterStart(ctx context.Context, srv *server, kind fleet.Credent
 		// The every-kind start hook, for the part that fills it (#697, #702). A
 		// failure there is a start that must stop, the same as a failed window wait.
 		if wire2StartHook != nil {
-			if err := wire2StartHook(ctx, srv); err != nil {
+			if err := wire2StartHook(ctx, d, srv); err != nil {
 				return err
 			}
 		}

@@ -279,7 +279,7 @@ func TestCredential_ARelaunchUnderAChangedRuleRemovesTheSignInAnEarlierStartWrot
 	}
 
 	d := &Driver{providers: providerPolicy{}, grants: g} // isolated mode, policy open: the rule applies
-	if err := d.applyCredential(dir, credentialPlan{kind: fleet.CredentialAPIKey}); err != nil {
+	if err := d.applyCredential(dir, credentialPlan{kind: fleet.CredentialAPIKey}, wire1); err != nil {
 		t.Fatalf("applyCredential: %v", err)
 	}
 	if hasSignIn(t, dir) {
@@ -290,9 +290,80 @@ func TestCredential_ARelaunchUnderAChangedRuleRemovesTheSignInAnEarlierStartWrot
 		t.Fatalf("another entry was lost: %v", kept)
 	}
 	// And a directory with no auth file at all is not an error.
-	if err := d.applyCredential(t.TempDir(), credentialPlan{}); err != nil {
+	if err := d.applyCredential(t.TempDir(), credentialPlan{}, wire1); err != nil {
 		t.Fatalf("applyCredential on a fresh directory: %v", err)
 	}
+}
+
+// The 2.x line reads the sign-in file once and keeps the value in its own
+// database (muster #702, docs/adr/575), so the file is not the channel there: the
+// credential is moved over the routes by the start hook (wire2_credential.go).
+// applyCredential writes nothing into the file on that line — a written entry
+// would be ignored where the server has already read it — but it still removes an
+// entry an earlier launch of the same directory wrote, for every credential kind:
+// a server that read the file before the wire changed would otherwise keep the old
+// account, and a relaunch off the subscription would leave the sign-in behind.
+func TestCredential_OnThe2xLineTheSignInFileOnlyEverLosesAnEntry(t *testing.T) {
+	g := newFakeGrants("ACCESS-ONE")
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(authPath(dir)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// An entry an earlier 1.x launch wrote into this directory, plus something
+	// else the runtime keeps in the same file.
+	if err := writeSessionAuth(dir, grant.Access{Token: "OLD", ExpiresAt: time.Now().Add(time.Hour)}, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(authPath(dir))
+	var all map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &all)
+	all["other"] = json.RawMessage(`{"type":"api","key":"K"}`)
+	raw, _ = json.Marshal(all)
+	if err := os.WriteFile(authPath(dir), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &Driver{providers: providerPolicy{}, grants: g} // isolated mode, policy open
+
+	// A subscription on 2.x: delivered over the routes, and the stale entry the
+	// 1.x launch wrote is removed rather than rewritten to the new token.
+	plan := credentialPlan{kind: fleet.CredentialSubscription, access: grant.Access{Token: "NEW", ExpiresAt: time.Now().Add(time.Hour)}}
+	if err := d.applyCredential(dir, plan, wire2); err != nil {
+		t.Fatalf("applyCredential on the 2.x line: %v", err)
+	}
+	if hasSignIn(t, dir) {
+		t.Fatalf("the 2.x start left a sign-in in the file: %s", readFileOrEmpty(t, authPath(dir)))
+	}
+	_, kept := authOf2(t, dir)
+	if _, ok := kept["other"]; !ok {
+		t.Fatalf("another entry was lost: %v", kept)
+	}
+
+	// A key session on 2.x: nothing new appears, and nothing is left.
+	if err := d.applyCredential(dir, credentialPlan{kind: fleet.CredentialAPIKey}, wire2); err != nil {
+		t.Fatalf("applyCredential on the 2.x line (api key): %v", err)
+	}
+	if hasSignIn(t, dir) {
+		t.Fatal("the 2.x start left a sign-in in the file")
+	}
+
+	// A directory with no auth file at all is not an error, and none is created.
+	fresh := t.TempDir()
+	if err := d.applyCredential(fresh, plan, wire2); err != nil {
+		t.Fatalf("applyCredential on a fresh 2.x directory: %v", err)
+	}
+	if _, err := os.Stat(authPath(fresh)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the 2.x start made an auth file: %v", err)
+	}
+}
+
+// readFileOrEmpty is a failure message's view of a file, tolerant of it being gone.
+func readFileOrEmpty(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "(" + err.Error() + ")"
+	}
+	return string(raw)
 }
 
 // authOf2 reads the whole auth file without requiring an openai entry.
