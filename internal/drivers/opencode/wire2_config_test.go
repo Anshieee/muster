@@ -178,10 +178,31 @@ func TestWire2Config_MisshapedBodyIsUnknown(t *testing.T) {
 	}
 }
 
-// The 1.x directory query moves to the 2.x `location`, and the document entry's
-// `info` is what readConfiguredModel decodes for its `model`.
+// The 1.x directory query moves to the 2.x `location[directory]`, and the
+// document entry's `info` is what readConfiguredModel decodes for its `model`.
+// The measured 2.x `model` is an object `{providerID, model}`; the seam turns it
+// into the `provider/model` string the 1.x shape carries.
 func TestWire2Config_ReadConfiguredModelMovesTheDirectoryToLocation(t *testing.T) {
 	d, srv, seen := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[{"type":"document","info":{"model":{"providerID":"acme","model":"big-one"}}}]}`))
+	})
+
+	model, known, err := d.readConfiguredModel(context.Background(), srv, "/work/x")
+	if err != nil {
+		t.Fatalf("readConfiguredModel: %v", err)
+	}
+	if !known || model != "acme/big-one" {
+		t.Errorf("model, known = %q, %v; want acme/big-one, true", model, known)
+	}
+	if len(*seen) != 1 || !strings.HasPrefix((*seen)[0], "/api/config?") || !strings.Contains((*seen)[0], "location[directory]=%2Fwork%2Fx") {
+		t.Errorf("the server was asked %v, want /api/config with the directory moved to location[directory]", *seen)
+	}
+}
+
+// readConfiguredModel still reads a `model` the document already names as a
+// string (the 1.x spelling): the seam only rewrites the object form.
+func TestWire2Config_ReadConfiguredModelKeepsAStringModel(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
 		w.Write([]byte(`{"data":[{"type":"document","info":{"model":"acme/big-one"}}]}`))
 	})
 
@@ -192,8 +213,37 @@ func TestWire2Config_ReadConfiguredModelMovesTheDirectoryToLocation(t *testing.T
 	if !known || model != "acme/big-one" {
 		t.Errorf("model, known = %q, %v; want acme/big-one, true", model, known)
 	}
-	if len(*seen) != 1 || !strings.HasPrefix((*seen)[0], "/api/config?") || !strings.Contains((*seen)[0], "location=%2Fwork%2Fx") {
-		t.Errorf("the server was asked %v, want /api/config with the directory moved to location", *seen)
+}
+
+// A 2.x /api/config holds SEVERAL documents in precedence order — the service's
+// own file, the project's, the inline configuration (measured on 2.6.6). Every
+// document is merged: providers are unioned, and the later document's model wins.
+func TestWire2Config_MergesEveryDocumentInPrecedenceOrder(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[` +
+			`{"type":"directory","path":"/w"},` +
+			`{"type":"document","info":{"providers":{"opencode":{"models":{"base":{}}}},"model":{"providerID":"opencode","model":"base"}}},` +
+			`{"type":"document","info":{"providers":{"acme":{"models":{"inline":{}}}},"model":{"providerID":"acme","model":"inline"}}}` +
+			`]}`))
+	})
+
+	// The catalog sees both providers, from the union of documents.
+	ids, read := catalogIDs(t, d, srv)
+	if read != catalogListed {
+		t.Fatalf("read = %v, want catalogListed (ids %v)", read, ids)
+	}
+	sort.Strings(ids)
+	if strings.Join(ids, ",") != "acme/inline,opencode/base" {
+		t.Errorf("ids = %v, want the union of every document's providers", ids)
+	}
+
+	// The configured model is the last document's, not the first's.
+	model, known, err := d.readConfiguredModel(context.Background(), srv, "/work/x")
+	if err != nil {
+		t.Fatalf("readConfiguredModel: %v", err)
+	}
+	if !known || model != "acme/inline" {
+		t.Errorf("model, known = %q, %v; want acme/inline (the last document), true", model, known)
 	}
 }
 
@@ -211,9 +261,63 @@ func TestWire2Config_MCPArrayBecomesTheStatusMap(t *testing.T) {
 	if err := d.checkToolServers(context.Background(), srv, "/work/x"); err != nil {
 		t.Fatalf("a connected server was refused: %v", err)
 	}
-	// The check's 1.x `?directory=` moves to 2.x's `?location=` (ADR 575).
-	if len(*seen) == 0 || !strings.HasPrefix((*seen)[0], "/api/mcp?") || !strings.Contains((*seen)[0], "location=%2Fwork%2Fx") {
-		t.Errorf("the tool-server check asked %v, want /api/mcp with the directory moved to location", *seen)
+	// The check's 1.x `?directory=` moves to 2.x's `?location[directory]=` (ADR 575).
+	if len(*seen) == 0 || !strings.HasPrefix((*seen)[0], "/api/mcp?") || !strings.Contains((*seen)[0], "location[directory]=%2Fwork%2Fx") {
+		t.Errorf("the tool-server check asked %v, want /api/mcp with the directory moved to location[directory]", *seen)
+	}
+}
+
+// The measured model object carries fields this driver does not read (a variant,
+// say); an unknown field must not make the model unreadable. A model object that
+// names no model at all is dropped, which is the readable "none named".
+func TestWire2Config_ModelObjectUnknownAndMissingFields(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		model string
+		want  string
+		known bool
+	}{
+		{"unknown field ignored", `{"providerID":"acme","model":"big","variant":"fast"}`, "acme/big", true},
+		{"missing model is dropped", `{"providerID":"acme"}`, "", true},
+		{"not an object or string", `123`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+				w.Write([]byte(`{"data":[{"type":"document","info":{"model":` + tc.model + `}}]}`))
+			})
+			model, known, err := d.readConfiguredModel(context.Background(), srv, "/work/x")
+			if err != nil {
+				t.Fatalf("readConfiguredModel: %v", err)
+			}
+			if known != tc.known || model != tc.want {
+				t.Errorf("model, known = %q, %v; want %q, %v", model, known, tc.want, tc.known)
+			}
+		})
+	}
+}
+
+// The measured /api/provider entry carries `id` and no `models`. That is a
+// provider this driver knows with no model ids, not an unreadable source: it must
+// not turn the catalog read into "could not tell".
+func TestWire2Config_ProviderWithoutModelsIsNotUnknown(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/provider":
+			w.Write([]byte(`{"data":[{"id":"opencode"}]}`))
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"acme":{"models":{"big":{}}}}}}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ids, read := catalogIDs(t, d, srv)
+	if read != catalogListed {
+		t.Fatalf("read = %v, want catalogListed (ids %v)", read, ids)
+	}
+	sort.Strings(ids)
+	if strings.Join(ids, ",") != "acme/big" {
+		t.Errorf("ids = %v, want only the configured provider's model", ids)
 	}
 }
 

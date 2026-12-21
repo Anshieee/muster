@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,9 +30,10 @@ import (
 // runtime is used as the control, so a green here is not the seam's own claim.
 //
 // /agent is deliberately NOT driven through the seam: the permission part (#697)
-// owns that route on 2.x, and this branch registers it too. The operator-agent
-// test therefore reads /api/agent raw — the fact "the operator's agent reached
-// the runtime" is what it asserts, and it stays true when #697 lands.
+// owns that route on 2.x, and this branch does not register it. The operator-agent
+// test therefore reads /api/agent raw — the fact "the operator's agent reached the
+// runtime, and a project agent of the same name meets it" is what it asserts, and
+// it stays true when #697 lands.
 //
 // Opt-in and skip-clean, exactly as the launch suite:
 //
@@ -41,10 +44,10 @@ import (
 // process at a time.
 
 // v2ConfigTwoModelStubEnv is the stub provider environment with two models, m and
-// m2, and the runtime's own default pinned to m2 (one the policy below does not
-// allow). It is what the unpinned-create test needs: a catalog listing something
-// the policy allows, and a runtime default it does not.
-func v2ConfigTwoModelStubEnv(t *testing.T, stub *v2Stub) map[string]string {
+// m2, and the runtime's own default pinned to def (one the policy in an unpinned
+// test may or may not allow). It is what the unpinned-default test needs: a
+// catalog listing something a policy allows, and a runtime default to judge.
+func v2ConfigTwoModelStubEnv(t *testing.T, stub *v2Stub, def string) map[string]string {
 	t.Helper()
 	model := func(name string) map[string]any {
 		return map[string]any{"name": name, "tool_call": true,
@@ -56,7 +59,7 @@ func v2ConfigTwoModelStubEnv(t *testing.T, stub *v2Stub) map[string]string {
 			"options": map[string]any{"baseURL": stub.URL + "/v1", "apiKey": "x"},
 			"models":  map[string]any{"m": model("m"), "m2": model("m2")},
 		}},
-		"model": "stub/m2", "small_model": "stub/m2",
+		"model": def, "small_model": def,
 	}
 	raw, _ := json.Marshal(cfg)
 	return map[string]string{
@@ -70,8 +73,18 @@ func v2ConfigTwoModelStubEnv(t *testing.T, stub *v2Stub) map[string]string {
 // catalog and the driver's checks; the session is torn down at cleanup.
 func v2ConfigSession(t *testing.T, ctx context.Context, bin string, stub *v2Stub, extra ...Option) (*Driver, *server, string) {
 	t.Helper()
+	return v2ConfigSessionAt(t, ctx, bin, "", stub, extra...)
+}
+
+// v2ConfigSessionAt is v2ConfigSession with the session's directory named by the
+// caller: a test that needs a project (a git worktree with a .opencode directory,
+// say) starts the session there rather than in a fresh temporary directory.
+func v2ConfigSessionAt(t *testing.T, ctx context.Context, bin, cwd string, stub *v2Stub, extra ...Option) (*Driver, *server, string) {
+	t.Helper()
 	d, _ := v2LaunchDriver(t, bin, extra...)
-	cwd := t.TempDir()
+	if cwd == "" {
+		cwd = t.TempDir()
+	}
 	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
 		Cwd:  fleet.AbsolutePath(cwd),
 		Name: "wire2 config",
@@ -94,13 +107,30 @@ func v2ConfigSession(t *testing.T, ctx context.Context, bin string, stub *v2Stub
 // stub provider is defined only in the session's own configuration, so it is
 // listed ONLY through that source — a catalog read that missed it would come back
 // empty or unknown.
-func TestV2Wire_CatalogReadsTheConfiguredProvider(t *testing.T) {
+func TestV2Wire_CatalogListsAConfiguredProvider(t *testing.T) {
 	bin := requireV2Probe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	stub := newV2Stub(t)
 	d, srv, _ := v2ConfigSession(t, ctx, bin, stub)
+
+	// The configuration source on its own, through the seam the catalog uses and
+	// parsed the way its reader parses it: it must name the configured provider's
+	// model. Asserted separately, because the provider and model routes list the
+	// provider too once a turn has loaded it, and they must not be able to hide a
+	// configuration read that is broken.
+	var doc json.RawMessage
+	if err := d.do(ctx, srv, "GET", "/config", nil, &doc); err != nil {
+		t.Fatalf("GET /config through the seam: %v", err)
+	}
+	ps, ok := wire2ConfigProviders(doc)
+	if !ok {
+		t.Fatalf("the configuration document is not the shape the catalog reads: %s", truncate(doc, 300))
+	}
+	if !ps["stub"]["m"] {
+		t.Fatalf("the configuration source names no model of the configured provider: %v", ps)
+	}
 
 	// The control: the runtime's own configuration really names the provider, so
 	// the catalog read below is not being asked for something that is not there.
@@ -121,8 +151,289 @@ func TestV2Wire_CatalogReadsTheConfiguredProvider(t *testing.T) {
 	}
 }
 
-// ---- 2. an allowed model passes the provider policy ---------------------------
+// ---- 2. a provider the policy does not allow is refused -----------------------
 
+// The runtime lists the configured provider; the policy allows only another, so
+// nothing it lists is usable and the create is refused. The refusal names the
+// providers the runtime did list, so an operator can see what was skipped.
+func TestV2Wire_ADisallowedProviderIsRefused(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	stub := newV2Stub(t)
+	d, srv, cwd := v2ConfigSession(t, ctx, bin, stub, WithProviders([]string{"some-other-provider"}))
+
+	err := d.checkProviders(ctx, srv, "stub/m", fleet.AbsolutePath(cwd))
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("a model on a provider the policy does not allow was not refused: %v", err)
+	}
+	if !strings.Contains(fe.Message, "no model provider is usable") {
+		t.Errorf("the refusal does not say no provider is usable: %s", fe.Message)
+	}
+	if !strings.Contains(fe.Message, "some-other-provider") {
+		t.Errorf("the refusal does not name the policy it judged against: %s", fe.Message)
+	}
+	if !strings.Contains(fe.Message, "stub") {
+		t.Errorf("the refusal does not name the provider the runtime listed: %s", fe.Message)
+	}
+}
+
+// ---- 3. an unpinned default is judged, both ways -------------------------------
+
+// The configuration defines two models and pins the runtime's own default; the
+// policy allows only stub/m. An unpinned create must be judged against that
+// default (muster #401): accepted when the default is allowed, refused with a
+// reason naming it when it is not. On 2.x the driver reads the default from the
+// configuration document's `model` (ADR 575), so both directions prove that read
+// and its translation to `provider/model` work.
+func TestV2Wire_UnpinnedDefaultIsJudged(t *testing.T) {
+	bin := requireV2Probe(t)
+
+	// start is the shared setup: a driver allowing only stub/m, and a server whose
+	// configuration pins the runtime default to def.
+	start := func(t *testing.T, ctx context.Context, stub *v2Stub, def string) (*Driver, *server, string) {
+		t.Helper()
+		d, _ := v2LaunchDriver(t, bin, WithProviders([]string{"stub/m"}))
+		cwd := t.TempDir()
+		srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+			Cwd:  fleet.AbsolutePath(cwd),
+			Name: "wire2 unpinned",
+			Env:  v2ConfigTwoModelStubEnv(t, stub, def),
+		})
+		if err != nil {
+			t.Fatalf("startSessionServer: %v", err)
+		}
+		t.Cleanup(srv.teardown)
+		return d, srv, cwd
+	}
+
+	t.Run("a default the policy allows is accepted", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+
+		stub := newV2Stub(t)
+		d, srv, cwd := start(t, ctx, stub, "stub/m")
+		// The catalog must list something the policy allows, or this is the "no
+		// usable provider" refusal and not the unpinned judgement.
+		if err := d.checkProviders(ctx, srv, "stub/m", fleet.AbsolutePath(cwd)); err != nil {
+			t.Fatalf("the allowed model was refused, so the unpinned case proves nothing: %v", err)
+		}
+		// The configured default is stub/m, which the policy allows: accepted.
+		if err := d.checkProviders(ctx, srv, "", fleet.AbsolutePath(cwd)); err != nil {
+			t.Fatalf("an unpinned create on a default the policy allows was refused: %v", err)
+		}
+	})
+
+	t.Run("a default the policy does not allow is refused, naming it", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+
+		stub := newV2Stub(t)
+		d, srv, cwd := start(t, ctx, stub, "stub/m2")
+		if err := d.checkProviders(ctx, srv, "stub/m", fleet.AbsolutePath(cwd)); err != nil {
+			t.Fatalf("the allowed model was refused, so the unpinned case proves nothing: %v", err)
+		}
+		err := d.checkProviders(ctx, srv, "", fleet.AbsolutePath(cwd))
+		var fe *fleet.Error
+		if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+			t.Fatalf("an unpinned create on a default the policy does not allow was not refused: %v", err)
+		}
+		if !strings.Contains(fe.Message, "no model was pinned") {
+			t.Errorf("the refusal does not say no model was pinned: %s", fe.Message)
+		}
+		if !strings.Contains(fe.Message, "stub/m2") {
+			t.Errorf("the refusal does not name the default model it judged: %s", fe.Message)
+		}
+	})
+}
+
+// ---- 4. the operator's agent meets a project agent of the same name ------------
+
+// The operator's agent reaches the 2.x runtime, and a project agent of the same
+// name merges with it FIELD BY FIELD: the project wins where it sets a field, the
+// operator's stays where the project says nothing. That is how opencode merges its
+// configuration, so only the real binary can witness it; the same test runs against
+// 1.19.x (integration_test.go, TestIntegration_OperatorAgentsMeetAProjectAgentOfTheSameName),
+// and this is the 2.x half. Read raw: /agent is #697's route over the seam.
+func TestV2Wire_OperatorAgentsMeetAProjectAgent(t *testing.T) {
+	bin := requireV2Probe(t)
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git on PATH: the runtime reads a project's agents from a git worktree")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// The project: a git worktree whose .opencode names an agent of the same name
+	// the operator defines, setting only a description and a prompt.
+	cwd := t.TempDir()
+	if out, err := exec.Command("git", "-C", cwd, "init", "-q", ".").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	agentsDir := filepath.Join(cwd, ".opencode", "agents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "persona.md"),
+		[]byte("---\ndescription: the project's description\n---\nthe project's prompt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agents := writeAgentsFile(t, `{"agent": {
+  "persona": {"description": "the operator's description", "mode": "primary", "prompt": "the operator's prompt",
+              "model": "anthropic/claude-x", "temperature": 0.2},
+  "operator-only": {"description": "defined by the operator alone", "mode": "primary"}
+}}`)
+
+	stub := newV2Stub(t)
+	_, srv, _ := v2ConfigSessionAt(t, ctx, bin, cwd, stub, WithOperatorAgents(agents))
+
+	raw := v2OK(t, srv, "GET", "/api/agent?location[directory]="+url.QueryEscape(cwd), nil)
+
+	// The operator's own agent is listed, in a project that knows nothing of it.
+	if !v2Names(raw)["operator-only"] {
+		t.Errorf("the operator's agent operator-only is not in the runtime's list: %s", truncate(raw, 300))
+	}
+
+	persona, ok := v2AgentNamed(raw, "persona")
+	if !ok {
+		t.Fatalf("the runtime does not list persona: %s", truncate(raw, 400))
+	}
+	if got, _ := persona["description"].(string); !strings.Contains(got, "project") {
+		t.Errorf("persona description = %q, want the project's, which wins where it sets a field", got)
+	}
+	if got, _ := persona["prompt"].(string); !strings.Contains(got, "project") {
+		t.Errorf("persona prompt = %q, want the project's, which wins where it sets a field", got)
+	}
+	if !v2AgentModelIs(persona["model"], "anthropic", "claude-x") {
+		t.Errorf("persona model = %v; want the operator's anthropic/claude-x, which stays where the project says nothing", persona["model"])
+	}
+	if temp, ok := persona["temperature"].(float64); !ok || temp != 0.2 {
+		t.Errorf("persona temperature = %v; want the operator's 0.2, which stays where the project says nothing", persona["temperature"])
+	}
+}
+
+// v2AgentNamed is the element of a GET /api/agent answer whose name is name,
+// whichever of its two shapes the answer has.
+func v2AgentNamed(raw []byte, name string) (map[string]any, bool) {
+	for _, e := range v2Array(raw) {
+		if m, ok := e.(map[string]any); ok && m["name"] == name {
+			return m, true
+		}
+	}
+	return nil, false
+}
+
+// v2AgentModelIs reports whether an agent's `model` field names provider/model,
+// whichever spelling the runtime uses: the "provider/model" string the 1.x shape
+// carries, or an object with providerID/provider and modelID/model/id.
+func v2AgentModelIs(raw any, provider, id string) bool {
+	switch v := raw.(type) {
+	case string:
+		return v == provider+"/"+id
+	case map[string]any:
+		p, _ := v["providerID"].(string)
+		if p == "" {
+			p, _ = v["provider"].(string)
+		}
+		m, _ := v["modelID"].(string)
+		if m == "" {
+			m, _ = v["model"].(string)
+		}
+		if m == "" {
+			m, _ = v["id"].(string)
+		}
+		return p == provider && m == id
+	}
+	return false
+}
+
+// ---- 5. the operator's instructions reach the model ---------------------------
+
+// The operator's instruction file is copied into the session's own configuration
+// (writeSessionConfig, muster #504) and the runtime reads it into the model's
+// context. What is asserted is the request the stub provider RECEIVES, not the
+// file the driver wrote: the text being on the wire is the fact that matters, and
+// the control below keeps a missing marker from reading as the driver not having
+// written the copy at all.
+func TestV2Wire_InstructionsReachTheModel(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	const marker = "OPERATOR-INSTRUCTION-MARKER-7f3a"
+	src := filepath.Join(t.TempDir(), "rules.md")
+	if err := os.WriteFile(src, []byte("Follow the operator's rules: "+marker+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := newV2Stub(t)
+	_, srv, cwd := v2ConfigSession(t, ctx, bin, stub, WithOperatorInstructions([]string{src}))
+
+	// The control: the session's own configuration really names the instruction
+	// copy, so a missing marker is the runtime not reading it, not the driver not
+	// writing it.
+	raw, err := os.ReadFile(filepath.Join(srv.dir, permissionConfigRel))
+	if err != nil {
+		t.Fatalf("reading the session's config: %v", err)
+	}
+	if !strings.Contains(string(raw), "instructions") {
+		t.Fatalf("the session's configuration names no instruction file: %s", truncate(raw, 300))
+	}
+
+	id := v2Create2x(t, srv, cwd)
+	v2Prompt2x(t, srv, id, "please answer")
+	v2WaitIdle2x(t, srv, id, 60*time.Second)
+
+	if !stub.bodyContains(marker) {
+		t.Errorf("the operator's instruction text never reached the model provider")
+	}
+}
+
+// ---- 6. a tool server that fails refuses the start ----------------------------
+
+// A tool server the runtime cannot keep up is reported `failed` (ADR 575), and the
+// driver's check must refuse the create rather than start a session whose agent
+// silently lacks the tool. The control polls the runtime until it reports `failed`,
+// so the refusal is the status check's own doing and not a server that had not
+// started yet.
+func TestV2Wire_AToolServerThatFailsRefusesTheStart(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	defs, err := ParseOperatorToolServers(json.RawMessage(
+		`{"badsrv":{"type":"local","command":["/bin/sh","-c","exit 1"],"timeout":10000}}`))
+	if err != nil {
+		t.Fatalf("parsing the operator tool server: %v", err)
+	}
+	stub := newV2Stub(t)
+	d, srv, cwd := v2ConfigSession(t, ctx, bin, stub, WithOperatorToolServers(defs))
+	if len(srv.toolServers) == 0 {
+		t.Fatal("the started session carries no tool server, so the check would pass vacuously")
+	}
+
+	// The control: the runtime itself reports the server listed and failed.
+	v2Poll(t, srv, "/api/mcp", 30*time.Second,
+		func(raw []byte) bool { return v2MCPStatus(raw)["badsrv"] == "failed" })
+
+	err = d.checkToolServers(ctx, srv, fleet.AbsolutePath(cwd))
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("a tool server the runtime reports failed was not refused: %v", err)
+	}
+	if !strings.Contains(fe.Message, "badsrv") {
+		t.Errorf("the refusal does not name the failed server: %s", fe.Message)
+	}
+	if !strings.Contains(fe.Message, "failed") {
+		t.Errorf("the refusal does not name the status the runtime reported: %s", fe.Message)
+	}
+}
+
+// ---- extras the plan's names do not cover --------------------------------------
+
+// An allowed model passes the provider policy: the positive control the refusal
+// tests are read against.
 func TestV2Wire_ProviderPolicyPermitsAnAllowedModel(t *testing.T) {
 	bin := requireV2Probe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -136,8 +447,9 @@ func TestV2Wire_ProviderPolicyPermitsAnAllowedModel(t *testing.T) {
 	}
 }
 
-// ---- 3. a model outside the catalog is refused --------------------------------
-
+// A model the runtime does not list at all is refused as invalid: a different
+// outcome from a provider the policy does not allow, and the one the existing
+// test covered.
 func TestV2Wire_ProviderPolicyRefusesAModelOutsideTheCatalog(t *testing.T) {
 	bin := requireV2Probe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -159,53 +471,10 @@ func TestV2Wire_ProviderPolicyRefusesAModelOutsideTheCatalog(t *testing.T) {
 	}
 }
 
-// ---- 4. an unpinned create under model rules is refused ------------------------
-
-// The configuration defines two models and pins the runtime's own default to
-// stub/m2; the policy allows only stub/m. An unpinned create must be refused
-// (muster #401), because the runtime would run it on a model the operator did not
-// allow. On 2.x the driver cannot learn a provider's own default (ADR 575 did not
-// measure where it is reported), so the refusal is the fail-closed answer either
-// way — which is exactly what this asserts.
-func TestV2Wire_UnpinnedCreateUnderModelRulesIsRefused(t *testing.T) {
-	bin := requireV2Probe(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-
-	stub := newV2Stub(t)
-	d, _ := v2LaunchDriver(t, bin, WithProviders([]string{"stub/m"}))
-	cwd := t.TempDir()
-	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
-		Cwd:  fleet.AbsolutePath(cwd),
-		Name: "wire2 unpinned",
-		Env:  v2ConfigTwoModelStubEnv(t, stub),
-	})
-	if err != nil {
-		t.Fatalf("startSessionServer: %v", err)
-	}
-	defer srv.teardown()
-
-	// The catalog must list something the policy allows, or this is the "no usable
-	// provider" refusal and not the unpinned one.
-	if err := d.checkProviders(ctx, srv, "stub/m", fleet.AbsolutePath(cwd)); err != nil {
-		t.Fatalf("the allowed model was refused, so the unpinned case proves nothing: %v", err)
-	}
-
-	err = d.checkProviders(ctx, srv, "", fleet.AbsolutePath(cwd))
-	var fe *fleet.Error
-	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
-		t.Fatalf("an unpinned create under a model-narrowing policy was not refused: %v", err)
-	}
-	if !strings.Contains(fe.Message, "no model was pinned") {
-		t.Errorf("the refusal does not name the unpinned default as the reason: %s", fe.Message)
-	}
-}
-
-// ---- 5. the operator's tool server holds through the seam ----------------------
-
 // checkToolServers reads GET /mcp and decodes the 1.x map; a 2.x runtime answers
 // an array. The seam reshapes it, so a connected server passes. The raw read is
-// the control.
+// the control. Kept alongside the failing case: the connected server is the one
+// the failure is contrasted with.
 func TestV2Wire_ToolServerCheckHoldsThroughTheSeam(t *testing.T) {
 	bin := requireV2Probe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -236,63 +505,43 @@ func TestV2Wire_ToolServerCheckHoldsThroughTheSeam(t *testing.T) {
 	}
 }
 
-// ---- 6. the operator's agent and instructions hold -----------------------------
+// ---- the tolerant readers, pinned without a runtime ----------------------------
 
-// The operator's agent reaches the 2.x runtime (read raw: /agent is #697's route
-// over the seam), and the operator's instruction file reaches the session's own
-// configuration, naming a copy of exactly what the operator wrote.
-func TestV2Wire_OperatorAgentsAndInstructionsHold(t *testing.T) {
-	bin := requireV2Probe(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
+// The agent test reads /api/agent raw and decodes it tolerantly, because the 2.x
+// element shape was not measured (ADR 575 records the route, not an element). The
+// two readers below are that tolerance; they run everywhere, so a spelling they
+// get wrong is caught here even when no 2.x binary is present to run the test
+// above.
 
-	const instructionText = "Always answer with the operator's rules in mind.\n"
-	src := filepath.Join(t.TempDir(), "rules.md")
-	if err := os.WriteFile(src, []byte(instructionText), 0o600); err != nil {
-		t.Fatal(err)
+func TestV2AgentModelIsSpellings(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  any
+		want bool
+	}{
+		{"1.x string", "anthropic/claude-x", true},
+		{"another string", "openai/gpt", false},
+		{"2.x providerID+model", map[string]any{"providerID": "anthropic", "model": "claude-x"}, true},
+		{"provider+id", map[string]any{"provider": "anthropic", "id": "claude-x"}, true},
+		{"modelID spelling", map[string]any{"providerID": "anthropic", "modelID": "claude-x"}, true},
+		{"wrong provider", map[string]any{"providerID": "openai", "model": "claude-x"}, false},
+		{"no model", map[string]any{"providerID": "anthropic"}, false},
+		{"null", nil, false},
 	}
-	agents := writeAgentsFile(t, operatorAgentsFile)
-	stub := newV2Stub(t)
-	_, srv, _ := v2ConfigSession(t, ctx, bin, stub,
-		WithOperatorAgents(agents), WithOperatorInstructions([]string{src}))
-
-	// The operator's agent is in the runtime's own list.
-	if !v2Names(v2OK(t, srv, "GET", "/api/agent", nil))["persona"] {
-		t.Errorf("the operator's agent is not in the runtime's list")
-	}
-
-	// The session's own configuration names the instruction copy, and the copy
-	// holds the operator's text.
-	raw, err := os.ReadFile(filepath.Join(srv.dir, permissionConfigRel))
-	if err != nil {
-		t.Fatalf("reading the session's config: %v", err)
-	}
-	var cfg struct {
-		Instructions []string `json:"instructions"`
-	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		t.Fatalf("the session's config is not JSON: %v", err)
-	}
-	if len(cfg.Instructions) == 0 {
-		t.Fatalf("the session's configuration names no instruction file: %s", truncate(raw, 300))
-	}
-	for _, p := range cfg.Instructions {
-		if !filepath.IsAbs(p) && !strings.HasPrefix(p, srv.dir) {
-			t.Errorf("an instruction path %q is not the session's own copy", p)
+	for _, c := range cases {
+		if got := v2AgentModelIs(c.raw, "anthropic", "claude-x"); got != c.want {
+			t.Errorf("%s: v2AgentModelIs(%v) = %v, want %v", c.name, c.raw, got, c.want)
 		}
 	}
-	found := false
-	for _, p := range cfg.Instructions {
-		text, err := os.ReadFile(p)
-		if err != nil {
-			t.Errorf("the configuration names instruction file %q, which cannot be read: %v", p, err)
-			continue
-		}
-		if strings.Contains(string(text), strings.TrimSpace(instructionText)) {
-			found = true
-		}
+}
+
+func TestV2AgentNamedPicksTheElement(t *testing.T) {
+	raw := []byte(`[{"name":"a","description":"x"},{"name":"b","model":"p/m"}]`)
+	got, ok := v2AgentNamed(raw, "b")
+	if !ok || got["model"] != "p/m" {
+		t.Fatalf("v2AgentNamed picked %v (ok=%v), want the element named b", got, ok)
 	}
-	if !found {
-		t.Errorf("no instruction file the configuration names holds the operator's text")
+	if _, ok := v2AgentNamed(raw, "missing"); ok {
+		t.Fatalf("v2AgentNamed found an element that is not in the list")
 	}
 }

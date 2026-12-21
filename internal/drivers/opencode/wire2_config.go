@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"sort"
 	"strings"
 )
@@ -36,16 +37,17 @@ import (
 func init() {
 	// GET /config is both the configured model (readConfiguredModel) and the
 	// configuration document the catalog reads for a provider it defines. 2.x
-	// moved the 1.x directory query to `?location=` (ADR 575), and the answer is a
-	// list of directory and document entries, not one object: the document
-	// entry's `info` is the 1.x shape.
+	// moved the 1.x directory query to `?location[directory]=` (ADR 575), and the
+	// answer is a list of directory and document entries, not one object: every
+	// document entry is merged into the 1.x shape (wire2ConfigRoute).
 	registerWire2Route("GET", "/config", wire2Route{
 		toRequest:    wire2LocationRequest,
 		fromResponse: wire2ConfigRoute,
 	})
 	// GET /mcp: 2.x answers an array of {name, status:{status}} where 1.x
-	// answered one object keyed by server name, and its directory is `?location=`
-	// too (ADR 575 lists /config, /agent and /mcp together).
+	// answered one object keyed by server name, and its directory is
+	// `?location[directory]=` too (ADR 575 lists /config, /agent and /mcp
+	// together).
 	registerWire2Route("GET", "/mcp", wire2Route{
 		toRequest:    wire2LocationRequest,
 		fromResponse: wire2MCPRoute,
@@ -76,43 +78,176 @@ func wire2UnwrapRoute(path string, raw []byte) ([]byte, error) {
 }
 
 // wire2LocationRequest is the toRequest of the routes 2.x serves with the
-// directory as `?location=` where 1.x sent `?directory=`, under `/api`: GET
-// /config and /mcp (ADR 575 lists /agent with them, but that route belongs to
-// the permission part, #697). A read with no directory (the catalog's broad read)
-// keeps its path without a location.
+// directory as `?location[directory]=` where 1.x sent `?directory=`, under
+// `/api`: GET /config and /mcp (ADR 575 lists /agent with them, but that route
+// belongs to the permission part, #697). Measured on 2.6.6: `?location=<dir>` is
+// refused `400 Expected object at ["location"]`; only the bracketed form answers.
+// The brackets are written literally, not through url.Values, which would
+// percent-encode them (`location%5Bdirectory%5D`) — the form measured is the
+// literal one. A read with no directory (the catalog's broad read) keeps its path
+// without a location.
 func wire2LocationRequest(method, path string, body any) (string, any) {
 	p, q := splitPath(path)
-	if dir := q.Get("directory"); dir != "" {
-		q.Del("directory")
-		q.Set("location", dir)
+	dir := q.Get("directory")
+	if dir == "" {
+		return "/api" + p + querySuffix(q), body
 	}
-	return "/api" + p + querySuffix(q), body
+	q.Del("directory")
+	loc := "location[directory]=" + url.QueryEscape(dir)
+	if rest := q.Encode(); rest != "" {
+		loc += "&" + rest
+	}
+	return "/api" + p + "?" + loc, body
 }
 
 // wire2ConfigRoute maps the 2.x configuration answer — a list of
 // `{type:"directory", ...}` and `{type:"document", info}` entries — to the 1.x
-// configuration object, by returning the document entry's `info`. A body that is
-// not such a list is handed back untouched, so the caller reads it as "could not
-// tell"; a list with no document entry becomes an empty object, which is a
-// document that names nothing (a readable "none configured").
+// configuration object. Measured on 2.6.6: the list holds SEVERAL document
+// entries, in precedence order — the service's own file (permissions, policies,
+// tool servers), the project's `opencode.json`, then the inline configuration —
+// so every document is merged, later entries taking over earlier ones, rather
+// than the first being returned (which named only the service's own provider and
+// hid the configured one). `providers` is unioned across documents; every other
+// key takes the last document that names it.
+//
+// The 2.x `model` is an object `{providerID, model}`; the 1.x shape the caller
+// decodes is the `provider/model` string, so it is rewritten here, in the seam.
+// A body that is not such a list is handed back untouched, so the caller reads it
+// as "could not tell"; a list with no document entry becomes an empty object,
+// which is a document that names nothing (a readable "none configured").
 func wire2ConfigRoute(path string, raw []byte) ([]byte, error) {
 	body := wire2Unwrap(raw)
 	var list []map[string]json.RawMessage
 	if err := json.Unmarshal(body, &list); err != nil {
 		return body, nil
 	}
+	merged := map[string]json.RawMessage{}
+	found := false
 	for _, e := range list {
 		var typ string
 		_ = json.Unmarshal(e["type"], &typ)
 		if typ != "document" {
 			continue
 		}
-		if info, ok := e["info"]; ok {
-			return info, nil
+		found = true
+		info, ok := e["info"]
+		if !ok {
+			continue
 		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(info, &fields); err != nil {
+			continue
+		}
+		for k, v := range fields {
+			if k == "providers" {
+				merged[k] = wire2MergeProviders(merged[k], v)
+				continue
+			}
+			merged[k] = v
+		}
+	}
+	if !found {
 		return []byte("{}"), nil
 	}
-	return []byte("{}"), nil
+	if m, ok := merged["model"]; ok {
+		if s, ok := wire2ModelRef(m); ok {
+			merged["model"], _ = json.Marshal(s)
+		} else {
+			// A model object this driver cannot read is dropped rather than
+			// handed on in the wrong shape: absent is the readable "none named",
+			// which is how the caller already treats a document with no model.
+			delete(merged, "model")
+		}
+	}
+	out, err := json.Marshal(merged)
+	if err != nil {
+		return []byte("{}"), nil
+	}
+	return out, nil
+}
+
+// wire2ModelRef reads a 2.x `model` value as the "provider/model" string the 1.x
+// shape carries. It accepts the measured object `{providerID, model}` (also the
+// 1.x spellings `{provider, id}` / `{modelID}`), and a plain string already in
+// that form. ok is false when no provider and model can be read, so the caller
+// drops the field rather than guess.
+func wire2ModelRef(raw json.RawMessage) (string, bool) {
+	if s, ok := wire2String(raw); ok {
+		if s == "" {
+			return "", false
+		}
+		return s, true
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", false
+	}
+	provider, id := "", ""
+	if p, ok := wire2String(obj["providerID"]); ok {
+		provider = p
+	}
+	if p, ok := wire2String(obj["provider"]); ok && provider == "" {
+		provider = p
+	}
+	if m, ok := wire2String(obj["model"]); ok {
+		id = m
+	}
+	if m, ok := wire2String(obj["modelID"]); ok && id == "" {
+		id = m
+	}
+	if provider == "" || id == "" {
+		return "", false
+	}
+	return provider + "/" + id, true
+}
+
+// wire2MergeProviders unions two 2.x `providers` values into one object keyed by
+// provider id, a provider named in both taking under's entry (under is the
+// higher-precedence document). Each value is normalised first, so an array of
+// `{id, ...}` entries merges with an object just as well; a value that is neither
+// is dropped rather than turned into a wrong shape.
+func wire2MergeProviders(over, under json.RawMessage) json.RawMessage {
+	m := wire2ProvidersObject(over)
+	u := wire2ProvidersObject(under)
+	if len(m) == 0 && len(u) == 0 {
+		return nil
+	}
+	for k, v := range u {
+		m[k] = v
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// wire2ProvidersObject reads a 2.x `providers` value as an object keyed by
+// provider id. The measured shape is already that; an array of `{id, ...}`
+// entries is accepted defensively and keyed by its `id`.
+func wire2ProvidersObject(raw json.RawMessage) map[string]json.RawMessage {
+	out := map[string]json.RawMessage{}
+	if len(raw) == 0 {
+		return out
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		return obj
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return out
+	}
+	for _, e := range arr {
+		var em map[string]json.RawMessage
+		if err := json.Unmarshal(e, &em); err != nil {
+			continue
+		}
+		if id, ok := wire2String(em["id"]); ok && id != "" {
+			out[id] = e
+		}
+	}
+	return out
 }
 
 // wire2ConfigDocument is the subset of a 2.x configuration document's `info`
