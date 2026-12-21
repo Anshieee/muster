@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/futurelastic/muster/internal/compat"
@@ -42,7 +43,7 @@ func TestOpencodeCompatSuiteCoversTheCatalogue(t *testing.T) {
 // certifies it. It is the "a good build passes" half of the check: if this
 // fails, the suite is rejecting the very shapes it pins.
 func TestOpencodeCompatRunPassesOnThePinnedShapes(t *testing.T) {
-	srv := newShapeServer(t, nil)
+	srv := newShapeServer(t)
 	rep, err := RunCompat(context.Background(), CompatOptions{
 		BaseURL:  srv.URL,
 		Username: "muster",
@@ -77,10 +78,10 @@ func TestOpencodeCompatRunPassesOnThePinnedShapes(t *testing.T) {
 // must fail and name the path. A check that failed without naming where would
 // leave whoever reads the report to find the break by hand.
 func TestOpencodeCompatRunFailsOnAChangedShape(t *testing.T) {
-	srv := newShapeServer(t, func(session map[string]any) {
+	srv := newShapeServer(t, withSessionMutation(func(session map[string]any) {
 		time, _ := session["time"].(map[string]any)
 		time["created"] = "not-a-number" // was an integer
-	})
+	}))
 	rep, err := RunCompat(context.Background(), CompatOptions{
 		BaseURL:  srv.URL,
 		Username: "muster",
@@ -184,42 +185,152 @@ func newTestHarness() *compatHarness {
 	}
 }
 
+// shapeServerOption tunes the synthetic runtime a test builds.
+type shapeServerOption func(f *shapeFixture)
+
+// shapeFixture is the state newShapeServer serves.
+type shapeFixture struct {
+	session        map[string]any
+	mutateMessages func([]any) []any
+	seedRefused    bool
+}
+
+// withSessionMutation retypes a field of the session object before it is served,
+// so a test can watch the check catch it.
+func withSessionMutation(mutate func(session map[string]any)) shapeServerOption {
+	return func(f *shapeFixture) { mutate(f.session) }
+}
+
+// withMessageMutation rewrites the message list before it is served, so a test
+// can retype a field of one message and watch O-MESSAGE catch it, or replace the
+// list with an empty one.
+func withMessageMutation(mutate func(messages []any) []any) shapeServerOption {
+	return func(f *shapeFixture) { f.mutateMessages = mutate }
+}
+
+// withSeedRefusal makes both seeding routes answer a refusal, so a test can watch
+// the seed probe report it and O-MESSAGE read "could not run" rather than judging
+// a list nothing was ever stored in.
+func withSeedRefusal() shapeServerOption {
+	return func(f *shapeFixture) { f.seedRefused = true }
+}
+
+// shapeServer is the synthetic runtime, plus the session directory each route
+// was asked for, so a test can prove the driver sent one.
+type shapeServer struct {
+	*httptest.Server
+	mu        *sync.Mutex
+	directory map[string]string
+}
+
+// sawDirectory returns the directory the runtime was asked for on a route, or
+// "" when the route was never hit.
+func (s *shapeServer) sawDirectory(route string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.directory[route]
+}
+
 // newShapeServer answers every endpoint the suite reads, in the pinned shape.
-// mutate, when set, is applied to the session object before it is served, so a
-// test can retype one field and see the check catch it.
-func newShapeServer(t *testing.T, mutate func(session map[string]any)) *httptest.Server {
+// The message list is not fixed: it starts empty and the two seeding routes
+// append to it, as the runtime does, so O-MESSAGE's pass is judged on a record
+// the probe really asked for. An option retypes a field or replaces the list, so
+// a test can watch the check catch it.
+func newShapeServer(t *testing.T, opts ...shapeServerOption) *shapeServer {
 	t.Helper()
-	session := map[string]any{
+	f := &shapeFixture{session: map[string]any{
 		"id":        "ses_1",
 		"directory": "/work",
 		"title":     "compat",
 		"time":      map[string]any{"created": 1700000000000, "updated": 1700000000001},
+	}}
+	for _, opt := range opts {
+		opt(f)
 	}
-	if mutate != nil {
-		mutate(session)
-	}
+	var mu sync.Mutex
+	var messages []any
+	directory := map[string]string{}
 	writeJSON := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)
 	}
+	// userMessage and assistantToolMessage are what the runtime records for the
+	// two seeding calls: a user message with a text part, and an assistant
+	// message with a tool part, cost, tokens and the provider and model.
+	userMessage := func() map[string]any {
+		return map[string]any{
+			"info": map[string]any{
+				"id":   "msg_user",
+				"role": "user",
+				"time": map[string]any{"created": 1700000000002},
+			},
+			"parts": []any{map[string]any{"type": "text"}},
+		}
+	}
+	assistantToolMessage := func() map[string]any {
+		return map[string]any{
+			"info": map[string]any{
+				"id":         "msg_asst",
+				"role":       "assistant",
+				"time":       map[string]any{"created": 1700000000003, "completed": 1700000000004},
+				"providerID": "opencode",
+				"modelID":    "m",
+				"agent":      "build",
+				"cost":       0,
+				"tokens": map[string]any{
+					"input": 1, "output": 1,
+					"cache": map[string]any{"read": 0, "write": 0},
+				},
+			},
+			"parts": []any{map[string]any{"type": "tool"}},
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/session", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, session)
+		writeJSON(w, f.session)
 	})
 	mux.HandleFunc("/session/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ses_1": map[string]any{"type": "busy"}})
 	})
 	mux.HandleFunc("/session/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/message") {
-			writeJSON(w, []any{})
-			return
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/message") && r.Method == http.MethodPost:
+			if f.seedRefused {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			messages = append(messages, userMessage())
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, "/shell") && r.Method == http.MethodPost:
+			if f.seedRefused {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			messages = append(messages, assistantToolMessage())
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, "/message"):
+			mu.Lock()
+			out := append([]any(nil), messages...)
+			mu.Unlock()
+			if f.mutateMessages != nil {
+				out = f.mutateMessages(out)
+			}
+			writeJSON(w, out)
+		default:
+			writeJSON(w, f.session)
 		}
-		writeJSON(w, session)
 	})
 	mux.HandleFunc("/permission", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, []any{})
 	})
 	mux.HandleFunc("/agent", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		directory["/agent"] = r.URL.Query().Get("directory")
+		mu.Unlock()
 		writeJSON(w, []any{})
 	})
 	mux.HandleFunc("/config/providers", func(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +340,9 @@ func newShapeServer(t *testing.T, mutate func(session map[string]any)) *httptest
 		})
 	})
 	mux.HandleFunc("/config", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		directory["/config"] = r.URL.Query().Get("directory")
+		mu.Unlock()
 		writeJSON(w, map[string]any{"model": "opencode/m"})
 	})
 	mux.HandleFunc("/event", func(w http.ResponseWriter, r *http.Request) {
@@ -243,5 +357,165 @@ func newShapeServer(t *testing.T, mutate func(session map[string]any)) *httptest
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return srv
+	return &shapeServer{Server: srv, mu: &mu, directory: directory}
+}
+
+// TestOpencodeCompatMessageCheckFailsOnAChangedMessageField retypes one field of
+// one message (a token cache count) and requires O-MESSAGE to fail with that
+// path named. It is the message half of "a changed build fails, by name": the
+// check must judge a real record, not an empty list it cannot compare.
+func TestOpencodeCompatMessageCheckFailsOnAChangedMessageField(t *testing.T) {
+	srv := newShapeServer(t, withMessageMutation(func(messages []any) []any {
+		for _, m := range messages {
+			obj, _ := m.(map[string]any)
+			info, _ := obj["info"].(map[string]any)
+			if info["role"] != "assistant" {
+				continue
+			}
+			tokens, _ := info["tokens"].(map[string]any)
+			cache, _ := tokens["cache"].(map[string]any)
+			cache["read"] = "not-a-number" // was an integer
+		}
+		return messages
+	}))
+	rep, err := RunCompat(context.Background(), CompatOptions{
+		BaseURL:  srv.URL,
+		Username: "muster",
+		Password: "secret",
+		Log:      io.Discard,
+		Getenv:   func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("RunCompat: %v", err)
+	}
+	if rep.Pass {
+		t.Fatal("a runtime with a retyped message field passed")
+	}
+	var found bool
+	for _, c := range rep.Checks {
+		if c.ID == "O-MESSAGE" && !c.Pass && !c.Error {
+			found = true
+			if !strings.Contains(c.Detail, "info.tokens.cache.read") {
+				t.Errorf("O-MESSAGE failed without naming the path: %s", c.Detail)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("O-MESSAGE did not fail on the retyped field; checks: %+v", rep.Checks)
+	}
+}
+
+// TestOpencodeCompatMessageCheckDoesNotPassOnAnEmptyList is the point the rework
+// measured: a check that reads a list with nothing in it compares nothing, so it
+// must not certify. An empty list is an error ("could not run"), never a pass —
+// both end to end, through a runtime that answers the list empty, and in the
+// judge itself.
+func TestOpencodeCompatMessageCheckDoesNotPassOnAnEmptyList(t *testing.T) {
+	srv := newShapeServer(t, withMessageMutation(func([]any) []any { return []any{} }))
+	rep, err := RunCompat(context.Background(), CompatOptions{
+		BaseURL:  srv.URL,
+		Username: "muster",
+		Password: "secret",
+		Log:      io.Discard,
+		Getenv:   func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("RunCompat: %v", err)
+	}
+	var found bool
+	for _, c := range rep.Checks {
+		if c.ID != "O-MESSAGE" {
+			continue
+		}
+		found = true
+		if c.Pass {
+			t.Errorf("an empty message list passed O-MESSAGE: %s", c.Detail)
+		}
+	}
+	if !found {
+		t.Errorf("the run judged no O-MESSAGE; checks: %+v", rep.Checks)
+	}
+
+	h := newTestHarness()
+	h.record("session.message", opencodeCapture{
+		method: http.MethodGet, route: "/session/ses_1/message",
+		status: http.StatusOK, contentType: "application/json", body: []byte(`[]`),
+	})
+	if v := h.judgeMessageList(); v.Pass || !v.Err {
+		t.Errorf("judgeMessageList on an empty list = %+v, want an error", v)
+	}
+}
+
+// TestOpencodeCompatMessageCheckErrorsWhenSeedingIsRefused is the failure the
+// rework's real-build run exposed: a runtime that refuses to store the probe's
+// message (no provider, a bad body) used to leave the seed probe reporting "ok"
+// and O-MESSAGE judging an empty list. The seeding calls are now checked, so a
+// refusal is the seed probe's error and O-MESSAGE reads "could not run" — never a
+// pass on a list nothing was stored in.
+func TestOpencodeCompatMessageCheckErrorsWhenSeedingIsRefused(t *testing.T) {
+	srv := newShapeServer(t, withSeedRefusal())
+	rep, err := RunCompat(context.Background(), CompatOptions{
+		BaseURL:  srv.URL,
+		Username: "muster",
+		Password: "secret",
+		Log:      io.Discard,
+		Getenv:   func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("RunCompat: %v", err)
+	}
+	if rep.Pass {
+		t.Fatal("a runtime that refused to seed the probe passed")
+	}
+	var found bool
+	for _, c := range rep.Checks {
+		if c.ID != "O-MESSAGE" {
+			continue
+		}
+		found = true
+		if c.Pass {
+			t.Errorf("O-MESSAGE passed while seeding was refused: %s", c.Detail)
+		}
+		if !c.Error {
+			t.Errorf("O-MESSAGE = %+v, want an error (could not run), not a shape failure on nothing", c)
+		}
+		if !strings.Contains(c.Detail, "session.seed") {
+			t.Errorf("O-MESSAGE error does not name the seeding probe: %s", c.Detail)
+		}
+	}
+	if !found {
+		t.Errorf("the run judged no O-MESSAGE; checks: %+v", rep.Checks)
+	}
+}
+
+// TestOpencodeCompatSendsTheSessionDirectoryToAgentAndConfig is the route half
+// of the rework: /agent and /config are built when the suite is assembled, so
+// they used to be read with an empty directory. The driver always sends the
+// session's, and the fixture now proves it arrives.
+func TestOpencodeCompatSendsTheSessionDirectoryToAgentAndConfig(t *testing.T) {
+	srv := newShapeServer(t)
+	if _, err := RunCompat(context.Background(), CompatOptions{
+		BaseURL:  srv.URL,
+		Username: "muster",
+		Password: "secret",
+		Log:      io.Discard,
+		Getenv:   func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("RunCompat: %v", err)
+	}
+	for _, route := range []string{"/agent", "/config"} {
+		if got := srv.sawDirectory(route); got == "" {
+			t.Errorf("GET %s was sent with an empty directory; the driver always sends the session's", route)
+		}
+	}
+}
+
+// TestOpencodeCompatEnvDisablesAutoupdate pins the environment the compat server
+// is started under: a check must never update the very binary it is checking, as
+// docs/compat.md promises.
+func TestOpencodeCompatEnvDisablesAutoupdate(t *testing.T) {
+	env := opencodeCompatEnv(t.TempDir(), func(string) string { return "" })
+	if !containsArg(env, "OPENCODE_DISABLE_AUTOUPDATE=1") {
+		t.Errorf("opencodeCompatEnv = %v, want it to carry OPENCODE_DISABLE_AUTOUPDATE=1", env)
+	}
 }

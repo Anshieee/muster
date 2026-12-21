@@ -153,13 +153,14 @@ func machoCPU(c macho.Cpu) string {
 
 // opencodeCompatEnv is the environment a compat session's server is given. It
 // mirrors the driver's buildEnv: the session-scoped directories, the system
-// PATH, and the two variables that keep the runtime from reading a user's
-// claude-code config or freezing on a file watcher. The credential is appended
-// by buildServeCmd, not here. Sorted, so the same session always gets the same
-// list.
+// PATH, and the variables that keep the runtime from reading a user's claude-code
+// config, freezing on a file watcher, or updating the very binary being checked.
+// The credential is appended by buildServeCmd, not here. Sorted, so the same
+// session always gets the same list.
 func opencodeCompatEnv(dir string, getenv func(string) string) []string {
 	m := scopedEnv(dir)
 	m["PATH"] = strings.Join(systemPath(), string(os.PathListSeparator))
+	m["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
 	m["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
 	m["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] = "1"
 	if lang := getenv("LANG"); lang != "" {

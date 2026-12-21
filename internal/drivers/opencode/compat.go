@@ -45,14 +45,22 @@ import (
 // decode (compat_shape.go). A field renamed or retyped on the wire leaves the
 // struct zero, and this catches it by name and path before the fleet does.
 //
-// Two things it cannot do without a model turn, and says so rather than
-// guessing: a message list is read from a session that has run none, so
-// O-MESSAGE pins the envelope but sees no assistant message in it; and no probe
-// can make the runtime park on a permission ask, so O-PERMISSION pins the ask
-// shape on an empty list. O-SESSIONCONFIG asserts what this driver WRITES (the
-// session's own opencode.json and the serve command's argv), not what the
-// runtime echoes back: whether the runtime merges that file into GET /config is
-// a fact about an interface this check cannot read locally.
+// Two things it cannot observe without a model turn, and says so rather than
+// guessing: O-MESSAGE judges a list the probe seeds first — a user message and a
+// tool call, asked for with POST /session/{id}/message and /shell, neither of
+// which runs a turn — and passes only when the list holds both, so an empty list
+// is an error, not a pass; and no probe can make the runtime park on a permission
+// ask, so O-PERMISSION pins the ask shape on an empty list and says the entry
+// shape was not observed. The seeding calls need the runtime to resolve a model,
+// so the compat session enables the built-in provider its own default policy
+// disables; a session with no provider at all answers those calls 500 and the
+// message check reports "could not run" rather than a pass on an empty list. The
+// two seeding calls do not produce assistant summaries or step-finish parts;
+// those are named under "Not checked" in docs/compat.md. O-SESSIONCONFIG asserts
+// what this driver WRITES (the session's own opencode.json and the serve
+// command's argv), not what the runtime echoes back: whether the runtime merges
+// that file into GET /config is a fact about an interface this check cannot read
+// locally.
 //
 // The command only reports. It never installs, pins, switches or promotes a
 // build; that decision belongs to whoever reads the report.
@@ -304,6 +312,18 @@ func (c opencodeCapture) label() string {
 	return c.method + " " + route
 }
 
+// problem describes why a capture is not a successful answer: a transport
+// failure, or a status the runtime refused. It is nil for a 2xx.
+func (c opencodeCapture) problem() error {
+	if c.err != nil {
+		return fmt.Errorf("%s: %w", c.label(), c.err)
+	}
+	if c.status < 200 || c.status >= 300 {
+		return fmt.Errorf("%s answered %d", c.label(), c.status)
+	}
+	return nil
+}
+
 // record stores one capture under its probe id.
 func (h *compatHarness) record(name string, c opencodeCapture) {
 	h.caps[name] = c
@@ -431,7 +451,19 @@ func (h *compatHarness) addStatic(s *compat.Suite) {
 			agents := operatorAgents{"probe": json.RawMessage(`{"model":"probe/model"}`)}
 			instructions := []string{filepath.Join(dir, "AGENTS.md")}
 			toolServers := map[string]any{"probe": map[string]any{"type": "local", "command": []string{"true"}}}
-			if err := writeSessionConfig(dir, true, plan, providerPolicy{}, agents, instructions, withToolServers(toolServers)); err != nil {
+			// The built-in provider is enabled for this session. The default
+			// policy disables it, and with no other provider configured the
+			// runtime resolves no model, so the seeding calls O-MESSAGE needs
+			// answer 500 "no providers are available". Enabling the one provider
+			// the runtime ships makes a message record possible with no
+			// credential: noReply asks for no turn, and the shell call runs a
+			// local command.
+			policy, perr := newProviderPolicy([]string{builtinProvider})
+			if perr != nil {
+				h.configErr = perr
+				return nil
+			}
+			if err := writeSessionConfig(dir, true, plan, policy, agents, instructions, withToolServers(toolServers)); err != nil {
 				// The file this driver writes is the thing under test, so a
 				// failure to write it is evidence for O-SESSIONCONFIG to
 				// report, not an environment failure that skips the run.
@@ -495,43 +527,100 @@ func (h *compatHarness) addSession(s *compat.Suite) {
 }
 
 // addReads registers the probes that read every endpoint a check judges.
+//
+// The routes are built inside each Run, not when the suite is assembled: the
+// suite is built before static.config has made the session directory, so a route
+// built here would carry an empty `directory` — the one thing these checks exist
+// to send. The driver always sends the session's directory (agents.go,
+// catalog.go), so a route without one is not the call the check certifies.
 func (h *compatHarness) addReads(s *compat.Suite) {
-	reads := []struct{ id, method, route string }{
-		{"session.status", http.MethodGet, "/session/status"},
-		{"permission.list", http.MethodGet, "/permission"},
-		{"agent.list", http.MethodGet, "/agent?directory=" + url.QueryEscape(h.dir)},
-		{"providers", http.MethodGet, "/config/providers"},
-		{"config", http.MethodGet, "/config?directory=" + url.QueryEscape(h.dir)},
-	}
-	for _, r := range reads {
+	for _, r := range []struct{ id, route string }{
+		{"session.status", "/session/status"},
+		{"permission.list", "/permission"},
+		{"providers", "/config/providers"},
+	} {
 		r := r
 		s.Probes = append(s.Probes, compat.Probe{
 			ID: r.id, Stage: 3, Needs: []string{"server.up"}, Budget: 30 * time.Second,
 			Run: func(ctx context.Context) error {
-				h.record(r.id, h.request(ctx, r.method, r.route, nil, ""))
+				h.record(r.id, h.request(ctx, http.MethodGet, r.route, nil, ""))
 				return nil
 			},
 		})
 	}
-	// The session-scoped reads need an id; a create that answered none is
-	// recorded as evidence so the check reports "could not run" rather than
-	// reading a route with an empty id.
-	for _, r := range []struct{ id, route string }{
-		{"session.get", "/session/"},
-		{"session.message", "/session/"},
+	for _, r := range []struct{ id, path string }{
+		{"agent.list", "/agent"},
+		{"config", "/config"},
 	} {
 		r := r
 		s.Probes = append(s.Probes, compat.Probe{
-			ID: r.id, Stage: 3, Needs: []string{"session.create"}, Budget: 30 * time.Second,
+			ID: r.id, Stage: 3, Needs: []string{"server.up"}, Budget: 30 * time.Second,
+			Run: func(ctx context.Context) error {
+				route := r.path + "?directory=" + url.QueryEscape(h.dir)
+				h.record(r.id, h.request(ctx, http.MethodGet, route, nil, ""))
+				return nil
+			},
+		})
+	}
+	// The message check needs a record to compare against, so the session is
+	// seeded first: a user message and a tool call, both of which the runtime
+	// stores without running a model turn. A list the runtime leaves empty is
+	// then an error, not a pass — there was nothing in it to compare.
+	s.Probes = append(s.Probes, compat.Probe{
+		ID: "session.seed", Stage: 3, Needs: []string{"session.create"}, Budget: 30 * time.Second,
+		Run: func(ctx context.Context) error {
+			if h.sessionID == "" {
+				h.record("session.seed", opencodeCapture{
+					method: http.MethodPost, route: "/session/<id>/message",
+					err: errors.New("the session create returned no id to seed"),
+				})
+				return nil
+			}
+			id := url.PathEscape(h.sessionID)
+			post := h.request(ctx, http.MethodPost,
+				"/session/"+id+"/message",
+				map[string]any{"noReply": true, "parts": []any{map[string]any{"type": "text", "text": "probe"}}}, "")
+			h.record("session.message.post", post)
+			shell := h.request(ctx, http.MethodPost,
+				"/session/"+id+"/shell",
+				map[string]any{"agent": "build", "command": "true"}, "")
+			h.record("session.shell", shell)
+			// Seeding is an environment step: a call that did not answer 2xx
+			// (the runtime has no provider to resolve a model, say) left the
+			// record with nothing for the check to compare, so the probe says so
+			// and O-MESSAGE reads "could not run" rather than judging an empty
+			// list as if the seeding had landed.
+			if err := post.problem(); err != nil {
+				return fmt.Errorf("seeding a user message: %w", err)
+			}
+			if err := shell.problem(); err != nil {
+				return fmt.Errorf("seeding a tool call: %w", err)
+			}
+			return nil
+		},
+	})
+	// The session-scoped reads need an id; a create that answered none is
+	// recorded as evidence so the check reports "could not run" rather than
+	// reading a route with an empty id.
+	for _, r := range []struct {
+		id    string
+		needs []string
+	}{
+		{"session.get", []string{"session.create"}},
+		{"session.message", []string{"session.seed"}},
+	} {
+		r := r
+		s.Probes = append(s.Probes, compat.Probe{
+			ID: r.id, Stage: 3, Needs: r.needs, Budget: 30 * time.Second,
 			Run: func(ctx context.Context) error {
 				if h.sessionID == "" {
 					h.record(r.id, opencodeCapture{
-						method: http.MethodGet, route: r.route + "<id>",
+						method: http.MethodGet, route: "/session/<id>",
 						err: errors.New("the session create returned no id to read"),
 					})
 					return nil
 				}
-				route := r.route + url.PathEscape(h.sessionID)
+				route := "/session/" + url.PathEscape(h.sessionID)
 				if r.id == "session.message" {
 					route += "/message"
 				}
@@ -561,11 +650,11 @@ func (h *compatHarness) addChecks(s *compat.Suite) {
 		compat.Check{ID: "O-STATUS", Probes: []string{"session.status"}, Eval: func() compat.Verdict {
 			return h.judgeStatus("session.status")
 		}},
-		compat.Check{ID: "O-MESSAGE", Probes: []string{"session.message"}, Eval: func() compat.Verdict {
-			return h.judgeOne("session.message", shapeMessageList)
+		compat.Check{ID: "O-MESSAGE", Probes: []string{"session.seed", "session.message"}, Eval: func() compat.Verdict {
+			return h.judgeMessageList()
 		}},
 		compat.Check{ID: "O-PERMISSION", Probes: []string{"permission.list"}, Eval: func() compat.Verdict {
-			return h.judgeOne("permission.list", shapePermissionList)
+			return h.judgePermissionList("permission.list")
 		}},
 		compat.Check{ID: "O-AGENT", Probes: []string{"agent.list"}, Eval: func() compat.Verdict {
 			return h.judgeOne("agent.list", shapeAgentList)
@@ -604,9 +693,98 @@ func (h *compatHarness) judgeOne(name string, want shapeNode) compat.Verdict {
 	return compat.Passed(c.label() + ": the shape is unchanged")
 }
 
+// judgeMessageList holds GET /session/{id}/message to the {info, parts}
+// envelope, and requires that the record the probe seeded is actually there: a
+// user message and an assistant message carrying a tool part. A list the runtime
+// left empty is an error, not a pass — nothing in it was compared — so a build
+// that stopped recording messages is never certified on an empty answer.
+func (h *compatHarness) judgeMessageList() compat.Verdict {
+	c, ok := h.caps["session.message"]
+	if !ok {
+		return compat.Errored("no evidence was recorded for session.message")
+	}
+	if c.err != nil {
+		return compat.Errored(c.label() + ": " + c.err.Error())
+	}
+	if c.status >= 400 {
+		return compat.Failed(fmt.Sprintf("%s answered %d", c.label(), c.status))
+	}
+	v, err := decodeShapeJSON(c.body)
+	if err != nil {
+		return compat.Failed(c.label() + ": the body is not JSON: " + err.Error())
+	}
+	// The shape is checked first, so a renamed or retyped field is reported by
+	// name even when the seeding did not land.
+	if d := validateShape(shapeMessageList, v, ""); d != nil {
+		return compat.Failed(c.label() + ": " + d.String())
+	}
+	msgs, _ := v.([]any)
+	var users, toolCalls int
+	for _, m := range msgs {
+		obj, _ := m.(map[string]any)
+		info, _ := obj["info"].(map[string]any)
+		switch info["role"] {
+		case "user":
+			users++
+		case "assistant":
+			if hasPartOfType(obj["parts"], "tool") {
+				toolCalls++
+			}
+		}
+	}
+	if users == 0 || toolCalls == 0 {
+		return compat.Errored(fmt.Sprintf(
+			"%s: the probe's own user message and tool call were not recorded (user messages: %d, assistant messages with a tool part: %d), so no message record was observed",
+			c.label(), users, toolCalls))
+	}
+	return compat.Passed(fmt.Sprintf("%s: the shape is unchanged, on %d user and %d assistant tool-call messages", c.label(), users, toolCalls))
+}
+
+// judgePermissionList holds GET /permission to the ask shape, one entry at a
+// time. A probe cannot make the runtime park on an ask, so an empty list is a
+// pass — but the detail says the entry shape was not observed, so a pass on
+// nothing is never read as a pass on the shape.
+func (h *compatHarness) judgePermissionList(name string) compat.Verdict {
+	c, ok := h.caps[name]
+	if !ok {
+		return compat.Errored("no evidence was recorded for " + name)
+	}
+	if c.err != nil {
+		return compat.Errored(c.label() + ": " + c.err.Error())
+	}
+	if c.status >= 400 {
+		return compat.Failed(fmt.Sprintf("%s answered %d", c.label(), c.status))
+	}
+	v, err := decodeShapeJSON(c.body)
+	if err != nil {
+		return compat.Failed(c.label() + ": the body is not JSON: " + err.Error())
+	}
+	if d := validateShape(shapePermissionList, v, ""); d != nil {
+		return compat.Failed(c.label() + ": " + d.String())
+	}
+	if a, ok := v.([]any); ok && len(a) == 0 {
+		return compat.Passed(c.label() + ": no permission ask was listed, so the entry shape was not observed")
+	}
+	return compat.Passed(c.label() + ": the shape is unchanged")
+}
+
+// hasPartOfType reports whether a message's parts hold one of the given type.
+func hasPartOfType(parts any, want string) bool {
+	list, _ := parts.([]any)
+	for _, p := range list {
+		obj, _ := p.(map[string]any)
+		if t, _ := obj["type"].(string); t == want {
+			return true
+		}
+	}
+	return false
+}
+
 // judgeStatus holds GET /session/status's map to the status shape, one value at
 // a time. A map with no entries is a pass: the shape of a value cannot be read
-// from an empty map, and an idle session is simply absent.
+// from an empty map, and an idle session is simply absent — but the detail says
+// the entry shape was not observed, so a pass on nothing is never read as a pass
+// on the shape.
 func (h *compatHarness) judgeStatus(name string) compat.Verdict {
 	c, ok := h.caps[name]
 	if !ok {
@@ -625,6 +803,9 @@ func (h *compatHarness) judgeStatus(name string) compat.Verdict {
 	m, ok := v.(map[string]any)
 	if !ok {
 		return compat.Failed(c.label() + ": want object, got " + jsonKind(v))
+	}
+	if len(m) == 0 {
+		return compat.Passed(c.label() + ": no session was busy, so the entry shape was not observed")
 	}
 	for _, id := range sortedKeys(m) {
 		if d := validateShape(shapeStatus, m[id], "["+id+"]"); d != nil {

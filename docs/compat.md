@@ -190,13 +190,23 @@ starts a server.
 
 ### What an HTTP run does not claim
 
-A live model turn cannot be produced on demand, so the message envelope and the
-permission ask are pinned by the **shape** the driver decodes, judged against the
-runtime's own record when a check can obtain one and against the pinned wire type
-otherwise. `O-EVENT` is warn-only for the same reason: an event arrives only when
-something happens, and none may arrive within a check's window. The checks judge
-the shape of what the runtime answers; whether a given turn would populate every
-field is out of scope.
+The message envelope is pinned on a real record: before the list is read, the
+probe asks the runtime to store a user message and a tool call — `POST
+/session/{id}/message` with `noReply`, and `POST /session/{id}/shell` — neither
+of which runs a model turn, and `O-MESSAGE` passes only when the list holds both.
+Those two calls still need the runtime to resolve a model, so the compat session
+enables the built-in provider its own default policy would disable; a runtime
+with no provider available answers them `500` and the seeding probe reports it, so
+`O-MESSAGE` reads `error`, never a pass on an empty list. A list the runtime left
+empty is an `error` too: there would be nothing in it to compare. What those two
+calls do not produce — assistant summaries and `step-finish` parts — is named
+under [Not checked](#not-checked). No probe can make the runtime park on a
+permission ask, so `O-PERMISSION` pins the ask shape on an empty list and its
+detail says the entry shape was not observed; the same holds for an empty
+session-status map in `O-STATUS`. `O-EVENT` is warn-only for the same reason: an
+event arrives only when something happens, and none may arrive within a check's
+window. The checks judge the shape of what the runtime answers; whether a given
+turn would populate every field is out of scope.
 
 ## The report
 
@@ -551,14 +561,16 @@ not needed. If one is ever needed it gets a new issue. Not built for the termina
 - local-command entries in general (**E-CMD**) — `/rename` itself is now measured (**H-RENAME**);
 - the umbrella comparison of every transcript entry type's key paths (**E-SCHEMA**), and replay of
   the committed classifier corpus against a candidate (**F-CORPUS**).
-
-The HTTP runtime's checks pin the shapes the driver decodes; they do not drive a model turn,
-so a field that is present but never populated by a real turn is not observed. That covers
-the message envelope and the permission ask (pinned by shape, judged against the runtime's
-own record where a check can obtain one), the event stream (warn-only, since an event may
-simply not arrive), and the configuration echo — whether the runtime reflects the
-driver-written `opencode.json` back in its own configuration answer is not asserted, only
-that the file this driver writes is well-formed and complete.
+The HTTP runtime's checks pin the shapes the driver decodes. `O-MESSAGE` is
+judged against a real record — the probe asks the runtime to store a user message
+and a tool call, neither of which runs a model turn — but that record carries no
+assistant summary and no `step-finish` part, so **summaries and `step-finish`
+parts are not observed**. The permission ask is pinned by shape only: no probe
+can make the runtime park on an ask, so an empty list is a pass whose detail says
+the entry shape was not observed. The event stream is warn-only, since an event
+may simply not arrive. And the configuration echo — whether the runtime reflects
+the driver-written `opencode.json` back in its own configuration answer — is not
+asserted, only that the file this driver writes is well-formed and complete.
 
 Also outside every version of this command, on purpose: paths that register a bridge with an outside
 service (a check never attaches one, so the remote-control checks are static or negative-only), quota and API-error
