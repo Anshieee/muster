@@ -151,11 +151,20 @@ const (
 	// split_invocation against a low retry_recovered says the stall covers the
 	// server and smaller chunks do not help. retry_recovered / retry_failed now
 	// describe the recovery pass: it read at least one pane, or none.
+	//
+	// muster#546: abandoned counts a capture that ended because the CALLER's
+	// context was cancelled (a client disconnected, a subscription closed)
+	// while panes were still unread. Nobody was waiting for the answer and no
+	// pane was unreadable, so it is not a capture failure and is counted apart
+	// from chunk_failed / chunk_partial / retry_failed: a nonzero rate here is
+	// clients giving up, not a machine that cannot capture. The panes it left
+	// unread are read fresh by the next listing, never served from a cache.
 	counterCaptureChunkFailed      = "capture.chunk_failed"
 	counterCaptureChunkPartial     = "capture.chunk_partial"
 	counterCaptureRetryRecovered   = "capture.retry_recovered"
 	counterCaptureRetryFailed      = "capture.retry_failed"
 	counterCaptureSplitInvocation  = "capture.split_invocation"
+	counterCaptureAbandoned        = "capture.abandoned"
 	counterEnumerateSlowInvocation = "enumerate.slow_invocation"
 
 	// muster #449: panes whose screen a listing served from the last capture

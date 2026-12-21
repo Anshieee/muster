@@ -329,23 +329,113 @@ func TestCaptureRetryBoundedToOnePerEnumeration(t *testing.T) {
 
 // "context canceled" x3 in #156's own table: the caller was already gone.
 // Retrying would only spend work on an answer nobody will read.
+//
+// muster#546: this is also the case that used to be logged and counted as a
+// machine fault ("returned nothing parseable … will classify as a driver
+// malfunction", chunk_failed). An abandoned capture is nobody's fault but the
+// caller's: it is counted on its own, logged as what it was, and — the larger
+// half of the issue — it never changes what the next reader is told about those
+// sessions, which are read fresh rather than served from a cache.
 func TestCaptureNotRetriedWhenCallerCancelled(t *testing.T) {
 	logs := captureLog(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	b := &budgetMux{
 		fakeMux:   twoSessions(),
-		stall:     func(int) bool { return true },
-		onCapture: func(int) { cancel() },
+		stall:     func(n int) bool { return n == 0 }, // only the first invocation, so the next read answers
+		onCapture: func(n int) { cancel() },
 	}
 	d := newBudgetDriver(b, 2*time.Second)
-	_, _ = d.List(ctx, testCaller, driver.ListFilter{})
+	first, err := d.List(ctx, testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
 
 	if c := b.captureCount(); c != 1 {
 		t.Errorf("want exactly 1 capture invocation (no retry for a cancelled caller), got %d", c)
 	}
-	if !strings.Contains(logs.String(), "cause: "+captureCallerCancelled) {
-		t.Errorf("failure line should name the cause %q; log:\n%s", captureCallerCancelled, logs)
+	out := logs.String()
+	if strings.Contains(out, "nothing parseable") {
+		t.Errorf("an abandoned capture must not be logged as a machine fault; log:\n%s", out)
+	}
+	if !strings.Contains(out, "batched capture abandoned for 2 pane(s)") ||
+		!strings.Contains(out, "the caller went away") {
+		t.Errorf("the abandonment line must say the caller went away and how many panes "+
+			"were left unread; log:\n%s", out)
+	}
+	if c := d.Counters(); c[counterCaptureAbandoned] != 1 ||
+		c[counterCaptureChunkFailed] != 0 || c[counterCaptureRetryFailed] != 0 {
+		t.Errorf("counters: want abandoned=1 with chunk_failed=0 and retry_failed=0, got %v", c)
+	}
+	// The cancelled read answered "unknown" for the panes it never read. That is
+	// this read's honest answer; the next read must not inherit it.
+	if n := unknownCount(first.Items()); n != len(b.fakeMux.sessions) {
+		t.Fatalf("the cancelled read should report every session unknown, got %d/%d",
+			n, len(b.fakeMux.sessions))
+	}
+	logs.Reset()
+	next, err := d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("second List: %v", err)
+	}
+	if n := unknownCount(next.Items()); n != 0 {
+		t.Errorf("the next read must capture the panes the abandoned one left unread; %d still unknown", n)
+	}
+	if c := b.captureCount(); c != 2 {
+		t.Errorf("the next read should have captured fresh (want 2 invocations in total), got %d", c)
+	}
+	if strings.Contains(logs.String(), "nothing parseable") {
+		t.Errorf("the fresh read logged a machine fault; log:\n%s", logs)
+	}
+}
+
+// muster#546 rework: the same-size retry can itself be the invocation the caller
+// leaves during. The first attempt expiring its OWN slice is what earns the
+// retry, so checking only the first attempt's cause misses this case: the retry's
+// cause is what says the chunk was abandoned, and it must be counted and logged
+// as that, not as a driver malfunction. Reached through enumerate, which keeps
+// the same-size retry — a classifying read (List) re-reads the unread panes in
+// smaller chunks instead and never gets here.
+func TestEnumerateRetryCallerCancelledIsAbandoned(t *testing.T) {
+	logs := captureLog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := &budgetMux{
+		fakeMux: twoSessions(),
+		// The first invocation expires its own slice, earning the retry; the
+		// retry is the invocation the caller leaves during.
+		stall: func(n int) bool { return n == 0 || n == 1 },
+		onCapture: func(n int) {
+			if n == 1 {
+				cancel()
+			}
+		},
+	}
+	d := newBudgetDriver(b, 600*time.Millisecond)
+
+	rows, _, err := d.enumerate(ctx)
+	if err != nil {
+		t.Fatalf("enumerate: %v", err)
+	}
+	if len(rows) != len(b.fakeMux.sessions) {
+		t.Errorf("the listing should still name every session, got %d/%d",
+			len(rows), len(b.fakeMux.sessions))
+	}
+	if c := b.captureCount(); c != 2 {
+		t.Errorf("want 2 capture invocations (the expired attempt and its retry), got %d", c)
+	}
+	out := logs.String()
+	if strings.Contains(out, "nothing parseable") {
+		t.Errorf("a retry the caller left during must not be logged as a machine fault; log:\n%s", out)
+	}
+	if !strings.Contains(out, "batched capture abandoned for 2 pane(s)") ||
+		!strings.Contains(out, "the caller went away during the retry") {
+		t.Errorf("the abandonment line must say the caller left during the retry and how many "+
+			"panes were left unread; log:\n%s", out)
+	}
+	if c := d.Counters(); c[counterCaptureAbandoned] != 1 ||
+		c[counterCaptureChunkFailed] != 0 || c[counterCaptureRetryFailed] != 0 {
+		t.Errorf("counters: want abandoned=1 with chunk_failed=0 and retry_failed=0, got %v", c)
 	}
 }
 

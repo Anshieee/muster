@@ -1714,42 +1714,83 @@ func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bo
 			}
 		}
 		if len(chunkCaptures) == 0 && len(chunkRows) > 0 {
-			d.counters.incr(counterCaptureChunkFailed)
-			detail := fmt.Sprintf("wall %v of %v slice (call budget left %v, listing took %v); "+
-				"cause: %s; exit error: %v",
-				roundMs(att.wall), roundMs(att.slice), roundMs(att.remaining), roundMs(listWall),
-				att.cause, att.err)
-			retryNote := ""
-			switch {
-			case att.cause != captureSliceExpired:
-				// Retrying is only useful when this invocation hit its OWN
-				// slice. If the caller has gone away or the call's budget is
-				// used up, nobody is waiting for the answer. A multiplexer
-				// exit is its own answer, and asking again gets the same one.
-				retryNote = "not attempted (" + att.cause + " is not a slice expiry)"
-			case !retryUnused:
-				retryNote = "not attempted (this enumeration's one retry is already spent)"
-			default:
-				retryUnused = false
-				retryCaptures, retry := d.captureChunk(ctx, chunkRows, mark, len(chunks)-chunkIdx)
-				if len(retryCaptures) > 0 {
-					d.counters.incr(counterCaptureRetryRecovered)
-					log.Printf("tmux: batched capture came back empty for %d pane(s) "+
-						"(chunk %d/%d of this enumeration), %s; retry recovered %d/%d pane(s) in %v",
-						len(chunkRows), chunkIdx+1, len(chunks), detail,
-						len(retryCaptures), len(chunkRows), roundMs(retry.wall))
-					chunkCaptures = retryCaptures
-					break
+			if att.cause == captureCallerCancelled {
+				// muster#546: nobody is waiting for this answer and no pane was
+				// unreadable — the caller's own context was cancelled (a client
+				// disconnected, a subscription closed) mid-invocation. Reporting
+				// it in the failure's words ("returned nothing parseable … will
+				// classify as a driver malfunction") read as a fault of the
+				// machine and was investigated as one; it is counted apart from
+				// chunk_failed and retry_failed for the same reason. What is
+				// left is a line that says what actually happened, and a count a
+				// rate can read. The panes are not cached (capturereuse.remember
+				// drops a read pane it got no capture for), so the next listing
+				// reads them fresh.
+				d.counters.incr(counterCaptureAbandoned)
+				log.Printf("tmux: batched capture abandoned for %d pane(s) "+
+					"(chunk %d/%d of this enumeration) — the caller went away before it "+
+					"could be read, so those sessions are left unread, not counted as a "+
+					"capture failure; wall %v of %v slice (cause: %s)",
+					len(chunkRows), chunkIdx+1, len(chunks),
+					roundMs(att.wall), roundMs(att.slice), att.cause)
+			} else {
+				detail := fmt.Sprintf("wall %v of %v slice (call budget left %v, listing took %v); "+
+					"cause: %s; exit error: %v",
+					roundMs(att.wall), roundMs(att.slice), roundMs(att.remaining), roundMs(listWall),
+					att.cause, att.err)
+				// muster#546: the same-size retry below can be the invocation the
+				// caller leaves during, so the retry's own cause decides what this
+				// chunk was — the way recoverUnreadPanes decides its pass. When it
+				// is caller-cancelled the chunk is an abandonment: it is counted
+				// on its own, logged as what it was, and counted as neither
+				// chunk_failed nor retry_failed.
+				abandoned := false
+				retryNote := ""
+				switch {
+				case att.cause != captureSliceExpired:
+					// Retrying is only useful when this invocation hit its OWN
+					// slice. If the caller has gone away or the call's budget is
+					// used up, nobody is waiting for the answer. A multiplexer
+					// exit is its own answer, and asking again gets the same one.
+					retryNote = "not attempted (" + att.cause + " is not a slice expiry)"
+				case !retryUnused:
+					retryNote = "not attempted (this enumeration's one retry is already spent)"
+				default:
+					retryUnused = false
+					retryCaptures, retry := d.captureChunk(ctx, chunkRows, mark, len(chunks)-chunkIdx)
+					if len(retryCaptures) > 0 {
+						d.counters.incr(counterCaptureRetryRecovered)
+						log.Printf("tmux: batched capture came back empty for %d pane(s) "+
+							"(chunk %d/%d of this enumeration), %s; retry recovered %d/%d pane(s) in %v",
+							len(chunkRows), chunkIdx+1, len(chunks), detail,
+							len(retryCaptures), len(chunkRows), roundMs(retry.wall))
+						chunkCaptures = retryCaptures
+						break
+					}
+					if retry.cause == captureCallerCancelled {
+						d.counters.incr(counterCaptureAbandoned)
+						log.Printf("tmux: batched capture abandoned for %d pane(s) "+
+							"(chunk %d/%d of this enumeration) — the caller went away during the retry "+
+							"before they could be read, so those sessions are left unread, not counted as "+
+							"a capture failure; retry wall %v of %v slice (cause: %s)",
+							len(chunkRows), chunkIdx+1, len(chunks),
+							roundMs(retry.wall), roundMs(retry.slice), retry.cause)
+						abandoned = true
+						break
+					}
+					d.counters.incr(counterCaptureRetryFailed)
+					retryNote = fmt.Sprintf("failed after %v of %v slice (cause: %s; exit error: %v)",
+						roundMs(retry.wall), roundMs(retry.slice), retry.cause, retry.err)
 				}
-				d.counters.incr(counterCaptureRetryFailed)
-				retryNote = fmt.Sprintf("failed after %v of %v slice (cause: %s; exit error: %v)",
-					roundMs(retry.wall), roundMs(retry.slice), retry.cause, retry.err)
-			}
-			if retryNote != "" {
-				log.Printf("tmux: batched capture returned nothing parseable for %d pane(s) "+
-					"(chunk %d/%d of this enumeration) — every session in this chunk will "+
-					"classify as a driver malfunction, not as an observation; %s; retry: %s",
-					len(chunkRows), chunkIdx+1, len(chunks), detail, retryNote)
+				if !abandoned {
+					d.counters.incr(counterCaptureChunkFailed)
+					if retryNote != "" {
+						log.Printf("tmux: batched capture returned nothing parseable for %d pane(s) "+
+							"(chunk %d/%d of this enumeration) — every session in this chunk will "+
+							"classify as a driver malfunction, not as an observation; %s; retry: %s",
+							len(chunkRows), chunkIdx+1, len(chunks), detail, retryNote)
+					}
+				}
 			}
 		} else if att.err == nil {
 			d.noteSlowInvocation(fmt.Sprintf("capture chunk %d/%d", chunkIdx+1, len(chunks)),
@@ -1818,6 +1859,11 @@ type recoveryPass struct {
 	// stopped says why the pass ended with panes still unread: empty when the
 	// pieces left over simply failed for a reason asking again does not change.
 	stopped string
+	// callerGone is set when the caller's own context was cancelled while the
+	// pass ran, leaving panes unread for that reason and not for a failure of
+	// the multiplexer (muster#546). Only then is what the pass left unread an
+	// abandonment rather than a capture failure.
+	callerGone bool
 }
 
 // recoverUnreadPanes re-reads the unread panes of one chunk in smaller chunks,
@@ -1849,6 +1895,25 @@ func (d *Driver) recoverUnreadPanes(ctx context.Context, into map[string]paneCap
 	pass := d.runRecovery(ctx, into, unread, mark)
 
 	whole := len(unread) == len(chunk)
+	stillUnread := len(unread) - pass.recovered
+
+	if stillUnread > 0 && pass.callerGone {
+		// muster#546: the caller's context was cancelled while this recovery
+		// pass ran (a client disconnected, a subscription closed). Whatever the
+		// pass managed to read is already in `into` and is kept; the panes it
+		// did not reach are left unread for the next read. None of this is a
+		// capture failure — the same rule the abandoned-chunk branch in
+		// enumerateWith applies. Counting it as chunk_failed / retry_failed
+		// would put a machine that is merely answering a caller who left on
+		// record as one that cannot capture.
+		d.counters.incr(counterCaptureAbandoned)
+		log.Printf("tmux: batched capture abandoned mid-recovery for %d of %d pane(s) "+
+			"(chunk %d/%d of this enumeration) — the caller went away before they could be "+
+			"read, so those sessions are left unread, not counted as a capture failure",
+			stillUnread, len(chunk), chunkIdx+1, chunkCount)
+		return
+	}
+
 	if whole {
 		d.counters.incr(counterCaptureChunkFailed)
 	} else {
@@ -1864,7 +1929,6 @@ func (d *Driver) recoverUnreadPanes(ctx context.Context, into map[string]paneCap
 		"cause: %s; exit error: %v",
 		roundMs(first.wall), roundMs(first.slice), roundMs(first.remaining), roundMs(listWall),
 		first.cause, first.err)
-	stillUnread := len(unread) - pass.recovered
 	switch {
 	case stillUnread == 0:
 		what := fmt.Sprintf("empty for %d pane(s)", len(chunk))
@@ -1924,6 +1988,7 @@ func (d *Driver) runRecovery(ctx context.Context, into map[string]paneCapture,
 		switch {
 		case ctx.Err() != nil:
 			pass.stopped = "the call's budget is used up or its caller is gone"
+			pass.callerGone = callerWentAway(ctx)
 			return pass
 		case passCtx.Err() != nil:
 			pass.stopped = "the recovery pass's half of the budget is used up"
@@ -1937,6 +2002,11 @@ func (d *Driver) runRecovery(ctx context.Context, into map[string]paneCapture,
 		got, att := d.captureChunk(passCtx, piece, mark, len(queue)+1)
 		pass.invocations++
 		pass.last = att
+		if att.cause == captureCallerCancelled {
+			// This piece was cut short by the caller, not by the clock or the
+			// multiplexer: whatever it left unread is an abandonment (#546).
+			pass.callerGone = true
+		}
 		d.counters.incr(counterCaptureSplitInvocation)
 		for k, v := range got {
 			into[k] = v
@@ -1976,6 +2046,17 @@ const (
 	// parseable. This is the marker-corruption shape described in enumerate.
 	captureNoOutput = "no-output"
 )
+
+// callerWentAway reports whether ctx ended because its caller cancelled it
+// (a client disconnected, a subscription closed) rather than because the call's
+// own deadline ran out. The two are told apart the same way captureChunk's cause
+// tells them apart: a child context is done whenever its parent is, so only a
+// parent that was Cancelled — not one that DeadlineExceeded — is the caller
+// leaving. muster#546: work abandoned this way is not a driver malfunction and
+// is never counted or logged as one.
+func callerWentAway(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.Canceled)
+}
 
 // captureAttempt is what one batched capture invocation reports about
 // itself, beyond its output.

@@ -1,11 +1,13 @@
 package tmux
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -715,4 +717,226 @@ func mustDecode(t *testing.T, s string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// ---------------------------------------------------------------------------
+// An empty `since` read (muster #652)
+
+// writeBigRecord writes a conversation file of about `size` bytes in the shape
+// the runtime writes (many small text lines) and returns its path. It is built
+// for the cost test below, not for content.
+func writeBigRecord(t *testing.T, size int) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "conv-1.jsonl")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	line := user(t, 1, strings.Repeat("x", 500), nil) + "\n"
+	w := bufio.NewWriterSize(f, 1<<20)
+	for n := 0; n < size; n += len(line) {
+		if _, err := w.WriteString(line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A `since` read that finds nothing new answers empty from the cursor alone;
+// when a line arrives — in the conversation or in a sub-task the cursor follows
+// — the next read returns it (muster #652).
+func TestReadRecordCursor_AnEmptySinceReadFindsWhatArrives(t *testing.T) {
+	p := writeTurnsRecord(t, user(t, 1, "main", nil))
+	sub := writeSub(t, p, "a1", "task-1", false, time.Time{},
+		subUser(t, "a1", 2, "the prompt"), subAssistant(t, "a1", 3, textBlock("the answer")))
+
+	first, err := readRecordAt(p, "", 10, mustUTC(tsAt(10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(first); got != "text:user:main|text:user@task-1:the prompt|text:assistant@task-1:the answer" {
+		t.Fatalf("first = %s", got)
+	}
+
+	// Nothing appended: the read answers empty, with a cursor a client can poll
+	// with again.
+	poll, err := readRecordAt(p, first.Next, 10, mustUTC(tsAt(20)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(poll.Messages) != 0 {
+		t.Fatalf("an empty read returned %s", recs(poll))
+	}
+	if poll.Next == "" || poll.Format != fleet.RecordFormat {
+		t.Fatalf("empty page: Next=%q Format=%d", poll.Next, poll.Format)
+	}
+
+	// A line in the conversation is returned by the next read.
+	appendLine(t, p, user(t, 30, "more main", nil))
+	next, err := readRecordAt(p, poll.Next, 10, mustUTC(tsAt(40)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(next); got != "text:user:more main" {
+		t.Fatalf("after a main line: %s", got)
+	}
+
+	// A line in the sub-task the cursor follows is returned too.
+	appendLine(t, sub, subAssistant(t, "a1", 50, textBlock("more sub")))
+	next2, err := readRecordAt(p, next.Next, 10, mustUTC(tsAt(60)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(next2); got != "text:assistant@task-1:more sub" {
+		t.Fatalf("after a sub-task line: %s", got)
+	}
+}
+
+// The early return must not lose a sub-task line the full read would have caught
+// up with (muster #652 rework). A sub-task that was finished and old when the
+// cursor was issued is not named by it; resuming it while the conversation is
+// idle appends lines that the next reads must deliver. The first poll follows it
+// from its end (so what was already there is not re-delivered) and names it; each
+// later poll returns the line appended since. Answering "nothing new" on the
+// first poll would leave it unnamed, and every line after it would be lost.
+func TestReadRecordCursor_AResumedSubTaskIsNotLost(t *testing.T) {
+	p := writeTurnsRecord(t, user(t, 1, "main", nil))
+	sub := writeSub(t, p, "a1", "task-1", true, mustUTC(tsAt(1)),
+		subUser(t, "a1", 2, "the prompt"), subAssistant(t, "a1", 3, textBlock("the answer")))
+
+	first, err := readRecordAt(p, "", 10, mustUTC(tsAt(600)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(first); got != "text:user:main|text:user@task-1:the prompt|text:assistant@task-1:the answer" {
+		t.Fatalf("first = %s", got)
+	}
+	if names := cursorNames(t, first.Next); strings.Contains(names, "a1") {
+		t.Fatalf("a finished, old sub-task should not be named by the cursor: %q", names)
+	}
+
+	// The conversation stays idle; the sub-task is resumed and grows a line at a
+	// time, with a poll after each. Trunk returns nothing, r2, r3.
+	appendLine(t, sub, subAssistant(t, "a1", 10, textBlock("r1")))
+	poll, err := readRecordAt(p, first.Next, 10, mustUTC(tsAt(620)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(poll); got != "" {
+		t.Fatalf("the poll that resumes the sub-task should return nothing, got %s", got)
+	}
+	if names := cursorNames(t, poll.Next); !strings.Contains(names, "a1") {
+		t.Fatalf("the resumed sub-task should now be named by the cursor: %q", names)
+	}
+
+	appendLine(t, sub, subAssistant(t, "a1", 11, textBlock("r2")))
+	poll2, err := readRecordAt(p, poll.Next, 10, mustUTC(tsAt(640)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(poll2); got != "text:assistant@task-1:r2" {
+		t.Fatalf("after the second line: %s", got)
+	}
+
+	appendLine(t, sub, subAssistant(t, "a1", 12, textBlock("r3")))
+	poll3, err := readRecordAt(p, poll2.Next, 10, mustUTC(tsAt(660)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(poll3); got != "text:assistant@task-1:r3" {
+		t.Fatalf("after the third line: %s", got)
+	}
+}
+
+// A first-version cursor names no sub-task, so a full read must run to upgrade it
+// before an empty answer is allowed (muster #652 rework). Answering "nothing new"
+// from a legacy cursor leaves it legacy for every later poll, and each follows the
+// growing sub-task from its end again — so nothing written after the cursor was
+// issued is ever delivered. Trunk returns nothing, r1, r2.
+func TestReadRecordCursor_ALegacyCursorIsUpgradedBeforeAnsweringEmpty(t *testing.T) {
+	p := writeTurnsRecord(t, user(t, 1, "main", nil))
+	sub := writeSub(t, p, "a1", "task-1", false, time.Time{}, subUser(t, "a1", 2, "the prompt"))
+
+	// A legacy cursor at the conversation's end, with the conversation idle.
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := offsetCursor(recordCursorVersion, "conv-1", fi.Size())
+
+	poll, err := readRecordAt(p, legacy, 10, mustUTC(tsAt(600)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(poll); got != "" {
+		t.Fatalf("the upgrade poll should return nothing, got %s", got)
+	}
+	if names := cursorNames(t, poll.Next); !strings.Contains(names, "a1") {
+		t.Fatalf("the full read should have named the growing sub-task: %q", names)
+	}
+
+	appendLine(t, sub, subAssistant(t, "a1", 10, textBlock("r1")))
+	poll2, err := readRecordAt(p, poll.Next, 10, mustUTC(tsAt(620)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(poll2); got != "text:assistant@task-1:r1" {
+		t.Fatalf("after the first line: %s", got)
+	}
+
+	appendLine(t, sub, subAssistant(t, "a1", 11, textBlock("r2")))
+	poll3, err := readRecordAt(p, poll2.Next, 10, mustUTC(tsAt(640)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recs(poll3); got != "text:assistant@task-1:r2" {
+		t.Fatalf("after the second line: %s", got)
+	}
+}
+
+// An empty `since` read must be cheap: a stat of the conversation file, a
+// listing of the sub-task directory, and no scan — nothing but the conversation
+// file is opened (muster #652). The fixture is a 60 MB record and 20 sub-task
+// files; the budget is 10 ms at p95.
+func TestReadRecordCursor_AnEmptySinceReadIsUnderTenMilliseconds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("a 60 MB fixture")
+	}
+	p := writeBigRecord(t, 60<<20)
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("a%02d", i)
+		writeSub(t, p, id, "task-"+id, false, time.Time{},
+			subUser(t, id, 2, "prompt "+id), subAssistant(t, id, 3, textBlock("answer "+id)))
+	}
+	now := mustUTC(tsAt(100))
+	first, err := readRecordAt(p, "", 10, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every sub-task is still being written, so the cursor names all 20.
+	if names := cursorNames(t, first.Next); strings.Count(names, ",") != 19 {
+		t.Fatalf("the cursor names %q, want all 20 sub-tasks", names)
+	}
+
+	const runs = 200
+	durs := make([]time.Duration, runs)
+	for i := range durs {
+		start := time.Now()
+		pg, err := readRecordAt(p, first.Next, 10, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		durs[i] = time.Since(start)
+		if len(pg.Messages) != 0 {
+			t.Fatalf("an empty read returned %d messages", len(pg.Messages))
+		}
+	}
+	sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
+	if p95 := durs[(len(durs)*95)/100]; p95 > 10*time.Millisecond {
+		t.Fatalf("an empty since read took %v at p95, want under 10ms", p95)
+	}
 }
