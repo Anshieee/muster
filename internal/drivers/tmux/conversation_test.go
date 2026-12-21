@@ -13,6 +13,22 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 )
 
+// recordLines renders record lines the way the runtime writes them: one JSON
+// object per line.
+func recordLines(t *testing.T, lines []any) string {
+	t.Helper()
+	var b strings.Builder
+	for _, l := range lines {
+		raw, err := json.Marshal(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(raw)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
 // writeRecord lays down one record file the way the runtime does: a title
 // record first, carrying the session name and the identifier the file is
 // filed under, then a timestamped line that dates it.
@@ -27,13 +43,41 @@ func writeRecord(t *testing.T, root, cwd, id, title string, began time.Time) {
 		map[string]any{"type": "mode", "mode": "normal", "sessionId": id},
 		map[string]any{"type": "user", "sessionId": id, "timestamp": began.UTC().Format(time.RFC3339Nano)},
 	}
-	var b strings.Builder
-	for _, l := range lines {
-		raw, _ := json.Marshal(l)
-		b.Write(raw)
-		b.WriteString("\n")
+	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(recordLines(t, lines)), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(b.String()), 0o644); err != nil {
+}
+
+// writeRecordHead lays down only the top of a record file the runtime writes
+// FIRST — the title lines — with no dated line yet. It is the state a read can
+// arrive in before the first dated line is written (#671).
+func writeRecordHead(t *testing.T, root, cwd, id, title string) string {
+	t.Helper()
+	dir := filepath.Join(root, recordDirFor(cwd))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	lines := []any{
+		map[string]any{"type": "custom-title", "customTitle": title, "sessionId": id},
+		map[string]any{"type": "mode", "mode": "normal", "sessionId": id},
+	}
+	if err := os.WriteFile(path, []byte(recordLines(t, lines)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// appendRecordLine appends one line to a record file, the way the runtime
+// appends as the conversation proceeds.
+func appendRecordLine(t *testing.T, path string, line any) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(recordLines(t, []any{line})); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -203,5 +247,86 @@ func TestConversationSurvivesARename(t *testing.T) {
 	got := conversationOf(t, d, "alpha-renamed💬")
 	if got == nil || !got.Known || got.ID != "rec-alpha" {
 		t.Fatalf("the identifier must survive the rename that broke its key, got %+v", got)
+	}
+}
+
+// #671, the first Done-when. The runtime writes the title lines first and the
+// first dated line later, so a read that lands between them must not be kept:
+// caching it would leave the record undatable, a candidate for every later
+// session of that name, and — being the only record carrying the name — the
+// answer for all of them.
+func TestConversationUndatedRecordIsReadAgainAndNotResolved(t *testing.T) {
+	root := t.TempDir()
+	path := writeRecordHead(t, root, "/work/alpha", "rec-alpha", "alpha💬")
+	store := newConversationStore(root)
+
+	// The title lines exist but no dated line does: undated is unknown, not an
+	// answer.
+	if ref := store.derive("/work/alpha", "alpha💬", sessionStart); ref.Known {
+		t.Fatalf("an undated record must not resolve, got %+v", ref)
+	}
+
+	// The first dated line arrives, dating the record to an EARLIER session of
+	// the same name (before the session asking about it existed). A store that
+	// had cached the undated read would still see no date and refuse only as
+	// "undated"; a store that re-reads dates the record and rules it out. The
+	// two refusals are told apart by their evidence, which is why this asserts
+	// the elimination, not just that it is unknown.
+	appendRecordLine(t, path, map[string]any{"type": "user", "sessionId": "rec-alpha",
+		"timestamp": sessionStart.Add(-time.Hour).UTC().Format(time.RFC3339Nano)})
+	ref := store.derive("/work/alpha", "alpha💬", sessionStart)
+	if ref.Known {
+		t.Fatalf("a record dated before the session cannot be its own, got %+v", ref)
+	}
+	if !strings.Contains(ref.Evidence, "before") {
+		t.Errorf("the re-read record must be ruled out as older than the session, not left undated: %q", ref.Evidence)
+	}
+}
+
+// #671, the second Done-when. A session whose only candidate is undated reads
+// known: false with a reason — undated means it cannot be told apart from any
+// other record, so the honest answer is unknown.
+func TestConversationUndatedSoleCandidateIsUnknownWithAReason(t *testing.T) {
+	root := t.TempDir()
+	writeRecordHead(t, root, "/work/alpha", "rec-alpha", "alpha💬")
+	store := newConversationStore(root)
+
+	ref := store.derive("/work/alpha", "alpha💬", sessionStart)
+	if ref.Known {
+		t.Fatalf("an undated record is unknown, got %+v", ref)
+	}
+	if !strings.Contains(ref.Evidence, "no date") {
+		t.Errorf("the refusal must say the record carries no date: %q", ref.Evidence)
+	}
+}
+
+// #671, the cached-miss half the accept comment named: a file read before its
+// title line must not be remembered as untitled forever. A file with no
+// identifier or title yet is re-read, and once the title lines arrive it is a
+// candidate.
+func TestConversationRecordReadBeforeItsTitleIsReadAgain(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, recordDirFor("/work/alpha"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rec-alpha.jsonl")
+	// Only a mode line so far: no identifier, no title.
+	if err := os.WriteFile(path, []byte(`{"type":"mode","mode":"normal"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := newConversationStore(root)
+	if ref := store.derive("/work/alpha", "alpha💬", sessionStart); ref.Known {
+		t.Fatalf("a file with no title yet must not resolve, got %+v", ref)
+	}
+
+	// The title lines arrive: the same store must find them, not a remembered
+	// miss.
+	appendRecordLine(t, path, map[string]any{"type": "custom-title", "customTitle": "alpha💬", "sessionId": "rec-alpha"})
+	appendRecordLine(t, path, map[string]any{"type": "user", "sessionId": "rec-alpha",
+		"timestamp": sessionStart.Add(4 * time.Second).UTC().Format(time.RFC3339Nano)})
+	ref := store.derive("/work/alpha", "alpha💬", sessionStart)
+	if !ref.Known || ref.ID != "rec-alpha" {
+		t.Fatalf("after the title lines the record must resolve, got %+v", ref)
 	}
 }
