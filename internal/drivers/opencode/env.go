@@ -43,6 +43,17 @@ import (
 //   - OPENCODE_DISABLE_CLAUDE_CODE=1: by default opencode loads the user's
 //     Claude Code instructions and skills, which a session that asked for a
 //     clean environment did not ask for.
+//   - OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1 (muster #682): the runtime's own
+//     file watcher hangs about half of first turns. The runtime accepts the
+//     message, opens an empty assistant message and stops answering at 0% CPU;
+//     the wedge detector stops it ten minutes later and the turn is lost.
+//     Measured on runtime 1.19.6 (Linux, stub model, a new home and data
+//     directory per run, hung = silent 18 s after the message): 19 of 30 hung as
+//     the driver started it before this default, 0 of 46 with it. The driver
+//     handles no file.watcher.* event, so nothing is lost. Not measured on macOS
+//     or on 2.x (#575 repeats it before the variable is kept). The name is not
+//     an owned one: a sessionEnv entry or the create's env replaces it, e.g.
+//     with 0 to turn the watcher back on.
 //   - this machine's sessionEnv entries that apply (#94), then the create's own
 //     `env`, which wins over a non-required entry.
 //   - OPENCODE_SERVER_USERNAME and OPENCODE_SERVER_PASSWORD, last: the session's
@@ -230,6 +241,7 @@ func (d *Driver) buildEnv(dir string, extra map[string]string) []string {
 	m := scopedEnv(dir)
 	m["PATH"] = strings.Join(path, string(os.PathListSeparator))
 	m["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+	m["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] = "1"
 	if lang := os.Getenv("LANG"); lang != "" {
 		m["LANG"] = lang
 	}
