@@ -1,5 +1,7 @@
 package fleet
 
+import "encoding/json"
+
 // ClosedSession is the record a service keeps of one session after it ended
 // — a tombstone, read through GET /v1/sessions/closed (api-http.md §3.2).
 //
@@ -40,6 +42,16 @@ type ClosedSession struct {
 	// whose build predates the field simply omits it.
 	Agent AgentId `json:"agent,omitempty"`
 
+	// Labels are the caller-supplied facts the session carried at its last
+	// sighting (Session.Labels), copied so the record still answers "what was
+	// this session for" after it ended (muster #613). Same contract as the
+	// live field: opaque key/value pairs the service assigns no meaning to.
+	//
+	// Always written as an object — `{}` when the session carried none — via
+	// MarshalJSON below, so an absent `labels` key stays reserved for a service
+	// that predates the field, exactly as Session.Labels documents.
+	Labels map[string]string `json:"labels"`
+
 	// StartedAt is the same field the live record carries (§5.4's identity
 	// pairing with ID), copied from the last sighting. Absent when the
 	// runtime never reported it.
@@ -76,6 +88,18 @@ type ClosedSession struct {
 	// before any request was recorded — which is "not known", never zero.
 	// The session's start and end are the record's own StartedAt and ClosedAt.
 	Usage *ClosedUsage `json:"usage,omitempty"`
+}
+
+// MarshalJSON writes a ClosedSession with `labels` always present: `{}` when it
+// has none. See Labels for why absence has to stay reserved for a service that
+// predates the field.
+func (c ClosedSession) MarshalJSON() ([]byte, error) {
+	type wire ClosedSession
+	w := wire(c)
+	if w.Labels == nil {
+		w.Labels = map[string]string{}
+	}
+	return json.Marshal(w)
 }
 
 // ClosedUsage is a session's final cumulative usage, as its runtime reported

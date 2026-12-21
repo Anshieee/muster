@@ -375,6 +375,12 @@ type ClosedQuery struct {
 	// last one's closedAt, so a page never splits a run that closed at one
 	// instant. Zero or negative means no limit.
 	Limit int
+
+	// Labels keeps only records whose Labels carry every pair (muster #613).
+	// Local drivers ignore it — the records are kept by the service, not by a
+	// driver, so the service applies this itself. The remote driver forwards
+	// it so a peer narrows its own answer.
+	Labels map[string]string
 }
 
 // LabelRelayer is an OPTIONAL capability: a driver fronting a PEER that can

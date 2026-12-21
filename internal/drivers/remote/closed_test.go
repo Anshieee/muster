@@ -319,3 +319,125 @@ func TestFederatedClosedSessionsFromAPeerThatIgnoresTheBound(t *testing.T) {
 		t.Errorf("an old peer that answers is still ok; sources=%+v", got.Sources())
 	}
 }
+
+// closedLabels returns the labels of the record with id, or nil.
+func closedLabels(col fleet.Collection[fleet.ClosedSession], id string) map[string]string {
+	for _, c := range col.Items() {
+		if c.ID == id {
+			return c.Labels
+		}
+	}
+	return nil
+}
+
+func sameClosedLabels(a, b map[string]string) bool {
+	return len(a) == len(b) && fleet.MatchesLabels(a, b)
+}
+
+// A peer's closed-session labels travel with its records, and a label-filtered
+// fleet read forwards the filter and keeps only the records that match
+// (muster #613).
+func TestFederatedClosedSessionsCarryAndFilterThePeersLabels(t *testing.T) {
+	const token = "federation-token"
+	rows := peerClosedRows()                           // p5..p1, oldest closed first in the fixture's terms
+	rows[1].Labels = map[string]string{"issues": "12"} // p4
+	rows[3].Labels = map[string]string{"issues": "12"} // p2
+	var peer recordingClosedPeer
+	rd := New("peerbox", peer.serve(t, rows, true), WithDeadline(2*time.Second))
+	svcA := homeService(t, "homebox", "peerbox", rd)
+
+	// Unfiltered: the labels reach the caller with the record.
+	all, err := svcA.ListClosedSessions(context.Background(), fleetCaller(token), service.ScopeFleet, driver.ClosedQuery{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := closedLabels(all, "p4"); !sameClosedLabels(got, map[string]string{"issues": "12"}) {
+		t.Errorf("p4 labels = %v, want {issues:12}", got)
+	}
+
+	got, err := svcA.ListClosedSessions(context.Background(), fleetCaller(token), service.ScopeFleet,
+		driver.ClosedQuery{Labels: map[string]string{"issues": "12"}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closedIDs(got) != "p4,p2" {
+		t.Errorf("filtered read = %q, want p4,p2", closedIDs(got))
+	}
+	if !got.Complete() {
+		t.Errorf("both sources answered; want complete, sources=%+v", got.Sources())
+	}
+	if len(peer.queries) == 0 || peer.queries[len(peer.queries)-1].Get("label") != "issues:12" {
+		t.Errorf("peer was sent %+v, want label=issues:12", peer.queries)
+	}
+}
+
+// oldClosedPeer serves one closed record the way a build that predates
+// closed-session labels writes it: no `labels` key, and `label=` ignored.
+func oldClosedPeer(t *testing.T) string {
+	t.Helper()
+	raw, err := json.Marshal(fleet.ClosedSession{
+		SessionRef: fleet.SessionRef{Machine: "peerbox", ID: "old-1"},
+		Runtime:    "fake",
+		ClosedAt:   time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC),
+		ClosedBy:   fleet.ClosedByClose,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item map[string]any
+	if err := json.Unmarshal(raw, &item); err != nil {
+		t.Fatal(err)
+	}
+	delete(item, "labels")
+	body, err := json.Marshal(map[string]any{
+		"items":    []any{item},
+		"sources":  []fleet.SourceStatus{{Machine: "peerbox", Status: fleet.SourceOK, ObservedAt: time.Now()}},
+		"complete": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/sessions/closed", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// The mixed-version rule for a closed read: a peer that predates closed-session
+// labels ignores `label=` and answers with everything, none of it carrying the
+// key. That is neither a match nor an empty list — the source is degraded.
+func TestFilteredClosedReadFromAPeerThatPredatesLabelsIsDegraded(t *testing.T) {
+	const token = "federation-token"
+	rd := New("peerbox", oldClosedPeer(t), WithDeadline(2*time.Second))
+	svcA := homeService(t, "homebox", "peerbox", rd)
+
+	got, err := svcA.ListClosedSessions(context.Background(), fleetCaller(token), service.ScopeFleet,
+		driver.ClosedQuery{Labels: map[string]string{"issues": "12"}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Complete() || len(got.Items()) != 0 {
+		t.Errorf("complete=%v items=%+v, want a degraded source and no items", got.Complete(), got.Items())
+	}
+
+	// An unfiltered read from the same peer still works: nothing was asked of
+	// the field it does not carry.
+	unfiltered, err := svcA.ListClosedSessions(context.Background(), fleetCaller(token), service.ScopeFleet, driver.ClosedQuery{}, 0)
+	if err != nil || closedIDs(unfiltered) != "old-1" {
+		t.Fatalf("an unfiltered closed read from the same peer must still work: %v %+v", err, unfiltered.Items())
+	}
+
+	for _, src := range got.Sources() {
+		if src.Machine == "peerbox" {
+			if src.Status != fleet.SourceDegraded || src.Error == "" {
+				t.Errorf("want a degraded source with a reason, got %+v", src)
+			}
+			return
+		}
+	}
+	t.Fatalf("the peer contributed no SourceStatus; sources=%+v", got.Sources())
+}
