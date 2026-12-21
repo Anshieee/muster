@@ -361,6 +361,21 @@ pair and the service says nothing about it. Bounded to 16 pairs, keys of 1–128
 contain `:`, values of at most 128 bytes; a map outside those bounds is refused `invalid` naming the
 limit, never truncated. Labels may also be changed after creation (api-http.md §3.3, `labels`).
 
+**`done` is the one label key the service gives a meaning to** (muster #609). Its value is the
+caller's own signal, `<signal>@<RFC3339 time>` — the signals `wrap`, `shipped`, `verdict`, `intent`
+and `hub` — and it means **"this session's work is finished; nothing in it needs saving"**. It is set
+like any other label and is otherwise opaque, with one exception to the no-meaning rule above:
+**the service clears `done` when it accepts new input for the session** (api-http.md §3.3), because
+new input means new work. The clear is an ordinary label change, announced as `session.labels` with
+the resulting map. The service does this and no client can, because input from other callers and a
+send the service is holding (`deferred`) never pass through the client.
+
+The client side of the contract is symmetric: a sweep that closes idle sessions may close a session
+carrying `done` only once it has been quiet for the sweep's own **done window**, and it must ignore
+`done` when the session's last turn ended more than **15 minutes** after the label's time — that
+covers text typed straight into the terminal, which the service never sees as input. Every veto the
+sweep already applies still applies; `done` is one more reason to close, never an override.
+
 **`marker` is also reported back, read-only, as `marker` on `Session`** (muster #165). It is
 the marker this session's create carried **and** the resolved name ended in, recorded by the driver
 at the instant it applied it, so a consumer grouping sessions by type reads a fact instead of running

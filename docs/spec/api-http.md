@@ -2716,6 +2716,17 @@ under them; a refused write changes nothing. Send `?startedAt=` for rename's
 reason — labelling the wrong session succeeds silently and binds a stranger to
 somebody's work. Without it the write gets the weaker guarantee of the id alone.
 
+**`done` is the one label the service rewrites** (muster #609). It is set like any other —
+`POST …/labels` with `{"done": "<signal>@<RFC3339 time>"}` — and the service otherwise treats it as
+opaque. But when it **accepts new input** for the session it clears `done` and announces
+`session.labels` with the resulting map, like any other label change. "Accepts" is the outcome set
+`submitted`, `queued`, `delivered` and `deferred` (below): a refusal, a stall, an `unknown` or an
+`ended` accepted nothing and leaves `done` in place — new input means new work. A send relayed to a
+peer is cleared by the machine that owns the session, never by the relay; a driver-internal send (a
+title sync, finishing a stranded delivery, remote control) is not caller input and clears nothing.
+The client-side half of the contract — when a sweep may act on `done` — is session-abstraction.md
+§2.1.
+
 It needs the **`label` grant** (§5), not `rename`. Rename changes the handle
 every other caller addresses a session by; a label changes nothing anyone
 addresses anything by, and a session labelling *itself* once it knows its work
@@ -3022,6 +3033,13 @@ send it again.** What time will not fix stays `refused`: a `400`, a missing gran
 mismatch, a prompt answer whose screen changed — and so does a send whose meaning
 is bound to the composer as it is now (`submit: false`, `resumeIfStranded`,
 `replaceIfStranded`, `expect`).
+
+**Accepted input clears the `done` label** (muster #609). An outcome of `submitted`, `queued`,
+`delivered` or `deferred` means the service took the caller's text as new work, so it clears `done`
+on that session and announces `session.labels` with the resulting map (the labels route above;
+session-abstraction.md §2.1). `refused`, `stalled`, `unknown` and `ended` accepted nothing and leave
+the label where it was. A send relayed to a peer is cleared on the machine that owns the session,
+never by the relay.
 
 Each session has **one FIFO queue**, and a send to a session with an open hold
 goes behind it even when the session could take it now. The service releases the
