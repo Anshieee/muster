@@ -128,6 +128,13 @@ func fieldRows(typ reflect.Type, prefix string) map[string]string {
 			for k, v := range fieldRows(f.Type, path+".") {
 				out[k] = v
 			}
+		case reflect.Ptr:
+			out[path] = "object"
+			if f.Type.Elem().Kind() == reflect.Struct {
+				for k, v := range fieldRows(f.Type.Elem(), path+".") {
+					out[k] = v
+				}
+			}
 		case reflect.Slice:
 			out[path] = "array"
 			if f.Type.Elem().Kind() == reflect.Struct {

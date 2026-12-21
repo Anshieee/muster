@@ -12,6 +12,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/compat"
+	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 )
 
@@ -19,7 +20,8 @@ import (
 // runtime against this service's assumptions and prints a versioned report.
 // The contract — report, catalogue, exit codes — is docs/compat.md and
 // internal/compat; the checks themselves live beside the driver code they
-// exercise (internal/drivers/tmux/compat*.go).
+// exercise (internal/drivers/tmux/compat*.go and
+// internal/drivers/opencode/compat*.go), one suite per runtime.
 
 // compatDefaultTimeout bounds a whole run. A full run costs a handful of model
 // turns and a few minutes; this is the ceiling, not the expectation.
@@ -29,24 +31,34 @@ const compatDefaultTimeout = 20 * time.Minute
 // output and exit codes without a runtime.
 var runCompatFn = tmux.RunCompat
 
+// runOpencodeCompatFn is the opencode checker, the same seam for the HTTP
+// runtime.
+var runOpencodeCompatFn = opencode.RunCompat
+
 func usageCompat() string {
 	return strings.Join([]string{
 		"usage: muster compat --claude <absolute path to a claude binary> [--json]",
+		"                    |  --opencode <absolute path to an opencode binary> [--json]",
 		"                           [--pack <dir>] [--only <id[,id…]>] [--timeout <duration>]",
 		"",
 		"Checks a CANDIDATE build of the agent runtime against the assumptions this service",
-		"makes about it, in a private multiplexer server that never touches the service's",
-		"own sessions, and prints a versioned report. It only reports: installing, pinning",
-		"and promoting a build are the caller's decision.",
+		"makes about it and prints a versioned report. The claude runtime is checked in a",
+		"private multiplexer server that never touches the service's own sessions; the",
+		"opencode runtime is checked by driving its own HTTP server. It only reports:",
+		"installing, pinning and promoting a build are the caller's decision.",
 		"",
-		"  --claude PATH   the candidate, launched by this absolute path — never looked up",
-		"                  on PATH (required)",
+		"  --claude PATH   the candidate claude binary, launched by this absolute path —",
+		"                  never looked up on PATH",
+		"  --opencode PATH the candidate opencode binary, launched by this absolute path —",
+		"                  never looked up on PATH",
 		"  --json          print the schema 1 report as JSON instead of a table",
 		"  --pack DIR      save the raw evidence each check produced (a new or empty",
 		"                  directory; captures are redacted)",
 		"  --only IDS      run only these check IDs (comma-separated); the report is then a",
 		"                  partial run, not a certification",
 		"  --timeout D     overall limit for the whole run (default 20m)",
+		"",
+		"Exactly one of --claude and --opencode is required.",
 		"",
 		"Exit codes: 0 every must check passed · 1 a must check failed · 2 could not certify",
 		"(a must check could not run) or a bad invocation. Progress goes to stderr.",
@@ -73,6 +85,7 @@ func runCompat(args []string, getenv func(string) string, stdout, stderr io.Writ
 		}
 	}()
 	opts := tmux.CompatOptions{Getenv: getenv, Log: stderr}
+	oopts := opencode.CompatOptions{Getenv: getenv, Log: stderr}
 	timeout := compatDefaultTimeout
 	asJSON := false
 
@@ -111,6 +124,12 @@ func runCompat(args []string, getenv func(string) string, stdout, stderr io.Writ
 				return bad("--claude needs a value")
 			}
 			opts.Claude = v
+		case "--opencode":
+			v, ok := value()
+			if !ok || v == "" {
+				return bad("--opencode needs a value")
+			}
+			oopts.Bin = v
 		case "--pack":
 			v, ok := value()
 			if !ok || v == "" {
@@ -140,14 +159,21 @@ func runCompat(args []string, getenv func(string) string, stdout, stderr io.Writ
 			return bad("unknown argument %q", a)
 		}
 	}
-	if opts.Claude == "" {
-		return bad("--claude is required")
+	if opts.Claude != "" && oopts.Bin != "" {
+		return bad("--claude and --opencode are mutually exclusive")
+	}
+	if opts.Claude == "" && oopts.Bin == "" {
+		return bad("--claude or --opencode is required")
 	}
 	b := fleet.SelfBuild()
-	opts.Build = compat.Build{Commit: b.Revision, Modified: b.Modified}
+	build := compat.Build{Commit: b.Revision, Modified: b.Modified}
 	if b.Version != nil {
-		opts.Build.Version = *b.Version
+		build.Version = *b.Version
 	}
+	opts.Build = build
+	oopts.Build = build
+	oopts.Only = opts.Only
+	oopts.PackDir = opts.PackDir
 
 	// The driver logs through the standard logger; one line of it is expected in
 	// every run (the trust seeder refusing the deliberately untrusted directory).
@@ -167,7 +193,13 @@ func runCompat(args []string, getenv func(string) string, stdout, stderr io.Writ
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	rep, err := runCompatFn(ctx, opts)
+	var rep compat.Report
+	var err error
+	if oopts.Bin != "" {
+		rep, err = runOpencodeCompatFn(ctx, oopts)
+	} else {
+		rep, err = runCompatFn(ctx, opts)
+	}
 	if rep.Schema != 0 {
 		if asJSON {
 			if werr := compat.WriteJSON(stdout, rep); werr != nil {

@@ -102,10 +102,19 @@ type Result struct {
 // claude.version, checks[].id, checks[].pass, checks[].detail and pass.
 // Everything else is additive.
 type Report struct {
-	Schema     int       `json:"schema"`
-	Claude     Candidate `json:"claude"`
-	ColabFleet Build     `json:"colabFleet"`
-	Checks     []Result  `json:"checks"`
+	Schema int `json:"schema"`
+	// Runtime names the runtime this run checked: "opencode" for the HTTP
+	// driver, absent (the claude terminal runtime) for the one this command
+	// shipped with. Additive; a caller that predates it reads a claude run.
+	Runtime string `json:"runtime,omitempty"`
+	// Claude is the candidate that was checked. Required core: a run that
+	// checks the opencode runtime leaves it empty and names its candidate in
+	// Opencode instead.
+	Claude Candidate `json:"claude"`
+	// Opencode is the candidate when Runtime is "opencode". Additive.
+	Opencode   *Candidate `json:"opencode,omitempty"`
+	ColabFleet Build      `json:"colabFleet"`
+	Checks     []Result   `json:"checks"`
 	// Turns is the number of model turns the run spent. Synthetic,
 	// nonce-tagged prompts only.
 	Turns int `json:"turns"`
@@ -115,6 +124,16 @@ type Report struct {
 	// is a partial run, not a certification.
 	Only       []string `json:"only,omitempty"`
 	DurationMs int64    `json:"durationMs"`
+}
+
+// CheckedCandidate returns the candidate this report describes: the opencode
+// candidate for an opencode run, else the claude one. It is what the human
+// form prints as "candidate".
+func (r Report) CheckedCandidate() Candidate {
+	if r.Opencode != nil {
+		return *r.Opencode
+	}
+	return r.Claude
 }
 
 // Finalize makes a Report internally consistent: it stamps the schema,

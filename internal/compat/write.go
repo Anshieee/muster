@@ -20,9 +20,10 @@ func WriteJSON(w io.Writer, r Report) error {
 // It states plainly when the run was partial, because a partial pass is not a
 // certification.
 func WriteText(w io.Writer, r Report) {
-	fmt.Fprintf(w, "candidate  %s  version %s\n", r.Claude.Path, r.Claude.Version)
-	if r.Claude.Sha256 != "" {
-		fmt.Fprintf(w, "           sha256 %s  arch %s\n", r.Claude.Sha256, r.Claude.Arch)
+	cand := r.CheckedCandidate()
+	fmt.Fprintf(w, "candidate  %s  version %s\n", cand.Path, cand.Version)
+	if cand.Sha256 != "" {
+		fmt.Fprintf(w, "           sha256 %s  arch %s\n", cand.Sha256, cand.Arch)
 	}
 	fmt.Fprintf(w, "checked by muster %s\n\n", describeBuild(r.ColabFleet))
 	for _, c := range r.Checks {
