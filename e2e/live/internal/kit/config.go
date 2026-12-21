@@ -1,0 +1,278 @@
+package kit
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// The environment this harness reads. Only MUSTER_E2E_LIVE gates a run; the
+// rest configure it. Per-machine and per-runtime keys are derived from the
+// machine and runtime ids the service reports, so they are documented as
+// `<ID>` and `<RUNTIME>` here rather than enumerated.
+const (
+	EnvLive      = "MUSTER_E2E_LIVE"
+	EnvURL       = "MUSTER_E2E_URL"
+	EnvTokenFile = "MUSTER_E2E_TOKEN_FILE"
+	EnvReportDir = "MUSTER_E2E_REPORT_DIR"
+	EnvTier      = "MUSTER_E2E_TIER"
+	EnvExpect    = "MUSTER_E2E_EXPECT"
+	EnvSweepAge  = "MUSTER_E2E_SWEEP_AGE"
+
+	envPrefix    = "MUSTER_E2E_"
+	envModel_    = envPrefix + "MODEL_"
+	envVersion_  = envPrefix + "VERSION_"
+	defaultToken = ".config/muster/agents/muster-e2e.token"
+	defaultTier  = "smoke"
+	defaultSweep = 90 * time.Minute
+	tierSmoke    = "smoke"
+	tierFull     = "full"
+	machineTOKEN = "_TOKEN_FILE"
+	machineCWD   = "_CWD"
+	machineURL   = "_URL"
+	machineSSH   = "_SSH"
+	machineOS    = "_OS"
+)
+
+// MachineConfig is the per-machine configuration a run may carry. Every field
+// is optional; an absent one degrades a check to a reasoned skip rather than
+// failing, except where a cell cannot run without it.
+type MachineConfig struct {
+	// Key is the normalised form of the machine id the fields were read under.
+	Key       string
+	CWD       string // an existing, writable scratch base on that machine
+	URL       string // that machine's own service
+	TokenFile string // the credential for that machine's own service
+	SSH       string // an ssh destination for remote work
+	OS        string // "linux" or "darwin", else empty (asked for where possible)
+}
+
+// Config is everything the harness was told. It is read once and needs no
+// service, so its parsing is tested in the ordinary gate.
+type Config struct {
+	Enabled   bool
+	URL       string
+	TokenFile string
+	ReportDir string
+	Tier      string
+	Expect    []string // expected peer machine ids; empty means all
+	SweepAge  time.Duration
+	RunID     string
+
+	machines map[string]MachineConfig // keyed by NormalizeID(machine id)
+	models   map[string]string        // keyed by NormalizeID(runtime id)
+	versions map[string]string        // keyed by NormalizeID(id)+"_"+NormalizeID(runtime)
+}
+
+// LoadConfig reads the harness configuration from a `KEY=VALUE` environment
+// (os.Environ's shape). now stamps the run id. It errors when a mandatory
+// value is absent or a duration does not parse; it does not touch the network
+// or the filesystem beyond nothing, so it is safe and fast to unit-test.
+func LoadConfig(environ []string, now time.Time) (*Config, error) {
+	env := make(map[string]string, len(environ))
+	for _, kv := range environ {
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			env[kv[:i]] = kv[i+1:]
+		}
+	}
+
+	cfg := &Config{
+		Enabled: env[EnvLive] == "1",
+		Tier:    env[EnvTier],
+		RunID:   RunID(now),
+	}
+	if cfg.Tier == "" {
+		cfg.Tier = defaultTier
+	}
+	if cfg.Tier != tierSmoke && cfg.Tier != tierFull {
+		return nil, fmt.Errorf("%s must be %q or %q, got %q", EnvTier, tierSmoke, tierFull, cfg.Tier)
+	}
+	cfg.URL = strings.TrimSpace(env[EnvURL])
+	cfg.TokenFile = env[EnvTokenFile]
+	if cfg.TokenFile == "" {
+		cfg.TokenFile = "~/" + defaultToken
+	}
+	cfg.Expect = splitCSV(env[EnvExpect])
+
+	age := env[EnvSweepAge]
+	if age == "" {
+		cfg.SweepAge = defaultSweep
+	} else {
+		d, err := time.ParseDuration(age)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", EnvSweepAge, err)
+		}
+		if d <= 0 {
+			return nil, fmt.Errorf("%s must be positive, got %q", EnvSweepAge, age)
+		}
+		cfg.SweepAge = d
+	}
+
+	cfg.ReportDir = env[EnvReportDir]
+	if cfg.ReportDir == "" {
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return nil, fmt.Errorf("report dir: %w", err)
+		}
+		cfg.ReportDir = filepath.Join(cache, "muster-e2e", cfg.RunID)
+	}
+
+	cfg.machines = map[string]MachineConfig{}
+	cfg.models = map[string]string{}
+	cfg.versions = map[string]string{}
+	for key, value := range env {
+		if !strings.HasPrefix(key, envPrefix) {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(key, envModel_):
+			rt := strings.TrimPrefix(key, envModel_)
+			if rt != "" {
+				cfg.models[rt] = value
+			}
+			continue
+		case strings.HasPrefix(key, envVersion_):
+			rest := strings.TrimPrefix(key, envVersion_)
+			if rest != "" {
+				cfg.versions[rest] = value
+			}
+			continue
+		}
+		id, suffix, ok := splitMachineKey(key)
+		if !ok {
+			continue
+		}
+		mc := cfg.machines[id]
+		mc.Key = id
+		switch suffix {
+		case machineCWD:
+			mc.CWD = value
+		case machineURL:
+			mc.URL = value
+		case machineTOKEN:
+			mc.TokenFile = value
+		case machineSSH:
+			mc.SSH = value
+		case machineOS:
+			mc.OS = value
+		}
+		cfg.machines[id] = mc
+	}
+	return cfg, nil
+}
+
+// LoadConfigFromOS is LoadConfig against the process environment.
+func LoadConfigFromOS(now time.Time) (*Config, error) {
+	return LoadConfig(os.Environ(), now)
+}
+
+// NormalizeID is the one rule that turns a machine or runtime id into the
+// upper-case, underscore-separated form its environment keys use.
+func NormalizeID(id string) string {
+	var b strings.Builder
+	b.Grow(len(id))
+	for _, r := range strings.ToUpper(id) {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+// splitMachineKey recovers the normalised id and the field suffix from a
+// per-machine environment key. The longest suffixes are tried first so
+// `_TOKEN_FILE` is not read as `_FILE`.
+func splitMachineKey(key string) (id, suffix string, ok bool) {
+	rest := strings.TrimPrefix(key, envPrefix)
+	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS} {
+		if strings.HasSuffix(rest, s) {
+			id = strings.TrimSuffix(rest, s)
+			if id != "" {
+				return id, s, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// Machine returns the configuration for a machine id, whether or not any key
+// was set for it.
+func (c *Config) Machine(id string) MachineConfig {
+	if c == nil {
+		return MachineConfig{}
+	}
+	mc, ok := c.machines[NormalizeID(id)]
+	if !ok {
+		mc.Key = NormalizeID(id)
+	}
+	return mc
+}
+
+// Model returns the model named for a runtime, if any.
+func (c *Config) Model(runtime string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	v, ok := c.models[NormalizeID(runtime)]
+	return v, ok
+}
+
+// Version returns the fixture version named for `<ID>_<RUNTIME>`, if any.
+func (c *Config) Version(machine, runtime string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	v, ok := c.versions[NormalizeID(machine)+"_"+NormalizeID(runtime)]
+	return v, ok
+}
+
+// ResolveMachines maps the machine ids the service reported to their
+// configuration. Two ids that normalise to the same key is a configuration
+// error: their fields cannot be told apart, so half a run would silently use
+// the wrong machine's settings.
+func (c *Config) ResolveMachines(ids []string) (map[MachineID]MachineConfig, error) {
+	seen := map[string]string{}
+	out := make(map[MachineID]MachineConfig, len(ids))
+	for _, id := range ids {
+		key := NormalizeID(id)
+		if other, dup := seen[key]; dup && other != id {
+			return nil, fmt.Errorf("machine ids %q and %q share the environment key %q", other, id, key)
+		}
+		seen[key] = id
+		out[MachineID(id)] = c.Machine(id)
+	}
+	return out, nil
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ExpandHome resolves a leading `~/` against home. An empty home leaves the
+// path unchanged, which surfaces as a plain not-found later, not a crash.
+func ExpandHome(path, home string) string {
+	if home == "" {
+		return path
+	}
+	if path == "~" {
+		return home
+	}
+	if strings.HasPrefix(path, "~/") {
+		return filepath.Join(home, path[2:])
+	}
+	return path
+}
