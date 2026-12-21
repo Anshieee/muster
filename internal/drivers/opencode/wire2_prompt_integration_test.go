@@ -4,8 +4,17 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	fleet "github.com/futurelastic/muster"
 )
 
 // muster #698: this part's clauses against a REAL 2.x server. The prompt path
@@ -19,15 +28,229 @@ import (
 //	FLEET_OPENCODE_INTEGRATION=1     the family gate
 //	FLEET_OPENCODE_V2_BIN=<path>     a 2.x binary (the recorded run used 2.6.6)
 //
-// Two shapes the ADR names are NOT measured by the probe (they are skipped in
-// testdata/v2): the instruction entry's own read-back, and the interrupt's
-// response body. The tests below say which of their assertions rest on a
-// measured shape and which on the ADR alone, so a red here is not mistaken for a
-// bad test.
+// What each test rests on was measured on 2.6.6 (the rework's own run): the
+// agent's prompt and the context text both reach the model's system message, the
+// context wrapped as `<context key="context">…</context>`; the instruction entry
+// reads back as `{"data":[{"key":"context","value":"…"}]}`, and any other answer
+// FAILS here rather than skipping; a prompt that carries no context clears the
+// entry and tells the model to disregard it; and the interrupt answers the
+// recorded fixture's 200 `{"interrupted":true}` (testdata/v2/abort.json).
+//
+// The model recorder (v2RecModel, below) is this file's own, so no other part's
+// test file changes. It stands in for the model provider and records the message
+// the runtime sends it; the same stub also answers the `subagent` call the busy
+// test needs.
 
-// v2PromptServer is the raw-call view of the started runtime: the driver-started
-// server helpers (v2OK, v2Poll, v2Call, v2Create2x, v2WaitIdle2x) take a *server,
-// and a shared server pointed at the runtime is all they need.
+// ---- the recording model provider ---------------------------------------------
+
+// v2RecModel is an OpenAI-compatible chat-completions endpoint on loopback that
+// records what the runtime sends it and answers by a marker in the last user
+// message:
+//
+//	SUBAGENT:<json>  a `subagent` tool call whose arguments are <json>, so the
+//	                 runtime delegates to a child session (whose own prompt comes
+//	                 from the arguments) — only when no tool result has come back
+//	SLOW             one word every 500 ms for half a minute, so a turn stays open
+//	anything else    the text "done ok"
+//
+// A request that carries a tool result gets the text answer, as with a real model.
+type v2RecModel struct {
+	*httptest.Server
+	mu   sync.Mutex
+	seen []v2RecRequest
+}
+
+// v2RecRequest is one request the runtime made to the model, kept for the
+// assertions: the joined system messages, every message joined, the last user
+// text (the marker carrier) and whether a tool result was present.
+type v2RecRequest struct {
+	system  string
+	all     string
+	last    string
+	toolRes bool
+}
+
+func newV2RecModel(t *testing.T) *v2RecModel {
+	t.Helper()
+	m := &v2RecModel{}
+	m.Server = httptest.NewServer(http.HandlerFunc(m.handle))
+	t.Cleanup(m.Close)
+	return m
+}
+
+func (m *v2RecModel) note(req v2RecRequest) {
+	m.mu.Lock()
+	m.seen = append(m.seen, req)
+	m.mu.Unlock()
+}
+
+func (m *v2RecModel) snapshot() []v2RecRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]v2RecRequest(nil), m.seen...)
+}
+
+// waitFor polls until a recorded request satisfies ok, or the limit runs out.
+// what names the request being waited for in the failure.
+func (m *v2RecModel) waitFor(t *testing.T, limit time.Duration, what string, ok func(v2RecRequest) bool) v2RecRequest {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		for _, req := range m.snapshot() {
+			if ok(req) {
+				return req
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the model was never sent %s in %s; it saw %d request(s):\n%s",
+				what, limit, len(m.snapshot()), m.dump())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// dump renders every recorded request, trimmed, for a failure message.
+func (m *v2RecModel) dump() string {
+	var b strings.Builder
+	for i, req := range m.snapshot() {
+		fmt.Fprintf(&b, "#%d tool_result=%v\n  system: %s\n  all: %s\n",
+			i, req.toolRes, truncate([]byte(req.system), 400), truncate([]byte(req.all), 600))
+	}
+	return b.String()
+}
+
+func (m *v2RecModel) handle(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	_ = json.NewDecoder(req.Body).Decode(&body)
+	var system, all, last string
+	hasToolResult := false
+	for _, msg := range body.Messages {
+		text := v2RecText(msg.Content)
+		all += text + "\n"
+		switch msg.Role {
+		case "system":
+			system += text + "\n"
+		case "tool":
+			hasToolResult = true
+		case "user":
+			last = text
+		}
+	}
+	m.note(v2RecRequest{system: system, all: all, last: last, toolRes: hasToolResult})
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	fl, _ := w.(http.Flusher)
+	done := func() {
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+	chunk := func(delta map[string]any, finish any) bool {
+		o := map[string]any{"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m",
+			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
+		raw, _ := json.Marshal(o)
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
+			return false
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		return true
+	}
+
+	switch {
+	case !hasToolResult && strings.Contains(last, "SUBAGENT:"):
+		// The delegation the busy test needs: the runtime runs `subagent` with
+		// these arguments, which makes a child session whose own prompt is the
+		// arguments' `prompt` (there "SLOW work", so the child's turn stays open).
+		spec := strings.TrimSpace(last[strings.Index(last, "SUBAGENT:")+len("SUBAGENT:"):])
+		var args any
+		_ = json.Unmarshal([]byte(spec), &args)
+		raw, _ := json.Marshal(args)
+		chunk(map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
+			"index": 0, "id": "call_1", "type": "function", "function": map[string]any{"name": "subagent", "arguments": ""}}}}, nil)
+		for i := 0; i < len(raw); i += 20 {
+			end := i + 20
+			if end > len(raw) {
+				end = len(raw)
+			}
+			chunk(map[string]any{"tool_calls": []any{map[string]any{"index": 0, "function": map[string]any{"arguments": string(raw[i:end])}}}}, nil)
+		}
+		chunk(map[string]any{}, "tool_calls")
+		done()
+	case strings.Contains(last, "SLOW"):
+		chunk(map[string]any{"role": "assistant", "content": ""}, nil)
+		for i := 0; i < 60; i++ {
+			if !chunk(map[string]any{"content": fmt.Sprintf("w%d ", i)}, nil) {
+				return
+			}
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-req.Context().Done():
+				return
+			}
+		}
+		chunk(map[string]any{}, "stop")
+		done()
+	default:
+		chunk(map[string]any{"role": "assistant", "content": "done"}, nil)
+		chunk(map[string]any{"content": " ok"}, nil)
+		chunk(map[string]any{}, "stop")
+		done()
+	}
+}
+
+// v2RecText reads a chat message's content, which is a string or a list of parts.
+func v2RecText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var b strings.Builder
+		for _, p := range parts {
+			b.WriteString(p.Text)
+		}
+		return b.String()
+	}
+	return ""
+}
+
+// v2RecEnv is the environment a driver-started 2.x session needs for the recorder
+// to be its model provider. It mirrors v2StubEnv but points at the recorder (the
+// stub's own Server cannot be reassigned without leaking its listener).
+func v2RecEnv(t *testing.T, rec *v2RecModel) map[string]string {
+	t.Helper()
+	cfg := map[string]any{
+		"provider": map[string]any{"stub": map[string]any{
+			"npm": "@ai-sdk/openai-compatible", "name": "stub",
+			"options": map[string]any{"baseURL": rec.URL + "/v1", "apiKey": "x"},
+			"models": map[string]any{"m": map[string]any{"name": "m", "tool_call": true,
+				"limit": map[string]any{"context": 100000, "output": 4000}}},
+		}},
+		"model": "stub/m", "small_model": "stub/m",
+	}
+	raw, _ := json.Marshal(cfg)
+	return map[string]string{
+		"OPENCODE_CONFIG_CONTENT":     string(raw),
+		"OPENCODE_DISABLE_AUTOUPDATE": "1",
+	}
+}
+
+// ---- raw-call helpers over an already-started runtime -------------------------
+
+// v2PromptServer is the raw-call view of a directly-started runtime: the helpers
+// (v2OK, v2Poll, v2Call, v2Create2x, v2WaitIdle2x) take a *server, and a shared
+// server pointed at the runtime is all they need.
 func v2PromptServer(r *v2Runtime) *server {
 	return &server{baseURL: r.base, username: v2User, password: v2Password}
 }
@@ -48,130 +271,253 @@ func v2PromptDriver(t *testing.T, r *v2Runtime) *Driver {
 	return d
 }
 
-// v2FirstAgent is the name of the first agent the runtime lists, so the test does
-// not assume a particular built-in agent exists.
-func v2FirstAgent(t *testing.T, raw []byte) string {
+// v2ActiveIDs reads the runtime's active map: the ids of the sessions it is
+// running right now.
+func v2ActiveIDs(t *testing.T, srv *server) map[string]bool {
 	t.Helper()
-	for _, e := range v2Array(raw) {
-		if m, ok := e.(map[string]any); ok {
-			if n, ok := m["name"].(string); ok && n != "" {
-				return n
-			}
+	out := map[string]bool{}
+	if d, ok := jsonGet(v2OK(t, srv, "GET", "/api/session/active", nil), "data").(map[string]any); ok {
+		for id := range d {
+			out[id] = true
 		}
 	}
-	return ""
+	return out
 }
 
-// TestV2Wire_PromptSetsTheAgentAndRunsTheTurn proves this part's prompt path end
-// to end on a real 2.x server: sendPrompt sets the session's agent, then sends the
-// flat `{text}` prompt on `/api/session/{id}/prompt`, and the turn runs to idle.
-//
-// The agent's landing on the session is a MEASURED shape (GET /api/session/{id}
-// carries `agent`; docs/adr/575 §3). The turn running proves the flattened body
-// and the `prompt_async` → `prompt` move were accepted by the real route.
-func TestV2Wire_PromptSetsTheAgentAndRunsTheTurn(t *testing.T) {
+// ---- 1. the agent and the context reach the model -----------------------------
+
+// TestV2Wire_AgentAndContextReachTheModel proves this part's two session-state
+// writes end to end on a real 2.x server: sendPrompt sets the session's agent
+// (POST /api/session/{id}/agent) and its context (PUT .../instructions/entries/context),
+// then sends the flat `{text}` prompt, and BOTH land in the system message the
+// model is given. The server is started THROUGH the driver, so it has cleared
+// its configuration window before the agent is asked for (ADR §2) — a raw start
+// races that window and lists no agent.
+func TestV2Wire_AgentAndContextReachTheModel(t *testing.T) {
 	bin := requireV2Probe(t)
-	stub := newV2Stub(t)
-	r := startV2(t, stub, v2Opts{bin: bin})
-	if _, ok := r.ready(60 * time.Second); !ok {
-		t.Fatalf("the real 2.x server did not become ready; log:\n%s", readLog(r.log))
-	}
-	srv := v2PromptServer(r)
-	d := v2PromptDriver(t, r)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
 
-	id := v2Create2x(t, srv, r.work)
-	agent := v2FirstAgent(t, v2OK(t, srv, "GET", "/api/agent", nil))
-	if agent == "" {
-		t.Fatal("the runtime listed no agent, so the session-state set has nothing to name")
-	}
+	// A persona agent whose prompt is unmistakable, so finding it in the system
+	// message is the operator agent's doing and not a default prompt.
+	const personaMarker = "PERSONA-PROMPT-MARKER you are the wire2 persona"
+	agents := writeAgentsFile(t, `{"agent":{"persona":{"description":"the wire2 persona","mode":"primary","prompt":"`+personaMarker+`"}}}`)
 
-	// Set the agent, put the context entry, then prompt — all on the driver's own
-	// 2.x path.
-	if err := d.sendPrompt(ctx, d.shared, id, "hello", agent, "you are a coder"); err != nil {
+	rec := newV2RecModel(t)
+	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(agents))
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "agent and context",
+		Env:  v2RecEnv(t, rec),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	id := v2Create2x(t, srv, cwd)
+
+	const contextMarker = "CONTEXT-REACHES-THE-MODEL"
+	if err := d.sendPrompt(ctx, srv, id, "hello", "persona", contextMarker); err != nil {
 		t.Fatalf("sendPrompt through the seam: %v", err)
 	}
 
-	back, _ := jsonGet(v2OK(t, srv, "GET", "/api/session/"+id, nil), "data").(map[string]any)
-	if back["agent"] != agent {
-		t.Errorf("the session's agent = %v, want %q (the agent route did not make it session state)", back["agent"], agent)
+	// The one request the model gets for this turn carries both session-state
+	// writes in its system message.
+	req := rec.waitFor(t, 90*time.Second, "the agent's prompt and the context", func(req v2RecRequest) bool {
+		return strings.Contains(req.system, personaMarker) && strings.Contains(req.system, contextMarker)
+	})
+	for _, want := range []string{personaMarker, `<context key="context">`, contextMarker, `</context>`} {
+		if !strings.Contains(req.system, want) {
+			t.Errorf("the model's system message does not carry %q:\n%s", want, truncate([]byte(req.system), 1500))
+		}
 	}
-
-	// The prompt was accepted and the turn ends.
-	v2WaitIdle2x(t, srv, id, 90*time.Second)
 }
 
-// TestV2Wire_PromptContextEntryIsSetAndCleared drives the context half of the
-// exception. It reads the instruction entry back through the ADR's route, which
-// the probe did not measure, so it skips that half rather than failing when the
-// binary serves the entry list elsewhere.
-func TestV2Wire_PromptContextEntryIsSetAndCleared(t *testing.T) {
+// ---- 2. a parent whose subagent runs reads busy -------------------------------
+
+// TestV2Wire_BusyWhileASubagentRuns proves the clause #698 owns end to end: while
+// a session's subagent runs, the parent reads working and not idle even though the
+// parent itself is ABSENT from the runtime's active map (which lists only running
+// sessions, ADR §3). The stub answers the first prompt with a `subagent` tool call,
+// so the runtime makes a child session whose own turn the stub keeps open; between
+// the child appearing and it ending, the parent is away from the map but its
+// subagent is running.
+//
+// The window is real and short (0.2 s to 8.2 s as measured), so the parent is
+// marked seen by hand — it was created on the raw route, not through Create — and
+// readState/idleNow are called at once, once the map holds the child and not the
+// parent. idleNow is NOT called after the child ends: it needs GET /permission,
+// which #697 registers.
+func TestV2Wire_BusyWhileASubagentRuns(t *testing.T) {
 	bin := requireV2Probe(t)
-	stub := newV2Stub(t)
-	r := startV2(t, stub, v2Opts{bin: bin})
-	if _, ok := r.ready(60 * time.Second); !ok {
-		t.Fatalf("the real 2.x server did not become ready; log:\n%s", readLog(r.log))
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+
+	rec := newV2RecModel(t)
+	d, _ := v2LaunchDriver(t, bin)
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "busy while a subagent runs",
+		Env:  v2RecEnv(t, rec),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
 	}
-	srv := v2PromptServer(r)
-	d := v2PromptDriver(t, r)
-	ctx := context.Background()
+	parent := v2Create2x(t, srv, cwd)
+	// The stub turns this into a `subagent` call; the child's own prompt is
+	// "SLOW work", so the child's turn stays open for the whole measurement.
+	v2Prompt2x(t, srv, parent, `SUBAGENT:{"agent":"general","description":"busy probe","prompt":"SLOW work"}`)
 
-	id := v2Create2x(t, srv, r.work)
+	// Wait for the window: the active map holds a child and NOT the parent.
+	var child string
+	v2Poll(t, srv, "/api/session/active", 90*time.Second, func(raw []byte) bool {
+		active := map[string]bool{}
+		if data, ok := jsonGet(raw, "data").(map[string]any); ok {
+			for id := range data {
+				active[id] = true
+			}
+		}
+		if active[parent] {
+			return false
+		}
+		for id := range active {
+			if id != parent {
+				child = id
+				return true
+			}
+		}
+		return false
+	})
+	if child == "" {
+		t.Fatal("no child session appeared in the active map")
+	}
 
-	if err := d.sendPrompt(ctx, d.shared, id, "with context", "", "you are a coder"); err != nil {
+	// The parent was made on the raw route, so the driver must be told it exists
+	// before it can read its state.
+	d.markSeen(parent, knownSession{srv: srv, cwd: fleet.AbsolutePath(cwd), name: "busy probe"})
+
+	st, err := d.readState(ctx, fleet.SessionRef{ID: parent})
+	if err != nil {
+		t.Fatalf("readState while the subagent ran: %v", err)
+	}
+	if st.Status != fleet.StatusWorking {
+		t.Errorf("readState said %q for a parent whose subagent (child %s) was running, want working", st.Status, child)
+	}
+
+	idle, err := d.idleNow(ctx, srv, parent)
+	if err != nil {
+		t.Fatalf("idleNow while the subagent ran: %v", err)
+	}
+	if idle {
+		t.Error("idleNow said idle for a parent whose subagent was running")
+	}
+}
+
+// ---- 3. the context is cleared when a prompt carries none ---------------------
+
+// TestV2Wire_ContextIsClearedWhenAPromptHasNone drives the context half of the
+// exception. On 1.x the system field applied to the one prompt that carried it; on
+// 2.x the context is a lasting instruction entry, so a prompt with no context must
+// clear it and tell the model to disregard it, or the text would ride every later
+// prompt too.
+//
+// The entry's read-back route and its answer are MEASURED on 2.6.6
+// (`GET /api/experimental/session/{id}/instructions/entries` answers
+// `{"data":[{"key":"context","value":"…"}]}`), so v2ContextEntry FAILS on anything
+// else rather than skipping: a wrong route is the fault this test exists to catch.
+func TestV2Wire_ContextIsClearedWhenAPromptHasNone(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	rec := newV2RecModel(t)
+	d, _ := v2LaunchDriver(t, bin)
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "context cleared",
+		Env:  v2RecEnv(t, rec),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	id := v2Create2x(t, srv, cwd)
+
+	const contextText = "you are a coder"
+	if err := d.sendPrompt(ctx, srv, id, "with context", "", contextText); err != nil {
 		t.Fatalf("sendPrompt with a context: %v", err)
 	}
-	if !v2ContextEntryPresent(t, srv, id) {
+	v2WaitIdle2x(t, srv, id, 90*time.Second)
+
+	present, value := v2ContextEntry(t, srv, id)
+	if !present {
 		t.Errorf("the context instruction entry is not there after a prompt that carried a context")
+	} else if !strings.Contains(value, contextText) {
+		t.Errorf("the entry's value = %q, want it to carry %q", value, contextText)
 	}
+	rec.waitFor(t, 90*time.Second, "the context in the system message", func(req v2RecRequest) bool {
+		return strings.Contains(req.system, contextText) && strings.Contains(req.system, `key="context"`)
+	})
 
 	// A prompt that carries no context clears the entry, so it does not last onto
-	// later prompts (docs/adr/575 §3).
-	if err := d.sendPrompt(ctx, d.shared, id, "without context", "", ""); err != nil {
+	// later prompts, and the model is told to disregard it (docs/adr/575 §3).
+	if err := d.sendPrompt(ctx, srv, id, "without context", "", ""); err != nil {
 		t.Fatalf("sendPrompt with no context: %v", err)
 	}
-	if v2ContextEntryPresent(t, srv, id) {
+	v2WaitIdle2x(t, srv, id, 90*time.Second)
+
+	if present, _ := v2ContextEntry(t, srv, id); present {
 		t.Errorf("the context instruction entry outlived a prompt that carried none")
 	}
+	const disregard = `The context under "context" no longer applies. Disregard it.`
+	rec.waitFor(t, 90*time.Second, "the instruction to disregard the cleared context", func(req v2RecRequest) bool {
+		return strings.Contains(req.all, disregard)
+	})
 }
 
-// v2ContextEntryPresent reads the session's instruction entries from the ADR's
-// route and reports whether one is keyed `context`. The route is the ADR's, not a
-// measured shape: an answer that is not the entry list skips, because a red here
-// would be the test's own guess and not the driver's work.
-func v2ContextEntryPresent(t *testing.T, srv *server, id string) bool {
+// v2ContextEntry reads the session's instruction entries from the ADR's route and
+// reports whether one is keyed `context`, with its value. The route and its answer
+// are measured on 2.6.6: the answer is `{"data":[{"key":"context","value":"…"}]}`.
+// Anything else FAILS — a wrong route must not look like a pass, which is exactly
+// what a skip would hide.
+func v2ContextEntry(t *testing.T, srv *server, id string) (bool, string) {
 	t.Helper()
 	code, raw, err := v2Call(srv, "GET", "/api/experimental/session/"+id+"/instructions/entries", nil)
 	if err != nil {
 		t.Fatalf("GET the instruction entries: %v", err)
 	}
-	if code == 404 {
-		t.Skipf("the binary does not serve the entry list under the ADR path /api/experimental/session/{id}/instructions/entries; the entry's persistence is not asserted here")
-	}
 	if code/100 != 2 {
-		t.Skipf("the entry list answered %d %s; the ADR names the route but not the answer's shape", code, truncate(raw, 200))
+		t.Fatalf("GET the instruction entries answered %d %s; the measured route answers 2xx", code, truncate(raw, 200))
 	}
-	for _, e := range v2Array(raw) {
-		switch v := e.(type) {
-		case string:
-			if v == instructionKey {
-				return true
-			}
-		case map[string]any:
-			for _, f := range []string{"key", "name", "id"} {
-				if v[f] == instructionKey {
-					return true
-				}
-			}
+	if jsonGet(raw, "data") == nil {
+		t.Fatalf("the instruction entries carry no `data` list; the measured answer is {\"data\":[{\"key\":\"context\",\"value\":\"…\"}]}: %s", truncate(raw, 200))
+	}
+	var body struct {
+		Data []struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("the instruction entries are not the measured shape {\"data\":[{\"key\":\"context\",\"value\":\"…\"}]}: %v: %s", err, truncate(raw, 200))
+	}
+	for _, e := range body.Data {
+		if e.Key == instructionKey {
+			return true, e.Value
 		}
 	}
-	return false
+	return false, ""
 }
 
-// TestV2Wire_InterruptStopsARunningTurn drives the abort route: the driver asks
-// its 1.x `/session/{id}/abort` and the seam asks the real `/api/session/{id}/interrupt`.
+// ---- 4. the interrupt ends the turn -------------------------------------------
+
+// TestV2Wire_InterruptEndsTheTurn drives the abort route: the driver asks its 1.x
+// `/session/{id}/abort` and the seam asks the real `/api/session/{id}/interrupt`.
 // The turn is a slow one the stub holds open, so the abort has something to stop.
-func TestV2Wire_InterruptStopsARunningTurn(t *testing.T) {
+// The interrupt's response is the recorded fixture's 200 `{"interrupted":true}`,
+// so only success and the turn stopping are asserted here.
+func TestV2Wire_InterruptEndsTheTurn(t *testing.T) {
 	bin := requireV2Probe(t)
 	stub := newV2Stub(t)
 	r := startV2(t, stub, v2Opts{bin: bin})
@@ -202,9 +548,7 @@ func TestV2Wire_InterruptStopsARunningTurn(t *testing.T) {
 		t.Errorf("the status map reports %v for a running session", st[id])
 	}
 
-	// The driver's own abort request, moved onto 2.x's interrupt by the seam. The
-	// interrupt's response body is not measured, so this asserts only that the
-	// request succeeded and the turn then stops.
+	// The driver's own abort request, moved onto 2.x's interrupt by the seam.
 	if err := d.do(ctx, d.shared, "POST", "/session/"+id+"/abort", nil, nil); err != nil {
 		t.Fatalf("abort through the seam: %v", err)
 	}
@@ -214,11 +558,13 @@ func TestV2Wire_InterruptStopsARunningTurn(t *testing.T) {
 	})
 }
 
-// TestV2Wire_DeleteRemovesTheSession is the delete route's gated test. The route
+// ---- 5. delete then read is not found -----------------------------------------
+
+// TestV2Wire_DeleteThenReadIsNotFound is the delete route's gated test. The route
 // itself is #696's (wire2_session.go registers DELETE /session/:id); comment 2 on
 // #698 hands this part its proof against a real server. The driver asks the 1.x
 // DELETE, the seam moves it to 2.x, and the session is gone when read back.
-func TestV2Wire_DeleteRemovesTheSession(t *testing.T) {
+func TestV2Wire_DeleteThenReadIsNotFound(t *testing.T) {
 	bin := requireV2Probe(t)
 	stub := newV2Stub(t)
 	r := startV2(t, stub, v2Opts{bin: bin})
@@ -242,10 +588,24 @@ func TestV2Wire_DeleteRemovesTheSession(t *testing.T) {
 	}
 }
 
-// NOTE: the parent-busy clause is exercised by the stand-in tests
-// (TestWire2ReadState_AParentWithARunningSubagentReadsBusy and
-// TestWire2IdleNow_AParentWithARunningSubagentIsNotIdle). Running it against a real
-// server needs a real subagent session, whose record the probe cannot produce
-// (docs/adr/575 §3, dispatch: "a subtask is a child session created with parentID
-// ... not measured"); that belongs with the transcript part (#699) and the event
-// part (#700), which own the child record.
+// ---- what these five cover, and what they do not ------------------------------
+//
+// The five above are the plan's five for this part. Everything they rest on was
+// measured on 2.6.6 with a server the driver started and a stub that records what
+// the model is sent:
+//
+//   - Agent and context reach the model's system message, the context wrapped as
+//     `<context key="context">…</context>` (test 1).
+//   - While only a subagent is in the active map (0.2 s to 8.2 s), a parent reads
+//     working and not idle, with nothing recorded about the child (test 2).
+//   - A prompt that carries no context clears the entry and tells the model to
+//     disregard it (test 3).
+//   - The interrupt's response is the recorded fixture's 200 `{"interrupted":true}`
+//     (test 4).
+//   - A deleted session reads back 404 (test 5).
+//
+// Not covered here: the measurement above had further rows — a prompt carrying a
+// different context, repeating the same context, and a no-context prompt sent
+// while a turn runs. The plan does not name any of them among this part's five, so
+// the five above are the whole of this part's gated proof; they skip without a
+// real 2.x binary, and the next review runs them against one.
