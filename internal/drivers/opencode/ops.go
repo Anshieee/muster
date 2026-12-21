@@ -242,11 +242,41 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// start it; whatever was read of the server before is no longer the truth.
 	defer d.invalidateStatus(srv)
 
+	// muster #697: on the 2.x line the rules the session runs under ride on the
+	// create body, so they are in force before the first prompt (docs/adr/575
+	// section 2). They are the ones the server resolved for this session's agent,
+	// never this driver's own allows: an allow in the create body beats an agent's
+	// deny, so a copy of the driver's posture would turn an operator's deny into
+	// an allow. A 1.x create carries no such field.
+	var sentRules wire2PermissionRules
+	if srv.wire == wire2 {
+		rules, err := d.wire2RulesFor(ctx, srv, spec.Cwd, string(spec.Agent))
+		if err != nil {
+			d.discardServer(srv)
+			return fleet.Session{}, err
+		}
+		if len(rules) > 0 {
+			body["permissions"] = rules
+			sentRules = rules
+		}
+	}
+
 	var sess wireSession
 	path := "/session?directory=" + url.QueryEscape(string(spec.Cwd))
 	if err := d.do(ctx, srv, "POST", path, body, &sess); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err
+	}
+	// muster #697: the rules the create sent must be the ones the runtime kept —
+	// the answer echoes them (docs/adr/575 section 2). A session running under
+	// rules other than the ones it was created with is the silent downgrade this
+	// part exists to prevent, so a create whose answer differs is refused and the
+	// server torn down, before any session is announced.
+	if srv.wire == wire2 {
+		if err := wire2RulesHeld(sentRules, sess.Permissions); err != nil {
+			d.discardServer(srv)
+			return fleet.Session{}, err
+		}
 	}
 	if _, dup := d.wasSeen(sess.ID); dup && d.shared == nil {
 		// A fresh process was handed an id this driver already routes to

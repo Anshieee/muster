@@ -84,6 +84,17 @@ Rule names are 2.x's own: `bash` is `shell`, `edit`, `read`, `webfetch`, `questi
 are as before, and a `deny` on a tool removes it from the model's tool list (the
 model is then told `No tool named "shell"`).
 
+**In the driver (part `rules`, #697).** The rules a session runs under are the ones the
+server resolved for *that session's agent*, read from `GET /api/agent` and sent as the
+create body's `permissions`; the answer echoes them, and a create whose answer holds
+different rules is refused rather than accepted. The reason is the measured one above: an
+allow in the create body beats an agent's deny, so copying the driver's own posture into
+the body (or accepting a body that silently dropped a rule) would run the session under a
+posture the operator did not choose. On a relaunch the same rules are re-resolved for the
+session's own agent and re-applied with `PATCH /api/session/{id}` `{permissions}` — that
+route is this part's assumption, not a row measured above; the report on #697 states it as
+the one question the measurement does not settle.
+
 ## 3. The mapping
 
 *Routes.* Every 2.x route is under `/api/`, answers `{data: ...}` (a list also carries

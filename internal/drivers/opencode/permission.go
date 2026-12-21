@@ -122,7 +122,11 @@ var permissionConfigRel = filepath.Join("xdg", "config", "opencode", "opencode.j
 const pureFlag = "--pure"
 
 // bypassPermissions is the posture a bypass session is configured with: the three
-// tool families that ask by default, allowed.
+// tool families that ask by default, allowed. It is what writeSessionConfig writes
+// into the session's own config (below). It is never sent in a create body: on the
+// 2.x line the rules that ride there are the ones the server resolved for the
+// session's agent, because an allow in the create body beats an agent's deny
+// (muster #697, docs/adr/575 section 2).
 var bypassPermissions = map[string]string{
 	"edit":     "allow",
 	"bash":     "allow",

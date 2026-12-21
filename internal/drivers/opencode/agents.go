@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -46,6 +47,14 @@ type wireAgent struct {
 		ProviderID string `json:"providerID"`
 		ModelID    string `json:"modelID"`
 	} `json:"model"`
+	// Permissions is the ordered rule list the runtime resolved for this agent
+	// (muster #697). The 2.x line lists it under `permissions` as
+	// `{action,effect,resource}` objects; the last matching rule wins, so the
+	// order is the meaning and it is kept as raw bytes. Absent on a 1.x listing,
+	// on an agent the runtime gives no rules, or in the window before the 2.x
+	// configuration is loaded (wire2_readiness.go), all of which are "the runtime
+	// named no rules", never "the rules are empty".
+	Permissions []json.RawMessage `json:"permissions"`
 }
 
 // listedAgent is one agent the runtime listed: its name, and the

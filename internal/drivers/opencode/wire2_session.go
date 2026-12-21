@@ -29,9 +29,11 @@ import (
 // the fields the driver reads, and nothing is invented for the rest.
 //
 // This file is launch's: it registers the routes a start, an adoption and a
-// read-back use — create a session, read one back, list them, read their status,
-// and delete one. The catalog, the transcript, the permission and question routes
-// move on 2.x too, but they are separate parts and are not this table's job.
+// read-back use — read a session back, list them, read their status, and delete
+// one. The create route is #697's and registers itself from wire2_create.go,
+// because the rules that ride on its body are that part's. The catalog, the
+// transcript, the permission and question routes move on 2.x too, but they are
+// separate parts and are not this table's job.
 
 // wire2Route is one 1.x route's translation: how the request goes out (toRequest)
 // and how the answer comes back (fromResponse). fromResponse is nil for a route
@@ -120,13 +122,9 @@ func wire2NoBody(method, path string, body any) (string, any) {
 	return wire2APIRequest(path), body
 }
 
-// The routes launch registers: create a session, list them, read their status,
-// read one back, and delete one.
+// The routes launch registers: list sessions, read their status, read one back,
+// and delete one. The create route is registered by #697 (wire2_create.go).
 func init() {
-	registerWire2Route("POST", "/session", wire2Route{
-		toRequest:    wire2CreateRequest,
-		fromResponse: wire2SessionRoute,
-	})
 	registerWire2Route("GET", "/session", wire2Route{
 		toRequest:    wire2NoBody,
 		fromResponse: wire2SessionListRoute,
@@ -143,35 +141,6 @@ func init() {
 	registerWire2Route("DELETE", "/session/:id", wire2Route{
 		toRequest: wire2NoBody,
 	})
-}
-
-// wire2CreateRequest is the 2.x create request: 2.x moves the working directory
-// out of the query and into the body's `location`.
-func wire2CreateRequest(method, path string, body any) (string, any) {
-	_, query := splitPath(path)
-	return "/api/session", wire2RequestBody(body, query.Get("directory"))
-}
-
-// wire2RequestBody is body as the 2.x create route wants it: a `location`
-// carrying the working directory that 1.x put in the query. It returns body
-// unchanged when there is no directory to move or the body is not the create
-// map this driver builds.
-func wire2RequestBody(body any, dir string) any {
-	if dir == "" {
-		return body
-	}
-	m, ok := body.(map[string]any)
-	if !ok {
-		return body
-	}
-	// Copy so a caller's map (and its idempotency key's request, if it shares
-	// one) is not mutated.
-	out := make(map[string]any, len(m)+1)
-	for k, v := range m {
-		out[k] = v
-	}
-	out["location"] = map[string]any{"directory": dir}
-	return out
 }
 
 // wire2SessionRoute is one 2.x session answer mapped to the 1.x wireSession shape.
@@ -233,12 +202,13 @@ func wire2SessionListReply(body []byte) ([]byte, error) {
 
 // wire2SessionToWire1 is one session object as wireSession decodes it. It reads
 // only the fields the driver uses and takes the directory from where 2.x puts
-// it, under `location`. A field not named here — including a 2.x field this
-// driver has never seen — is left unknown: it is not copied, and nothing is put
-// in its place.
+// it, under `location`. `permissions` is carried through for #697: the create
+// answer echoes the rules the body sent, and the caller compares the two. A
+// field not named here — including a 2.x field this driver has never seen — is
+// left unknown: it is not copied, and nothing is put in its place.
 func wire2SessionToWire1(s map[string]any) map[string]any {
 	out := map[string]any{}
-	for _, k := range []string{"id", "title", "agent", "parentID", "time"} {
+	for _, k := range []string{"id", "title", "agent", "parentID", "time", "permissions"} {
 		if v, ok := s[k]; ok {
 			out[k] = v
 		}
