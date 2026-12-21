@@ -230,6 +230,52 @@ func TestWire2Exchange_MessageListFollowsTheCursorToTheEnd(t *testing.T) {
 	}
 }
 
+// A page after the first that the runtime returns in a shape the translator cannot
+// read fails the read: the pages that WERE readable are never presented as the
+// whole record (muster #699).
+func TestWire2Exchange_AnUnreadablePageFailsTheRead(t *testing.T) {
+	pages := map[string]string{
+		"/api/session/ses_1/message?limit=200":           `{"data":[{"type":"user","id":"msg_n","text":"newest"}],"cursor":{"next":"c2"}}`,
+		"/api/session/ses_1/message?cursor=c2&limit=200": `{"data":{"oops":1}}`,
+	}
+	s := &wire2StandIn{replyURI: func(w http.ResponseWriter, uri string) {
+		body, ok := pages[uri]
+		if !ok {
+			t.Errorf("the 2.x server was asked an unexpected page %q", uri)
+			w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		w.Write([]byte(body))
+	}}
+	d, srv := newWire2Driver(t, s)
+
+	var got []wireMessage
+	if err := d.do(context.Background(), srv, "GET", "/session/ses_1/message", nil, &got); err == nil {
+		t.Fatalf("a read whose second page is unreadable returned %d messages; want an error", len(got))
+	}
+}
+
+// wire2MergePages refuses a page it cannot read rather than dropping it: a merge
+// that silently loses a page presents a partial list as the whole (muster #699).
+func TestWire2MergePages_RefusesAnUnreadablePage(t *testing.T) {
+	if _, err := wire2MergePages([][]byte{
+		[]byte(`{"data":[{"type":"user","id":"msg_n"}]}`),
+		[]byte(`{"data":{"oops":1}}`),
+	}); err == nil {
+		t.Fatal("a merge over an unreadable page returned no error")
+	}
+	merged, err := wire2MergePages([][]byte{
+		[]byte(`{"data":[{"type":"user","id":"msg_n"}]}`),
+		[]byte(`{"data":[{"type":"user","id":"msg_o"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	if data, ok := wire2PageData(merged); !ok || len(data) != 2 {
+		t.Fatalf("merge = %s, want both messages", merged)
+	}
+}
+
 // A read whose tail is reached within one page does not ask for another: the
 // caller's `limit` is a bound on how much is read, not just on how much is kept
 // (muster #699). The page size the request carries is the caller's own window.

@@ -326,6 +326,62 @@ func TestWire2Message_SingleRouteDropsIdleToNull(t *testing.T) {
 	}
 }
 
+// ---- files --------------------------------------------------------------------
+
+// A file a person attached is a 2.x user message's `files`: the bytes under `data`
+// with no scheme. The translator makes the 1.x `file` part the record and the media
+// read know, after the text, with an inline data URL (muster #699).
+func TestWire2Message_UserFilesBecomeFileParts(t *testing.T) {
+	_, url := pngData()
+	data := strings.TrimPrefix(url, "data:image/png;base64,")
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Assistant("msg_a", []any{map[string]any{"type": "text", "text": "got it"}}),
+		map[string]any{"type": "user", "id": "msg_u", "text": "look at this", "time": map[string]any{"created": 1},
+			"files": []any{map[string]any{"data": data, "mime": "image/png",
+				"source": map[string]any{"type": "inline"}, "name": "x.png"}}},
+	})
+	parts := wire2Parts(t, raws[0]) // the user, after the reversal
+	if len(parts) != 2 || parts[0]["type"] != "text" || parts[1]["type"] != "file" {
+		t.Fatalf("user parts = %v, want the text then the file", parts)
+	}
+	if parts[1]["mime"] != "image/png" || parts[1]["url"] != url {
+		t.Errorf("the file part = %v, want mime image/png and the inline data URL", parts[1])
+	}
+
+	// A file with no inline bytes cannot be served and is left out, not guessed.
+	raws = wire2RawList(t, "/session/ses_1/message", []any{
+		map[string]any{"type": "user", "id": "msg_u", "text": "a link", "time": map[string]any{"created": 1},
+			"files": []any{map[string]any{"mime": "image/png", "name": "x.png"}}},
+	})
+	if parts := wire2Parts(t, raws[0]); len(parts) != 1 || parts[0]["type"] != "text" {
+		t.Errorf("a file without bytes became %v, want only the text", parts)
+	}
+}
+
+// A file a call returned is among its 2.x `state.content` with the bytes in a data
+// `uri`. The translator makes the 1.x `state.attachments` the record and the media
+// read know (muster #699).
+func TestWire2Message_ToolFilesBecomeAttachments(t *testing.T) {
+	_, url := pngData()
+	call := map[string]any{"type": "tool", "id": "call_read", "name": "read",
+		"state": map[string]any{"status": "completed", "input": map[string]any{"path": "/p.png"},
+			"content": []any{map[string]any{"type": "text", "text": "read it"},
+				map[string]any{"type": "file", "mime": "image/png", "name": "p.png", "uri": url}}},
+		"time": map[string]any{"created": 3, "completed": 4}}
+	raws := wire2RawList(t, "/session/ses_1/message", []any{wire2Assistant("msg_a", []any{call})})
+	st := wire2ToolIn(t, raws)["state"].(map[string]any)
+	atts, ok := st["attachments"].([]any)
+	if !ok || len(atts) != 1 {
+		t.Fatalf("attachments = %v, want one", st["attachments"])
+	}
+	if a := atts[0].(map[string]any); a["type"] != "file" || a["mime"] != "image/png" || a["url"] != url {
+		t.Errorf("attachment = %v, want the inline data URL", a)
+	}
+	if st["output"] != "read it" {
+		t.Errorf("the call's text result was lost: %v", st["output"])
+	}
+}
+
 // ---- the subagent record ------------------------------------------------------
 
 // wire2TaskCall is a 2.x sub-task call: 2.x renamed 1.x's `task` to `subagent`,
@@ -387,6 +443,34 @@ func TestWire2Message_SubagentHeldRunningUntilResult(t *testing.T) {
 	}
 	if md := st["metadata"].(map[string]any); md["sessionID"] != "ses_child" {
 		t.Errorf("the child session id was not passed through: %v", md)
+	}
+}
+
+// The call the translator holds running is MARKED (`state.background`) so the
+// record carries it past its finished message; one it has completed is not marked.
+// 1.x never writes the key, which is what keeps every 1.x record unchanged (muster
+// #699).
+func TestWire2Message_SubagentHeldRunningIsMarked(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "running")}),
+		wire2User("msg_u", "delegate"),
+	})
+	st := wire2ToolIn(t, raws)["state"].(map[string]any)
+	if st["background"] != true {
+		t.Errorf("an open sub-task call was not marked to be carried: %v", st)
+	}
+
+	raws = wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Result("ses_child", "completed", "done"),
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "running")}),
+		wire2User("msg_u", "delegate"),
+	})
+	st = wire2ToolIn(t, raws)["state"].(map[string]any)
+	if st["status"] != "completed" {
+		t.Fatalf("with a result the call is %v, want completed", st["status"])
+	}
+	if _, marked := st["background"]; marked {
+		t.Errorf("a completed sub-task call is still marked to be carried: %v", st)
 	}
 }
 
@@ -698,5 +782,62 @@ func TestWire2Fixture_SubagentCompletesFromTheResult(t *testing.T) {
 	}
 	if child != "ses_child" {
 		t.Errorf("the record's allow-list named child %q, want ses_child from the call's metadata", child)
+	}
+}
+
+// A sub-task that FAILED reports through the same synthetic result message as one
+// that succeeded, only with metadata.state "error" and the child's failure words in
+// the <background-result> body (subagent-failed.json — the failure variant of the
+// hand-built subagent fixture). The task call must read as a failed call carrying
+// those words, not as a completed one and not as a call left running.
+func TestWire2Fixture_SubagentFailureReadsAsAnError(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", v2MessageData(t, "subagent-failed"))
+	if len(raws) != 2 {
+		t.Fatalf("the failed-subagent fixture gave %d messages, want the user and the assistant", len(raws))
+	}
+	var tool map[string]any
+	var toolRaw json.RawMessage
+	for _, r := range raws {
+		for _, p := range wire2Parts(t, r) {
+			if p["type"] == "tool" {
+				tool, toolRaw = p, r
+			}
+		}
+	}
+	if tool == nil {
+		t.Fatal("the task call was not translated")
+	}
+	if tool["tool"] != "task" || tool["callID"] != "call_task" {
+		t.Errorf("tool = %v", tool)
+	}
+	st := tool["state"].(map[string]any)
+	if st["status"] != "error" {
+		t.Errorf("sub-task state status = %v, want error after the child failed", st["status"])
+	}
+	if st["error"] != "stub provider refused" {
+		t.Errorf("sub-task state error = %v, want the child's failure words", st["error"])
+	}
+	if _, completed := st["output"]; completed {
+		t.Errorf("a failed sub-task still carries an output: %v", st)
+	}
+	// The record reads the same call as a failed tool carrying the child's words.
+	rec := classifyRecordMessage(toolRaw, recordScope{session: "ses_parent", created: 1})
+	if !rec.admitted {
+		t.Fatal("the record's allow-list refused the assistant carrying the failed task call")
+	}
+	var part *recordPart
+	for i := range rec.parts {
+		if rec.parts[i].kind == partTool && rec.parts[i].tool.Tool.Name == "task" {
+			part = &rec.parts[i]
+		}
+	}
+	if part == nil {
+		t.Fatal("the record holds no task call after the child failed")
+	}
+	if part.status != "error" || part.result != "stub provider refused" {
+		t.Errorf("the record's task call = status %q result %q, want error with the child's words", part.status, part.result)
+	}
+	if part.child != "ses_child" {
+		t.Errorf("the record's allow-list named child %q, want ses_child from the call's metadata", part.child)
 	}
 }

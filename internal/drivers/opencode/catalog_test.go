@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -760,5 +761,33 @@ func TestCreate_TheConfiguredModelIsReadForTheSessionsDirectory(t *testing.T) {
 	}
 	if !strings.Contains(query, "directory=%2Fwork%2Fx") {
 		t.Errorf("GET /config query = %q, want the session's directory", query)
+	}
+}
+
+// muster #701: on 2.x, fetchCatalog does not ask the 1.x /config/providers route.
+// 2.x has no route that lists a provider the configuration defines (ADR 575), so
+// the catalog is read from the configuration document and the raw provider and
+// model routes instead. This fails on the pre-#701 code, which asked
+// /config/providers there and took its empty answer for "could not tell".
+func TestFetchCatalog_Wire2DoesNotAskTheConfigProvidersRoute(t *testing.T) {
+	d, srv, seen := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		if path == "/api/config" {
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"acme":{"models":{"big-one":{}}}}}}]}`))
+			return
+		}
+		w.Write([]byte(`{"data":[]}`))
+	})
+
+	ans, read, err := d.fetchCatalog(context.Background(), srv)
+	if err != nil {
+		t.Fatalf("fetchCatalog: %v", err)
+	}
+	if read != catalogListed || !ans.ids.has("acme/big-one") {
+		t.Fatalf("read = %v, ids = %v; want the configured provider listed", read, ans.ids)
+	}
+	for _, u := range *seen {
+		if u == "/config/providers" || strings.HasPrefix(u, "/config/providers?") {
+			t.Errorf("the wire2 catalog asked the 1.x /config/providers route: %v", *seen)
+		}
 	}
 }

@@ -120,6 +120,10 @@ func v2Sum(t *testing.T, bin string) string {
 //	FAILTURN            a 400 the runtime does not retry
 //	anything else       the text "done ok"
 //
+// A marker that names `TOOL:` wins over SLOW and FAILTURN: a `subagent` call's
+// argument may itself contain those words (its child's prompt), and the call must be
+// made rather than the parent's turn being dragged out or refused.
+//
 // A request that carries a tool result gets the text answer, so a turn with a tool
 // call is two provider requests, as with a real model.
 type v2Stub struct {
@@ -172,7 +176,7 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 			last = text
 		}
 	}
-	if strings.Contains(last, "FAILTURN") {
+	if strings.Contains(last, "FAILTURN") && !strings.Contains(last, "TOOL:") {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, `{"error":{"message":"stub provider refused","type":"invalid_request_error","code":"bad"}}`)
@@ -199,7 +203,7 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 	usage := map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
 	switch {
-	case strings.Contains(last, "SLOW"):
+	case strings.Contains(last, "SLOW") && !strings.Contains(last, "TOOL:"):
 		chunk(map[string]any{"role": "assistant", "content": ""}, nil, nil)
 		for i := 0; i < 60; i++ {
 			if !chunk(map[string]any{"content": fmt.Sprintf("w%d ", i)}, nil, nil) {

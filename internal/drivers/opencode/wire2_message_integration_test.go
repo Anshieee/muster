@@ -270,9 +270,13 @@ func TestWire2Message_LongHistoryIsReadWhole_OnARealServer(t *testing.T) {
 	}
 
 	whole := seamRead(t, ctx, d, srv, id, "")
-	total, idle := rawMessageCount(t, srv, id)
-	if len(whole) != total-idle {
-		t.Fatalf("the seam read %d messages, want the runtime's %d minus %d idle", len(whole), total, idle)
+	// Two translated messages per prompt (the idle marker is dropped). Compare the
+	// seam's count with that, not with the list route's own answer: the runtime
+	// serves that route as a single default page, so its count stops short of the
+	// history the seam's paging reaches. rawMessageCount remains the yardstick for
+	// the single-turn test above, where one page is the whole record.
+	if want := 2 * turns; len(whole) != want {
+		t.Fatalf("the seam read %d messages, want %d (two per prompt, the idle dropped)", len(whole), want)
 	}
 	if len(whole) <= turnsWindowStart {
 		t.Fatalf("the history is %d messages, not longer than the window %d; the test proves nothing", len(whole), turnsWindowStart)

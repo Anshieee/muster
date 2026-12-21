@@ -241,8 +241,10 @@ func TestV2Wire_RecordOfASubagent(t *testing.T) {
 	id := v2Create2x(t, srv, cwd)
 	// The prompt the stub never sees as its own: `subagent` is the tool, and its
 	// JSON argument is passed through verbatim (no spaces, or the stub's split
-	// eats the rest).
-	v2Prompt2x(t, srv, id, `TOOL:subagent {"agent":"build","description":"sub","prompt":"SLOW"}`)
+	// eats the rest). The child runs the slow turn, so the parent goes idle while
+	// the sub-task still works — the window this test reads in. The sub-task's own
+	// agent is `general`: the runtime refuses to run `build` as a sub-task.
+	v2Prompt2x(t, srv, id, `TOOL:subagent {"agent":"general","description":"sub","prompt":"SLOW"}`)
 	v2WaitIdle2x(t, srv, id, 120*time.Second)
 	created := v2SessionCreated(t, ctx, d, srv, id)
 
@@ -260,29 +262,43 @@ func TestV2Wire_RecordOfASubagent(t *testing.T) {
 	if call.Tool.Result != "" {
 		t.Errorf("the task call already carries a result while running: %q", call.Tool.Result)
 	}
+	// The cursor taken while the child runs must later resolve the SAME call to
+	// completed: the running call is carried past the finished parent message, so
+	// a `since` read from here is not left showing it running for ever (#699).
+	calling := page.Next
+	if calling == "" {
+		t.Fatal("the read while the child ran minted no cursor")
+	}
+	callID := call.Tool.ID
 
-	// The child's result arrives; re-read and the call completes with the child's
-	// words.
+	// The child's result arrives.
 	if res := v2SubagentResult(t, srv, id, 240*time.Second); res == nil {
 		t.Fatal("the sub-task result message never arrived in the parent")
 	}
-	page = v2RecordPage(t, ctx, d, srv, id, created, fleet.RecordQuery{}, fleet.MaxRecordLimit)
-	call = v2ToolCall(t, page, "task")
+
+	// A `since` read from the cursor taken while the child ran resolves the call to
+	// completed, with the child's own words, and the child's entries follow it under
+	// the same call id (#699, conds 3 and 4).
+	resumed := v2RecordPage(t, ctx, d, srv, id, created, fleet.RecordQuery{Since: calling}, fleet.MaxRecordLimit)
+	call = v2ToolCall(t, resumed, "task")
+	if call.Tool.ID != callID {
+		t.Errorf("the resumed read's task call id = %q, want the running call's %q", call.Tool.ID, callID)
+	}
 	if call.Tool.Status != fleet.RecordToolCompleted {
-		t.Fatalf("the task call's status = %q after the child's result, want %q: %s", call.Tool.Status, fleet.RecordToolCompleted, recordSummary(page))
+		t.Fatalf("the resume read's task call is %q, want %q: %s", call.Tool.Status, fleet.RecordToolCompleted, recordSummary(resumed))
 	}
 	if !strings.Contains(call.Tool.Result, "w0") {
 		t.Errorf("the task call's result = %q, want the child's own words (its `w0` stream)", call.Tool.Result)
 	}
 	// The child's entries are nested under the call, not shown as the parent's own.
 	var underCall int
-	for _, m := range page.Messages {
+	for _, m := range resumed.Messages {
 		if m.Parent == call.Tool.ID {
 			underCall++
 		}
 	}
 	if underCall == 0 {
-		t.Errorf("no entry carries the task call's id as its parent, so the sub-task's words are lost: %s", recordSummary(page))
+		t.Errorf("no entry carries the task call's id as its parent, so the sub-task's words are lost: %s", recordSummary(resumed))
 	}
 }
 
@@ -484,8 +500,11 @@ func TestV2Wire_LongHistoryIsReadWhole(t *testing.T) {
 	if len(turns) != prompts {
 		t.Fatalf("the turns read returned %d turns, want %d", len(turns), prompts)
 	}
-	if got := turns[0].Text; !strings.Contains(got, first) {
-		t.Errorf("the oldest turn = %q, want %q", got, first)
+	// A turn's text is the AGENT's writing, not the prompt that caused it, so the
+	// oldest turn holds the stub's reply. That the count is exactly prompts already
+	// says the read reached the start; this only pins the oldest turn's content.
+	if got := turns[0].Text; !strings.Contains(got, "done ok") {
+		t.Errorf("the oldest turn = %q, want the assistant's reply %q", got, "done ok")
 	}
 
 	// A bounded record read of a long history is exactly the limit, and says there

@@ -2,6 +2,8 @@ package opencode
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -153,8 +155,8 @@ func wire2MessagePageSize(limit int) int {
 // at the seam before the answer is reshaped (client.go, exchangeWire2). A single
 // page — the common case, and every already-tested one — is handed back untouched.
 //
-// The caller's `limit` is kept on every page; whether 2.x accepts `limit` with a
-// `cursor` is not measured here (see the file comment).
+// The caller's `limit` is kept on every page, together with the cursor; a real 2.x
+// server accepts the pair (muster #699, docs/adr/575).
 func wire2MessagePages(get wire2PageGetter, path, sendPath string, raw []byte) ([]byte, error) {
 	limit := wire2MessageLimit(path)
 	pages := [][]byte{raw}
@@ -164,9 +166,16 @@ func wire2MessagePages(get wire2PageGetter, path, sendPath string, raw []byte) (
 		if err != nil {
 			return nil, err
 		}
+		data, ok := wire2PageData(body)
+		if !ok {
+			// A page that cannot be read is not the end of the list: a read that
+			// cannot see the whole record must FAIL, not report a partial one as
+			// the truth (muster #699).
+			return nil, fmt.Errorf("opencode: the message list page after cursor %q is not readable", cursor)
+		}
 		// 2.x offers a cursor even on the last page, and the page after it is
 		// empty (docs/adr/575): an empty page is the end of the list.
-		if wire2PageLen(body) == 0 {
+		if len(data) == 0 {
 			break
 		}
 		pages = append(pages, body)
@@ -176,13 +185,12 @@ func wire2MessagePages(get wire2PageGetter, path, sendPath string, raw []byte) (
 	if len(pages) == 1 {
 		return raw, nil
 	}
-	return wire2MergePages(pages), nil
+	return wire2MergePages(pages)
 }
 
 // wire2PagePath is the next page's 2.x request: the first request's path and query
-// — its page size included — with the cursor the runtime returned. The
-// `limit`+`cursor` combination is not measured against a real server (docs/adr/575);
-// the cursor is taken at its word.
+// — its page size included — with the cursor the runtime returned. A real 2.x
+// server accepts `limit` and `cursor` together (muster #699).
 func wire2PagePath(firstPath, cursor string) string {
 	p, q := splitPath(firstPath)
 	q.Set("cursor", cursor)
@@ -192,21 +200,22 @@ func wire2PagePath(firstPath, cursor string) string {
 // wire2MergePages concatenates the `data` of each 2.x page into one
 // `{data: […]}` answer, in the order the pages came back (newest first, the order
 // 2.x serves). The pages do not overlap: each is the one after the cursor the
-// previous offered.
-func wire2MergePages(pages [][]byte) []byte {
+// previous offered. A page that cannot be read fails the merge, so a partial list
+// is never presented as the whole one (muster #699).
+func wire2MergePages(pages [][]byte) ([]byte, error) {
 	var all []json.RawMessage
 	for _, p := range pages {
-		var data []json.RawMessage
-		if err := json.Unmarshal(wire2Unwrap(p), &data); err != nil {
-			continue
+		data, ok := wire2PageData(p)
+		if !ok {
+			return nil, errors.New("opencode: a message list page is not readable")
 		}
 		all = append(all, data...)
 	}
 	merged, err := json.Marshal(map[string]any{"data": all})
 	if err != nil {
-		return pages[0]
+		return nil, err
 	}
-	return merged
+	return merged, nil
 }
 
 // wire2NextCursor is the `cursor.next` a 2.x page offers, empty when there is
@@ -223,14 +232,15 @@ func wire2NextCursor(raw []byte) string {
 	return obj.Cursor.Next
 }
 
-// wire2PageLen is how many messages one 2.x page carries. Zero is the end of the
-// list (wire2MessagePages).
-func wire2PageLen(raw []byte) int {
+// wire2PageData decodes one 2.x page's `data` array. False when the answer is not
+// the paged shape — a page that cannot be read is not the end of the list
+// (wire2MessagePages), so this is told apart from a genuinely empty page.
+func wire2PageData(raw []byte) ([]json.RawMessage, bool) {
 	var data []json.RawMessage
 	if err := json.Unmarshal(wire2Unwrap(raw), &data); err != nil {
-		return 0
+		return nil, false
 	}
-	return len(data)
+	return data, true
 }
 
 // wire2TranslatedCount is how many messages of a 2.x page become 1.x messages:
@@ -381,8 +391,8 @@ func wire2AssistantMessage(m map[string]any, results []*wire2ChildResult, index 
 	return map[string]any{"info": info, "parts": wire2AssistantParts(m["content"], results, index)}
 }
 
-// wire2UserMessage maps one 2.x user message: its text is its one part, so the
-// record's user entries read as they do on 1.x.
+// wire2UserMessage maps one 2.x user message: its text is its first part, and any
+// files it attached follow it, so the record's user entries read as they do on 1.x.
 func wire2UserMessage(m map[string]any) map[string]any {
 	info := map[string]any{"id": m["id"], "role": "user"}
 	if t, ok := m["time"].(map[string]any); ok {
@@ -392,7 +402,33 @@ func wire2UserMessage(m map[string]any) map[string]any {
 	if text, _ := m["text"].(string); text != "" {
 		parts = append(parts, map[string]any{"type": "text", "text": text})
 	}
+	parts = append(parts, wire2UserFiles(m["files"])...)
 	return map[string]any{"info": info, "parts": parts}
+}
+
+// wire2UserFiles maps the files a 2.x user message carries — inline base64 uploads —
+// to the 1.x `file` parts the record and the media read know (muster #699). 2.x
+// keeps the bytes under `data` with no scheme and the type under `mime`; 1.x wants an
+// inline data URL. A file that carries no inline bytes cannot be served and is left
+// out, never guessed.
+func wire2UserFiles(files any) []map[string]any {
+	items, _ := files.([]any)
+	parts := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		f, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		data, _ := f["data"].(string)
+		mime, _ := f["mime"].(string)
+		if data == "" || mime == "" {
+			continue
+		}
+		parts = append(parts, map[string]any{
+			"type": "file", "mime": mime, "url": "data:" + mime + ";base64," + data,
+		})
+	}
+	return parts
 }
 
 // wire2AssistantError maps a 2.x error — `{message, status, type, response}` — to
@@ -479,6 +515,13 @@ func wire2ToolToWire1(item map[string]any, results []*wire2ChildResult, index in
 		out["time"] = st
 	}
 
+	// Files the call produced sit among its `state.content` on 2.x; 1.x keeps them
+	// under `state.attachments`, where the record and the media read look (muster
+	// #699).
+	if files := wire2ToolFiles(state["content"]); len(files) > 0 {
+		out["attachments"] = files
+	}
+
 	if name == wire2ToolSubagent {
 		wire2TaskState(out, state, status, results, index)
 	} else {
@@ -500,6 +543,31 @@ func wire2ToolToWire1(item map[string]any, results []*wire2ChildResult, index in
 	}
 }
 
+// wire2ToolFiles maps the files a call returned — 2.x keeps them among
+// `state.content` with the bytes already in a data `uri` — to the 1.x
+// `state.attachments` the record reads (muster #699). Only a file naming both a type
+// and an inline `uri` is mapped; anything else is left out, never guessed.
+func wire2ToolFiles(content any) []map[string]any {
+	items, _ := content.([]any)
+	files := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		item, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if typ, _ := item["type"].(string); typ != "file" {
+			continue
+		}
+		mime, _ := item["mime"].(string)
+		uri, _ := item["uri"].(string)
+		if mime == "" || uri == "" {
+			continue
+		}
+		files = append(files, map[string]any{"type": "file", "mime": mime, "url": uri})
+	}
+	return files
+}
+
 // wire2TaskState decides a sub-task call's 1.x state. 2.x runs the sub-task in the
 // background, so the call's own state says nothing about the sub-task and its own
 // text is never the answer: the state comes from the child's result message
@@ -518,7 +586,15 @@ func wire2TaskState(out, state map[string]any, status string, results []*wire2Ch
 		child := wire2TaskChild(state)
 		res := wire2ResultForCall(results, child, index)
 		if res == nil {
+			// No result is in this list. The call is held running (the answer may
+			// still arrive), and it is MARKED as one the record must carry past its
+			// message (muster #699): on 2.x the parent stamps the call completed
+			// before the child answers, so its message may already be final while
+			// the call has no outcome. The mark is a private key of this
+			// translation — 1.x never writes it — and the reader carries only a
+			// call that carries it.
 			out["status"] = "running"
+			out["background"] = true
 			return
 		}
 		if res.state == "completed" {
