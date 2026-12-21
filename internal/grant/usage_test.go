@@ -213,6 +213,54 @@ func TestUsage_TheLoopReadsOnItsOwnIntervalAndStops(t *testing.T) {
 	}
 }
 
+func TestUsage_StoppingWhileAReadIsInFlightKeepsTheLastGoodReading(t *testing.T) {
+	src := &fakeAccess{acc: Access{Token: "tok"}}
+	// The first read answers at once; the second is held at the server so the
+	// test can stop the poller while that read is still in flight.
+	held := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var calls int
+	p, _ := newPoller(t, src, func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			_, _ = w.Write([]byte(goodUsage))
+			return
+		}
+		close(held)
+		<-release
+		_, _ = w.Write([]byte(goodUsage))
+	})
+
+	p.Refresh(context.Background())
+	if !p.Usage().Available {
+		t.Fatal("the first read did not land")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); p.Refresh(ctx) }()
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second read never reached the server")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Refresh did not return after its context ended")
+	}
+	close(release)
+
+	if u := p.Usage(); !u.Available {
+		t.Fatalf("stopping the read replaced the last good reading: %+v", u)
+	}
+}
+
 func TestUsage_AFailureDoesNotEraseTheNextGoodReading(t *testing.T) {
 	src := &fakeAccess{acc: Access{Token: "tok"}}
 	fail := true
