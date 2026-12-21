@@ -258,8 +258,10 @@ type turnWireInfo struct {
 	Role    string `json:"role"`
 	ModelID string `json:"modelID"`
 	// Summary marks the runtime's own compaction summary: written by the runtime
-	// to shrink context, not by the agent to be read.
-	Summary bool `json:"summary"`
+	// to shrink context, not by the agent to be read. It is decoded leniently
+	// (wireSummary) because the runtime writes an object here on an ordinary
+	// message; a plain bool would fail the whole decode (muster #635).
+	Summary wireSummary `json:"summary"`
 	// Error is kept raw: only its presence matters, and an error's shape is not
 	// this reader's to interpret.
 	Error json.RawMessage `json:"error"`
@@ -306,7 +308,7 @@ func classifyMessage(raw json.RawMessage) turnRec {
 		rec.held = true
 		return rec
 	}
-	if errored || m.Info.Summary || m.Info.ModelID == "" || m.Info.Time.Completed <= 0 {
+	if errored || bool(m.Info.Summary) || m.Info.ModelID == "" || m.Info.Time.Completed <= 0 {
 		return rec
 	}
 

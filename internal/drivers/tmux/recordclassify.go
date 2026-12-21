@@ -37,7 +37,11 @@ import (
 //     into that turn, which it records as a `queued_command` attachment and never
 //     as a user entry (muster #538), as a person's `text`;
 //   - a compaction summary, as `summary`;
-//   - an image, as an `image` carrying a reference, never its bytes.
+//   - an image, as an `image` carrying a reference, never its bytes;
+//   - the runtime's own refusal — a usage limit or an API error — as a `system`
+//     entry, role assistant, with the runtime's own category in Error and its
+//     words in Text (muster #624). A synthetic entry that is NOT a refusal ("no
+//     response requested") is not an error and stays out.
 //
 // Everything else — meta and hook output, every other attachment, queued
 // placeholders, the runtime's own markup, a message from another session, an entry of a shape this
@@ -119,6 +123,7 @@ type recEnvelope struct {
 	IsCompactSummary          bool            `json:"isCompactSummary"`
 	IsVisibleInTranscriptOnly bool            `json:"isVisibleInTranscriptOnly"`
 	IsAPIErrorMessage         bool            `json:"isApiErrorMessage"`
+	Error                     string          `json:"error"`
 	AgentID                   string          `json:"agentId"`
 	SessionID                 string          `json:"sessionId"`
 	ToolUseResult             recPresent      `json:"toolUseResult"`
@@ -308,7 +313,8 @@ func admitImage(im recImage) (string, bool) {
 // the runtime recording a slash command or its output, a bash-mode line, an
 // injected reminder or hook output, or the note that a turn was interrupted.
 // That is the runtime speaking in the user's voice, and not in this issue's
-// shape. A later kind (fleet.RecordKindSystem) may carry some of it.
+// shape. The `system` kind carries the runtime's own refusal (muster #624); it
+// does not carry this markup.
 var runtimeMarkupPrefixes = []string{
 	"<command-name>",
 	"<command-message>",
@@ -370,8 +376,17 @@ func classifyRecordLineQ(line []byte, sc recScope) (entries []recEntry, at time.
 
 // classifyAssistant: the agent speaking. The envelope rules are assistantEntry's.
 func classifyAssistant(e *recEnvelope, ts time.Time) []recEntry {
-	if e.Message.Role != "assistant" || e.IsAPIErrorMessage ||
-		e.Message.Model == "" || e.Message.Model == "<synthetic>" || !e.Message.Content.valid || e.Message.Content.isStr {
+	if e.Message.Role != "assistant" {
+		return nil
+	}
+	// A refusal is the runtime speaking, not the agent (#624): the runtime
+	// flags the line isApiErrorMessage, sets its own category in `error`, and
+	// writes its own words as the content. It becomes a system entry rather
+	// than being dropped.
+	if e.IsAPIErrorMessage {
+		return classifyRefusal(e, ts)
+	}
+	if e.Message.Model == "" || e.Message.Model == "<synthetic>" || !e.Message.Content.valid || e.Message.Content.isStr {
 		return nil
 	}
 	model := e.Message.Model
@@ -415,6 +430,41 @@ func classifyAssistant(e *recEnvelope, ts time.Time) []recEntry {
 		out[textIdx].msg.Text, out[textIdx].msg.Truncated = text, truncated
 	}
 	return out
+}
+
+// classifyRefusal: the runtime's own report that it refused to serve a turn —
+// a usage limit or an API error (muster #624). It is not the agent's prose, but
+// the runtime does speak, so the entry is a `system` one with the runtime's own
+// category in Error and its words in Text. The agent's `model` is not carried:
+// the entry was composed by the runtime (`<synthetic>`), not by a model.
+//
+// This is reached only for a line the runtime flagged isApiErrorMessage, so a
+// synthetic placeholder that is not an error ("no response requested") never
+// gets here and stays dropped.
+func classifyRefusal(e *recEnvelope, ts time.Time) []recEntry {
+	text, truncated := capText(refusalText(e.Message.Content), fleet.MaxRecordFieldBytes)
+	return []recEntry{{kind: recMessage, msg: fleet.RecordMessage{
+		At: ts, Kind: fleet.RecordKindSystem, Role: fleet.RecordRoleAssistant,
+		Text: text, Error: e.Error, Truncated: truncated}}}
+}
+
+// refusalText is the runtime's own words in a refusal line. The runtime writes
+// them as text blocks; a plain-string content, which the runtime has not been
+// seen to use here, is read the same way rather than dropping the refusal.
+func refusalText(c recContent) string {
+	if !c.valid {
+		return ""
+	}
+	if c.isStr {
+		return c.str
+	}
+	var parts []string
+	for _, b := range c.blocks {
+		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // recordToolInput returns a call's input as the runtime recorded it, compacted.

@@ -889,10 +889,15 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 		if fr, ok := d.(driver.FinalUsageReporter); ok {
 			s.history.stashFinal(rt, fr.DrainFinalUsage())
 		}
-		s.history.observe(rt, its, complete, listedAt, exits)
+		// muster #613: labels are read BEFORE observe folds this listing in, so
+		// the seen record a later tombstone is built from still carries them.
+		// The retain above may already have dropped the label-store record for
+		// a session this very listing is about to end by absence, so the last
+		// sighting observed here is the only place its labels survive.
 		for i := range its {
 			its[i].Labels = s.labels.get(rt, its[i].ID, its[i].StartedAt)
 		}
+		s.history.observe(rt, its, complete, listedAt, exits)
 		items = append(items, its...)
 		sources = append(sources, srcs...)
 	}

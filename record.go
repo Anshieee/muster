@@ -36,7 +36,9 @@ const (
 	// The terminal runtime emits it for a compaction (muster #442).
 	RecordKindSummary RecordKind = "summary"
 	// RecordKindSystem is the runtime speaking rather than a person or the
-	// agent, Text. No driver produces it yet.
+	// agent, Text. The terminal runtime emits it for its own refusal — a usage
+	// limit or an API error — with Error carrying the refusal's category
+	// (muster #624).
 	RecordKindSystem RecordKind = "system"
 )
 
@@ -61,7 +63,9 @@ const (
 //
 // The keys are fixed by RecordFormat. Tool, Parent and Media were declared with
 // the route so that the format-1 key set was settled in one place; the terminal
-// runtime fills them since muster #442.
+// runtime fills them since muster #442. Error was added later for the runtime's
+// own refusal and, like every optional key, leaves the format where it was
+// (muster #624).
 //
 // What a driver puts INTO this type is the allow-list of that driver's reader
 // (docs/adr/441-…, "What each runtime emits today"). Nothing downstream of the
@@ -94,6 +98,12 @@ type RecordMessage struct {
 	// separately (GET …/record/media/{ref}); image bytes are never inline here.
 	// Opaque: never parse it, and never carry it to another session.
 	Media string `json:"media,omitempty"`
+
+	// Error is the runtime's own refusal category, for a system entry that is
+	// the runtime reporting it refused to serve the turn — "rate_limit",
+	// "authentication_failed" and the like (muster #624). Absent on every other
+	// entry. Text carries the refusal's own words.
+	Error string `json:"error,omitempty"`
 
 	// Truncated is true when a field of this entry was cut at
 	// MaxRecordFieldBytes. Absent otherwise. For a tool message the cut field may

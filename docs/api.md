@@ -1049,7 +1049,7 @@ announced a change, a write has not been made, and the last read of the same cur
 gets the same answer from the machine that owns the record. The answer is the same page either
 way, so a client can tell no difference except in time (`record.driver-read` on `GET /v1/metrics`).
 
-One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "media"?, "truncated"?}`:
+One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "media"?, "error"?, "truncated"?}`:
 
 | Key | |
 |---|---|
@@ -1061,6 +1061,7 @@ One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "m
 | `parent` | The id of the tool call that started the delegated sub-task this entry was made inside; absent for a top-level entry. |
 | `model` | The model that wrote an assistant entry, when the record says. |
 | `media` | A reference for an `image`, read through `GET …/record/media/{ref}`; image bytes are never inline. Opaque. |
+| `error` | For a `system` entry that is the runtime's own refusal: its category, e.g. `rate_limit` or `authentication_failed`, with the runtime's text in `text`. Absent on every other entry. |
 | `truncated` | `true` when a field was cut at 64 KiB (for a tool call: its `input`, which then reads as a JSON string holding the leading part, or its `result`). |
 
 `format` is `1`. It changes only when a key is renamed or removed; new kinds do
@@ -1077,10 +1078,13 @@ message that is not the runtime's own markup, a slash command or its output, a
 bash-mode line, a reminder or hook output, an interruption note — with or without
 images); `reasoning` when the runtime wrote it out; `tool` for any tool's call, paired
 with its result; `summary` for a compaction; `image` for the images a person attached
-and those a tool returned; and `parent` on every entry a delegated sub-task wrote.
+and those a tool returned; `system` for the runtime's own refusal — a usage limit or
+API error — carrying the runtime's text and the `error` category (muster #624); and
+`parent` on every entry a delegated sub-task wrote.
 Left out: meta and hook output, attachments, queued placeholders, a message another
 session sent in, a message that mixes text with a block that is neither text nor an
-image, and any entry the reader cannot classify with certainty. They are absent, not
+image, a synthetic entry that is not an error ("no response requested"), and any entry
+the reader cannot classify with certainty. They are absent, not
 empty. Read `capabilities.readsRecord` before offering the control.
 
 **`opencode`** (muster #443; `docs/adr/443-the-opencode-record-is-read-by-part-and-a-running-call-is-sent-once-and-updated-by-id.md`)

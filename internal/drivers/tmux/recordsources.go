@@ -743,6 +743,12 @@ func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPag
 				"%w: the cursor points past the end of this session's record (it was truncated or replaced since); read without `since` to start again",
 				fleet.ErrAmbiguousTarget)
 		}
+		if recordNothingNew(path, info.Size(), cur) {
+			// Nothing has been appended since the cursor: the page is empty, and
+			// the same cursor is handed back. The full scan — every sub-task
+			// sidecar, every followed file — is skipped (muster #652).
+			return fleet.RecordPage{Messages: []fleet.RecordMessage{}, Next: since, Format: fleet.RecordFormat}, nil
+		}
 	}
 
 	reads := []*recRead{{src: recSource{path: path}, f: f, size: info.Size()}}
@@ -870,6 +876,54 @@ func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPag
 		page.HasOlder = &older
 	}
 	return page, nil
+}
+
+// recordNothingNew reports whether a `since` read has nothing to return: the
+// conversation is exactly where the cursor left it and every sub-task file is
+// either named by the cursor and fully consumed, or finished before the cursor's
+// watermark (muster #652). It answers from a stat of the conversation file and a
+// listing of the sub-task directory, and opens no sub-task sidecar. A false
+// answer only means the full read runs: it is never wrong to say "not sure".
+//
+// The rules are subTaskStart's, read for emptiness. A named sub-task is consumed
+// when its file is exactly the cursor's position and no entry of its last line
+// is left. An unnamed one older than the watermark was finished and consumed
+// before the cursor was issued.
+//
+// Two cases answer false even though nothing has been appended, because only a
+// full read can advance the cursor past them, and an empty answer would leave
+// the cursor stuck there and lose what arrives next (muster #652 rework):
+//
+//   - A first-version cursor names no sub-task. A full read follows each from
+//     its end and names the ones still being written; answering empty here would
+//     follow every growing sub-task from its end again on each poll, so a line
+//     appended after the cursor was issued would never be delivered.
+//   - A sub-task the cursor does not name whose file time is not before the
+//     watermark. A full read follows it from its end (or, if it began after the
+//     cursor, from its start) and names it; saying "nothing new" would leave it
+//     unnamed, and a line appended to it later would be skipped for good.
+func recordNothingNew(convPath string, size int64, cur recCursor) bool {
+	if cur.main.k != 0 || cur.main.off != size {
+		return false // the conversation grew, or a line's entries are still owed
+	}
+	if cur.legacy {
+		// A first-version cursor says nothing of sub-tasks: a full read follows
+		// each from its end, names the growing ones, and upgrades the cursor.
+		return false
+	}
+	for _, c := range listSubTaskFiles(convPath) {
+		if p, named := cur.subs[c.id]; named {
+			if c.size != p.off || p.k != 0 {
+				return false // the cursor left entries of this sub-task unread
+			}
+			continue
+		}
+		if c.mtime.Before(cur.water) {
+			continue // finished before the cursor was issued, and consumed
+		}
+		return false // not named and not old: the full read follows it, and names it
+	}
+	return true
 }
 
 // foldPage turns the items a page took into its messages: each taken result is
