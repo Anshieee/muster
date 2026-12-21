@@ -24,6 +24,14 @@ import (
 const recordWatchNotes = syscall.NOTE_WRITE | syscall.NOTE_EXTEND |
 	syscall.NOTE_DELETE | syscall.NOTE_RENAME | syscall.NOTE_REVOKE
 
+// recordWatchGone is the subset of recordWatchNotes that means the inode the
+// watch's descriptor names is no longer the file at that path. The descriptor
+// stays registered against the old inode, so it must be closed and forgotten
+// before the stream's re-sync re-opens the path — otherwise the watch would sit
+// on a file nothing writes again while the new file at that path goes unwatched
+// (#650, rework).
+const recordWatchGone = syscall.NOTE_DELETE | syscall.NOTE_RENAME | syscall.NOTE_REVOKE
+
 // kqueueBackend watches paths with one kqueue instance and a wake pipe. Each
 // watched path holds an open descriptor, because a vnode event is registered
 // against the descriptor and closing it removes the event.
@@ -143,6 +151,15 @@ func (b *kqueueBackend) wait() ([]string, error) {
 			}
 			b.mu.Lock()
 			path, ok := b.fdPath[ident]
+			if ok && events[i].Fflags&recordWatchGone != 0 {
+				// The inode this descriptor names went away or was replaced.
+				// Drop it, so the stream's re-sync re-opens the path — which
+				// names the new file by then — instead of trusting a
+				// descriptor on a dead inode.
+				delete(b.files, path)
+				delete(b.fdPath, ident)
+				_ = syscall.Close(ident)
+			}
 			b.mu.Unlock()
 			if !ok || seen[path] {
 				continue

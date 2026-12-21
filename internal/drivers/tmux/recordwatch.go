@@ -208,11 +208,14 @@ func (s *eventStream) syncWatches(sess fleet.Session) {
 	}
 }
 
-// watchAdd starts watching path for a session, unless it already is.
+// watchAdd starts watching path for a session. It is idempotent, and it must
+// actually call the backend rather than trust this stream's own bookkeeping: a
+// record replaced at the same path (a /clear, a rotation) loses its kernel
+// watch, and the OS reports that, but watchPaths still says the path is
+// watched — so a short-circuit here would leave the path permanently unwatched
+// and its growth to the listing pass alone (#650, rework). The backend's add is
+// itself a no-op for a path it is still watching, so the re-add is cheap.
 func (s *eventStream) watchAdd(id, path string) {
-	if s.watchPaths[id][path] {
-		return
-	}
 	if !s.ensureWatcher() {
 		return
 	}

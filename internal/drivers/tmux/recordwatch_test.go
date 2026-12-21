@@ -106,6 +106,80 @@ func TestSubscribeEmitsRecordEventFromTheWatchWithoutAListingPass(t *testing.T) 
 	}
 }
 
+// The rework's first oracle: the watch is served DURING the pacing wait, so a
+// record that changes while the engine is holding off the next listing still
+// reaches a subscriber inside 250 ms. The gap is stretched to 30 s so the engine
+// is provably inside that wait, not merely between passes.
+func TestSubscribeServesTheWatchDuringThePacingWait(t *testing.T) {
+	watched(t)
+	rig := newRecordEventRig(t)
+	rig.d.relistGap = func(cost time.Duration) time.Duration { return 30 * time.Second }
+	s := rig.subscribe()
+
+	// The first pass runs, and its cost sets a 30 s gap before the next one.
+	base := listPanesCalls(rig.mux)
+	fire(rig.r.contentFor("alpha💬"), "output")
+	waitListings(t, rig.mux, base+1)
+
+	// A second change puts the engine into the wait before the next listing,
+	// where it must still be serving the watch.
+	fire(rig.r.contentFor("alpha💬"), "output")
+	time.Sleep(50 * time.Millisecond)
+
+	appendRecord(t, rig.path, user(t, 1, "a question during the pacing gap", nil))
+
+	p, ok := rig.nextRecordEvent(s, 250*time.Millisecond)
+	if !ok {
+		t.Fatal("no session.record within 250 ms of an append made while the engine paced the next listing")
+	}
+	if p.Ref.ID != "alpha💬" || p.Cursor == "" {
+		t.Fatalf("payload = %+v, want alpha💬 and a cursor", p)
+	}
+}
+
+// The rework's second oracle: the watch is served while the listing itself is in
+// flight. The fake holds the listing open, so the engine's goroutine is provably
+// inside List when the record changes.
+func TestSubscribeServesTheWatchWhileAListingIsInFlight(t *testing.T) {
+	watched(t)
+	rig := newRecordEventRig(t)
+	s := rig.subscribe()
+
+	entered, release := rig.mux.holdListings()
+	t.Cleanup(release)
+
+	fire(rig.r.contentFor("alpha💬"), "output")
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the listing never reached the gate")
+	}
+
+	appendRecord(t, rig.path, user(t, 1, "a question while the listing is in flight", nil))
+
+	p, ok := rig.nextRecordEvent(s, 250*time.Millisecond)
+	if !ok {
+		t.Fatal("no session.record within 250 ms of an append made while a listing was in flight")
+	}
+	if p.Ref.ID != "alpha💬" || p.Cursor == "" {
+		t.Fatalf("payload = %+v, want alpha💬 and a cursor", p)
+	}
+}
+
+// waitListings blocks until the fake has seen want list-panes -a calls, so a
+// test can act on the engine's state once a pass has actually listed.
+func waitListings(t *testing.T, f *fakeMux, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if listPanesCalls(f) >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("waited for %d listings, saw %d", want, listPanesCalls(f))
+}
+
 // A burst of writes is one event, and a later write is the next one: the window
 // is per session, not per subscription and not per write.
 func TestSubscribeCoalescesRecordGrowthIntoOneEventPerWindow(t *testing.T) {
@@ -254,6 +328,48 @@ func TestRecordWatcherReportsAddedAndRemovedPaths(t *testing.T) {
 	appendRecord(t, path, user(t, 2, "after remove", nil))
 	if got, ok := nextChangedPath(t, w, 400*time.Millisecond); ok {
 		t.Fatalf("a change after remove was reported: %q", got)
+	}
+}
+
+// The rework's third oracle: a record REPLACED at the same path is watched
+// again. The kernel drops the watch when the file it names is replaced, and the
+// stream's own map still says the path is watched — so a short-circuit there
+// would leave the new file unwatched and its growth to the listing pass alone.
+func TestSubscribeRewatchesARecordReplacedAtTheSamePath(t *testing.T) {
+	watched(t)
+	rig := newRecordEventRig(t)
+	s := rig.subscribe()
+
+	// Replace the conversation with a DIFFERENT file at the same path, as a
+	// rotation or a /clear does: a valid record, but a different size, so the
+	// stream reports it as growth of the same conversation.
+	replacement := rig.path + ".replacement"
+	orig, err := os.ReadFile(rig.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacement, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appendRecord(t, replacement,
+		user(t, 9, "a replacement record", nil),
+		assistant(t, 10, textBlock("a replacement answer")))
+	if err := os.Rename(replacement, rig.path); err != nil {
+		t.Fatal(err)
+	}
+
+	// The replacement is itself reported — the watch says the old inode went
+	// away. Consuming it confirms the stream re-synced and re-added the path.
+	if _, ok := rig.nextRecordEvent(s, 2*time.Second); !ok {
+		t.Fatal("the replacement at the watched path produced no event")
+	}
+
+	// Now growth of the NEW file at that path must be watched too. If the path
+	// was not re-watched, nothing wakes the engine and only a listing pass would
+	// ever catch it — which never runs without a screen change.
+	appendRecord(t, rig.path, user(t, 11, "growth after the replacement", nil))
+	if _, ok := rig.nextRecordEvent(s, 250*time.Millisecond); !ok {
+		t.Fatal("growth of a record replaced at the same path was not watched; the path was not re-watched")
 	}
 }
 

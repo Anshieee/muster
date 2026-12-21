@@ -14,7 +14,7 @@ import (
 // inotify is chosen over a poll of the file's size because it is the OS's own
 // edge: the kernel says when a watched file changed, this driver never wakes on
 // a timer, and an idle fleet costs nothing. The self-pipe exists only so a
-// blocked select can be interrupted when the stream closes; a plain
+// blocked epoll wait can be interrupted when the stream closes; a plain
 // blocking read on the inotify descriptor would have no way to return.
 
 // recordWatchMask is what counts as a change to a session's record. IN_MODIFY
@@ -27,11 +27,20 @@ const recordWatchMask = uint32(syscall.IN_MODIFY | syscall.IN_CLOSE_WRITE |
 	syscall.IN_CREATE | syscall.IN_MOVED_TO | syscall.IN_MOVED_FROM |
 	syscall.IN_DELETE | syscall.IN_IGNORED)
 
-// inotifyBackend watches paths with one inotify instance and a wake pipe.
+// inotifyBackend watches paths with one inotify instance and a wake pipe, both
+// watched by one epoll instance.
+//
+// epoll, not select: select(2) carries a descriptor into a fixed-size FdSet
+// whose size is FD_SETSIZE (1024), so a descriptor at or above it is a memory
+// corruption waiting to happen — and this process holds a descriptor per
+// multiplexer client, per content pump and per watched path, so a busy machine
+// can reach a high number. epoll takes any descriptor. The wake pipe stays
+// registered in the epoll set, so a wake still interrupts a blocked wait.
 type inotifyBackend struct {
-	fd  int // inotify descriptor
-	rfd int // read end of the wake pipe
-	wfd int // write end of the wake pipe
+	fd   int // inotify descriptor
+	rfd  int // read end of the wake pipe
+	wfd  int // write end of the wake pipe
+	epfd int // epoll descriptor watching fd and rfd
 
 	mu     sync.Mutex
 	paths  map[string]int // path -> watch descriptor
@@ -49,11 +58,33 @@ func newWatchBackend() (watchBackend, error) {
 		_ = syscall.Close(fd)
 		return nil, err
 	}
+	epfd, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
+	if err != nil {
+		_ = syscall.Close(fd)
+		_ = syscall.Close(p[0])
+		_ = syscall.Close(p[1])
+		return nil, err
+	}
+	for _, watch := range []int{fd, p[0]} {
+		if err := epollAdd(epfd, watch); err != nil {
+			_ = syscall.Close(epfd)
+			_ = syscall.Close(fd)
+			_ = syscall.Close(p[0])
+			_ = syscall.Close(p[1])
+			return nil, err
+		}
+	}
 	return &inotifyBackend{
-		fd: fd, rfd: p[0], wfd: p[1],
+		fd: fd, rfd: p[0], wfd: p[1], epfd: epfd,
 		paths:  map[string]int{},
 		wdPath: map[int]string{},
 	}, nil
+}
+
+// epollAdd registers fd for readable events in the epoll set epfd.
+func epollAdd(epfd, fd int) error {
+	ev := syscall.EpollEvent{Events: syscall.EPOLLIN, Fd: int32(fd)}
+	return syscall.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, fd, &ev)
 }
 
 func (b *inotifyBackend) add(path string) error {
@@ -89,30 +120,36 @@ func (b *inotifyBackend) wake() {
 	_, _ = syscall.Write(b.wfd, []byte{0})
 }
 
-// wait blocks in select until the inotify descriptor is readable or the wake
+// wait blocks in epoll until the inotify descriptor is readable or the wake
 // pipe is. The wake pipe yields no change, so the caller can re-check whether
 // it was asked to stop.
 func (b *inotifyBackend) wait() ([]string, error) {
+	var events [4]syscall.EpollEvent
 	for {
-		var rfds syscall.FdSet
-		fdZero(&rfds)
-		fdSet(&rfds, b.fd)
-		fdSet(&rfds, b.rfd)
-		n, err := syscall.Select(fdMax(b.fd, b.rfd)+1, &rfds, nil, nil, nil)
+		n, err := syscall.EpollWait(b.epfd, events[:], -1)
 		if err != nil {
 			if err == syscall.EINTR {
 				continue
 			}
 			return nil, err
 		}
-		if n == 0 {
-			continue
+		woken := false
+		changed := false
+		for i := 0; i < n; i++ {
+			switch int(events[i].Fd) {
+			case b.rfd:
+				woken = true
+			case b.fd:
+				changed = true
+			}
 		}
-		if fdIsSet(&rfds, b.rfd) {
+		if woken {
+			// A wake wins: the caller re-checks whether it was asked to stop,
+			// and any inotify events still queued are read on the next wait.
 			b.drainWake()
 			return nil, nil
 		}
-		if fdIsSet(&rfds, b.fd) {
+		if changed {
 			return b.parse()
 		}
 	}
@@ -178,34 +215,10 @@ func (b *inotifyBackend) close() error {
 		b.paths = map[string]int{}
 		b.wdPath = map[int]string{}
 		b.mu.Unlock()
+		_ = syscall.Close(b.epfd)
 		_ = syscall.Close(b.fd)
 		_ = syscall.Close(b.rfd)
 		_ = syscall.Close(b.wfd)
 	})
 	return nil
-}
-
-// fdMax is the higher of two descriptors.
-func fdMax(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-// The fd-set helpers below exist because syscall.FdSet's element type is not
-// the same on every platform, and select is called only on this one.
-
-func fdZero(set *syscall.FdSet) {
-	for i := range set.Bits {
-		set.Bits[i] = 0
-	}
-}
-
-func fdSet(set *syscall.FdSet, fd int) {
-	set.Bits[fd/64] |= 1 << (uint(fd) % 64)
-}
-
-func fdIsSet(set *syscall.FdSet, fd int) bool {
-	return set.Bits[fd/64]&(1<<(uint(fd)%64)) != 0
 }
