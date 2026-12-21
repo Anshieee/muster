@@ -40,6 +40,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
@@ -131,6 +132,78 @@ const (
 	SessionID = "id"
 )
 
+// AgentPlaceholder is the one placeholder a fromFile may carry (muster #647):
+// the literal "{agent}", replaced with the session's own agent name at create
+// time so one entry reads a different file for each agent. It is the only
+// placeholder allowed — any other brace in a fromFile is refused at startup —
+// and it must leave an absolute path once it is filled.
+const AgentPlaceholder = "{agent}"
+
+// AgentName is the session's agent, the value the placeholder resolves to and
+// the same value Scope.Matches reads: SessionSpec.Agent, or the name of
+// SessionSpec.AgentSpec when no named agent was given. It returns "" for a
+// session that names neither.
+func AgentName(spec fleet.SessionSpec) string {
+	if spec.Agent != "" {
+		return string(spec.Agent)
+	}
+	if spec.AgentSpec != nil {
+		return spec.AgentSpec.Name
+	}
+	return ""
+}
+
+// TemplatedFromFile reports whether fromFile carries the agent placeholder.
+func TemplatedFromFile(fromFile string) bool {
+	return strings.Contains(fromFile, AgentPlaceholder)
+}
+
+// ResolveFromFile fills fromFile's placeholder with agent, the path a create
+// with that agent reads. It does not check the agent's shape; see SafeAgentName.
+func ResolveFromFile(fromFile, agent string) string {
+	return strings.ReplaceAll(fromFile, AgentPlaceholder, agent)
+}
+
+// SafeAgentName reports whether name is one safe path segment: a letter or digit
+// first, then letters, digits, dot, dash or underscore, with no "..". A name
+// that is not is withheld rather than substituted, so an agent name can never
+// walk out of the folder the entry reads from, whatever a caller sent.
+func SafeAgentName(name string) bool {
+	if name == "" || strings.Contains(name, "..") {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.' || r == '_' || r == '-':
+			if i == 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// fromFileForForm returns fromFile with the agent placeholder replaced by a
+// stand-in, for the absolute-path check Validate makes before any agent exists,
+// and reports whether the entry is templated. A brace that is not an exact
+// {agent} is refused: the placeholder is the only one a fromFile may carry.
+func fromFileForForm(fromFile string) (filled string, templated bool, err error) {
+	if !strings.ContainsAny(fromFile, "{}") {
+		return fromFile, false, nil
+	}
+	parts := strings.Split(fromFile, AgentPlaceholder)
+	for _, p := range parts {
+		if strings.ContainsAny(p, "{}") {
+			return "", false, errors.New(
+				"contains a brace that is not the {agent} placeholder, which is the only one a fromFile may carry")
+		}
+	}
+	return strings.Join(parts, "x"), true, nil
+}
+
 // Entry is one operator-declared variable this machine's sessions should
 // carry: read from FromFile at create time rather than at daemon start, or
 // taken from the session's own identity (FromSession). Exactly one source.
@@ -141,7 +214,10 @@ type Entry struct {
 	Name string
 	// FromFile is an absolute path, by the host's own rule (filepath.IsAbs: a
 	// leading "/" on Unix, a drive or UNC root on Windows), read fresh on every
-	// Provision. Never staged, logged, or placed in an argv.
+	// Provision. It may carry the {agent} placeholder (muster #647), which
+	// resolves to the session's own agent so one entry reads a different file
+	// per agent; the placeholder is the only one allowed and the path must still
+	// be absolute once it is filled. Never staged, logged, or placed in an argv.
 	FromFile string
 	// FromSession is the other source (muster issue #326): the created
 	// session's own identity, SessionRef or SessionID. A tool running inside a
@@ -204,11 +280,20 @@ func Validate(entries []Entry, knownRuntimes []fleet.RuntimeId) error {
 				return fmt.Errorf("sessionEnv: %q's fromSession %q must be %q or %q",
 					e.Name, e.FromSession, SessionRef, SessionID)
 			}
-		case !filepath.IsAbs(e.FromFile):
+		default:
 			// The host's rule, not a leading "/": a Windows path has no such
 			// prefix, so the Unix-only test refused every fromFile there
 			// (muster issue #386). A relative path is refused on every host.
-			return fmt.Errorf("sessionEnv: %q's fromFile %q must be an absolute path", e.Name, e.FromFile)
+			// The form is judged with the {agent} placeholder filled, so a
+			// path whose absoluteness depends only on the agent is judged the
+			// same as any other (#647).
+			filled, _, err := fromFileForForm(e.FromFile)
+			if err != nil {
+				return fmt.Errorf("sessionEnv: %q's fromFile %q %v", e.Name, e.FromFile, err)
+			}
+			if !filepath.IsAbs(filled) {
+				return fmt.Errorf("sessionEnv: %q's fromFile %q must be an absolute path", e.Name, e.FromFile)
+			}
 		}
 		// Two entries for the same name would leave "which one wins"
 		// unanswered — refused here rather than resolved by iteration order,
@@ -365,19 +450,30 @@ func Provision(entries []Entry, spec fleet.SessionSpec, machine fleet.MachineId,
 }
 
 // Notice is one optional fromFile entry that Provision left out although its
-// file is there (muster #487). It carries the variable's name and a reason that
-// names neither the file's path nor its value: both are safe to log and to show
-// in the doctor.
+// file is there (muster #487), or a templated entry it withheld because the
+// session's agent name was not one safe path segment (muster #647). It carries
+// the variable's name and a reason that names neither the file's path nor its
+// value: both are safe to log and to show in the doctor.
 type Notice struct {
 	// Name is the variable the session started without.
 	Name string
 	// Reason says what is wrong with the file, in a form that holds no path and
-	// none of the value.
+	// none of the value. Set only when AgentUnsafe is false.
 	Reason string
+	// AgentUnsafe marks a templated entry withheld because the session's agent
+	// name is not one safe path segment, rather than because a file is unusable.
+	// The entry is left out whatever the session's scope, and Reason stays empty.
+	AgentUnsafe bool
 }
 
 // String is the one log line a create writes for the notice.
 func (n Notice) String() string {
+	if n.AgentUnsafe {
+		return fmt.Sprintf("sessionEnv %s is templated on the agent's name, and this session's "+
+			"agent is not one safe path segment (a letter or digit first, then letters, digits, "+
+			"dot, dash or underscore, with no \"..\"): the entry is left out, and the session "+
+			"starts without it", n.Name)
+	}
 	return fmt.Sprintf("sessionEnv %s is optional and its fromFile is unusable (%s): the session starts without it; "+
 		"a fromFile value must be one line, or one valid JSON document", n.Name, n.Reason)
 }
@@ -400,6 +496,26 @@ func ProvisionReport(entries []Entry, spec fleet.SessionSpec, machine fleet.Mach
 			continue
 		}
 
+		// A templated entry resolves to the session's own agent (muster #647).
+		// A session naming no agent has no file to read, so the entry is skipped
+		// even when required — an omission, never a refusal, and decided before
+		// the required-entry caller check below so a caller-supplied value is
+		// not refused for a name that could not be provisioned. A name that is
+		// not one safe path segment is withheld for the same reason: it can
+		// never be substituted into a path, and the create goes on without it.
+		path := entry.FromFile
+		if TemplatedFromFile(entry.FromFile) {
+			agent := AgentName(spec)
+			if agent == "" {
+				continue
+			}
+			if !SafeAgentName(agent) {
+				notices = append(notices, Notice{Name: entry.Name, AgentUnsafe: true})
+				continue
+			}
+			path = ResolveFromFile(entry.FromFile, agent)
+		}
+
 		_, callerSet := spec.Env[entry.Name]
 
 		// A required entry refuses ANY caller-supplied value for this name,
@@ -413,12 +529,12 @@ func ProvisionReport(entries []Entry, spec fleet.SessionSpec, machine fleet.Mach
 
 		var value string
 		var err error
-		source := entry.FromFile
+		source := path
 		if entry.FromSession != "" {
 			source = "the session's own " + entry.FromSession
 			value, err = sessionValue(entry.FromSession, machine, sessionID)
 		} else {
-			value, err = readFile(entry.FromFile)
+			value, err = readFile(path)
 		}
 		if err != nil {
 			if !entry.Required {
@@ -607,4 +723,57 @@ func CheckFile(path string) (FileState, string) {
 		return FileUnusable, reason
 	}
 	return FileAbsent, ""
+}
+
+// AgentFileFinding is one file a templated fromFile matched when its folder was
+// listed, for the doctor (muster #647). Agent is the name the placeholder took;
+// State and Reason are what CheckFile found and hold no path.
+type AgentFileFinding struct {
+	Agent  string
+	State  FileState
+	Reason string
+}
+
+// AgentFiles enumerates the per-agent files one templated fromFile reads, for
+// the doctor (muster #647). It returns nil when fromFile is not templated, when
+// the placeholder sits in a directory component (every agent would have its own
+// folder, so there is no single folder to list), or when the folder cannot be
+// read for a reason other than its not existing yet. A folder that does not
+// exist is an empty list — no agent file is present — and so is one with no
+// matching file. Otherwise it returns one finding per file the template
+// matches, judged by CheckFile, in agent order.
+func AgentFiles(fromFile string) []AgentFileFinding {
+	if !TemplatedFromFile(fromFile) {
+		return nil
+	}
+	dir := filepath.Dir(fromFile)
+	if strings.Contains(dir, AgentPlaceholder) {
+		return nil
+	}
+	prefix, suffix, ok := strings.Cut(filepath.Base(fromFile), AgentPlaceholder)
+	if !ok {
+		return nil
+	}
+	infos, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []AgentFileFinding{}
+		}
+		return nil
+	}
+	out := []AgentFileFinding{}
+	for _, info := range infos {
+		name := info.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		agent := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+		if agent == "" {
+			continue
+		}
+		state, reason := CheckFile(filepath.Join(dir, name))
+		out = append(out, AgentFileFinding{Agent: agent, State: state, Reason: reason})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Agent < out[j].Agent })
+	return out
 }

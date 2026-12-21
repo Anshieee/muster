@@ -724,3 +724,180 @@ func TestProvisionCompactsAMultiLineJSONFile(t *testing.T) {
 		t.Errorf("CheckFile = %v, want FileUsable: the doctor must agree with the create", st)
 	}
 }
+
+// muster #647: {agent} is the one placeholder a fromFile may carry, any other
+// brace is refused at startup, and the path must still be absolute on this host
+// once the placeholder is filled.
+func TestValidateAllowsOnlyTheAgentPlaceholder(t *testing.T) {
+	if err := Validate([]Entry{{Name: "K", FromFile: filepath.Join(t.TempDir(), AgentPlaceholder+".key")}}, nil); err != nil {
+		t.Errorf("{agent} in a fromFile was refused: %v", err)
+	}
+	// The placeholder may stand for a whole path component, too.
+	if err := Validate([]Entry{{Name: "K", FromFile: filepath.Join(t.TempDir(), AgentPlaceholder, "key")}}, nil); err != nil {
+		t.Errorf("{agent} as a path component was refused: %v", err)
+	}
+	for name, fromFile := range map[string]string{
+		"another placeholder": filepath.Join(t.TempDir(), "{host}.key"),
+		"an unclosed brace":   filepath.Join(t.TempDir(), "a{b"),
+		"a stray brace":       filepath.Join(t.TempDir(), "a}b"),
+	} {
+		err := Validate([]Entry{{Name: "K", FromFile: fromFile}}, nil)
+		if err == nil || !strings.Contains(err.Error(), "not the {agent} placeholder") {
+			t.Errorf("%s: err = %v, want the unknown-brace refusal", name, err)
+		}
+	}
+	// Filling the placeholder must leave a path that is absolute on this host.
+	rel := AgentPlaceholder + string(filepath.Separator) + "x"
+	if err := Validate([]Entry{{Name: "K", FromFile: rel}}, nil); err == nil || !strings.Contains(err.Error(), "must be an absolute path") {
+		t.Errorf("a relatively-filled fromFile: err = %v, want the absolute-path refusal", err)
+	}
+}
+
+// muster #647: one templated entry gives each agent its own file. The value
+// resolves to spec.Agent, or the name an agentSpec carries — the same value
+// Scope.Matches reads.
+func TestProvisionResolvesTheAgentPlaceholderPerAgent(t *testing.T) {
+	dir := t.TempDir()
+	for agent, content := range map[string]string{"sid": "sid-key", "alex": "alex-key"} {
+		if err := os.WriteFile(filepath.Join(dir, agent+".key"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := []Entry{{Name: "K", FromFile: filepath.Join(dir, AgentPlaceholder+".key")}}
+
+	if got, _, err := ProvisionReport(entries, fleet.SessionSpec{Agent: "sid"}, "m", "rt", "", nil); err != nil || got["K"] != "sid-key" {
+		t.Fatalf("named agent: %v, %v", got, err)
+	}
+	if got, _, err := ProvisionReport(entries, fleet.SessionSpec{Agent: "alex"}, "m", "rt", "", nil); err != nil || got["K"] != "alex-key" {
+		t.Fatalf("another agent: %v, %v", got, err)
+	}
+	if got, _, err := ProvisionReport(entries, fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{Name: "sid"}}, "m", "rt", "", nil); err != nil || got["K"] != "sid-key" {
+		t.Fatalf("an agentSpec's name: %v, %v", got, err)
+	}
+	if AgentName(fleet.SessionSpec{Agent: "sid", AgentSpec: &fleet.AgentSpec{Name: "alex"}}) != "sid" {
+		t.Error("a named agent must win over an agentSpec's name")
+	}
+}
+
+// A templated entry for a session that names no agent has no file to read: it
+// is left out even when required, as an omission, not a refusal (muster #647).
+func TestProvisionSkipsATemplatedEntryWhenNoAgentIsNamed(t *testing.T) {
+	base := filepath.Join(t.TempDir(), AgentPlaceholder+".key")
+	for _, required := range []bool{false, true} {
+		for _, spec := range []fleet.SessionSpec{
+			{},
+			{AgentSpec: &fleet.AgentSpec{}},
+		} {
+			env, notices, err := ProvisionReport([]Entry{{Name: "K", FromFile: base, Required: required}}, spec, "m", "rt", "", nil)
+			if err != nil {
+				t.Fatalf("required=%v spec=%+v: %v", required, spec, err)
+			}
+			if _, ok := env["K"]; ok || len(notices) != 0 {
+				t.Errorf("required=%v spec=%+v: got %v %+v, want the entry left out silently", required, spec, env, notices)
+			}
+		}
+	}
+	// A caller's own value for the name survives: the entry was skipped, not
+	// refused, so the caller's value is not stripped.
+	env, _, err := ProvisionReport([]Entry{{Name: "K", FromFile: base, Required: true}},
+		fleet.SessionSpec{Env: map[string]string{"K": "mine"}}, "m", "rt", "", nil)
+	if err != nil || env["K"] != "mine" {
+		t.Errorf("a caller's value must survive a skipped templated entry: %v, %v", env, err)
+	}
+}
+
+// An agent name that is not one safe path segment can never be substituted into
+// a path: the entry is withheld with one notice, never a refusal (muster #647).
+func TestProvisionWithholdsATemplatedEntryForAnUnsafeAgent(t *testing.T) {
+	base := filepath.Join(t.TempDir(), AgentPlaceholder+".key")
+	for _, agent := range []fleet.AgentId{"../x", "a/b", ".hidden", "-lead", "a b"} {
+		env, notices, err := ProvisionReport([]Entry{{Name: "K", FromFile: base, Required: true}},
+			fleet.SessionSpec{Agent: agent}, "m", "rt", "", nil)
+		if err != nil {
+			t.Fatalf("%q: %v", agent, err)
+		}
+		if _, ok := env["K"]; ok {
+			t.Errorf("%q: the entry was provisioned for an unsafe agent: %v", agent, env)
+		}
+		if len(notices) != 1 || notices[0].Name != "K" || !notices[0].AgentUnsafe {
+			t.Errorf("%q: notices = %+v, want one AgentUnsafe notice", agent, notices)
+		}
+	}
+}
+
+// A required templated entry whose agent has no file yet refuses the create and
+// names the resolved path; an optional one is left out quietly (muster #647).
+func TestProvisionRefusesARequiredTemplatedEntryWithNoFileYet(t *testing.T) {
+	base := filepath.Join(t.TempDir(), AgentPlaceholder+".key")
+	_, _, err := ProvisionReport([]Entry{{Name: "K", FromFile: base, Required: true}},
+		fleet.SessionSpec{Agent: "sid"}, "m", "rt", "", nil)
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("err = %v, want ErrorUnsupported", err)
+	}
+	if !strings.Contains(err.Error(), "sid.key") {
+		t.Errorf("the refusal must name the resolved path, got %v", err)
+	}
+	env, notices, err := ProvisionReport([]Entry{{Name: "K", FromFile: base}},
+		fleet.SessionSpec{Agent: "sid"}, "m", "rt", "", nil)
+	if err != nil || len(notices) != 0 {
+		t.Fatalf("optional absent: %v, %+v", err, notices)
+	}
+	if _, ok := env["K"]; ok {
+		t.Errorf("an optional absent entry must be left out: %v", env)
+	}
+}
+
+func TestSafeAgentName(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		ok   bool
+	}{
+		{"sid", true}, {"alex-2", true}, {"A_9.x", true}, {"a", true},
+		{"", false}, {".", false}, {"..", false}, {"../x", false}, {"a/b", false},
+		{"a b", false}, {"-a", false}, {"_a", false}, {".a", false}, {"a\n", false},
+	} {
+		if got := SafeAgentName(c.name); got != c.ok {
+			t.Errorf("SafeAgentName(%q) = %v, want %v", c.name, got, c.ok)
+		}
+	}
+}
+
+// AgentFiles is the doctor's per-agent listing: one finding per file the
+// template matches, judged by CheckFile, in agent order, and it never carries
+// the folder path (muster #647).
+func TestAgentFilesListsTheFolderWithoutThePath(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"alpha.key": "one-line", "beta.key": "", "gamma.key": "a\nb", "noise.txt": "one-line",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	findings := AgentFiles(filepath.Join(dir, AgentPlaceholder+".key"))
+	if len(findings) != 3 {
+		t.Fatalf("findings = %+v, want three", findings)
+	}
+	want := map[string]FileState{"alpha": FileUsable, "beta": FileUnusable, "gamma": FileUnusable}
+	for _, f := range findings {
+		if f.State != want[f.Agent] {
+			t.Errorf("%s = %v, want %v", f.Agent, f.State, want[f.Agent])
+		}
+		if strings.Contains(f.Reason, dir) {
+			t.Errorf("%s's reason carries the path: %q", f.Agent, f.Reason)
+		}
+	}
+	if findings[0].Agent != "alpha" || findings[1].Agent != "beta" || findings[2].Agent != "gamma" {
+		t.Errorf("findings must be sorted by agent: %+v", findings)
+	}
+	if got := AgentFiles(filepath.Join(dir, AgentPlaceholder, "key")); got != nil {
+		t.Errorf("a placeholder in a directory component = %+v, want nil", got)
+	}
+	if got := AgentFiles(filepath.Join(dir, "beta.key")); got != nil {
+		t.Errorf("a plain fromFile = %+v, want nil", got)
+	}
+	if got := AgentFiles(filepath.Join(dir, "sub", AgentPlaceholder+".key")); got == nil || len(got) != 0 {
+		t.Errorf("a missing folder = %+v, want an empty non-nil slice", got)
+	}
+}

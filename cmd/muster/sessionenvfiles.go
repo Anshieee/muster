@@ -28,19 +28,53 @@ import (
 //
 // A required entry is not judged here: a create naming one is refused outright
 // (the operator is told on the first one), and this row is about the case where
-// nobody is told. Like every row it names no path and no value, only the variable
-// and a reason that holds neither. It reads each file but keeps none of what it
-// reads. No row on a machine with no optional file entry, and none when the
-// config file did not load (cfg is nil), so a report from one is unchanged.
+// nobody is told. The exception is a templated entry (muster #647), which has
+// one file per agent and cannot be refused at startup, so its folder is listed
+// and its agent files are judged whatever the entry's Required: this row says
+// how many are present and which are unusable, naming the agents and never the
+// folder (sessionenv.AgentFiles and CheckFile both keep the path out). Like
+// every row it names no path and no value, only the variable, an agent name and
+// a reason that hold none. It reads each file but keeps none of what it reads.
+// No row on a machine with no such entry, and none when the config file did not
+// load (cfg is nil), so a report from one is unchanged.
 func checkSessionEnvFiles(cfg *fileConfig) (doctorRow, bool) {
 	if cfg == nil {
 		return doctorRow{}, false
 	}
-	row := doctorRow{ID: "sessionenv.files", Refs: []int{487}}
+	row := doctorRow{ID: "sessionenv.files", Refs: []int{487, 647}}
 	checked, absent := 0, 0
 	var names, reasons []string
+
+	// The templated (muster #647) entries, aggregated separately: their files
+	// are per agent, so they are counted per file and named by agent, never by
+	// folder.
+	templatedEntries := 0
+	agentFiles, agentBad := 0, 0
+	var agentReasons []string
+
 	for _, e := range cfg.sessionEnv() {
-		if e.FromFile == "" || e.Required {
+		if e.FromFile == "" {
+			continue
+		}
+		if sessionenv.TemplatedFromFile(e.FromFile) {
+			findings := sessionenv.AgentFiles(e.FromFile)
+			if findings == nil {
+				// No single folder to list (the placeholder is in a directory
+				// component) or it cannot be read: nothing this row can say.
+				continue
+			}
+			templatedEntries++
+			agentFiles += len(findings)
+			for _, f := range findings {
+				if f.State == sessionenv.FileUsable {
+					continue
+				}
+				agentBad++
+				agentReasons = append(agentReasons, e.Name+": agent "+f.Agent+": "+f.Reason)
+			}
+			continue
+		}
+		if e.Required {
 			continue
 		}
 		checked++
@@ -52,23 +86,56 @@ func checkSessionEnvFiles(cfg *fileConfig) (doctorRow, bool) {
 			reasons = append(reasons, e.Name+": "+reason)
 		}
 	}
-	switch {
-	case checked == 0:
+
+	if checked == 0 && templatedEntries == 0 {
 		return doctorRow{}, false
-	case len(names) > 0:
-		row.Status = statusWarn
-		row.Summary = fmt.Sprintf("%d optional sessionEnv file(s) are present but unusable — creates start without %s",
-			len(names), strings.Join(names, ", "))
-		row.Detail = strings.Join(reasons, "; ") + ". A fromFile value must be one line: not empty, with no " +
-			"interior newline or NUL. A longer value does not belong in sessionEnv " +
-			"(opencode.agents holds multi-line agent definitions). A file that does not exist is not " +
-			"reported, because an optional entry may be absent"
-	default:
-		row.Status = statusPass
-		row.Summary = fmt.Sprintf("%d optional sessionEnv file(s) checked: none is present but unusable", checked)
-		if absent > 0 {
-			row.Summary += fmt.Sprintf("; %d absent, which an optional entry allows", absent)
+	}
+
+	var summary, detail string
+	if checked > 0 {
+		switch {
+		case len(names) > 0:
+			summary = fmt.Sprintf("%d optional sessionEnv file(s) are present but unusable — creates start without %s",
+				len(names), strings.Join(names, ", "))
+			detail = strings.Join(reasons, "; ") + ". A fromFile value must be one line: not empty, with no " +
+				"interior newline or NUL. A longer value does not belong in sessionEnv " +
+				"(opencode.agents holds multi-line agent definitions). A file that does not exist is not " +
+				"reported, because an optional entry may be absent"
+		default:
+			summary = fmt.Sprintf("%d optional sessionEnv file(s) checked: none is present but unusable", checked)
+			if absent > 0 {
+				summary += fmt.Sprintf("; %d absent, which an optional entry allows", absent)
+			}
 		}
+	}
+	if templatedEntries > 0 {
+		var clause string
+		if agentBad > 0 {
+			clause = fmt.Sprintf("%d agent file(s) across %d templated sessionEnv entry(ies): %d usable, %d unusable",
+				agentFiles, templatedEntries, agentFiles-agentBad, agentBad)
+		} else {
+			clause = fmt.Sprintf("%d agent file(s) across %d templated sessionEnv entry(ies), none unusable",
+				agentFiles, templatedEntries)
+		}
+		if summary == "" {
+			summary = clause
+		} else {
+			summary += "; " + clause
+		}
+		if len(agentReasons) > 0 {
+			if detail == "" {
+				detail = strings.Join(agentReasons, "; ")
+			} else {
+				detail += "; " + strings.Join(agentReasons, "; ")
+			}
+		}
+	}
+	row.Summary = summary
+	row.Detail = detail
+	if len(names) > 0 || agentBad > 0 {
+		row.Status = statusWarn
+	} else {
+		row.Status = statusPass
 	}
 	return row, true
 }

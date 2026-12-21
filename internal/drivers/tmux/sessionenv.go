@@ -104,7 +104,10 @@ func (d *Driver) provisionSessionEnv(spec fleet.SessionSpec, sessionID string) (
 	})
 	// An optional entry whose file is there but unusable is left out of the
 	// session; saying so on every create is what keeps it from being found by its
-	// downstream symptom instead (muster #487).
+	// downstream symptom instead (muster #487). A templated entry withheld for an
+	// unsafe agent name (muster #647) is the same shape — the session starts
+	// without a variable the entry would have given it — and is counted and
+	// logged the same way.
 	for _, n := range notices {
 		d.counters.incr(counterSessionEnvOptionalUnusable)
 		log.Printf("tmux: create: %s", n)

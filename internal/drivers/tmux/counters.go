@@ -215,11 +215,13 @@ const (
 	counterModuleLedgerEntryWritten    = "module.unconfirmed_ledger_written"
 
 	// counterSessionEnvOptionalUnusable counts every create that started a session
-	// without an optional sessionEnv variable because its fromFile is present but
-	// unusable (muster #487). A file that does not exist is not counted: that is the
-	// legitimate way for an optional entry to be absent. The same fact is a log line
-	// per create and a muster doctor warning; this is the number a health read can
-	// compare across time.
+	// without a sessionEnv variable the entry would have given it: an optional
+	// entry whose fromFile is present but unusable (muster #487), or a templated
+	// entry withheld because the session's agent name is not one safe path
+	// segment (muster #647). A file that does not exist is not counted: that is
+	// the legitimate way for an optional entry to be absent. The same fact is a
+	// log line per create and, for the file case, a muster doctor warning; this is
+	// the number a health read can compare across time.
 	counterSessionEnvOptionalUnusable = "session_env.optional_unusable"
 
 	// muster#149: every refusal of a composer taller than the capture
