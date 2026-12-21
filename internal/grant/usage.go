@@ -150,6 +150,13 @@ func (p *UsagePoller) Run(ctx context.Context) {
 // Refresh does one read and stores its result. Only the loop and a test call it.
 func (p *UsagePoller) Refresh(ctx context.Context) {
 	u := p.read(ctx)
+	// A read cancelled by ctx ending is not a provider failure: the loop was
+	// stopped, so its result must not replace the last good reading nor log a
+	// failure that did not happen. A read that hit its own usageTimeout is on a
+	// child context, so ctx.Err() stays nil and that failure is still stored.
+	if ctx.Err() != nil {
+		return
+	}
 	p.cur.Store(&u)
 	if u.Available {
 		p.lastLogged.Store(nil)
