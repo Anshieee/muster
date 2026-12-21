@@ -62,6 +62,78 @@ func TestRecord_AnEmptySinceReadIsNotAskedOfTheRuntimeTwice(t *testing.T) {
 	}
 }
 
+// A carried call's result ends the short answer: the kept "nothing new" answer for a
+// cursor that carries an open call must not stand once the sub-task reports, or the
+// result would never be seen (muster #699, cond 6). The event the runtime writes when
+// the parent's call completes is what drops it, exactly as for any other record move.
+func TestRecord_ACarriedCallsResultEndsTheShortAnswer(t *testing.T) {
+	f := newFakeServer(t)
+	d, clk := cachedDriver(t, f)
+	ref := createOne(t, d, "/work/x", "key-1")
+	addChild(f, ref.ID, "ses_child")
+	f.addMessage(ref.ID, tUser("msg_u1", 1, "go"))
+	// A finished assistant message holding a marked, still-open task call: the shape
+	// the 2.x translator hands the record while the child works.
+	f.addMessage(ref.ID, tAsst("msg_a1", 2, 40, rTool("call_task", "task", rTaskOpen("ses_child", 3))))
+	f.addMessage("ses_child", tUser("msg_cu1", 4, "go look"))
+	f.addMessage("ses_child", tAsst("msg_ca1", 5, 20, rSettled("one", 6, 7)))
+	clk.advance(writeSettle + time.Second)
+
+	subscribe(t, d, driver.SubscribeFilter{})
+	waitFor(t, "the bus to connect", func() bool { return f.busConns() == 1 })
+	waitFor(t, "the stream to be counted", func() bool {
+		st := &d.shared.status
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.buses == 1
+	})
+
+	// The whole read leaves a cursor that carries the open call.
+	head := getRecord(t, d, ref, "", 0)
+	cursor := head.Next
+	if got, want := withParents(head), []string{
+		"|text/user:go",
+		"|tool/assistant:call_task:running",
+		"call_task|text/user:go look",
+		"call_task|text/assistant:one",
+	}; !eqStrings(got, want) {
+		t.Fatalf("the first read = %q\nwant %q", got, want)
+	}
+
+	// A `since` read from it finds nothing new (the child has not written since) and
+	// is kept; a second one is answered from memory with no request at all.
+	if got := getRecord(t, d, ref, cursor, 0); len(got.Messages) != 0 {
+		t.Fatalf("a poll while the child worked sent %q", withParents(got))
+	}
+	before := sessionReads(f, ref.ID)
+	if got := getRecord(t, d, ref, cursor, 0); len(got.Messages) != 0 {
+		t.Fatalf("the kept answer = %q, want nothing", withParents(got))
+	}
+	if got := sessionReads(f, ref.ID) - before; got != 0 {
+		t.Fatalf("a kept empty answer cost %d runtime requests, want 0", got)
+	}
+
+	// The sub-task reports back: the call completes in the parent and the runtime
+	// announces it. The kept answer must not stand any longer.
+	f.mu.Lock()
+	f.messages[ref.ID] = nil
+	f.mu.Unlock()
+	f.addMessage(ref.ID, tUser("msg_u1", 1, "go"))
+	f.addMessage(ref.ID, tAsst("msg_a1", 2, 40, rTool("call_task", "task", rTaskDone("ses_child", 3, 30))))
+	f.emit("message.part.updated", map[string]any{"sessionID": ref.ID})
+	waitFor(t, "the event to drop the kept answer", func() bool {
+		st := &d.shared.status
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return len(st.record) == 0
+	})
+
+	got := getRecord(t, d, ref, cursor, 0)
+	if want := []string{"tool/assistant:call_task:completed"}; !eqStrings(shapes(got), want) {
+		t.Fatalf("the result after a kept answer = %q\nwant %q", shapes(got), want)
+	}
+}
+
 func TestRecord_ARecordEventEndsTheShortAnswer(t *testing.T) {
 	for _, typ := range []string{"message.updated", "message.removed", "message.part.updated", "message.part.removed", "message.part.delta"} {
 		t.Run(typ, func(t *testing.T) {

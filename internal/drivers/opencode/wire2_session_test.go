@@ -56,15 +56,18 @@ func TestWire2Request_RoutesByMethodAndPath(t *testing.T) {
 }
 
 // A 1.x route no part has registered is answered `unsupported`, naming the
-// route, rather than sent on untranslated (muster #696 item 4). The message
-// route belongs to a later part, so it is unregistered here.
+// route, rather than sent on untranslated (muster #696 item 4). A session's
+// shell route is not one the 2.x translation covers — no part of the plan
+// registers it — so it stays unregistered and is the example here. It must not
+// be a route a later part owns: every route a part registers is registered at
+// package init, so naming one here would make the refusal a registration.
 func TestWire2Request_UnregisteredRouteNamesTheRoute(t *testing.T) {
-	_, _, err := wire2Request("GET", "/session/ses_1/message?limit=1", nil)
+	_, _, err := wire2Request("POST", "/session/ses_1/shell?limit=1", nil)
 	var missing *wire2UnsupportedRoute
 	if !errors.As(err, &missing) {
 		t.Fatalf("an unregistered route gave %v, want a wire2UnsupportedRoute", err)
 	}
-	if !strings.Contains(err.Error(), "GET /session/ses_1/message") {
+	if !strings.Contains(err.Error(), "POST /session/ses_1/shell") {
 		t.Errorf("the refusal does not name the route: %q", err)
 	}
 	// The query is not part of the route's name.
