@@ -118,6 +118,9 @@ func (st *cellState) fx1(ctx context.Context) error {
 	case 501:
 		return kit.Skip{Reason: "record unsupported here"}
 	default:
+		if err := kit.GrantRefusal(status, body, st.relayed()); err != nil {
+			return err
+		}
 		return fmt.Errorf("record: unexpected status %d", status)
 	}
 	if !bytes.Contains(body, []byte(st.nonce1)) || !bytes.Contains(body, []byte(st.nonce2)) {
@@ -184,6 +187,9 @@ func (st *cellState) writeFixtures(ctx context.Context) error {
 		return err
 	}
 	if status != 200 {
+		if err := kit.GrantRefusal(status, body, st.relayed()); err != nil {
+			return err
+		}
 		return fmt.Errorf("record: unexpected status %d", status)
 	}
 	version := st.fixtureVersion()

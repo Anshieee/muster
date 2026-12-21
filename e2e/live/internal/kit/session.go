@@ -14,7 +14,9 @@ import (
 // The session-shaped wire types the lifecycle cases read. As with the other
 // wire types, they are the harness's own copy of docs/api.md.
 type (
-	// Usage is a session's token and cost account.
+	// Usage is a session's token and cost account. There is no model or
+	// provider here: a session's usage is a property of the session, and the
+	// applied model/effort live on the session itself (see Session.Model).
 	Usage struct {
 		Input      int64    `json:"input"`
 		Output     int64    `json:"output"`
@@ -23,18 +25,23 @@ type (
 		Reasoning  int64    `json:"reasoning"`
 		Cost       *float64 `json:"cost"`
 		Credential string   `json:"credential"`
-		Model      string   `json:"model"`
-		Provider   string   `json:"provider"`
 		Source     string   `json:"source"`
 		AsOf       string   `json:"asOf"`
 	}
 
+	// Prompt is a question the session is blocked on. It is an object, not a
+	// bare string: the service reports the question and, when it has them, the
+	// choices it is offering.
+	Prompt struct {
+		Question string `json:"question"`
+	}
+
 	// State is a session's reported status.
 	State struct {
-		Status         string `json:"status"`
-		Prompt         string `json:"prompt"`
-		Usage          Usage  `json:"usage"`
-		PermissionMode string `json:"permissionMode"`
+		Status         string  `json:"status"`
+		Prompt         *Prompt `json:"prompt"`
+		Usage          Usage   `json:"usage"`
+		PermissionMode string  `json:"permissionMode"`
 	}
 
 	// Conversation is what the driver knows about the session's conversation.
@@ -99,7 +106,17 @@ type (
 // and one whose runtime cannot account look the same.
 func UsageKnown(u Usage) bool {
 	return u.Input != 0 || u.Output != 0 || u.CacheRead != 0 || u.CacheWrite != 0 ||
-		u.Reasoning != 0 || u.Cost != nil || u.Model != "" || u.Provider != "" || u.Source != ""
+		u.Reasoning != 0 || u.Cost != nil || u.Source != ""
+}
+
+// PromptText is a prompt's question, or "" when there is no prompt. The state's
+// prompt is a pointer, so callers that only want the text do not each repeat a
+// nil check.
+func PromptText(p *Prompt) string {
+	if p == nil {
+		return ""
+	}
+	return p.Question
 }
 
 // SubUsage returns the usage a session spent between two readings, or nil when
@@ -114,8 +131,6 @@ func SubUsage(before, after Usage) *Usage {
 		CacheRead:  after.CacheRead - before.CacheRead,
 		CacheWrite: after.CacheWrite - before.CacheWrite,
 		Reasoning:  after.Reasoning - before.Reasoning,
-		Model:      after.Model,
-		Provider:   after.Provider,
 		Source:     after.Source,
 	}
 }
@@ -149,6 +164,14 @@ type CreateOpts struct {
 type Sessions struct {
 	Client *Client
 	RunID  string
+
+	// Entry is the entry machine's id. A call naming any other machine is
+	// relayed through the entry service to a peer, so a refused grant there is
+	// the peer's business and skips with the service's message (see
+	// GrantRefusal); on the entry the same refusal fails, because the entry's
+	// own grant is the setup the run must hold. Empty means every call is
+	// treated as local, which is how the kit's own tests drive it.
+	Entry MachineID
 
 	// MaxPerMachine caps sessions open at once per machine. Zero means 2, the
 	// plan's limit; a third create is an error, not a wait.
@@ -198,6 +221,22 @@ func (s *Sessions) maxPerMachine() int {
 		return s.MaxPerMachine
 	}
 	return 2
+}
+
+// relayed reports whether a call naming machine goes through the entry service
+// to a peer. With no Entry set nothing is relayed, so a refusal is always read
+// as the entry's.
+func (s *Sessions) relayed(machine MachineID) bool {
+	return s.Entry != "" && machine != s.Entry
+}
+
+// refusal classifies an answer to a call on machine that could be a refused
+// grant: a relayed refusal skips with the service's message, the entry's fails.
+// It returns nil for every other status, so the caller keeps its own handling.
+// Every read, send and close goes through here so a missing grant is a skip on
+// a relayed call rather than an "unexpected status 401".
+func (s *Sessions) refusal(machine MachineID, resp *Response) error {
+	return GrantRefusal(resp.Status, resp.Body, s.relayed(machine))
 }
 
 // IdempotencyKey derives the key a create uses when the caller does not supply
@@ -278,6 +317,9 @@ func (s *Sessions) Get(ctx context.Context, machine MachineID, id string) (*Sess
 		return nil, err
 	}
 	if err := resp.Expect(200); err != nil {
+		if gerr := s.refusal(machine, resp); gerr != nil {
+			return nil, gerr
+		}
 		return nil, err
 	}
 	var sess Session
@@ -289,7 +331,9 @@ func (s *Sessions) Get(ctx context.Context, machine MachineID, id string) (*Sess
 
 // WaitState polls the session until pred is true or the timeout elapses,
 // returning the last session and the last error. A `dead` status is returned
-// at once: waiting longer cannot revive it.
+// at once: waiting longer cannot revive it. A relayed refused grant is returned
+// at once too: a missing grant, unlike a not-yet-indexed session, will not
+// resolve itself, so there is nothing to poll for (see GrantRefusal).
 func (s *Sessions) WaitState(ctx context.Context, machine MachineID, id string, pred func(State) bool, timeout time.Duration) (*Session, error) {
 	deadline := time.Now().Add(timeout)
 	var last *Session
@@ -297,6 +341,9 @@ func (s *Sessions) WaitState(ctx context.Context, machine MachineID, id string, 
 	for {
 		sess, err := s.Get(ctx, machine, id)
 		if err != nil {
+			if _, ok := Skipped(err); ok {
+				return last, err
+			}
 			lastErr = err
 		} else {
 			last = sess
@@ -304,7 +351,7 @@ func (s *Sessions) WaitState(ctx context.Context, machine MachineID, id string, 
 				return sess, nil
 			}
 			if sess.State.Status == "dead" {
-				return sess, fmt.Errorf("session is dead: %s", sess.State.Prompt)
+				return sess, fmt.Errorf("session is dead: %s", PromptText(sess.State.Prompt))
 			}
 		}
 		if time.Now().After(deadline) {
@@ -312,7 +359,7 @@ func (s *Sessions) WaitState(ctx context.Context, machine MachineID, id string, 
 				return last, lastErr
 			}
 			if last != nil {
-				return last, fmt.Errorf("timeout waiting for state: last status %q (%s)", last.State.Status, last.State.Prompt)
+				return last, fmt.Errorf("timeout waiting for state: last status %q (%s)", last.State.Status, PromptText(last.State.Prompt))
 			}
 			return nil, fmt.Errorf("timeout waiting for state: no reply read")
 		}
@@ -331,6 +378,9 @@ func (s *Sessions) Send(ctx context.Context, machine MachineID, id, text string)
 		return nil, err
 	}
 	if err := resp.Expect(200, 202); err != nil {
+		if gerr := s.refusal(machine, resp); gerr != nil {
+			return nil, gerr
+		}
 		return nil, err
 	}
 	var r Receipt
@@ -383,7 +433,13 @@ func (s *Sessions) Close(ctx context.Context, machine MachineID, id string) erro
 		s.Forget(id)
 		return nil
 	}
-	return resp.Expect(204, 200, 202)
+	if err := resp.Expect(204, 200, 202); err != nil {
+		if gerr := s.refusal(machine, resp); gerr != nil {
+			return gerr
+		}
+		return err
+	}
+	return nil
 }
 
 // SweepResult counts teardown's work.

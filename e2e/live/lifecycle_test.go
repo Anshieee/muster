@@ -490,10 +490,13 @@ func (st *cellState) followUp(ctx context.Context) string {
 		return fmt.Sprintf("follow-up: session not readable: %v", err)
 	}
 	switch sess.State.Status {
-	case "closed", "exited", "failed":
+	case "dead":
 		return fmt.Sprintf("follow-up: session is %s", sess.State.Status)
 	}
 	nonce := kit.Nonce()
+	// The send time is taken before Send: a reply that lands while Send is
+	// still in flight must not be read as pre-existing.
+	sentAt := time.Now()
 	rec, err := st.h.sessions.Send(ctx, st.cell.Target, id, "Reply with exactly: "+nonce)
 	if err != nil {
 		return fmt.Sprintf("follow-up: send failed: %v", err)
@@ -501,7 +504,7 @@ func (st *cellState) followUp(ctx context.Context) string {
 	if err := checkReceipt(rec); err != nil {
 		return fmt.Sprintf("follow-up: %v", err)
 	}
-	if err := st.awaitReply(ctx, "", time.Now(), nonce); err != nil {
+	if err := st.awaitReply(ctx, "", sentAt, nonce); err != nil {
 		return fmt.Sprintf("follow-up: %v", err)
 	}
 	return "follow-up: the session still answered a fresh prompt"
@@ -962,7 +965,10 @@ func (st *cellState) checkClosedListing(ctx context.Context, id string) error {
 	case 501:
 		return kit.Skip{Reason: "closed listing unsupported here"}
 	default:
-		if err := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); err != nil {
+		// This is a direct read on the entry, not a call the entry relays on
+		// behalf of a peer: a refused grant here is the run's own problem and
+		// must fail, not skip. Only calls to a peer's session are relayed.
+		if err := kit.GrantRefusal(resp.Status, resp.Body, false); err != nil {
 			return err
 		}
 		return fmt.Errorf("closed listing: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
@@ -1247,19 +1253,15 @@ func usageDelta(before, after map[string]kit.Usage) *kit.Usage {
 	return &total
 }
 
-// addUsage sums two usage readings, keeping the later model/provider/source.
+// addUsage sums two usage readings, keeping the later source and cost. The
+// applied model and provider are not part of a usage reading — they live on the
+// session object — so there is nothing to carry forward here.
 func addUsage(a, b kit.Usage) kit.Usage {
 	a.Input += b.Input
 	a.Output += b.Output
 	a.CacheRead += b.CacheRead
 	a.CacheWrite += b.CacheWrite
 	a.Reasoning += b.Reasoning
-	if b.Model != "" {
-		a.Model = b.Model
-	}
-	if b.Provider != "" {
-		a.Provider = b.Provider
-	}
 	if b.Source != "" {
 		a.Source = b.Source
 	}

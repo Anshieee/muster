@@ -63,14 +63,16 @@ func (r *Response) Decode(v any) error {
 func (r *Response) OK() bool { return r.Status >= 200 && r.Status < 300 }
 
 // Expect returns an error unless the status is one of want, naming the status
-// and a short, token-free slice of the body.
-func (r *Response) Expect(want ...int) error {
+// and a short, token-free slice of the body. The error is a *StatusError, not a
+// formatted string, so a caller can still read the code — kit.IsNotFound must
+// work on an Expect result, and a plain string would hide it.
+func (r *Response) Expect(want ...int) *StatusError {
 	for _, s := range want {
 		if r.Status == s {
 			return nil
 		}
 	}
-	return fmt.Errorf("unexpected status %d (wanted %v): %s", r.Status, want, truncate(r.Body, 300))
+	return &StatusError{Status: r.Status, Body: r.Body, Want: want}
 }
 
 // Do sends one request. body may be nil, a []byte sent verbatim, or anything
@@ -151,13 +153,18 @@ func IsNotFound(err error) bool {
 }
 
 // StatusError is a non-2xx answer, for callers that want the code without
-// parsing the body.
+// parsing the body. Want is the set of statuses the caller accepted (empty for
+// an error built by AsStatusError, which accepts nothing).
 type StatusError struct {
 	Status int
 	Body   []byte
+	Want   []int
 }
 
 func (e *StatusError) Error() string {
+	if len(e.Want) > 0 {
+		return fmt.Sprintf("unexpected status %d (wanted %v): %s", e.Status, e.Want, truncate(e.Body, 300))
+	}
 	return fmt.Sprintf("status %d: %s", e.Status, truncate(e.Body, 300))
 }
 

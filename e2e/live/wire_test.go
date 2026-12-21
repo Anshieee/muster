@@ -1,0 +1,381 @@
+package live
+
+// The hermetic wire check for the live suite.
+//
+// The kit deliberately keeps its own copy of the HTTP shapes (predicates.go,
+// session.go) so a rename in the service cannot pass unnoticed — but a copy can
+// just as easily be WRONG, and the suite would then read a real answer as empty.
+// This file closes that gap without a fleet: it marshals the service's own
+// exported types and decodes them with the kit's copies, so a shape the kit got
+// wrong (a list decoded as a list of strings, an object decoded as a string)
+// fails here, under an ordinary `go test ./...`.
+//
+// It is the ONE place the service and the kit meet. The kit still imports
+// nothing from the service, which is what keeps a rename from being papered
+// over; this test is the only warrant that the two copies agree.
+//
+// It carries no build tag and lives in package live (not live_test) because the
+// live-tagged files are in package live too and a separate external test package
+// could not share their helpers. Every helper is wire-prefixed so it cannot
+// collide with them.
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/e2e/live/internal/kit"
+	"github.com/futurelastic/muster/internal/service"
+)
+
+// wireJSON marshals v with the service's own encoder, so the bytes are exactly
+// what the HTTP layer would write.
+func wireJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal %T: %v", v, err)
+	}
+	return raw
+}
+
+// wireDecode decodes service bytes through the kit's copy. Unknown fields are
+// tolerated on purpose — the kit names only what a case reads — but a type
+// mismatch (a string where an object is expected, or the reverse) is a decode
+// error and the whole point of this test.
+func wireDecode(t *testing.T, raw []byte, into any) {
+	t.Helper()
+	if err := json.Unmarshal(raw, into); err != nil {
+		t.Fatalf("decode into %T: %v\nbody: %s", into, err, raw)
+	}
+}
+
+// TestWireStatusWords pins the vocabulary the kit compares against. A check
+// that knows `ok` but not `available` warns on every healthy runtime; one that
+// knows `closed` but not `dead` never recognizes a dead session.
+func TestWireStatusWords(t *testing.T) {
+	if string(fleet.RuntimeAvailable) != "available" {
+		t.Errorf("RuntimeAvailable = %q, want available", fleet.RuntimeAvailable)
+	}
+	if string(fleet.SourceOK) != "ok" {
+		t.Errorf("SourceOK = %q, want ok", fleet.SourceOK)
+	}
+	if string(fleet.CapabilitiesObserved) != "observed" {
+		t.Errorf("CapabilitiesObserved = %q, want observed", fleet.CapabilitiesObserved)
+	}
+	if string(fleet.CredentialUsable) != "usable" {
+		t.Errorf("CredentialUsable = %q, want usable", fleet.CredentialUsable)
+	}
+	if string(fleet.StatusDead) != "dead" {
+		t.Errorf("StatusDead = %q, want dead", fleet.StatusDead)
+	}
+	if !kit.ValidStatus(string(fleet.StatusDead)) {
+		t.Errorf("the kit's session statuses omit %q", fleet.StatusDead)
+	}
+}
+
+// TestWireMachines checks the machines collection: items plus a sources list of
+// OBJECTS (not machine names), with Complete recomputed from the sources.
+func TestWireMachines(t *testing.T) {
+	count := 1
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	yes := true
+	peer := fleet.PeerStanding{ListsMeBack: &yes, GrantsToMe: []string{}, Source: fleet.CapabilitiesObserved}
+	coll, err := fleet.NewCollection(
+		[]fleet.MachineInfo{{
+			Machine:    "self",
+			Self:       true,
+			Status:     fleet.SourceOK,
+			ObservedAt: at,
+			Build:      fleet.Build{Known: true, Revision: "abc"},
+			Peer:       peer,
+		}},
+		[]fleet.SourceStatus{
+			{Machine: "self", Status: fleet.SourceOK, Count: &count, ObservedAt: at},
+			{Machine: "peer", Status: fleet.SourceDegraded, Error: "timed out", ObservedAt: at},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewCollection: %v", err)
+	}
+
+	var got kit.Machines
+	wireDecode(t, wireJSON(t, coll), &got)
+
+	if len(got.Items) != 1 || got.Items[0].Machine != "self" || !got.Items[0].Self {
+		t.Fatalf("items = %+v", got.Items)
+	}
+	if got.Items[0].Status != string(fleet.SourceOK) {
+		t.Errorf("machine status = %q, want %q", got.Items[0].Status, fleet.SourceOK)
+	}
+	if len(got.Sources) != 2 {
+		t.Fatalf("sources = %+v (a []string copy would fail to decode here)", got.Sources)
+	}
+	if got.Sources[0].Status != string(fleet.SourceOK) || got.Sources[0].Count == nil || *got.Sources[0].Count != 1 {
+		t.Errorf("source[0] = %+v", got.Sources[0])
+	}
+	if got.Sources[1].Status != string(fleet.SourceDegraded) || got.Sources[1].Error != "timed out" {
+		t.Errorf("source[1] = %+v", got.Sources[1])
+	}
+	if got.Complete {
+		t.Errorf("complete = true with a degraded source")
+	}
+}
+
+// TestWireRuntimes checks the runtime rows the kit reads: a `status` of
+// `available`, capabilities.sandbox as an object, sandboxUnavailable as a
+// SENTENCE (not an object), and credentials[].account as an object.
+func TestWireRuntimes(t *testing.T) {
+	coll, err := fleet.NewCollection(
+		[]fleet.RuntimeInfo{
+			{
+				Machine: "self",
+				Runtime: "claude-code",
+				Status:  fleet.RuntimeAvailable,
+				Capabilities: fleet.DriverCapabilities{
+					Sandbox: &fleet.SandboxSupport{Mechanism: "macos-sandbox-exec"},
+					Source:  fleet.CapabilitiesObserved,
+				},
+				Credentials: []fleet.RuntimeCredential{{
+					Provider: "openai",
+					Kind:     fleet.CredentialSubscription,
+					Source:   fleet.SourceEngineStore,
+					State:    fleet.CredentialUsable,
+					Account:  &fleet.RuntimeCredentialAccount{Email: "person@example.com"},
+				}},
+			},
+			{
+				Machine: "self",
+				Runtime: "codex",
+				Status:  fleet.RuntimeAvailable,
+				Capabilities: fleet.DriverCapabilities{
+					SandboxUnavailable: "seatbelt denies sandbox-exec",
+					Source:             fleet.CapabilitiesObserved,
+				},
+			},
+		},
+		[]fleet.SourceStatus{{Machine: "self", Status: fleet.SourceOK}},
+	)
+	if err != nil {
+		t.Fatalf("NewCollection: %v", err)
+	}
+
+	var got kit.Runtimes
+	wireDecode(t, wireJSON(t, coll), &got)
+
+	if len(got.Items) != 2 {
+		t.Fatalf("items = %+v", got.Items)
+	}
+	if got.Items[0].Status != "available" {
+		t.Errorf("status = %q, want available", got.Items[0].Status)
+	}
+	if got.Items[0].Capabilities.Sandbox.Mechanism != "macos-sandbox-exec" {
+		t.Errorf("sandbox = %+v", got.Items[0].Capabilities.Sandbox)
+	}
+	if got.Items[1].Capabilities.SandboxUnavailable != "seatbelt denies sandbox-exec" {
+		t.Errorf("sandboxUnavailable = %q (an object here would fail to decode)",
+			got.Items[1].Capabilities.SandboxUnavailable)
+	}
+	cred := got.Items[0].Credentials
+	if len(cred) != 1 {
+		t.Fatalf("credentials = %+v", cred)
+	}
+	if cred[0].State != string(fleet.CredentialUsable) {
+		t.Errorf("credential state = %q", cred[0].State)
+	}
+	if cred[0].Account == nil || cred[0].Account.Email != "person@example.com" {
+		t.Errorf("credential account = %+v (a bare string copy would fail to decode)", cred[0].Account)
+	}
+}
+
+// TestWireSession checks the session object: an open prompt is an OBJECT with a
+// question (not a bare string), and usage carries the token figures.
+func TestWireSession(t *testing.T) {
+	sess := fleet.Session{
+		SessionRef: fleet.SessionRef{Machine: "peer", ID: "s1", Name: "one"},
+		Runtime:    "claude-code",
+		Cwd:        "/home/person/work",
+		Model:      "claude-sonnet",
+		Labels:     map[string]string{"e2e-run": "r1"},
+		State: fleet.SessionState{
+			Status:     fleet.StatusWaitingInput,
+			Confidence: fleet.ConfidenceObserved,
+			Prompt:     &fleet.SessionPrompt{Question: "Proceed?", Options: []string{"yes", "no"}},
+			Usage:      &fleet.Usage{Input: 10, Output: 20, Source: fleet.ConfidenceObserved},
+		},
+	}
+
+	var got kit.Session
+	wireDecode(t, wireJSON(t, sess), &got)
+
+	if got.Machine != "peer" || got.ID != "s1" || got.Name != "one" {
+		t.Errorf("ref = %+v", got)
+	}
+	if got.State.Status != string(fleet.StatusWaitingInput) {
+		t.Errorf("status = %q", got.State.Status)
+	}
+	if got.State.Prompt == nil {
+		t.Fatalf("prompt is nil (a bare-string copy would fail to decode)")
+	}
+	if kit.PromptText(got.State.Prompt) != "Proceed?" {
+		t.Errorf("prompt question = %q", kit.PromptText(got.State.Prompt))
+	}
+	if got.State.Usage.Input != 10 || got.State.Usage.Output != 20 {
+		t.Errorf("usage = %+v", got.State.Usage)
+	}
+	if got.Labels["e2e-run"] != "r1" {
+		t.Errorf("labels = %v", got.Labels)
+	}
+}
+
+// TestWireTurns checks the assistant-turns page the reply wait reads.
+func TestWireTurns(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	page := fleet.TurnsPage{
+		Turns: []fleet.Turn{{At: at, Text: "the token"}},
+		Next:  "c1",
+	}
+
+	var got kit.Turns
+	wireDecode(t, wireJSON(t, page), &got)
+
+	if len(got.Turns) != 1 || got.Turns[0].Text != "the token" {
+		t.Fatalf("turns = %+v", got.Turns)
+	}
+	if got.Next != "c1" {
+		t.Errorf("next = %q", got.Next)
+	}
+}
+
+// TestWireRecord checks the record shape the reply fallback reads through
+// kit.RecordHolds: a user entry and an assistant entry carrying the token.
+func TestWireRecord(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	page := fleet.RecordPage{
+		Messages: []fleet.RecordMessage{
+			{At: at, Kind: fleet.RecordKindText, Role: fleet.RecordRoleUser, Text: "Reply with exactly: tok-9"},
+			{At: at, Kind: fleet.RecordKindText, Role: fleet.RecordRoleAssistant, Text: "tok-9"},
+		},
+		Next:   "c2",
+		Format: 1,
+	}
+
+	if !kit.RecordHolds(wireJSON(t, page), "tok-9") {
+		t.Fatalf("RecordHolds could not see the token in the service's record page")
+	}
+	// A page carrying the token only as the input must not pass: the reply is
+	// the claim.
+	only := fleet.RecordPage{Messages: []fleet.RecordMessage{
+		{At: at, Kind: fleet.RecordKindText, Role: fleet.RecordRoleUser, Text: "tok-9"},
+	}}
+	if kit.RecordHolds(wireJSON(t, only), "tok-9") {
+		t.Fatalf("RecordHolds passed on an input alone")
+	}
+}
+
+// TestWireReceipt checks the send receipt: the delivery is a nested object with
+// a route, and its absence (an early refusal) decodes as the kit's zero value
+// rather than failing.
+func TestWireReceipt(t *testing.T) {
+	submitted := fleet.DeliveryReceipt{
+		Outcome:  fleet.OutcomeSubmitted,
+		Delivery: &fleet.DeliveryPath{Route: fleet.RouteTerminal},
+	}
+	var got kit.Receipt
+	wireDecode(t, wireJSON(t, submitted), &got)
+	if got.Outcome != string(fleet.OutcomeSubmitted) {
+		t.Errorf("outcome = %q", got.Outcome)
+	}
+	if got.Delivery.Route != string(fleet.RouteTerminal) {
+		t.Errorf("delivery route = %q", got.Delivery.Route)
+	}
+
+	refused := fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: "session is busy"}
+	got = kit.Receipt{}
+	wireDecode(t, wireJSON(t, refused), &got)
+	if got.Outcome != string(fleet.OutcomeRefused) || got.Reason != "session is busy" {
+		t.Errorf("refusal = %+v", got)
+	}
+	if got.Delivery.Route != "" {
+		t.Errorf("a refusal with no delivery decoded a route %q", got.Delivery.Route)
+	}
+}
+
+// TestWireWhoami checks the grant report the preflight reads.
+func TestWireWhoami(t *testing.T) {
+	yes := true
+	rep := fleet.GrantReport{
+		Principal: "caller",
+		Machine:   "self",
+		Grants:    []string{"read", "send"},
+		Source:    fleet.CapabilitiesObserved,
+		Scope:     "fleet",
+		ListsYou:  &yes,
+	}
+
+	var got kit.Whoami
+	wireDecode(t, wireJSON(t, rep), &got)
+
+	if got.Principal != "caller" || got.Machine != "self" {
+		t.Fatalf("whoami = %+v", got)
+	}
+	if len(got.Grants) != 2 || got.Grants[0] != "read" {
+		t.Errorf("grants = %v", got.Grants)
+	}
+	if got.Source != string(fleet.CapabilitiesObserved) || got.Scope != "fleet" {
+		t.Errorf("source/scope = %q/%q", got.Source, got.Scope)
+	}
+	if got.ListsYou == nil || !*got.ListsYou {
+		t.Errorf("listsYou = %v", got.ListsYou)
+	}
+}
+
+// TestWirePostureDryRun checks the dry-run envelope and its rows, including the
+// mapping object.
+func TestWirePostureDryRun(t *testing.T) {
+	body := struct {
+		Runtimes []service.PostureDryRunRow `json:"runtimes"`
+	}{
+		Runtimes: []service.PostureDryRunRow{
+			{Machine: "self", Runtime: "claude-code", Enforceable: true, Known: true},
+			{
+				Machine: "self", Runtime: "codex", Enforceable: true, Known: true,
+				Reason:  "sandbox",
+				Mapping: &fleet.PostureMapping{PermissionMode: "bypass", IsolateEnvironment: true},
+			},
+		},
+	}
+
+	var got kit.PostureDryRun
+	wireDecode(t, wireJSON(t, body), &got)
+
+	if len(got.Runtimes) != 2 {
+		t.Fatalf("runtimes = %+v", got.Runtimes)
+	}
+	if got.Runtimes[0].Machine != "self" || !got.Runtimes[0].Enforceable || !got.Runtimes[0].Known {
+		t.Errorf("row[0] = %+v", got.Runtimes[0])
+	}
+	if got.Runtimes[1].Mapping == nil || got.Runtimes[1].Mapping["permissionMode"] != "bypass" {
+		t.Errorf("row[1] mapping = %+v", got.Runtimes[1].Mapping)
+	}
+}
+
+// TestWireErrorEnvelope checks the error body the kit reads for a kind and a
+// reason.
+func TestWireErrorEnvelope(t *testing.T) {
+	env := fleet.ErrorEnvelope{Error: fleet.Error{
+		Kind:      fleet.ErrorUnauthorized,
+		Message:   "credential holds no send here",
+		Machine:   "peer",
+		Retryable: false,
+	}}
+
+	raw := wireJSON(t, env)
+	if kind := kit.ErrorKind(raw); kind != string(fleet.ErrorUnauthorized) {
+		t.Errorf("kind = %q, want %q", kind, fleet.ErrorUnauthorized)
+	}
+	if reason := kit.ErrorReason(raw); reason != "credential holds no send here" {
+		t.Errorf("reason = %q", reason)
+	}
+}

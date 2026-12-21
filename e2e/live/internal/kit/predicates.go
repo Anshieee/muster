@@ -48,22 +48,28 @@ type (
 		Peer       PeerStanding `json:"peer"`
 	}
 
+	// SourceStatus is one machine's contribution to a collection (§9): whether
+	// it answered and what it reported. Sources is a list of these, not a list
+	// of machine names — the service's Collection carries an object per machine
+	// so a caller can see WHICH source was unreachable and why.
+	SourceStatus struct {
+		Machine    MachineID `json:"machine"`
+		Status     string    `json:"status"`
+		Count      *int      `json:"count"`
+		Error      string    `json:"error"`
+		ObservedAt string    `json:"observedAt"`
+	}
+
 	// Machines is `GET /v1/machines`.
 	Machines struct {
-		Items    []MachineItem `json:"items"`
-		Sources  []string      `json:"sources"`
-		Complete bool          `json:"complete"`
+		Items    []MachineItem  `json:"items"`
+		Sources  []SourceStatus `json:"sources"`
+		Complete bool           `json:"complete"`
 	}
 
 	// SandboxCap is a runtime's sandbox facility.
 	SandboxCap struct {
 		Mechanism string `json:"mechanism"`
-	}
-
-	// SandboxUnavailable says why a runtime cannot confine.
-	SandboxUnavailable struct {
-		ABI  string `json:"abi"`
-		Need string `json:"need"`
 	}
 
 	// SwitchValue is the closed list of values one switch accepts on a
@@ -84,13 +90,18 @@ type (
 
 	// Capabilities is one runtime's declared abilities.
 	Capabilities struct {
-		ReadsTurns          bool                `json:"readsTurns"`
-		ReadsRecord         bool                `json:"readsRecord"`
-		RecordFormat        int                 `json:"recordFormat"`
-		ReportsConversation bool                `json:"reportsConversation"`
-		Switch              SwitchCap           `json:"switch"`
-		Sandbox             SandboxCap          `json:"sandbox"`
-		SandboxUnavailable  *SandboxUnavailable `json:"sandboxUnavailable"`
+		ReadsTurns          bool       `json:"readsTurns"`
+		ReadsRecord         bool       `json:"readsRecord"`
+		RecordFormat        int        `json:"recordFormat"`
+		ReportsConversation bool       `json:"reportsConversation"`
+		Switch              SwitchCap  `json:"switch"`
+		Sandbox             SandboxCap `json:"sandbox"`
+		// SandboxUnavailable is a sentence saying why the runtime cannot
+		// confine, empty when it can. It is a string on the wire, not an
+		// object: the service reports one human-readable reason, and a
+		// decoder that expected {abi,need} read every real value as an
+		// object with no fields.
+		SandboxUnavailable string `json:"sandboxUnavailable"`
 	}
 
 	// Models is the catalogue a create may name from.
@@ -101,14 +112,22 @@ type (
 		Default *string  `json:"default"`
 	}
 
+	// CredentialAccount is the account a subscription credential is signed in
+	// to. It is an object (`{email,plan}`), not a bare string: the service
+	// reports the email the engine names and the plan it is on.
+	CredentialAccount struct {
+		Email string  `json:"email"`
+		Plan  *string `json:"plan"`
+	}
+
 	// Credential is one provider sign-in's state.
 	Credential struct {
-		Provider string `json:"provider"`
-		Kind     string `json:"kind"`
-		Source   string `json:"source"`
-		State    string `json:"state"`
-		Reason   string `json:"reason"`
-		Account  string `json:"account"`
+		Provider string             `json:"provider"`
+		Kind     string             `json:"kind"`
+		Source   string             `json:"source"`
+		State    string             `json:"state"`
+		Reason   string             `json:"reason"`
+		Account  *CredentialAccount `json:"account"`
 	}
 
 	// RuntimeRow is one row of `GET /v1/runtimes`.
@@ -125,9 +144,9 @@ type (
 
 	// Runtimes is `GET /v1/runtimes`.
 	Runtimes struct {
-		Items    []RuntimeRow `json:"items"`
-		Sources  []string     `json:"sources"`
-		Complete bool         `json:"complete"`
+		Items    []RuntimeRow   `json:"items"`
+		Sources  []SourceStatus `json:"sources"`
+		Complete bool           `json:"complete"`
 	}
 
 	// Whoami is `GET /v1/whoami`.
@@ -272,14 +291,14 @@ func versionSkew(m *Machines) []string {
 func CheckP3(rows []RuntimeRow, osByMachine map[MachineID]string) []Finding {
 	var out []Finding
 	for _, row := range rows {
-		if row.Status != "" && row.Status != "ok" {
+		if row.Status != "" && row.Status != "available" {
 			out = append(out, Finding{Check: "P3", Machine: row.Machine, Runtime: row.Runtime, Warning: true,
 				Detail: "runtime unavailable: " + firstNonEmpty(row.Reason, row.Cause, row.Status)})
 			continue
 		}
-		if row.Capabilities.SandboxUnavailable != nil {
+		if row.Capabilities.SandboxUnavailable != "" {
 			out = append(out, Finding{Check: "P3", Machine: row.Machine, Runtime: row.Runtime, Warning: true,
-				Detail: "sandbox unavailable: need " + row.Capabilities.SandboxUnavailable.Need})
+				Detail: "sandbox unavailable: " + row.Capabilities.SandboxUnavailable})
 		}
 		goos := osByMachine[row.Machine]
 		want := ExpectedSandboxMechanism(goos)

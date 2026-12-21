@@ -80,6 +80,9 @@ func (h *harness) readMachines() {
 		return
 	}
 	h.report.Entry = string(h.entryID)
+	// The helper now knows which machine's calls are local: a refusal on any
+	// other machine is a peer's grant and skips (see kit.Sessions.Entry).
+	h.sessions.Entry = h.entryID
 }
 
 // resolveTargets maps the reported machine ids to their per-machine config and

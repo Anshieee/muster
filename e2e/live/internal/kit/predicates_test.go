@@ -99,7 +99,7 @@ func TestCheckP2VersionSkewIsAWarning(t *testing.T) {
 
 func TestCheckP3MechanismMismatchIsFatal(t *testing.T) {
 	rows := []RuntimeRow{{
-		Machine: "a", Runtime: "claude-code", Status: "ok",
+		Machine: "a", Runtime: "claude-code", Status: "available",
 		Capabilities: Capabilities{Sandbox: SandboxCap{Mechanism: "workspace-write"}},
 	}}
 	got := CheckP3(rows, map[MachineID]string{"a": "darwin"})
@@ -115,10 +115,10 @@ func TestCheckP3MechanismMismatchIsFatal(t *testing.T) {
 
 func TestCheckP3SandboxUnavailableIsAWarning(t *testing.T) {
 	rows := []RuntimeRow{{
-		Machine: "a", Runtime: "claude-code", Status: "ok",
+		Machine: "a", Runtime: "claude-code", Status: "available",
 		Capabilities: Capabilities{
 			Sandbox:            SandboxCap{Mechanism: "macos-sandbox-exec"},
-			SandboxUnavailable: &SandboxUnavailable{ABI: "3", Need: "sandbox-exec"},
+			SandboxUnavailable: "sandbox-exec not permitted by seatbelt profile",
 		},
 	}}
 	got := CheckP3(rows, map[MachineID]string{"a": "darwin"})
@@ -127,9 +127,31 @@ func TestCheckP3SandboxUnavailableIsAWarning(t *testing.T) {
 	}
 }
 
+// TestCheckP3AvailableStatusIsHealthy pins the wire word: the service reports
+// an available runtime as `available`, and an omitted status means the same.
+// A check that only knew `ok` would warn on every healthy runtime.
+func TestCheckP3AvailableStatusIsHealthy(t *testing.T) {
+	for _, status := range []string{"available", ""} {
+		rows := []RuntimeRow{{
+			Machine: "a", Runtime: "claude-code", Status: status,
+			Capabilities: Capabilities{Sandbox: SandboxCap{Mechanism: "macos-sandbox-exec"}},
+		}}
+		if got := CheckP3(rows, map[MachineID]string{"a": "darwin"}); len(got) != 0 {
+			t.Fatalf("status %q = %+v", status, got)
+		}
+	}
+	rows := []RuntimeRow{{
+		Machine: "a", Runtime: "claude-code", Status: "unavailable",
+		Capabilities: Capabilities{Sandbox: SandboxCap{Mechanism: "macos-sandbox-exec"}},
+	}}
+	if got := CheckP3(rows, map[MachineID]string{"a": "darwin"}); len(got) != 1 || !got[0].Warning {
+		t.Fatalf("unavailable = %+v", got)
+	}
+}
+
 func TestCheckP3UnknownOSSkipsMechanismCheck(t *testing.T) {
 	rows := []RuntimeRow{{
-		Machine: "a", Runtime: "x", Status: "ok",
+		Machine: "a", Runtime: "x", Status: "available",
 		Capabilities: Capabilities{Sandbox: SandboxCap{Mechanism: "anything"}},
 	}}
 	if got := CheckP3(rows, map[MachineID]string{}); len(got) != 0 {

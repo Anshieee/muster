@@ -222,6 +222,89 @@ func TestCloseForgetsAndTreats404AsSuccess(t *testing.T) {
 	}
 }
 
+// refusalBody is the service's envelope for a refused grant: kind
+// `unauthorized`, the only status a missing grant carries (there is no 403).
+const refusalBody = `{"error":{"kind":"unauthorized","message":"grant missing: read"}}`
+
+// refusalServer answers every request with a refused grant.
+func refusalServer(t *testing.T) (*Sessions, func()) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, refusalBody)
+	}))
+	return NewSessions(NewClient(srv.URL, "", time.Second), "run"), srv.Close
+}
+
+func TestGetRefusalSkipsOnlyWhenRelayed(t *testing.T) {
+	s, done := refusalServer(t)
+	defer done()
+	s.Entry = "machine-a"
+
+	// A peer's refusal skips with the service's message.
+	if _, err := s.Get(context.Background(), "machine-b", "s1"); err == nil {
+		t.Fatalf("relayed get refusal did not error")
+	} else if _, ok := Skipped(err); !ok {
+		t.Fatalf("relayed get refusal should skip: %v", err)
+	}
+	// The entry's own refusal is a real failure.
+	if _, err := s.Get(context.Background(), "machine-a", "s1"); err == nil {
+		t.Fatalf("entry get refusal did not error")
+	} else if _, ok := Skipped(err); ok {
+		t.Fatalf("entry get refusal must not skip: %v", err)
+	}
+}
+
+func TestSendRefusalSkipsOnlyWhenRelayed(t *testing.T) {
+	s, done := refusalServer(t)
+	defer done()
+	s.Entry = "machine-a"
+	if _, err := s.Send(context.Background(), "machine-b", "s1", "hi"); err == nil {
+		t.Fatalf("relayed send refusal did not error")
+	} else if _, ok := Skipped(err); !ok {
+		t.Fatalf("relayed send refusal should skip: %v", err)
+	}
+	if _, err := s.Send(context.Background(), "machine-a", "s1", "hi"); err == nil {
+		t.Fatalf("entry send refusal did not error")
+	} else if _, ok := Skipped(err); ok {
+		t.Fatalf("entry send refusal must not skip: %v", err)
+	}
+}
+
+func TestCloseRefusalSkipsOnlyWhenRelayed(t *testing.T) {
+	s, done := refusalServer(t)
+	defer done()
+	s.Entry = "machine-a"
+	if err := s.Close(context.Background(), "machine-b", "s1"); err == nil {
+		t.Fatalf("relayed close refusal did not error")
+	} else if _, ok := Skipped(err); !ok {
+		t.Fatalf("relayed close refusal should skip: %v", err)
+	}
+	if err := s.Close(context.Background(), "machine-a", "s1"); err == nil {
+		t.Fatalf("entry close refusal did not error")
+	} else if _, ok := Skipped(err); ok {
+		t.Fatalf("entry close refusal must not skip: %v", err)
+	}
+}
+
+func TestWaitStateStopsOnARelayedRefusal(t *testing.T) {
+	// A missing grant never resolves, so the wait must return the skip at once
+	// rather than poll to the timeout. The timeout is far longer than the test
+	// would take if the skip were honoured; the elapsed check is what proves it.
+	s, done := refusalServer(t)
+	defer done()
+	s.Entry = "machine-a"
+
+	start := time.Now()
+	_, err := s.WaitState(context.Background(), "machine-b", "s1", func(State) bool { return false }, 30*time.Second)
+	if _, ok := Skipped(err); !ok {
+		t.Fatalf("relayed refusal in WaitState should skip: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("WaitState polled a refusal for %s; it should return at once", elapsed)
+	}
+}
+
 func TestSweepClosesThisRunAndOldOthers(t *testing.T) {
 	s, f, done := newTestSessions(t)
 	defer done()
