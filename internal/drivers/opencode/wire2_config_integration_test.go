@@ -307,14 +307,14 @@ func TestV2Wire_OperatorAgentsMeetAProjectAgent(t *testing.T) {
 	if got, _ := persona["description"].(string); !strings.Contains(got, "project") {
 		t.Errorf("persona description = %q, want the project's, which wins where it sets a field", got)
 	}
-	if got, _ := persona["prompt"].(string); !strings.Contains(got, "project") {
+	if got := v2AgentPrompt(persona); !strings.Contains(got, "project") {
 		t.Errorf("persona prompt = %q, want the project's, which wins where it sets a field", got)
 	}
 	if !v2AgentModelIs(persona["model"], "anthropic", "claude-x") {
 		t.Errorf("persona model = %v; want the operator's anthropic/claude-x, which stays where the project says nothing", persona["model"])
 	}
-	if temp, ok := persona["temperature"].(float64); !ok || temp != 0.2 {
-		t.Errorf("persona temperature = %v; want the operator's 0.2, which stays where the project says nothing", persona["temperature"])
+	if temp, ok := v2AgentTemperature(persona); !ok || temp != 0.2 {
+		t.Errorf("persona temperature = %v; want the operator's 0.2, which stays where the project says nothing", temp)
 	}
 }
 
@@ -351,6 +351,32 @@ func v2AgentModelIs(raw any, provider, id string) bool {
 		return p == provider && m == id
 	}
 	return false
+}
+
+// v2AgentPrompt is an agent's system prompt. 2.6.6 carries it as `system` (measured
+// against the real binary, ADR 575); the 1.x spelling `prompt` is accepted too, so
+// the reader is never the reason a run fails on a shape the ADR has not pinned.
+func v2AgentPrompt(agent map[string]any) string {
+	if s, _ := agent["system"].(string); s != "" {
+		return s
+	}
+	s, _ := agent["prompt"].(string)
+	return s
+}
+
+// v2AgentTemperature is an agent's temperature. 2.6.6 carries it under
+// `request.body.temperature` (measured against the real binary, ADR 575); a
+// top-level `temperature` is accepted too, for the same reason as v2AgentPrompt.
+func v2AgentTemperature(agent map[string]any) (float64, bool) {
+	if req, ok := agent["request"].(map[string]any); ok {
+		if body, ok := req["body"].(map[string]any); ok {
+			if temp, ok := body["temperature"].(float64); ok {
+				return temp, true
+			}
+		}
+	}
+	temp, ok := agent["temperature"].(float64)
+	return temp, ok
 }
 
 // ---- 5. the operator's instructions reach the model ---------------------------
@@ -560,11 +586,11 @@ func TestV2Wire_ToolServerCheckHoldsThroughTheSeam(t *testing.T) {
 
 // ---- the tolerant readers, pinned without a runtime ----------------------------
 
-// The agent test reads /api/agent raw and decodes it tolerantly, because the 2.x
-// element shape was not measured (ADR 575 records the route, not an element). The
-// two readers below are that tolerance; they run everywhere, so a spelling they
-// get wrong is caught here even when no 2.x binary is present to run the test
-// above.
+// The agent test reads /api/agent raw and decodes it through the readers below,
+// which accept both the 1.x spelling and the 2.6.6 element shape (ADR 575 records
+// that shape: the prompt is `system`, the model is an `{id, providerID}` object, and
+// the temperature is under `request.body`). They run everywhere, so a spelling they
+// get wrong is caught here even when no 2.x binary is present to run the test above.
 
 func TestV2AgentModelIsSpellings(t *testing.T) {
 	cases := []struct {
@@ -596,5 +622,30 @@ func TestV2AgentNamedPicksTheElement(t *testing.T) {
 	}
 	if _, ok := v2AgentNamed(raw, "missing"); ok {
 		t.Fatalf("v2AgentNamed found an element that is not in the list")
+	}
+}
+
+// The exact element 2.6.6 answers for GET /api/agent (ADR 575): the prompt is
+// `system`, the model is an `{id, providerID}` object, and the temperature is under
+// `request.body`. Pinned with no runtime, so the readers the gated agent test uses
+// are checked even when no 2.x binary is present.
+func TestV2AgentReadsTheMeasuredElement(t *testing.T) {
+	raw := []byte(`[{"id":"persona","name":"persona","mode":"primary","hidden":false,
+		"description":"the project's description","system":"the project's prompt",
+		"model":{"id":"claude-x","providerID":"anthropic"},
+		"request":{"body":{"temperature":0.2},"headers":{},"settings":{}}}]`)
+
+	agent, ok := v2AgentNamed(raw, "persona")
+	if !ok {
+		t.Fatal("v2AgentNamed did not find persona in the measured element")
+	}
+	if got := v2AgentPrompt(agent); got != "the project's prompt" {
+		t.Errorf("v2AgentPrompt = %q, want the measured `system`", got)
+	}
+	if temp, ok := v2AgentTemperature(agent); !ok || temp != 0.2 {
+		t.Errorf("v2AgentTemperature = %v (ok=%v), want the measured request.body.temperature 0.2", temp, ok)
+	}
+	if !v2AgentModelIs(agent["model"], "anthropic", "claude-x") {
+		t.Errorf("v2AgentModelIs(%v) = false, want the measured {id, providerID} object", agent["model"])
 	}
 }
