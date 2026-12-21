@@ -331,8 +331,20 @@ RuntimeModels {
   stored?  : true                // only for "runtime", and only when an earlier run of the service read it (#496)
   ids      : string[]            // the runtime's own spelling; [] (never null) when source is "none"
   default  : string | null       // what the runtime uses when a create names no model, if known
+  efforts? : { string: string[] } // model id -> the reasoning-effort values it takes (#657); see below
 }
 ```
+
+**`efforts` is the reasoning-effort values each listed model accepts** (muster
+#657), so a client can offer a level per model rather than a free-text box — the
+create stays the authority, as it does for `ids`. A key **present with an empty
+list** means the runtime listed that model and named no effort for it, so it
+takes none; a key **absent** means the read did not carry effort names for that
+model, which a client must treat as **"not known"**, never as "takes none". The
+field is omitted entirely when the source is not `runtime`, or when the read
+carried no effort names at all (a 2.x read, whose variant shape is not read; see
+`docs/adr/575-opencode-2x-wire.md`), so a client that does not know the field
+reads the same row it always did.
 
 - `runtime` — the runtime itself listed these when it was last asked. The ids are
   exactly the ones a create on this machine would accept at the time of that
@@ -1735,6 +1747,19 @@ the pin was applied** — a value this driver cannot pass through safely is
 refused outright (`invalid`, naming the field), but a value that *reaches*
 the runtime intact can still be defaulted or ignored there with nothing
 reported back except by reading `pins` (muster #84).
+
+**`effort` is a request that needs a `model` to apply to on a runtime that takes
+a reasoning effort as the model's own property.** A driver for such a runtime
+(session-abstraction.md §2.1; the opencode driver, muster #657) carries the
+effort alongside the model and, when its catalog names the effort values a model
+accepts, refuses `unsupported` an effort the model does not take — naming the
+values it does — and refuses `invalid` an effort with no model at all. Where the
+catalog could not be read the effort is carried unchecked, as every model hint
+is. On such a runtime the effort is chosen per message, so the driver carries it
+on every prompt and the effort pin resolves from the turn's own record of the
+variant it ran with — staying unresolved only where the create could not check
+the effort against the model's listed values, since the runtime will record a
+variant it cannot run.
 
 **A 201 for a create that requested remote control is not proof a
 runtime-hosted surface exists yet** — the runtime registers it, if it does at
@@ -3540,7 +3565,8 @@ opening rule is above the capture is still anchored by its footer: `question`
 keeps the rows from the top of the capture down to the options, bounded by the
 driver's question row limit from the options' side, with the runtime's hook
 settings hint row omitted. `questionPartial: true` reports that the top was cut
-off; absent means the driver did not report it as partial. Neither field is in
+off — above the capture, or by the driver's own row bound on a shape with no rule
+to anchor; absent means the driver did not report it as partial. Neither field is in
 `nonce`.
 
 Answer it with `{"choices": [...], "nonce": "..."}`: exactly the options that
@@ -3627,7 +3653,10 @@ divider itself is not part of the text. Its `kind` is `tool-permission` whether
 the runtime prints the option's apostrophe as ASCII or typographic. The text is
 the screen's, as every other `question` is: it is for showing to a person, and
 nothing here is a reason to match on it. `nonce` digests it, so two calls that
-share a leading word no longer share a nonce. A dialog with no divider reads as
+share a leading word no longer share a nonce. A dividerless dialog that opens
+with a rule is anchored at that rule, so its question is read whole rather than
+kept as only the rows nearest the options (muster issue #661); rows above the
+rule are not part of it. A dialog with neither a divider nor a rule reads as
 before. `GET …/turns` still carries no `pending` for this dialog; `question` is
 the only place the call is reported.
 

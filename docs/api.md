@@ -379,6 +379,8 @@ form can offer a picker instead of a free-text box. Every row has one:
 ```json
 "models": { "source": "runtime", "readAt": "2026-11-04T09:00:00Z",
             "ids": ["deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"],
+            "efforts": { "deepseek/deepseek-flash": [],
+                         "deepseek/deepseek-v4-pro": ["low", "high"] },
             "default": null }
 ```
 
@@ -406,6 +408,13 @@ form can offer a picker instead of a free-text box. Every row has one:
 - `default` is the model the runtime uses when a create names none, when that is
   known with certainty (one provider, and the runtime named its default); `null`
   otherwise.
+- `efforts` names, per model, the reasoning-effort values that model takes
+  (#657) — the values a create on that model may name in `effort`. A model
+  listed with an **empty list** takes no effort, and a create naming one is
+  refused `unsupported`; a model **absent** from `efforts`, or the whole field
+  absent (a source other than `runtime`, or a read that carried none, such as
+  the opencode 2.x catalogue), means the values are **not known**, and a create
+  naming an effort on it proceeds unchecked.
 - A peer's row carries the list the peer reported when its capabilities were last
   read, with the peer's own `readAt`. It is `none` while those are unreached or
   stale, and for a peer on an older build. No request is made to build any of it.

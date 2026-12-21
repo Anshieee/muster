@@ -54,6 +54,10 @@ type fakeServer struct {
 	// that names a directory and an address, as a runtime's own error text can
 	// (muster #477).
 	createStatus int
+	// createBody is the last body POST /session was given, so a test can see what
+	// the driver actually sent — e.g. the model's variant an effort rides as
+	// (muster #657).
+	createBody map[string]any
 	// messagesDown, when true, makes GET /session/{id}/message fail as a transport
 	// error: a runtime that answered the status read and not the message read
 	// (muster #426).
@@ -79,6 +83,12 @@ type fakeServer struct {
 	// catalogDefaults is served as the `default` of GET /config/providers:
 	// provider id to the model the runtime would use (muster #400).
 	catalogDefaults map[string]string
+	// catalogVariants, when non-nil, gives the reasoning-effort variants
+	// GET /config/providers serves for a listed model: provider id to model id to
+	// the effort values that model accepts (muster #657). A model with no entry
+	// is served with no `variants` key, like the runtime's own shape for a model
+	// that takes none.
+	catalogVariants map[string]map[string][]string
 
 	// config, when non-nil, is served by GET /config (the merged configuration);
 	// nil makes the endpoint 404, like a runtime without it. configStatus, when
@@ -162,13 +172,15 @@ type recordedRequest struct {
 // muster #362), its system field (absent is empty, with hasSystem false, muster
 // #371), the text of each of its parts, and the first of those as text.
 type recordedPrompt struct {
-	session   string
-	agent     string
-	hasAgent  bool
-	system    string
-	hasSystem bool
-	text      string
-	parts     []string
+	session    string
+	agent      string
+	hasAgent   bool
+	system     string
+	hasSystem  bool
+	text       string
+	parts      []string
+	variant    string
+	hasVariant bool
 }
 
 // promptsFor returns the prompts the fake received for one session.
@@ -188,9 +200,10 @@ func (f *fakeServer) promptsFor(id string) []recordedPrompt {
 // string and a list of parts.
 func decodePrompt(session string, raw []byte) recordedPrompt {
 	var body struct {
-		Agent  *string `json:"agent"`
-		System *string `json:"system"`
-		Parts  []struct {
+		Agent   *string `json:"agent"`
+		System  *string `json:"system"`
+		Variant *string `json:"variant"`
+		Parts   []struct {
 			Text string `json:"text"`
 		} `json:"parts"`
 	}
@@ -201,6 +214,9 @@ func decodePrompt(session string, raw []byte) recordedPrompt {
 	}
 	if body.System != nil {
 		p.system, p.hasSystem = *body.System, true
+	}
+	if body.Variant != nil {
+		p.variant, p.hasVariant = *body.Variant, true
 	}
 	for _, part := range body.Parts {
 		p.parts = append(p.parts, part.Text)
@@ -311,6 +327,7 @@ func (f *fakeServer) handleCreate(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	f.mu.Lock()
+	f.createBody = body
 	if status := f.createStatus; status != 0 {
 		f.mu.Unlock()
 		w.WriteHeader(status)
@@ -888,7 +905,7 @@ func (f *fakeServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 // {providers: [{id, models: {<model id>: {...}}}], default: {...}}.
 func (f *fakeServer) handleProviders(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	catalog, status, defaults := f.catalog, f.catalogStatus, f.catalogDefaults
+	catalog, status, defaults, variants := f.catalog, f.catalogStatus, f.catalogDefaults, f.catalogVariants
 	if len(f.catalogSeq) > 0 {
 		catalog = f.catalogSeq[0]
 		if len(f.catalogSeq) > 1 {
@@ -905,8 +922,8 @@ func (f *fakeServer) handleProviders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type provider struct {
-		ID     string              `json:"id"`
-		Models map[string]struct{} `json:"models"`
+		ID     string         `json:"id"`
+		Models map[string]any `json:"models"`
 	}
 	out := struct {
 		Providers []provider        `json:"providers"`
@@ -916,9 +933,17 @@ func (f *fakeServer) handleProviders(w http.ResponseWriter, r *http.Request) {
 		out.Default[p] = m
 	}
 	for id, models := range catalog {
-		p := provider{ID: id, Models: map[string]struct{}{}}
+		p := provider{ID: id, Models: map[string]any{}}
 		for _, m := range models {
-			p.Models[m] = struct{}{}
+			entry := map[string]any{}
+			if names := variants[id][m]; len(names) > 0 {
+				vs := map[string]any{}
+				for _, name := range names {
+					vs[name] = map[string]any{}
+				}
+				entry["variants"] = vs
+			}
+			p.Models[m] = entry
 		}
 		out.Providers = append(out.Providers, p)
 	}

@@ -558,6 +558,13 @@ func (d *Driver) idleNow(ctx context.Context, srv *server, id string) (bool, err
 	if ws, busy := statuses[id]; busy && ws.Type != "idle" {
 		return false, nil
 	}
+	// muster #698 (docs/adr/575): a sub-task is a session of its own, and 2.x's
+	// active map lists the running child but not its parent. An idle-looking
+	// parent may still own a subagent that is working, so it is not idle and must
+	// not be parked.
+	if srv.wire == wire2 && d.childrenRunning(statuses, id) {
+		return false, nil
+	}
 	var asks []wirePermissionAsk
 	if err := d.do(ctx, srv, "GET", "/permission", nil, &asks); err != nil && !isNotFound(err) {
 		return false, err
