@@ -80,8 +80,9 @@ func handleRecord(svc *Service, refuse bool) http.HandlerFunc {
 		aw := &auditWriter{ResponseWriter: w}
 		w = aw
 		entries := 0
+		read := contentRead{}
 		reason := ""
-		defer func() { logContentRead(r, machine, id, entries, aw, reason) }()
+		defer func() { logContentRead(r, machine, id, entries, aw, read, reason) }()
 
 		if refuse {
 			reason = fleet.ReasonRecordOff
@@ -122,6 +123,17 @@ func handleRecord(svc *Service, refuse bool) http.HandlerFunc {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: machine,
 				Message: "startedAt is not an RFC 3339 timestamp"})
 			return
+		}
+
+		// What the audit line says about the read itself, not what it serves
+		// (muster #653): which kind of read this is, and the page bound it runs
+		// under (the caller's limit, or the default it named none of). Set once
+		// the query is valid, so a read that then fails still says what was
+		// asked; a malformed query is refused above and says neither.
+		read.kind = recordReadKind(q)
+		read.limit = q.Limit
+		if read.limit == 0 {
+			read.limit = fleet.DefaultRecordLimit
 		}
 
 		// The read is split in two so the metrics say where its time goes (#555): finding
@@ -168,5 +180,20 @@ func handleRecord(svc *Service, refuse bool) http.HandlerFunc {
 		// A record is read on purpose and is not something a cache should hold.
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, page)
+	}
+}
+
+// recordReadKind names which read a validated record query is (muster #653):
+// "newest" for the tail page (no cursor), "since" for a page that continues
+// forward from a cursor, "before" for the entries behind one. It is the audit
+// line's word for the read, never the cursor's value.
+func recordReadKind(q fleet.RecordQuery) string {
+	switch {
+	case q.Since != "":
+		return "since"
+	case q.Before != "":
+		return "before"
+	default:
+		return "newest"
 	}
 }

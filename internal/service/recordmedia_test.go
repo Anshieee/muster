@@ -196,7 +196,7 @@ func TestRecordMedia_AuditNeverCarriesTheReference(t *testing.T) {
 	}
 	for _, want := range []string{
 		`actor="reader"`, "route=GET /v1/machines/{machine}/sessions/{id}/record/media/{ref}", "target=owner/s1",
-		"entries=1", "outcome=performed", "status=200", "took=",
+		"entries=1", "outcome=performed", "status=200", "took=", "bytes=" + fmt.Sprint(len(pngBytes)),
 	} {
 		if !strings.Contains(lines[0], want) {
 			t.Errorf("content-read line lacks %q: %s", want, lines[0])

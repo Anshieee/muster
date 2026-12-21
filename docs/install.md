@@ -1411,7 +1411,8 @@ learns nothing about how the machine is set up.
 This is the only lever on a machine with **no principal table**, where a valid
 token is the credential and reads the record as it reads everything else. Every
 read the route serves is in the service log as `audit: content-read …` — who, which
-session, how many entries, never the content. Contract:
+session, how many entries, which kind of read and the page limit it ran under, and
+how many bytes it served, never the content. Contract:
 [`spec/api-http.md`](spec/api-http.md) §3.2 and §5, and
 [the decision](adr/441-a-sessions-full-record-is-read-under-its-own-grant.md).
 

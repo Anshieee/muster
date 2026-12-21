@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -364,6 +365,70 @@ func TestRecord_AuditTellsAContentReadFromAStateRead(t *testing.T) {
 			t.Errorf("the audit trail carries %q:\n%s", leak, logs.String())
 		}
 	}
+}
+
+// muster #653: the content-read line says which kind of read it was, the page
+// bound it ran under and how many bytes left — and never the cursor, whatever
+// kind of read it was.
+func TestRecord_AuditCarriesTheReadKindLimitAndBytes(t *testing.T) {
+	d := &recordDriver{Driver: stub.Driver{DeadlineMs: 500}, page: recordPageOf(2)}
+	srv := recordServer(t, d, Config{Principals: []Principal{
+		{Name: "reader", Token: "tok-record", Grants: []Grant{GrantRecord}},
+	}})
+	logs := captureLog(t)
+
+	cases := []struct {
+		name  string
+		query string
+		kind  string
+		limit string
+	}{
+		{"newest page, no limit named", "", "newest", "20"},
+		{"newest page with a limit", "?limit=7", "newest", "7"},
+		{"a since read", "?since=cursor-secret-1", "since", "20"},
+		{"a before read", "?before=prev-secret-1&limit=3", "before", "3"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp, body := getRecord(t, srv, "tok-record", c.query)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d: %s", resp.StatusCode, body)
+			}
+			line := lastContentRead(t, logs.String())
+			for _, want := range []string{
+				"from=" + c.kind,
+				"limit=" + c.limit,
+				"bytes=" + strconv.Itoa(len(body)),
+			} {
+				if !strings.Contains(line, want) {
+					t.Errorf("content-read line lacks %q: %s", want, line)
+				}
+			}
+			// The kind and the limit are about the read, never the cursor's
+			// value, and the trail never carries what was read.
+			for _, leak := range []string{"cursor-secret-1", "prev-secret-1", recordSecret, "model-secret"} {
+				if strings.Contains(line, leak) {
+					t.Errorf("the content-read line carries %q: %s", leak, line)
+				}
+			}
+		})
+	}
+}
+
+// lastContentRead returns the last content-read audit line in logs, so a test
+// that makes several reads can check the one it just made.
+func lastContentRead(t *testing.T, logs string) string {
+	t.Helper()
+	line := ""
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "audit: content-read") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Fatalf("no content-read line in:\n%s", logs)
+	}
+	return line
 }
 
 // A session may be named "record"; its state read is not the record route.
