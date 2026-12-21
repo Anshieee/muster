@@ -97,9 +97,14 @@ func wire2BusEvents(data []byte) ([]busEvent, bool) {
 	_ = json.Unmarshal(ev.Data, &d)
 	switch ev.Type {
 	case "session.execution.started":
-		return []busEvent{wire2StatusEvent(d.SessionID, "busy", 0)}, true
+		return []busEvent{wire2StatusEvent(d.SessionID, "busy", 0, "")}, true
 	case "session.retry.scheduled":
-		return []busEvent{wire2StatusEvent(d.SessionID, "retry", d.Attempt)}, true
+		// 2.x names the provider's refusal on the retry event, under error. The
+		// 1.x status carries it as its message, which is what classify puts in the
+		// turn's reason and in the evidence line, and what observeStatus keeps as
+		// the reason a subscription is refused (state.go, quota.go). An event with
+		// no error keeps the empty message the 1.x shape already allows.
+		return []busEvent{wire2StatusEvent(d.SessionID, "retry", d.Attempt, wire2ErrorMessage(d.Error))}, true
 	case "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted":
 		// Any of the three ends the turn. The failure, when there was one, is
 		// already this turn's end (session.step.failed below), which the idle
@@ -203,6 +208,9 @@ type wire2StatusProps struct {
 	Status    struct {
 		Type    string `json:"type"`
 		Attempt int    `json:"attempt,omitempty"`
+		// Message is the provider's own words when the runtime named them (a
+		// retry's error.message); empty otherwise.
+		Message string `json:"message,omitempty"`
 	} `json:"status"`
 }
 
@@ -246,12 +254,23 @@ type wire2CreatedProps struct {
 	ParentID  string `json:"parentID,omitempty"`
 }
 
-func wire2StatusEvent(sid, typ string, attempt int) busEvent {
+func wire2StatusEvent(sid, typ string, attempt int, message string) busEvent {
 	var p wire2StatusProps
 	p.SessionID = sid
 	p.Status.Type = typ
 	p.Status.Attempt = attempt
+	p.Status.Message = message
 	return busEvent{Type: "session.status", Properties: wire2Props(p)}
+}
+
+// wire2ErrorMessage is the provider's own words from a 2.x error object, or empty
+// for an event that carried no error. It is the message a translated retry hands
+// the 1.x status, never a reworded one.
+func wire2ErrorMessage(e *wire2EventError) string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
 }
 
 func wire2SessionEvent(typ, sid string) busEvent {

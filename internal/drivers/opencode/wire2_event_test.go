@@ -76,17 +76,53 @@ func TestWire2Event_TurnBoundariesMapToStatusAndIdle(t *testing.T) {
 		Status    struct {
 			Type    string `json:"type"`
 			Attempt int    `json:"attempt"`
+			Message string `json:"message"`
 		} `json:"status"`
 	}
 	_ = json.Unmarshal(busy.Properties, &sp)
 	if sp.Status.Type != "busy" {
 		t.Errorf("execution.started -> status %q, want busy", sp.Status.Type)
 	}
+	if sp.Status.Message != "" {
+		t.Errorf("execution.started carried message %q, want none", sp.Status.Message)
+	}
 
-	retry := translateOne(t, "session.retry.scheduled", map[string]any{"sessionID": sid, "attempt": 2})
+	// 2.x names the provider's refusal on the retry, under error. It must reach
+	// the 1.x status as its message: classify puts it in the turn's reason and
+	// observeStatus keeps it as why a subscription is refused (state.go, quota.go).
+	retry := translateOne(t, "session.retry.scheduled", map[string]any{
+		"sessionID": sid, "attempt": 2,
+		"error": map[string]any{"type": "provider.internal", "message": "overloaded", "status": 503},
+	})
 	_ = json.Unmarshal(retry.Properties, &sp)
 	if retry.Type != "session.status" || sp.Status.Type != "retry" || sp.Status.Attempt != 2 {
 		t.Errorf("retry.scheduled -> %s %+v, want session.status retry attempt 2", retry.Type, sp.Status)
+	}
+	if sp.Status.Message != "overloaded" {
+		t.Errorf("retry.scheduled -> message %q, want the provider's own words %q", sp.Status.Message, "overloaded")
+	}
+
+	// A retry with no error keeps the empty message the 1.x shape already allows:
+	// there is nothing to report, and inventing a reason would be a claim the
+	// runtime did not make. Read the raw properties, so a message left over from
+	// an earlier decode cannot stand in for one the translation did not write.
+	noErr := translateOne(t, "session.retry.scheduled", map[string]any{"sessionID": sid, "attempt": 1})
+	if st, _ := props(t, noErr)["status"].(map[string]any); st != nil {
+		if msg, ok := st["message"]; ok && msg != "" {
+			t.Errorf("a retry with no error carried message %v, want none", msg)
+		}
+	}
+
+	// An unknown extra field on the retry is ignored, not a reason to drop it:
+	// 2.x adds fields over time and the translation reads only what it maps.
+	extra := translateOne(t, "session.retry.scheduled", map[string]any{
+		"sessionID": sid, "attempt": 3,
+		"error":       map[string]any{"type": "provider.internal", "message": "slow down", "status": 503, "retryAfter": 9},
+		"nextRetryAt": 1797872911339,
+	})
+	_ = json.Unmarshal(extra.Properties, &sp)
+	if sp.Status.Type != "retry" || sp.Status.Attempt != 3 || sp.Status.Message != "slow down" {
+		t.Errorf("a retry with unknown fields -> %+v, want retry attempt 3 with its message", sp.Status)
 	}
 
 	for _, typ := range []string{"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"} {
