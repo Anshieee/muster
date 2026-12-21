@@ -33,6 +33,17 @@ const (
 // may, because the split is on the FIRST separator.
 const LabelSeparator = ":"
 
+// LabelDone is the one label key the service gives a meaning to (muster #609).
+// Its value is the caller's own signal — `<signal>@<RFC3339 time>`, signals
+// `wrap`, `shipped`, `verdict`, `intent` and `hub` — and it means "this
+// session's work is finished; nothing in it needs saving". Every other label
+// stays entirely opaque; the service stores `done` like any other and never
+// rewrites it, EXCEPT that it clears it when it accepts new input for the
+// session, because new input means new work. The client-side half of that
+// contract (when a sweep may act on `done`) is in
+// docs/spec/session-abstraction.md §2.1 and docs/spec/api-http.md §3.3.
+const LabelDone = "done"
+
 // LabelLimits is how a service reports the bounds above (GET /v1/health's
 // `labels`). Its presence is also how a relaying service learns that a peer
 // carries labels at all: a peer that omits it predates them, and would

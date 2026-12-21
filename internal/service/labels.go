@@ -211,6 +211,34 @@ func (ls *labelStore) merge(runtime fleet.RuntimeId, id string, startedAt *fleet
 	return fleet.CopyLabels(next), nil
 }
 
+// clear deletes one key from a session's record, returning the resulting map
+// and whether anything changed. It is the one-lock form of a merge with a nil
+// value, for the service's own clear-on-input (muster #609): a key the record
+// does not carry is left alone, and nothing is written or announced. A record
+// that is not found changes nothing either — there is no label to clear.
+func (ls *labelStore) clear(runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp, key string) (map[string]string, bool) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	k, r := ls.findLocked(runtime, id, startedAt)
+	if r == nil {
+		return map[string]string{}, false
+	}
+	if _, ok := r.Labels[key]; !ok {
+		return fleet.CopyLabels(r.Labels), false
+	}
+	next := fleet.CopyLabels(r.Labels)
+	delete(next, key)
+	switch {
+	case len(next) == 0:
+		delete(ls.recs, k)
+	default:
+		r.Labels = next
+		r.UpdatedAt = time.Now()
+	}
+	ls.saveLocked()
+	return next, true
+}
+
 // rekey follows an accepted rename.
 func (ls *labelStore) rekey(runtime fleet.RuntimeId, from, to string) {
 	ls.mu.Lock()
