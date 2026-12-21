@@ -308,9 +308,10 @@ func pendingRuntimeSources(machine fleet.MachineId, pending map[fleet.RuntimeId]
 	return out
 }
 
-// agentProgramDown reports whether a REGISTERED local driver is, right now,
-// unable to start a session because the program each session runs is not on
-// this machine (muster #342).
+// registeredRuntimeDown reports whether a REGISTERED local driver is, right
+// now, unable to start a session: the program each session runs is not on this
+// machine (muster #342), or the runtime binary is a version this service does
+// not support (muster #667).
 //
 // A registered driver is not an available runtime. The terminal runtime
 // registers with nothing but its multiplexer, so a machine without the agent
@@ -319,38 +320,57 @@ func pendingRuntimeSources(machine fleet.MachineId, pending map[fleet.RuntimeId]
 // session, is asked (driver.AgentProgramReporter); a driver that cannot say, or
 // could not tell, reads as fine.
 //
-// Unlike a runtime that failed to build, nothing here is remembered: the
-// driver re-resolves the program on every ask, so installing it makes the row
-// available again without a restart. The row is therefore never "retrying" —
-// that word is for the service's own background attempts — and a create is
-// refused as unsupported, not as try-again-shortly: it needs somebody's hands.
+// The version check is the second reason and is asked the same way
+// (driver.RuntimeRefusalReporter): a runtime whose binary is outside the range
+// the driver supports is listed unavailable and a create is refused, where it
+// used to register as available and fail the start. A read that could not be
+// made reads as fine, for the same reason as the program check.
 //
-// The reason names the program, never a path.
-func (s *Service) agentProgramDown(ctx context.Context, rt fleet.RuntimeId, d driver.Driver) (unavailableRuntime, bool) {
-	r, ok := d.(driver.AgentProgramReporter)
-	if !ok {
-		return unavailableRuntime{}, false
+// Unlike a runtime that failed to build, nothing here is remembered: the driver
+// re-derives the answer on every ask, so installing the program, or swapping in
+// a supported runtime, makes the row available again without a restart. The row
+// is therefore never "retrying" — that word is for the service's own background
+// attempts — and a create is refused as unsupported, not as try-again-shortly:
+// it needs somebody's hands.
+//
+// The reason names the program or the versions, never a path.
+func (s *Service) registeredRuntimeDown(ctx context.Context, rt fleet.RuntimeId, d driver.Driver) (unavailableRuntime, bool) {
+	if r, ok := d.(driver.AgentProgramReporter); ok {
+		program, missing := r.AgentProgramMissing(ctx)
+		if missing {
+			return unavailableRuntime{
+				// The floor, as for every unavailable row: what the driver would declare
+				// describes a runtime that can serve, and this one cannot.
+				caps:  fleet.DriverCapabilities{DeadlineMs: d.Capabilities().DeadlineMs}.Assumed(),
+				cause: fleet.CauseNotInstalled,
+				reason: fmt.Sprintf("the %s runtime is registered, but the program its sessions run (%q) was not found "+
+					"where a session starts it; install it, or fix that PATH, and the runtime becomes available without a restart", rt, program),
+			}, true
+		}
 	}
-	program, missing := r.AgentProgramMissing(ctx)
-	if !missing {
-		return unavailableRuntime{}, false
+	if r, ok := d.(driver.RuntimeRefusalReporter); ok {
+		cause, reason, refused := r.RuntimeRefusal(ctx)
+		if refused {
+			if cause == "" {
+				cause = fleet.CauseUnsupportedVersion
+			}
+			return unavailableRuntime{
+				caps:   fleet.DriverCapabilities{DeadlineMs: d.Capabilities().DeadlineMs}.Assumed(),
+				cause:  cause,
+				reason: reason,
+			}, true
+		}
 	}
-	return unavailableRuntime{
-		// The floor, as for every unavailable row: what the driver would declare
-		// describes a runtime that can serve, and this one cannot.
-		caps:  fleet.DriverCapabilities{DeadlineMs: d.Capabilities().DeadlineMs}.Assumed(),
-		cause: fleet.CauseNotInstalled,
-		reason: fmt.Sprintf("the %s runtime is registered, but the program its sessions run (%q) was not found "+
-			"where a session starts it; install it, or fix that PATH, and the runtime becomes available without a restart", rt, program),
-	}, true
+	return unavailableRuntime{}, false
 }
 
 // localRuntimeRows lists this machine's runtimes as rows: the registered
 // drivers that can start a session first, then registered drivers that cannot
-// because their agent program is missing, then enabled runtimes with no driver
-// (muster #297). The order is part of the contract (an older reader takes the
-// first row for a machine and must never take an unavailable one), and each
-// group is in runtime-id order.
+// because their agent program is missing or their runtime version is
+// unsupported, then enabled runtimes with no driver (muster #297, #667). The
+// order is part of the contract (an older reader takes the first row for a
+// machine and must never take an unavailable one), and each group is in
+// runtime-id order.
 //
 // The registered drivers and the no-driver rows are read under ONE lock. A
 // runtime registering late moves from the second set to the first, and reading
@@ -376,7 +396,7 @@ func (s *Service) localRuntimeRows(ctx context.Context) []fleet.RuntimeInfo {
 	for _, id := range ids {
 		rt := fleet.RuntimeId(id)
 		d := local[rt]
-		if u, bad := s.agentProgramDown(ctx, rt, d); bad {
+		if u, bad := s.registeredRuntimeDown(ctx, rt, d); bad {
 			down = append(down, fleet.RuntimeInfo{
 				Machine: s.self, Runtime: rt, Capabilities: u.caps,
 				Status: fleet.RuntimeUnavailable, Cause: u.cause, Reason: u.reason,

@@ -82,6 +82,13 @@ func (d *Driver) startFailure(err error) error {
 // used, so the runtime finds its database there, and never removes it on failure
 // — a session that could not be relaunched keeps what it had for the next try.
 func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, existingDir, priorCopy string) (*server, error) {
+	// muster #667: the backstop. The service refuses a runtime outside the
+	// supported range from its row before a create ever reaches the driver, but
+	// a binary swapped while a start is in flight (or a driver asked directly)
+	// is refused here, before any side effect.
+	if err := d.requireSupportedRuntime(ctx); err != nil {
+		return nil, err
+	}
 	extra, err := d.sessionEnvFor(spec)
 	if err != nil {
 		return nil, err

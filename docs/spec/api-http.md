@@ -564,9 +564,11 @@ runtime nobody had ever configured. Now:
   there and cannot be run), `probe-timeout` (its version check did not answer
   within its deadline), `probe-failed` (the check ran and failed some other
   way), `start-failed` (the runtime was refused for a reason that is not its
-  binary: its configuration, or the platform). **The set is open on read:** a
-  client must treat a `cause` it does not know as "unavailable, reason
-  unstated". `reason` is a sentence for people and never carries a path.
+  binary: its configuration, or the platform), `unsupported-version` (the
+  binary is a version this service does not support — muster #667). **The set
+  is open on read:** a client must treat a `cause` it does not know as
+  "unavailable, reason unstated". `reason` is a sentence for people and never
+  carries a path.
 - **Only `probe-timeout` is retried.** The service tries again in the
   background, with a doubling wait, without an attempt limit; when the check
   answers, the runtime is registered and its row becomes `available` — no
@@ -581,6 +583,17 @@ runtime nobody had ever configured. Now:
   program is installed, with no restart. A check that could not be made leaves
   the row `available`. A create naming or routed to it is refused with `501`
   `unsupported`, `reason: "runtime-unavailable"`, before any session exists.
+- **A runtime binary outside the version range the driver supports is the
+  second such cause** (muster #667). It is listed `unavailable` with
+  `cause: "unsupported-version"` and a `reason` naming the version found and
+  the versions supported (never a path), and a create or revive naming or
+  routed to it is refused like the row above — `501 unsupported`,
+  `reason: "runtime-unavailable"` — before any session exists. The verdict is
+  keyed to the binary file itself, so one replaced under a running service is
+  judged again: the next create is refused the same way, with no restart. A
+  version that could not be read (the file is gone, the probe did not answer)
+  leaves the row `available`; that case still reaches the driver's own typed
+  start failure.
 - An unavailable row's `capabilities` are the conservative floor — every flag
   false, `source: "assumed"`, the deadline its driver will declare. They
   describe nothing the runtime can do; do not act on them.

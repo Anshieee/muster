@@ -132,6 +132,10 @@ const (
 	// CauseStartFailed: the runtime was refused for a reason that is not the
 	// binary — its configuration, or this platform.
 	CauseStartFailed UnavailableCause = "start-failed"
+	// CauseUnsupportedVersion: the runtime's binary is a version this service
+	// does not support (muster #667). Like every cause but probe-timeout it is
+	// not retried: no amount of asking installs the right runtime.
+	CauseUnsupportedVersion UnavailableCause = "unsupported-version"
 )
 
 // Retryable reports whether the service tries again on its own. Everything

@@ -1,0 +1,271 @@
+package opencode
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+)
+
+// The supported-runtime check (muster #667): the `opencode` line this driver
+// runs sessions on. A build outside it is refused by name — the row that says
+// whether a session can start is unavailable with a typed cause, a create is
+// refused before any side effect, and a binary swapped under a running service
+// is judged again rather than trusted from start-up.
+//
+// Everything here is one variable plus the reading of it: the version range,
+// the parse, and a small gate that remembers a verdict only while the binary
+// file it was made against is unchanged.
+
+// versionRange is an inclusive lower bound and an exclusive upper bound. Both
+// bounds and the versions they are compared against are three-field integers:
+// a leading `v` and any `-suffix` or build metadata are ignored, so
+// `1.19.6`, `v1.19.6` and `1.19.6-nightly.4` all compare as 1.19.6.
+type versionRange struct {
+	min   semver
+	below semver
+}
+
+// semver is a parsed runtime version. set is false for text no version could be
+// read from; such a version is never compared — see supports.
+type semver struct {
+	major, minor, patch int
+	set                 bool
+}
+
+func (v semver) less(o semver) bool {
+	switch {
+	case v.major != o.major:
+		return v.major < o.major
+	case v.minor != o.minor:
+		return v.minor < o.minor
+	default:
+		return v.patch < o.patch
+	}
+}
+
+func (v semver) String() string {
+	return strconv.Itoa(v.major) + "." + strconv.Itoa(v.minor) + "." + strconv.Itoa(v.patch)
+}
+
+// supportedRuntime is the ONE place the range of opencode versions this driver
+// supports lives (muster #667). A build on the 2.x line — or older than the
+// 1.19 floor the driver relies on — is refused.
+var supportedRuntime = versionRange{
+	min:   semver{major: 1, minor: 19, patch: 4, set: true},
+	below: semver{major: 2, minor: 0, patch: 0, set: true},
+}
+
+// supports reports whether v is inside the range. A version that could not be
+// read is NOT refused: "no version I could read" and "a version I do not
+// support" are different facts, and only the second is a refusal.
+func (r versionRange) supports(v semver) bool {
+	if !v.set {
+		return true
+	}
+	return !v.less(r.min) && v.less(r.below)
+}
+
+// String names the range the way a person reads it, for a reason or a doctor
+// row. It never names a path.
+func (r versionRange) String() string {
+	return fmt.Sprintf("%s or newer, but older than %s", r.min, r.below)
+}
+
+// versionToken matches the version part of a `--version` line. Anchored at the
+// start of a whitespace field, so `1.19.6` and `v2.0.1` match and `no-version`
+// does not; the third field must be present, so the two-field `1.0` a stand-in
+// prints does not match and is read as unknown.
+var versionToken = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)`)
+
+// parseRuntimeVersion reads the first version it can find in a `--version`
+// line, scanning whitespace-separated fields left to right so a program name
+// before the number (`opencode 1.19.6`) does not hide it. No version at all
+// reads as the unset semver, which supports treats as "not refused".
+func parseRuntimeVersion(out string) semver {
+	for _, field := range strings.Fields(out) {
+		m := versionToken.FindStringSubmatch(field)
+		if m == nil {
+			continue
+		}
+		major, _ := strconv.Atoi(m[1])
+		minor, _ := strconv.Atoi(m[2])
+		patch, _ := strconv.Atoi(m[3])
+		return semver{major: major, minor: minor, patch: patch, set: true}
+	}
+	return semver{}
+}
+
+// JudgeRuntimeVersion is parseRuntimeVersion plus the supported-range test, for
+// a caller outside this package (the doctor's version row) that must reach the
+// same verdict the driver does. version is the number it read (empty when none);
+// supported is the driver's answer; known is false when no version could be
+// read, in which case supported is true (not refused) and version is empty.
+func JudgeRuntimeVersion(text string) (version string, supported, known bool) {
+	v := parseRuntimeVersion(text)
+	if !v.set {
+		return "", true, false
+	}
+	return v.String(), supportedRuntime.supports(v), true
+}
+
+// SupportedRuntimeRange names the versions this driver supports, for a message
+// a person reads. It is the same variable the check uses, so the answer and the
+// prose cannot drift apart (muster #667).
+func SupportedRuntimeRange() string { return supportedRuntime.String() }
+
+// runtimeFingerprint identifies the binary file a verdict was made against: its
+// size, modification time and mode. Any of them moving is a binary that may
+// have been replaced, so the verdict is taken again (muster #667). ok is false
+// when the file could not be stat'd, in which case nothing is judged.
+type runtimeFingerprint struct {
+	ok    bool
+	size  int64
+	mtime time.Time
+	mode  os.FileMode
+}
+
+func fingerprintOf(path string) runtimeFingerprint {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return runtimeFingerprint{}
+	}
+	return runtimeFingerprint{ok: true, size: fi.Size(), mtime: fi.ModTime(), mode: fi.Mode()}
+}
+
+func (f runtimeFingerprint) same(o runtimeFingerprint) bool {
+	return f.ok && o.ok && f.size == o.size && f.mtime.Equal(o.mtime) && f.mode == o.mode
+}
+
+// versionRetryGap bounds how often a probe that did not answer is tried again.
+// A failed probe is not a verdict, so without it an unreachable binary would be
+// probed on every list; a working one answers once and is remembered until the
+// file changes.
+const versionRetryGap = 10 * time.Second
+
+// versionGate holds the driver's last judgement about whether its binary is a
+// supported version, keyed to the file it was made against (muster #667).
+//
+// check costs one os.Stat while the binary is unchanged — the common case for
+// every list, health read and start — and re-runs the probe only when the file
+// moved. A probe that did not answer (a timeout, a failure) is NOT remembered:
+// the next check past versionRetryGap tries again, so a slow machine is not
+// turned into a version refusal and a verdict is never drawn from a bad day.
+type versionGate struct {
+	mu      sync.Mutex // guards the verdict held for probed
+	probed  runtimeFingerprint
+	version semver
+	judged  bool
+
+	// probeMu serializes the probe itself, so a slow one is run once while
+	// other callers wait for its verdict rather than each starting their own.
+	probeMu   sync.Mutex
+	lastProbe time.Time // a failed probe's time; bounds the retry
+}
+
+// seed records the verdict taken at start-up: fingerprint was read BEFORE the
+// probe that produced v. A fingerprint that could not be taken leaves the gate
+// unjudged, so the first check probes (and locks the verdict to the file).
+func (g *versionGate) seed(fingerprint runtimeFingerprint, v semver) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.probed, g.version, g.judged = fingerprint, v, fingerprint.ok
+}
+
+// check reports the binary's version and whether it was read. It is the only
+// place a probe is run for this gate.
+func (g *versionGate) check(ctx context.Context, bin string, timeout time.Duration) (semver, bool) {
+	g.mu.Lock()
+	held := g.judged && fingerprintOf(bin).same(g.probed)
+	v := g.version
+	g.mu.Unlock()
+	if held {
+		return v, true
+	}
+
+	g.probeMu.Lock()
+	defer g.probeMu.Unlock()
+	// Re-check under probeMu: another caller may have refreshed the verdict
+	// while this one waited for the lock.
+	fingerprint := fingerprintOf(bin)
+	if !fingerprint.ok {
+		return semver{}, false
+	}
+	g.mu.Lock()
+	held = g.judged && fingerprint.same(g.probed)
+	v = g.version
+	last := g.lastProbe
+	g.mu.Unlock()
+	if held {
+		return v, true
+	}
+	// A probe that failed a moment ago is not retried on every ask.
+	if !last.IsZero() && time.Since(last) < versionRetryGap {
+		return semver{}, false
+	}
+	avail := probe(ctx, bin, timeout)
+	if !avail.Installed {
+		g.mu.Lock()
+		g.lastProbe = time.Now()
+		g.mu.Unlock()
+		return semver{}, false
+	}
+	read := parseRuntimeVersion(avail.Version)
+	// The fingerprint was taken before the probe, so the verdict is paired
+	// with the bytes that were actually run.
+	g.mu.Lock()
+	g.probed, g.version, g.judged = fingerprint, read, true
+	g.lastProbe = time.Time{}
+	g.mu.Unlock()
+	return read, true
+}
+
+// RuntimeRefusal reports whether this driver's runtime is a version outside the
+// range it supports, right now (driver.RuntimeRefusalReporter, muster #667).
+//
+// A shared driver (WithBaseURL) has no binary of its own to read, so it is
+// never refused. Otherwise the gate re-reads the file when it changed and a
+// version outside supportedRuntime is refused with CauseUnsupportedVersion. The
+// reason names the version found and the range supported, never a path, and it
+// says what to do about it.
+//
+// A runtime that could not be read — the file is gone, or the probe did not
+// answer — is NOT refused. The two facts are told apart on purpose: a probe's
+// bad day must not take a runtime offline.
+func (d *Driver) RuntimeRefusal(ctx context.Context) (cause fleet.UnavailableCause, reason string, refused bool) {
+	if d.baseURL != "" {
+		return "", "", false
+	}
+	v, ok := d.runtimeGate.check(ctx, d.bin, d.probeTimeout)
+	if !ok || supportedRuntime.supports(v) {
+		return "", "", false
+	}
+	return fleet.CauseUnsupportedVersion, fmt.Sprintf(
+		"the opencode runtime on this machine is version %s, and this service supports %s; "+
+			"install a supported version, or point FLEET_OPENCODE_BIN at one, and the runtime becomes available without a restart",
+		v, supportedRuntime), true
+}
+
+// requireSupportedRuntime is the backstop every start runs first: the same
+// refusal RuntimeRefusal reports, as the *fleet.Error a caller of a create or a
+// revive gets (muster #667). The service refuses most creates earlier, from the
+// runtime's row; this catches the rest — a binary swapped while a start is in
+// flight, or a driver asked directly — before any side effect.
+func (d *Driver) requireSupportedRuntime(ctx context.Context) error {
+	_, reason, refused := d.RuntimeRefusal(ctx)
+	if !refused {
+		return nil
+	}
+	return &fleet.Error{
+		Kind:    fleet.ErrorUnsupported,
+		Machine: d.machine,
+		Reason:  fleet.ReasonRuntimeUnavailable,
+		Message: reason,
+	}
+}
