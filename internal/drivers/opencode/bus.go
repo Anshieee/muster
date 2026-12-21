@@ -495,8 +495,10 @@ func (f *busFeed) dispatch(data []byte) {
 	}
 	srv, d := f.srv, f.d
 	d.noteLive(srv) // muster #583: a runtime that writes events is not one that answers nothing
-	// muster #626: what the bus said about the runtime waiting on its own model, kept
-	// with the server so a later silence can tell a long model request from a hang.
+	// muster #626, corrected by #680: what the bus said about an assistant message the
+	// runtime announced, kept with the server so a replacement can name what was
+	// measured. An open message is not proof a model request is out, so it no longer
+	// tells a long model request from a hang.
 	srv.upstream.observe(ev.Type, ev.Properties, d.now())
 	// muster #419: first, so reads a follower makes at once see the change.
 	if busEventMovesRecord(ev.Type) {

@@ -8,15 +8,14 @@ import (
 	fleet "github.com/futurelastic/muster"
 )
 
-// muster #626: a runtime holding an open model request writes nothing and uses no
-// CPU while the model answers, so it looks exactly like a stuck one. The event bus
-// says when a request is out: the runtime opens an assistant message (a message.updated
-// with time.completed unset) when the request is sent, and step-start marks the first
-// bytes of the answer, which arrive only once the provider has answered. A silent
-// runtime with a request younger than the runtime's own request timeout is left alone;
-// the cause of a replacement says which of the three the driver saw, in words a reader
-// can search for: `waitingOn: upstream-request for 2m0s`, `waitingOn: none`,
-// `waitingOn: unknown`.
+// muster #626, corrected by #680: the runtime announces an assistant message (a
+// message.updated with time.completed unset) BEFORE it calls the model, so an open
+// message is not proof a request is out — a hang between the announcement and the call
+// looks the same. What the bus measured is still reported in the cause, but an open
+// message no longer spares a silent runtime: one that answers nothing at 0% CPU is
+// stopped at the ordinary silence limit (wedgeTimeoutRun and wedgeTimeoutSpan). Only
+// CPU still moves that limit (#596). The cause says `waitingOn: an open assistant
+// message for 2m0s`, `waitingOn: none` or `waitingOn: unknown`.
 
 // pushEvent dispatches one bus event for srv, as the runtime does. The bus is fed
 // directly, so a test needs no subscription of its own for the driver to see it.
@@ -50,79 +49,27 @@ func pushStatus(t *testing.T, d *Driver, srv *server, session, status string) {
 	pushEvent(t, d, srv, `{"type":"session.status","properties":{"sessionID":"`+session+`","status":{"type":"`+status+`"}}}`)
 }
 
-// A silent runtime with a request in flight is waiting on its model, not stuck: within
-// the runtime's own request timeout it is not replaced. The events are the measured
-// order — a busy status, then the assistant message with no completion, and no
-// step-start (which arrives only when the provider's first bytes do).
-func TestWedge_ARuntimeWaitingOnItsModelIsNotReplaced(t *testing.T) {
-	d, clock, sink, _ := newWedgeDriver(t)
+// muster #680: the runtime announces an assistant message, then answers nothing and
+// uses no CPU. The open message is not proof a model request is out — the runtime
+// announces it before it calls the model — so it is stopped at the ordinary silence
+// limit, and the cause says what was measured. This is the case #626 spared for ten
+// minutes and lost the turn.
+func TestWedge_AnnouncedMessageIsNoShelterForAHungRuntime(t *testing.T) {
+	d, clock, sink, _ := newWedgeDriver(t, withCPU(func(int) (time.Duration, bool) { return 0, true }))
 	shortWedge(d)
-	d.wedgeUpstreamWait = 5 * time.Minute
-	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
-	known, _ := d.wasSeen(sess.ID)
-
-	hangServer(t, known.cwd, known.srv)
-	// The measured order: a busy status, then the assistant message the runtime is
-	// writing, and no step-start (it arrives only once the provider answers).
-	pushStatus(t, d, known.srv, sess.ID, "busy")
-	pushAssistantMessage(t, d, known.srv, sess.ID, "msg_1", false)
-	clock.advance(time.Second) // the first timeout is not the answer to the event
-	timedOutRead(t, d, sess.SessionRef)
-	clock.advance(119 * time.Second) // the request has now been out two minutes at no CPU
-	timedOutRead(t, d, sess.SessionRef)
-
-	neverReplaced(t, d, sess.ID, known.srv)
-	waitForLine(t, sink, "waiting on its model")
-	if !sink.has("waitingOn: upstream-request for 2m0s") {
-		t.Errorf("the log does not name the two-minute wait: %q", sink.lines)
-	}
-}
-
-// The second request of a turn is protected the same way: the first message's step
-// finish closes the first request, and the second message opens the next.
-func TestWedge_TheSecondRequestOfATurnIsProtectedToo(t *testing.T) {
-	d, clock, sink, _ := newWedgeDriver(t)
-	shortWedge(d)
-	d.wedgeUpstreamWait = 5 * time.Minute
-	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
-	known, _ := d.wasSeen(sess.ID)
-
-	hangServer(t, known.cwd, known.srv)
-	// The turn's first request is opened and answered, then its second goes out.
-	pushAssistantMessage(t, d, known.srv, sess.ID, "msg_1", false)
-	pushPart(t, d, known.srv, sess.ID, "msg_1", "step-finish")
-	pushAssistantMessage(t, d, known.srv, sess.ID, "msg_2", false)
-	clock.advance(time.Second)
-	timedOutRead(t, d, sess.SessionRef)
-	clock.advance(119 * time.Second)
-	timedOutRead(t, d, sess.SessionRef)
-
-	neverReplaced(t, d, sess.ID, known.srv)
-	waitForLine(t, sink, "waiting on its model")
-	if !sink.has("waitingOn: upstream-request for 2m0s") {
-		t.Errorf("the log does not name the second request's two-minute wait: %q", sink.lines)
-	}
-}
-
-// Past the runtime's own request timeout the request would have been abandoned anyway:
-// the runtime is replaced, and the cause names how long it had been waiting.
-func TestWedge_ARuntimeWaitingOnItsModelLongerThanTheBoundIsReplaced(t *testing.T) {
-	d, clock, sink, _ := newWedgeDriver(t)
-	shortWedge(d)
-	d.wedgeUpstreamWait = time.Minute
 	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
 	known, _ := d.wasSeen(sess.ID)
 	old, oldPID := known.srv, pidOf(known.srv)
 
 	hangServer(t, known.cwd, old)
-	pushAssistantMessage(t, d, old, sess.ID, "msg_1", false)
-	clock.advance(time.Second)
+	// The measured order: a busy status, then the assistant message the runtime
+	// announced, and no step-start (it arrives only once the provider answers).
+	pushStatus(t, d, known.srv, sess.ID, "busy")
+	pushAssistantMessage(t, d, known.srv, sess.ID, "msg_1", false)
+	clock.advance(time.Second) // the first timeout is not the answer to the event
 	timedOutRead(t, d, sess.SessionRef)
-	clock.advance(11 * time.Second)
-	timedOutRead(t, d, sess.SessionRef) // run 2, span 11s: held, the request is only 12s old
-	neverReplaced(t, d, sess.ID, old)
-	clock.advance(60 * time.Second)
-	timedOutRead(t, d, sess.SessionRef) // run 3, span 72s, the request now 72s old: replaced
+	clock.advance(11 * time.Second) // run 2, span 12s, the message 12s open at 0% CPU
+	timedOutRead(t, d, sess.SessionRef)
 
 	nsrv := replacedBy(t, d, sess.ID, old)
 	if pidOf(nsrv) == oldPID {
@@ -130,9 +77,63 @@ func TestWedge_ARuntimeWaitingOnItsModelLongerThanTheBoundIsReplaced(t *testing.
 	}
 	waitGone(t, "the stuck server", oldPID)
 	waitForLine(t, sink, "replaced the runtime of session "+sess.ID)
-	if !sink.has("waitingOn: upstream-request for 1m12s") {
-		t.Errorf("the cause does not name the wait: %q", sink.lines)
+	if !sink.has("waitingOn: an open assistant message for 12s") {
+		t.Errorf("the cause does not name the open message and its age: %q", sink.lines)
 	}
+	if sink.has("upstream-request") {
+		t.Errorf("the cause still speaks of an upstream request: %q", sink.lines)
+	}
+}
+
+// The second message of a turn is announced after the first is finished. It is no more
+// proof of a request than the first: a runtime that announced it and then went silent at
+// 0% CPU is stuck, and is stopped.
+func TestWedge_TheSecondMessageOfATurnIsNoShelterEither(t *testing.T) {
+	d, clock, sink, _ := newWedgeDriver(t, withCPU(func(int) (time.Duration, bool) { return 0, true }))
+	shortWedge(d)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+	old := known.srv
+
+	hangServer(t, known.cwd, old)
+	// The turn's first message is announced and finished, then its second is announced
+	// and never finished.
+	pushAssistantMessage(t, d, known.srv, sess.ID, "msg_1", false)
+	pushPart(t, d, known.srv, sess.ID, "msg_1", "step-finish")
+	pushAssistantMessage(t, d, known.srv, sess.ID, "msg_2", false)
+	clock.advance(time.Second)
+	timedOutRead(t, d, sess.SessionRef)
+	clock.advance(11 * time.Second)
+	timedOutRead(t, d, sess.SessionRef)
+
+	replacedBy(t, d, sess.ID, old)
+	waitForLine(t, sink, "replaced the runtime of session "+sess.ID)
+	if !sink.has("waitingOn: an open assistant message for 12s") {
+		t.Errorf("the cause does not name the second message's open age: %q", sink.lines)
+	}
+}
+
+// A runtime whose model request is slow but which still answers requests is working, not
+// stuck: its answer ends any run of timeouts, so it is never stopped however long the
+// message stays open. This is the case #626 was written for, and it still holds — by the
+// answer, not by the open message.
+func TestWedge_ASlowModelWithAResponsiveRuntimeIsNeverReplaced(t *testing.T) {
+	d, clock, _, _ := newWedgeDriver(t, withCPU(func(int) (time.Duration, bool) { return 0, true }))
+	shortWedge(d)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+
+	// The message stays open for many minutes — well past wedgeTimeoutSpan, and past
+	// what the old wedgeUpstreamWait spared — while every read of the runtime is
+	// answered.
+	pushAssistantMessage(t, d, known.srv, sess.ID, "msg_1", false)
+	for i := 0; i < 8; i++ {
+		clock.advance(time.Minute)
+		if st := parkState(t, d, sess.SessionRef); st.Status != fleet.StatusIdle {
+			t.Fatalf("a responsive runtime read as %s", st.Status)
+		}
+	}
+	neverReplaced(t, d, sess.ID, known.srv)
 }
 
 // Nothing in flight: the bus named the turn's assistant message and it completed, so
@@ -182,15 +183,15 @@ func TestWedge_ARuntimeTheBusNeverSpokeOfSaysWaitingOnUnknown(t *testing.T) {
 	}
 }
 
-// An open assistant message is a request and reports how long it has been out; setting
-// time.completed closes it.
-func TestUpstream_AnAssistantMessageInFlightIsARequest(t *testing.T) {
+// An open assistant message reports how long it has been open; setting time.completed
+// closes it. It is a measured fact, named "open-message" — not a claim a request is out.
+func TestUpstream_AnAssistantMessageInFlightIsAnOpenMessage(t *testing.T) {
 	var u upstreamTrack
 	now := time.Now()
 	gap := time.Minute
 	u.observe("message.updated", []byte(`{"info":{"id":"msg_1","sessionID":"ses_1","role":"assistant"}}`), now.Add(-gap/2))
-	if kind, age := u.waiting(now); kind != "upstream-request" || age != gap/2 {
-		t.Fatalf("waiting with an open message = %q %s; want upstream-request %s", kind, age, gap/2)
+	if kind, age := u.waiting(now); kind != "open-message" || age != gap/2 {
+		t.Fatalf("waiting with an open message = %q %s; want open-message %s", kind, age, gap/2)
 	}
 	u.observe("message.updated", []byte(`{"info":{"id":"msg_1","sessionID":"ses_1","role":"assistant","time":{"completed":7}}}`), now)
 	if kind, _ := u.waiting(now); kind != "none" {
@@ -198,7 +199,7 @@ func TestUpstream_AnAssistantMessageInFlightIsARequest(t *testing.T) {
 	}
 }
 
-// A step-start part opens the request for a feed that attached mid-turn, and that
+// A step-start part opens the message for a feed that attached mid-turn, and that
 // message's step-finish closes it.
 func TestUpstream_AStepOpensAndItsFinishClosesTheMessage(t *testing.T) {
 	var u upstreamTrack
@@ -207,8 +208,8 @@ func TestUpstream_AStepOpensAndItsFinishClosesTheMessage(t *testing.T) {
 		return []byte(`{"sessionID":"ses_1","part":{"id":"prt_1","sessionID":"ses_1","messageID":"msg_1","type":"` + partType + `"}}`)
 	}
 	u.observe("message.part.updated", part("step-start"), now.Add(-time.Minute))
-	if kind, age := u.waiting(now); kind != "upstream-request" || age != time.Minute {
-		t.Fatalf("waiting after step-start = %q %s; want upstream-request 1m0s", kind, age)
+	if kind, age := u.waiting(now); kind != "open-message" || age != time.Minute {
+		t.Fatalf("waiting after step-start = %q %s; want open-message 1m0s", kind, age)
 	}
 	u.observe("message.part.updated", part("step-finish"), now)
 	if kind, _ := u.waiting(now); kind != "none" {
@@ -216,22 +217,22 @@ func TestUpstream_AStepOpensAndItsFinishClosesTheMessage(t *testing.T) {
 	}
 }
 
-// session.idle closes one session's requests and leaves another's open: a runtime also
-// carries its sub-tasks' events, and a child's idle is not the parent's answer.
+// session.idle closes one session's open messages and leaves another's open: a runtime
+// also carries its sub-tasks' events, and a child's idle is not the parent's answer.
 func TestUpstream_OneSessionsIdleLeavesAnotherOpen(t *testing.T) {
 	var u upstreamTrack
 	now := time.Now()
 	u.observe("message.updated", []byte(`{"info":{"id":"msg_p","sessionID":"ses_p","role":"assistant"}}`), now.Add(-30*time.Second))
 	u.observe("message.updated", []byte(`{"info":{"id":"msg_c","sessionID":"ses_c","role":"assistant"}}`), now.Add(-20*time.Second))
 	u.observe("session.idle", []byte(`{"sessionID":"ses_c"}`), now)
-	if kind, age := u.waiting(now); kind != "upstream-request" || age != 30*time.Second {
-		t.Errorf("waiting after the child went idle = %q %s; want upstream-request 30s (the parent's is still out)", kind, age)
+	if kind, age := u.waiting(now); kind != "open-message" || age != 30*time.Second {
+		t.Errorf("waiting after the child went idle = %q %s; want open-message 30s (the parent's is still open)", kind, age)
 	}
 }
 
-// A busy status alone does not name a request: the runtime is working, and the driver
-// has not seen on what, so it is unknown, not a claim that nothing is in flight. A retry
-// status says the call is still out.
+// A busy status alone does not name a message: the runtime is working, and the driver
+// has not seen on what, so it is unknown, not a claim that nothing is open. A retry
+// status says the runtime is calling again, so a message is open.
 func TestUpstream_ABusyStatusAloneIsUnknown(t *testing.T) {
 	var u upstreamTrack
 	now := time.Now()
@@ -243,14 +244,14 @@ func TestUpstream_ABusyStatusAloneIsUnknown(t *testing.T) {
 		t.Errorf("waiting after busy = %q; want unknown (the runtime is working, not seen on what)", kind)
 	}
 	u.observe("session.status", []byte(`{"sessionID":"ses_1","status":{"type":"retry"}}`), now)
-	if kind, _ := u.waiting(now); kind != "upstream-request" {
-		t.Errorf("waiting after retry = %q; want upstream-request (the call is still out)", kind)
+	if kind, _ := u.waiting(now); kind != "open-message" {
+		t.Errorf("waiting after retry = %q; want open-message (a call is going out again)", kind)
 	}
 }
 
-// The waiting note is the one a reader of the log or the record searches for.
+// The waiting note is the one a reader of the cause searches for.
 func TestUpstream_WaitingNoteNamesTheThreeOutcomes(t *testing.T) {
-	if got := waitingNote("upstream-request", 2*time.Minute); got != "waitingOn: upstream-request for 2m0s" {
+	if got := waitingNote("open-message", 2*time.Minute); got != "waitingOn: an open assistant message for 2m0s" {
 		t.Errorf("open note = %q", got)
 	}
 	if got := waitingNote("none", 0); got != "waitingOn: none" {

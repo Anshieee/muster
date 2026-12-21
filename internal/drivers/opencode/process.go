@@ -311,10 +311,10 @@ type server struct {
 	feedMu sync.Mutex
 	feed   *busFeed
 
-	// upstream is what this server's event bus last said about the runtime waiting on
-	// its own model: a step in flight, or none (wedge.go, muster #626). Read when a
-	// silent runtime is about to be replaced, so one holding an upstream request within
-	// its own timeout is left alone.
+	// upstream is what this server's event bus last said about an assistant message the
+	// runtime announced and has not finished (wedge.go, muster #626; corrected by #680).
+	// Reported in the cause when a silent runtime is replaced: it is measured, not proof
+	// that a model request is out.
 	upstream upstreamTrack
 
 	// oomBase is how many processes the service's cgroup had had killed for memory when
