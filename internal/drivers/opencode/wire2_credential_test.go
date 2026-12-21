@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/grant"
@@ -127,6 +128,9 @@ func TestWire2Credential_AStartStoresTheSignInAndDropsTheOneItReplaces(t *testin
 			Refresh  string `json:"refresh"`
 			Access   string `json:"access"`
 			Expires  int64  `json:"expires"`
+			Metadata struct {
+				AccountID string `json:"accountID"`
+			} `json:"metadata"`
 		} `json:"value"`
 	}
 	if err := json.Unmarshal([]byte(calls[1].body), &sent); err != nil {
@@ -155,6 +159,11 @@ func TestWire2Credential_AStartStoresTheSignInAndDropsTheOneItReplaces(t *testin
 	}
 	if sent.Value.Expires != g.acc.ExpiresAt.UnixMilli() {
 		t.Errorf("value.expires = %d, want %d", sent.Value.Expires, g.acc.ExpiresAt.UnixMilli())
+	}
+	// The account id is what the running server turns into the chatgpt-account-id
+	// header on every provider request (docs/adr/575 §3).
+	if sent.Value.Metadata.AccountID != g.acc.AccountID {
+		t.Errorf("value.metadata.accountID = %q, want %q", sent.Value.Metadata.AccountID, g.acc.AccountID)
 	}
 }
 
@@ -368,4 +377,186 @@ func TestWire2Credential_TheHookToleratesNoServer(t *testing.T) {
 	if err := deliverWire2Credential(context.Background(), d, nil); err != nil {
 		t.Fatalf("deliverWire2Credential with no server: %v", err)
 	}
+}
+
+// A sign-in with no account id sends no metadata at all, so the field only ever
+// appears when it carries something.
+func TestWire2Credential_TheStoreOmitsMetadataWithoutAnAccountID(t *testing.T) {
+	body := wire2StoreBody("id", grant.Access{Token: "T", ExpiresAt: time.Now()})
+	value, _ := body["value"].(map[string]any)
+	if _, ok := value["metadata"]; ok {
+		t.Fatalf("a sign-in with no account id still sent metadata: %v", value["metadata"])
+	}
+}
+
+// Two stores must not interleave: a store reads the token, lists the credentials,
+// stores the new one and deletes the one it replaces, and a second store listing
+// between the first's store and its delete would delete the newer credential —
+// leaving the server holding the token it was meant to replace (muster #702). The
+// whole sequence is under the server's credential lock, so this cannot happen; the
+// test below drives two stores at once and asserts the order.
+func TestWire2Credential_TwoStoresDoNotInterleaveOnOneServer(t *testing.T) {
+	fake := newCredentialStoreFake()
+	ts := httptest.NewServer(fake)
+	t.Cleanup(ts.Close)
+
+	g := newFakeGrants("ACCESS-OLD")
+	d, root := newIsolatedDriver(t, WithGrant(g))
+	srv := &server{baseURL: ts.URL, username: wire2Username, password: "pw", wire: wire2, dir: root}
+
+	first := make(chan error, 1)
+	go func() { first <- d.storeWire2SignIn(context.Background(), srv) }()
+
+	// The first store has taken the lock and is inside its list; that list is the
+	// one this test holds open.
+	select {
+	case <-fake.listStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first store never reached the credential list")
+	}
+
+	// A renewal lands with a token that is now current, while the first store is
+	// still holding the lock.
+	g.rotate("ACCESS-NEW")
+	second := make(chan error, 1)
+	go func() { second <- d.storeWire2SignIn(context.Background(), srv) }()
+
+	// The second store must not be able to list before the first has finished.
+	select {
+	case err := <-second:
+		fake.releaseList()
+		t.Fatalf("a second store ran while the first held the lock (err=%v): the two interleaved", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if n := fake.listCalls(); n != 1 {
+		fake.releaseList()
+		t.Fatalf("the second store listed the credentials before the first finished: %d lists", n)
+	}
+
+	fake.releaseList()
+	if err := <-first; err != nil {
+		t.Fatalf("the first store: %v", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("the second store: %v", err)
+	}
+
+	// The server is left holding exactly the token that was current when the
+	// second store ran, and nothing else.
+	n, access := fake.snapshot()
+	if n != 1 {
+		t.Fatalf("the server holds %d credentials after two stores, want 1", n)
+	}
+	if access != "ACCESS-NEW" {
+		t.Fatalf("the server holds %q, want the token that was current when the second store ran (%q)", access, "ACCESS-NEW")
+	}
+}
+
+// credentialStoreFake is a stand-in 2.x server that keeps the credentials it is
+// given, so a store's list sees what an earlier store left. Its first list waits
+// until the test releases it, which is what lets a second store be started while
+// the first still holds the lock.
+type credentialStoreFake struct {
+	mu          sync.Mutex
+	stored      []storedCredential
+	active      string
+	lists       int
+	calls       []credentialCall
+	listStarted chan struct{}
+	listRelease chan struct{}
+}
+
+type storedCredential struct {
+	id     string
+	access string
+}
+
+func newCredentialStoreFake() *credentialStoreFake {
+	return &credentialStoreFake{listStarted: make(chan struct{}), listRelease: make(chan struct{})}
+}
+
+func (s *credentialStoreFake) releaseList() { close(s.listRelease) }
+
+func (s *credentialStoreFake) listCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lists
+}
+
+// snapshot is the id of the active credential, its access token, and how many are
+// stored, "" when nothing is.
+func (s *credentialStoreFake) snapshot() (int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.stored {
+		if c.id == s.active {
+			return len(s.stored), c.access
+		}
+	}
+	return len(s.stored), ""
+}
+
+func (s *credentialStoreFake) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	raw, _ := io.ReadAll(req.Body)
+	s.mu.Lock()
+	s.calls = append(s.calls, credentialCall{method: req.Method, path: req.URL.Path, body: string(raw)})
+	switch {
+	case req.Method == "GET" && req.URL.Path == "/api/credential":
+		s.lists++
+		block := s.lists == 1
+		body := s.listBodyLocked()
+		s.mu.Unlock()
+		if block {
+			close(s.listStarted)
+			<-s.listRelease
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(body))
+		return
+	case req.Method == "POST" && req.URL.Path == "/api/credential":
+		var sent struct {
+			ID    string `json:"id"`
+			Value struct {
+				Access string `json:"access"`
+			} `json:"value"`
+		}
+		_ = json.Unmarshal(raw, &sent)
+		s.stored = append(s.stored, storedCredential{id: sent.ID, access: sent.Value.Access})
+		s.active = sent.ID
+		s.mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"data":{"id":"` + sent.ID + `"}}`))
+		return
+	case req.Method == "DELETE" && strings.HasPrefix(req.URL.Path, "/api/credential/"):
+		id := strings.TrimPrefix(req.URL.Path, "/api/credential/")
+		kept := s.stored[:0]
+		for _, c := range s.stored {
+			if c.id != id {
+				kept = append(kept, c)
+			}
+		}
+		s.stored = kept
+		if s.active == id {
+			s.active = ""
+		}
+		s.mu.Unlock()
+		w.WriteHeader(204)
+		return
+	}
+	s.mu.Unlock()
+	w.WriteHeader(500)
+}
+
+// listBodyLocked renders the stored list as the 2.x route answers it.
+func (s *credentialStoreFake) listBodyLocked() string {
+	var b strings.Builder
+	b.WriteString(`{"data":[`)
+	for i, c := range s.stored {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"id":%q,"integrationID":%q,"active":%v}`, c.id, wire2ProviderIntegration, c.id == s.active)
+	}
+	b.WriteString(`]}`)
+	return b.String()
 }

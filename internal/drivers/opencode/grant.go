@@ -197,14 +197,16 @@ func (d *Driver) pushAccess(a grant.Access) {
 // session's file is rewritten in place — its server reads the file before every
 // request. On 2.x the file is read only once (docs/adr/575), so the token is
 // stored over the credential routes instead, bounded so a runtime that accepts and
-// never answers cannot hold the refresher goroutine.
+// never answers cannot hold the refresher goroutine. The 2.x path re-reads the
+// machine's current token inside the server's credential lock (storeWire2SignIn),
+// so the a this caught is only what the 1.x path writes.
 func (d *Driver) renewSessionGrant(s *server, a grant.Access) error {
 	if s.wire != wire2 {
 		return writeSessionAuth(s.dir, a, false)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wire2CredentialTimeout)
 	defer cancel()
-	return d.storeWire2SignIn(ctx, s, a)
+	return d.storeWire2SignIn(ctx, s)
 }
 
 // catchUpGrant closes the window between a start writing its auth file and the

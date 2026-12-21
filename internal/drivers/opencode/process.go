@@ -240,6 +240,13 @@ type server struct {
 	// put on at its start (muster #458); empty when the service chose none. Written
 	// once, before the server is tracked, and read-only after.
 	credential fleet.CredentialKind
+	// credMu serialises this server's credential work (muster #702): a store lists
+	// the credentials that are there, adds one and deletes the old, and a renewal
+	// arriving in the middle of that could leave the server holding a stale sign-in
+	// the new one was meant to replace. It guards no field of its own — it orders
+	// the requests to the server's credential routes — so it is taken only around
+	// that whole sequence (wire2_credential.go), never around a single request.
+	credMu sync.Mutex
 	// toolServers are the names of the operator's tool servers this server's session
 	// was configured with (muster #466), which the status check after the runtime is up
 	// asks about. Written once, before the server is tracked, and read-only after.

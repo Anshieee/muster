@@ -145,9 +145,17 @@ absent by timing), the many `*.updated` configuration events.
 restart (the first value stays in the server's database). The 2.x routes:
 
 - store: `POST /api/credential {id, integrationID, label, value:{type:"oauth", methodID, refresh, access, expires}, activate}`
+  - measured: `integrationID` is `"openai"` and `methodID` is `"chatgpt-browser"` (the
+    sign-in method the ChatGPT subscription flow registers).
+  - the account id lives at `value.metadata.accountID`, beside `type`/`methodID`/... — not
+    inside `refresh`/`access`. A sign-in with no account id stores no `metadata`.
 - renew: store a second credential with `activate:true` (the first goes `active:false`),
   then `DELETE /api/credential/{id}` the old one. `PATCH` changes only the label.
 - remove: `DELETE /api/credential/{id}` → `204`; the list is empty after.
+- measured effect: a stored sign-in makes `openai` appear with base URL
+  `https://chatgpt.com/backend-api/codex` and a `chatgpt-account-id` request header; the
+  provider and integration routes report it against the project's directory
+  (`location`). Removing the credential takes both away.
 - **`GET /api/credential` returns every stored secret in clear** to whoever holds the server
   password. The password is the driver's own, but a driver that logs this route's body, or a
   second client of the server, reads the tokens.

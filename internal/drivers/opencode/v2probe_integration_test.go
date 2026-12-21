@@ -124,8 +124,9 @@ func v2Sum(t *testing.T, bin string) string {
 // call is two provider requests, as with a real model.
 type v2Stub struct {
 	*httptest.Server
-	mu   sync.Mutex
-	hits int
+	mu       sync.Mutex
+	hits     int
+	lastAuth string // the Authorization header of the most recent request
 }
 
 func newV2Stub(t *testing.T) *v2Stub {
@@ -142,9 +143,20 @@ func (s *v2Stub) requests() int {
 	return s.hits
 }
 
+// lastAuthToken is the access token of the most recent provider request, "" when
+// there has been none. It is the token the runtime put in the Authorization
+// header, which is how a provider sign-in reaches a stub (muster #702): the
+// renewed token must be the one on the turn that follows the renewal.
+func (s *v2Stub) lastAuthToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.TrimPrefix(s.lastAuth, "Bearer ")
+}
+
 func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.hits++
+	s.lastAuth = r.Header.Get("Authorization")
 	s.mu.Unlock()
 	var body struct {
 		Messages []struct {

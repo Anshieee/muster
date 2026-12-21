@@ -48,19 +48,19 @@ import (
 // answer like every other 2.x route.
 const wire2CredentialPath = "/credential"
 
-// The two identifiers the 2.x store body carries that docs/adr/575 §3 names but
-// does not pin down (see report.md, "open question"): which provider integration
-// and which sign-in method the credential is for. The probe recorded the field
-// names, not their values, and a real 2.6.6 was not available here to read them.
-// They are named once, so a wrong value is a one-line fix rather than a scatter,
-// and nothing else in this part depends on them.
+// The identifiers the 2.x store body carries: which provider integration and
+// which sign-in method the credential is for. Both are now MEASURED against a
+// running 2.x (docs/adr/575 §3): the integration is `openai` — the runtime's own
+// provider id (grant.ProviderOpenAI), which is what the credential list filters on
+// too — and the method is `chatgpt-browser`. They are named once, so a change is a
+// one-line fix rather than a scatter.
 const (
 	// wire2ProviderIntegration is the integration the machine's `openai` sign-in
-	// belongs to. `openai` is the runtime's own provider id (grant.ProviderOpenAI),
-	// which is what the credential list filters on too.
+	// belongs to.
 	wire2ProviderIntegration = grant.ProviderOpenAI
-	// wire2OAuthMethodID is the oauth method the ChatGPT sign-in was made with.
-	wire2OAuthMethodID = "chatgpt"
+	// wire2OAuthMethodID is the oauth method the ChatGPT sign-in was made with, as
+	// the running server named it when it accepted the store.
+	wire2OAuthMethodID = "chatgpt-browser"
 	// wire2CredentialLabel is a human label for the stored credential. Cosmetic;
 	// the runtime shows it and nothing here reads it back.
 	wire2CredentialLabel = "muster"
@@ -123,22 +123,19 @@ func deliverWire2Credential(ctx context.Context, d *Driver, srv *server) error {
 // deliverWire2SignIn stores the machine's current sign-in on the running server
 // and drops the one it replaces, so the server holds exactly the current token.
 func (d *Driver) deliverWire2SignIn(ctx context.Context, srv *server) error {
-	if d.grants == nil {
-		return nil // no sign-in configured here; planCredential refused a session that needed one
-	}
-	a, err := d.grants.Access(ctx)
-	if err != nil {
-		return fmt.Errorf("opencode: the openai sign-in could not be read for the running server: %w", err)
-	}
-	if err := d.storeWire2SignIn(ctx, srv, a); err != nil {
+	if err := d.storeWire2SignIn(ctx, srv); err != nil {
 		return fmt.Errorf("opencode: storing the openai sign-in on the running server: %w", err)
 	}
 	return nil
 }
 
 // removeWire2SignIn deletes every credential this provider has on the running
-// server, so a session not on the subscription holds no sign-in there.
+// server, so a session not on the subscription holds no sign-in there. The whole
+// list-then-delete is under the server's credential lock, so a renewal racing a
+// removal cannot interleave a store in the middle of it.
 func (d *Driver) removeWire2SignIn(ctx context.Context, srv *server) error {
+	srv.credMu.Lock()
+	defer srv.credMu.Unlock()
 	old, err := d.wire2Credentials(ctx, srv)
 	if err != nil {
 		return err
@@ -175,13 +172,32 @@ func (d *Driver) deleteWire2Credentials(ctx context.Context, srv *server, list [
 	return nil
 }
 
-// storeWire2SignIn stores a as the server's active sign-in and drops the one it
-// replaces: the renew step. It is the whole of the delivery for a start
-// (deliverWire2SignIn) and the renewal of a live session (pushAccess, grant.go).
+// storeWire2SignIn stores the machine's current sign-in as the server's active
+// credential and drops the one it replaces: the renew step. It is the whole of
+// the delivery for a start (deliverWire2SignIn) and the renewal of a live session
+// (pushAccess, grant.go).
+//
+// The access token is read from the machine's sign-in HERE, and the whole
+// read-list-store-delete runs under the server's credential lock (process.go's
+// credMu). Reading inside the lock is what makes a renewal store the token that
+// is current at the moment it stores, not one captured before it waited; and
+// holding one lock across the sequence is what keeps a second store from listing
+// between this one's store and its delete, so the server is never left holding a
+// stale token the new one was meant to replace.
+//
 // The old credentials are listed first — their body carries the secrets in clear
 // and is decoded into ids only — so the credential that is deactivated by the new
-// store is deleted after it, and the server is never left holding a stale token.
-func (d *Driver) storeWire2SignIn(ctx context.Context, srv *server, a grant.Access) error {
+// store is deleted after it.
+func (d *Driver) storeWire2SignIn(ctx context.Context, srv *server) error {
+	if d.grants == nil {
+		return nil // no sign-in configured here; planCredential refused a session that needed one
+	}
+	srv.credMu.Lock()
+	defer srv.credMu.Unlock()
+	a, err := d.grants.Access(ctx)
+	if err != nil {
+		return fmt.Errorf("opencode: the openai sign-in could not be read for the running server: %w", err)
+	}
 	old, err := d.wire2Credentials(ctx, srv)
 	if err != nil {
 		return err
@@ -197,20 +213,27 @@ func (d *Driver) storeWire2SignIn(ctx context.Context, srv *server, a grant.Acce
 // this driver made, the integration and method it is for, and an oauth value
 // holding only a current access token — a placeholder where the refresh token
 // goes, exactly as the 1.x auth file holds it (grant.go), because the machine's
-// refresher, not the session, is the party that keeps the sign-in alive.
+// refresher, not the session, is the party that keeps the sign-in alive. The
+// account id, when the machine's sign-in has one, goes in value.metadata: it is
+// what the running server turns into the `chatgpt-account-id` header on every
+// provider request (docs/adr/575 §3).
 func wire2StoreBody(id string, a grant.Access) map[string]any {
+	value := map[string]any{
+		"type":     "oauth",
+		"methodID": wire2OAuthMethodID,
+		"refresh":  grant.Placeholder,
+		"access":   a.Token,
+		"expires":  a.ExpiresAt.UnixMilli(),
+	}
+	if a.AccountID != "" {
+		value["metadata"] = map[string]any{"accountID": a.AccountID}
+	}
 	return map[string]any{
 		"id":            id,
 		"integrationID": wire2ProviderIntegration,
 		"label":         wire2CredentialLabel,
-		"value": map[string]any{
-			"type":     "oauth",
-			"methodID": wire2OAuthMethodID,
-			"refresh":  grant.Placeholder,
-			"access":   a.Token,
-			"expires":  a.ExpiresAt.UnixMilli(),
-		},
-		"activate": true,
+		"value":         value,
+		"activate":      true,
 	}
 }
 

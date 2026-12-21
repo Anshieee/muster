@@ -203,16 +203,19 @@ func (d *Driver) boundForOpenAI(spec fleet.SessionSpec) bool {
 // relaunch under a changed rule).
 //
 // muster #702: a 2.x server reads the sign-in file only once and then keeps it in
-// its own database (docs/adr/575), so a file written here would be ignored and a
-// removal here would not take one out. The whole credential is delivered, renewed
-// and removed over the 2.x routes instead, from the start hook (wire2_credential.go),
-// and nothing is written to the file on that line.
+// its own database (docs/adr/575), so the credential is delivered, renewed and
+// removed over the 2.x routes instead, from the start hook (wire2_credential.go).
+// The file is not written on that line — but neither is it left alone: any entry
+// an earlier launch of the same directory wrote is removed, for every credential
+// kind, so the directory holds no stale sign-in a server that did read it before
+// the wire changed would have kept (and so a relaunch off the subscription leaves
+// nothing behind, the same as on 1.x).
 func (d *Driver) applyCredential(dir string, p credentialPlan, wire wireProtocol) error {
 	if !d.credentialApplies() {
 		return nil
 	}
 	if wire == wire2 {
-		return nil
+		return removeSessionAuth(dir)
 	}
 	if p.kind == fleet.CredentialSubscription {
 		return writeSessionAuth(dir, p.access, true)
