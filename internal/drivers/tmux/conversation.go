@@ -159,11 +159,18 @@ type recordEntry struct {
 	// which means the record cannot be dated and therefore cannot be ruled
 	// out — and, on its own, cannot be told apart from any other record, so
 	// it never resolves (#671). The runtime writes the title lines first and
-	// the first dated line later, so entryFor does NOT cache an entry whose
-	// began is zero: the date has not been written yet, and caching the read
-	// would keep the record undatable for the life of the store.
+	// the first dated line later, so entryFor does NOT keep an entry whose
+	// began is zero as the file's final answer: it remembers what the read was
+	// taken from and repeats it once the file changes, so the date is picked
+	// up as soon as it is written without re-reading an unchanged file (#691).
 	began time.Time
 }
+
+// usable reports whether this entry can name a candidate at all: it carries the
+// identifier and the title. The date is deliberately not required — a record
+// with a title but no dated line yet is a candidate before the line arrives
+// (#671) — but on its own it is undated and cannot resolve (derive).
+func (e recordEntry) usable() bool { return e.id != "" && e.title != "" }
 
 // conversationKey identifies a session for memoisation purposes.
 //
@@ -220,6 +227,53 @@ type conversationMemo struct {
 	retired []string
 }
 
+// recordFingerprint is what an incomplete read is remembered against: the size
+// and modification time of the file when it was read. The runtime only appends,
+// so either one moving means the file changed under the read; neither moving
+// means reading it again could only find the same top lines, so the miss is
+// reused without opening anything (#691).
+type recordFingerprint struct {
+	size    int64
+	modTime time.Time
+}
+
+// recordScan is one read of a record file's top, with what it was read from and
+// how far it got.
+type recordScan struct {
+	entry recordEntry
+	// from is the fingerprint of the file this read started from.
+	from recordFingerprint
+	// atLineBound is true when the scan stopped because it had read
+	// recordScanLines lines rather than because the file ended. The runtime
+	// writes the title first and only appends, so those lines never change: an
+	// incomplete read at the line bound can never be completed by growth and is
+	// the file's answer for the life of the store (#691).
+	atLineBound bool
+}
+
+// complete reports whether the read found everything the scan looks for —
+// identifier, title and first date — so the entry cannot change and is kept
+// whatever the file does.
+func (r recordScan) complete() bool { return r.entry.usable() && !r.entry.began.IsZero() }
+
+// settled reports whether this read is the file's final answer and must never be
+// repeated: it is complete, or it consumed the whole scan window without
+// completing, which appending cannot undo because the title is written first
+// (#691).
+func (r recordScan) settled() bool { return r.complete() || r.atLineBound }
+
+// cachedEntry is one remembered read of a record file.
+type cachedEntry struct {
+	entry recordEntry
+	// settled is true when the read is the file's final answer and is never
+	// repeated — see recordScan.settled. It says nothing about whether the
+	// entry is usable; a settled miss carries the zero entry.
+	settled bool
+	// from is where an unsettled read was taken from, so it is repeated only
+	// once the file no longer matches it (#671). Zero for a settled read.
+	from recordFingerprint
+}
+
 // recordDirFor encodes a working directory the way the runtime's store does:
 // every character that is not a letter or a digit becomes a separator.
 //
@@ -249,14 +303,18 @@ type conversationStore struct {
 	root string
 
 	mu sync.Mutex
-	// entries caches per FILE, and only COMPLETE reads: one whose top lines
-	// already carry the identifier, the title and the first timestamp. The
-	// runtime writes the title lines first and the first dated line later
-	// (#671), so a read that lands between them is not the file's final
-	// answer and is not kept — the file is read again on the next listing
-	// until it is whole. A complete entry's top lines are written once and
-	// never rewritten, so it cannot go stale, only be deleted with its file.
-	entries map[string]recordEntry
+	// entries remembers per FILE what its top lines said and how final that
+	// answer is — see cachedEntry. A read that found the identifier, the title
+	// and the first date is the file's answer for good: the runtime writes
+	// those lines first and only appends, so they never change (#691). A read
+	// that did not is kept only against the fingerprint it was taken from, and
+	// repeated once the file moves — the title lines arrive before the dated
+	// line, so a read landing between them is not the file's final answer and
+	// is not kept as one (#671). A read that consumed the whole scan window
+	// without those lines never can be completed by growth, so its miss is
+	// final too — the thousands of old untitled records #691 names are read
+	// once, not on every listing.
+	entries map[string]cachedEntry
 	// memo remembers per SESSION, and only successes. A failure must be
 	// retried: the record for a session created moments ago has not been
 	// written yet, and caching "no" would make that permanent. A success is
@@ -268,7 +326,7 @@ type conversationStore struct {
 func newConversationStore(root string) *conversationStore {
 	return &conversationStore{
 		root:    root,
-		entries: map[string]recordEntry{},
+		entries: map[string]cachedEntry{},
 		memo:    map[conversationKey]conversationMemo{},
 	}
 }
@@ -523,52 +581,91 @@ func (s *conversationStore) recordPathWithin(cwd, id string) (string, bool) {
 	return p, true
 }
 
+// entryFor answers what one record file says about itself, remembering the
+// answer so a listing does not open a file it has already read.
+//
+// What is remembered, and for how long, is the whole of #691. The runtime only
+// appends, and it writes the title lines first and the first dated line later
+// (#671); derive asks this for every record in a working directory, on every
+// listing, for every session there. Before #691 an incomplete read was never
+// kept, so a directory of records that will never get a title was parsed again
+// and again — a start-up reconcile that took 554 s on a machine with 3,605
+// untitled records, and held every write off with `reason=reconciling` until it
+// finished. A read is kept when reading again cannot change it: it is complete
+// (those first lines never change), or it consumed the whole scan window
+// without finding them (appending cannot put a title back among lines already
+// written). Any other incomplete read is remembered only against the file it
+// was taken from and repeated once size or modification time moves, which keeps
+// #671's behaviour — a read that landed before the first dated line is picked
+// up as soon as that line is written.
 func (s *conversationStore) entryFor(path string) (recordEntry, bool) {
 	s.mu.Lock()
-	if hit, ok := s.entries[path]; ok {
-		s.mu.Unlock()
-		return hit, hit.id != ""
-	}
+	hit, cached := s.entries[path]
 	s.mu.Unlock()
 
-	entry, ok := readRecordEntry(path)
-	if !ok {
-		// A file whose top lines carry no identifier or no title yet is not
-		// remembered as the file's final answer: the runtime writes the
-		// title lines first, so a read that arrived before them must be
-		// repeated (#671). Only a complete read is cached.
-		return recordEntry{}, false
+	if cached && (hit.settled || recordUnchanged(path, hit.from)) {
+		return hit.entry, hit.entry.usable()
 	}
-	if entry.began.IsZero() {
-		// The identifier and the title are there but the first dated line is
-		// not yet. Caching this would keep the record undatable — and so a
-		// candidate for every later session of that name — for the life of
-		// the store (#671). Read the file again until it has a date.
-		return entry, true
+
+	read := readRecordEntryAt(path)
+	remember := cachedEntry{entry: read.entry}
+	if read.settled() {
+		remember.settled = true
+	} else {
+		remember.from = read.from
 	}
 	s.mu.Lock()
-	s.entries[path] = entry
+	s.entries[path] = remember
 	s.mu.Unlock()
-	return entry, true
+	return read.entry, read.entry.usable()
 }
 
-// readRecordEntry reads the top of one record file.
+// recordUnchanged reports whether the file is still the one an incomplete read
+// was taken from: same size and same modification time. Reading it again could
+// only find the same top lines, so a miss matching its fingerprint is reused
+// without opening anything (#691).
+func recordUnchanged(path string, from recordFingerprint) bool {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return fi.Size() == from.size && fi.ModTime().Equal(from.modTime)
+}
+
+// openConversationRecord opens one record file for reading; a variable so a test
+// can count the opens a listing performs (#691), the way openRecord does for
+// usage records.
+var openConversationRecord = os.Open
+
+// readRecordEntryAt reads the top of one record file, returning what it found,
+// the fingerprint it was read from, and whether it stopped at the end of the
+// file or at the scan bound.
 //
 // It reads what the record SAYS — identifier, title, first timestamp — and
 // nothing else. No message content is parsed, and none is kept: this whole path
 // answers "which record" without ever answering "what is in it".
-func readRecordEntry(path string) (recordEntry, bool) {
-	f, err := os.Open(path)
+func readRecordEntryAt(path string) recordScan {
+	f, err := openConversationRecord(path)
 	if err != nil {
-		return recordEntry{}, false
+		return recordScan{}
 	}
 	defer f.Close()
+
+	// The fingerprint comes from the open handle BEFORE any line is read, so it
+	// describes the file this read started from. A write landing during the
+	// scan leaves a newer size on disk that no longer matches, so the next
+	// listing reads again rather than serving a half-read entry as final.
+	var from recordFingerprint
+	if fi, err := f.Stat(); err == nil {
+		from = recordFingerprint{size: fi.Size(), modTime: fi.ModTime()}
+	}
 
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), recordLineLimit)
 
 	var entry recordEntry
-	for i := 0; i < recordScanLines && sc.Scan(); i++ {
+	lines := 0
+	for ; lines < recordScanLines && sc.Scan(); lines++ {
 		var line struct {
 			Type        string `json:"type"`
 			SessionID   string `json:"sessionId"`
@@ -592,9 +689,17 @@ func readRecordEntry(path string) (recordEntry, bool) {
 				entry.began = ts
 			}
 		}
-		if entry.id != "" && entry.title != "" && !entry.began.IsZero() {
+		if entry.usable() && !entry.began.IsZero() {
 			break
 		}
 	}
-	return entry, entry.id != "" && entry.title != ""
+	return recordScan{entry: entry, from: from, atLineBound: lines == recordScanLines}
+}
+
+// readRecordEntry is readRecordEntryAt's plain form for a caller that only needs
+// the entry and whether it carries the identifier and the title — the compat
+// harness's E-NAME check reads a transcript once and has no cache to keep.
+func readRecordEntry(path string) (recordEntry, bool) {
+	r := readRecordEntryAt(path)
+	return r.entry, r.entry.usable()
 }
