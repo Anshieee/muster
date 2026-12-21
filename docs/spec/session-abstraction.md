@@ -2128,6 +2128,7 @@ RecordMessage {
   parent?    : string          // the tool call an entry was made inside, when it belongs to a delegated sub-task
   model?     : string          // the model that wrote an assistant entry, when the record says
   media?     : string          // a reference for an image, read through the media route (§2.17); never inline; opaque
+  error?     : string          // for system: the runtime's own refusal category (muster #624), with the refusal's text in `text`
   truncated? : boolean         // a field was cut at 64 KiB (for a tool: its input or its result)
 }
 
