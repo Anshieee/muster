@@ -956,7 +956,13 @@ offer `ids` as the choices (the create is still the authority, and the list is
 as old as `readAt`; `stored: true` only says an earlier run of the service made that
 read, and changes nothing about how to offer it); with `declared` or `none`, offer the list if there is one
 but **keep accepting a typed value**, because the runtime has no catalogue to
-check it against. Treat a `source` you do not know as `none`. **A value that WOULD be
+check it against. Treat a `source` you do not know as `none`. **To tell whether
+a model takes images, or how long a context it takes, read `input` and
+`context` on the same list** (#665): each names a fact the runtime reported, so a
+model **absent** from one — or the field absent entirely — is **not known**,
+never "takes no image" or "unbounded". Whether the driver reads the two at all,
+as against the runtime naming none, is `reportsModelFacts` in `/v1/runtimes`.
+**A value that WOULD be
 mistaken for a flag is refused outright at creation** (`invalid`, naming the
 field) rather than silently dropped; a value that reaches the runtime intact
 can still be defaulted or ignored there, which is what the response's `agent`

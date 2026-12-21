@@ -79,10 +79,10 @@ func plantCatalogWithVariants(t *testing.T, dir string, providers map[string][]s
 
 // plantCatalogWithFacts is plantCatalog with the per-model facts the stand-in
 // serves: the reasoning-effort variants (muster #657), the input modalities and
-// the largest input in tokens (muster #665). A model with no entry for a fact is
-// served with no key for it, like the runtime's own shape for a model whose fact
-// it did not name.
-func plantCatalogWithFacts(t *testing.T, dir string, providers map[string][]string, defaults map[string]string, variants map[string]map[string][]string, modalities map[string]map[string][]string, contexts map[string]map[string]int) {
+// the token limit (muster #665). A model with no entry for a fact is served with
+// no key for it, like the runtime's own shape for a model whose fact it did not
+// name.
+func plantCatalogWithFacts(t *testing.T, dir string, providers map[string][]string, defaults map[string]string, variants map[string]map[string][]string, inputs map[string]map[string]map[string]bool, limits map[string]map[string]map[string]int) {
 	t.Helper()
 	type provider struct {
 		ID     string         `json:"id"`
@@ -108,11 +108,11 @@ func plantCatalogWithFacts(t *testing.T, dir string, providers map[string][]stri
 				}
 				entry["variants"] = vs
 			}
-			if mods := modalities[p][m]; len(mods) > 0 {
-				entry["modalities"] = map[string]any{"input": mods}
+			if flags := inputs[p][m]; len(flags) > 0 {
+				entry["capabilities"] = map[string]any{"input": flags}
 			}
-			if n := contexts[p][m]; n > 0 {
-				entry["limit"] = map[string]any{"context": n}
+			if lim := limits[p][m]; len(lim) > 0 {
+				entry["limit"] = lim
 			}
 			models[m] = entry
 		}
@@ -662,8 +662,8 @@ func TestCatalogStore_InputAndContextSurviveARestart(t *testing.T) {
 		map[string][]string{"openai": {"gpt-a", "gpt-b"}},
 		map[string]string{"openai": "gpt-a"},
 		nil,
-		map[string]map[string][]string{"openai": {"gpt-a": {"text", "image"}}},
-		map[string]map[string]int{"openai": {"gpt-a": 200000}})
+		map[string]map[string]map[string]bool{"openai": {"gpt-a": {"text": true, "image": true}}},
+		map[string]map[string]map[string]int{"openai": {"gpt-a": {"input": 160000, "context": 200000}}})
 
 	d := catalogDriver(t, state)
 	waitFor(t, "the start-up read to list the models", func() bool { return d.Models().Source == fleet.ModelsFromRuntime })
@@ -681,8 +681,8 @@ func TestCatalogStore_InputAndContextSurviveARestart(t *testing.T) {
 	if got, ok := again.Input["openai/gpt-b"]; ok {
 		t.Errorf("openai/gpt-b input after a restart = %v present, want absent — the runtime named none", got)
 	}
-	if got, ok := again.Context["openai/gpt-a"]; !ok || got != 200000 {
-		t.Errorf("openai/gpt-a context after a restart = %d (present %v), want 200000", got, ok)
+	if got, ok := again.Context["openai/gpt-a"]; !ok || got != 160000 {
+		t.Errorf("openai/gpt-a context after a restart = %d (present %v), want 160000 — its input limit, not the 200000 window", got, ok)
 	}
 	if got, ok := again.Context["openai/gpt-b"]; ok {
 		t.Errorf("openai/gpt-b context after a restart = %d present, want absent — the runtime named none", got)

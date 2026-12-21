@@ -349,22 +349,27 @@ carried no effort names at all (a 2.x read, whose variant shape is not read; see
 reads the same row it always did.
 
 **`input` is the input modalities each listed model takes** (muster #665), in the
-runtime's own spelling, so a client can tell a model that takes images from one
-that does not before binding a task to it. A key **present** means the runtime
-named this model's modalities, so a modality missing from the list is a
+runtime's own spelling, in a fixed order the driver imposes (the runtime reports
+them as an unordered object of booleans), so a client can tell a model that takes
+images from one that does not before binding a task to it. A key **present** means
+the runtime named this model's modalities, so a modality missing from the list is a
 modality the model does not take; a key **absent** means the read carried no
 modality names for that model, which a client must treat as **"not known"**,
 never as "takes no image". The field is omitted entirely when the source is not
 `runtime`, or when the read carried no modality names at all (a 2.x read, which
-carries no per-model metadata; see `docs/adr/575-opencode-2x-wire.md`).
+carries no per-model metadata; see `docs/adr/575-opencode-2x-wire.md`). Whether
+the driver reads this at all — as opposed to the runtime naming none — is
+`reportsModelFacts` in §4.3.
 
 **`context` is the largest input each listed model takes, in tokens** (muster
-#665), so a client can tell a model that takes a long context from one that does
+#665) — its own input budget where the runtime reports one, else its whole
+window — so a client can tell a model that takes a long context from one that does
 not. A key **present** means the runtime named a positive size for this model; a
 key **absent** means the read carried none, which a client must treat as **"not
-known"**, never as "unbounded" or "zero". The field is omitted entirely when the
-source is not `runtime`, or when the read carried no sizes at all (a 2.x read;
-see `docs/adr/575-opencode-2x-wire.md`).
+known"**, never as **"unbounded"** or **"zero"**. The field is omitted entirely when
+the source is not `runtime`, or when the read carried no sizes at all (a 2.x read;
+see `docs/adr/575-opencode-2x-wire.md`). As with `input`, whether the driver reads
+it at all is `reportsModelFacts` in §4.3.
 
 - `runtime` — the runtime itself listed these when it was last asked. The ids are
   exactly the ones a create on this machine would accept at the time of that
