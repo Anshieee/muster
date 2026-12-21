@@ -560,6 +560,27 @@ func tailScan(f *os.File, size int64, sc recScope, limit int) (recScan, error) {
 	}
 }
 
+// scanTail reads a newest page of one source, using the conversation's index
+// when it can (muster #651). It asks the index where the `limit` newest visible
+// entries begin and scans once from there; if the index has no answer, or the
+// scan it chose holds fewer than `limit` (the index is a hint, never an
+// authority), it widens the plain way. Over-inclusion is harmless: selectTail
+// keeps only the last `limit`.
+func scanTail(rd *recRead, limit int, session string, ix *recIndexStore) (recScan, error) {
+	if ix != nil && rd.src.id == "" && session != "" {
+		if start, ok := ix.tailStart(session, rd.src.path, rd.f, rd.size, limit); ok {
+			out, err := scanRecordSource(rd.f, rd.sc, start, 0, rd.size, 0)
+			if err != nil {
+				return recScan{}, err
+			}
+			if out.visible() >= limit || start == 0 {
+				return out, nil
+			}
+		}
+	}
+	return tailScan(rd.f, rd.size, rd.sc, limit)
+}
+
 // resolveOrphans finds the call of each orphan result in the file before it and
 // completes the pair. A result is attached only to a call with exactly its id,
 // found in this file, recorded before it, with no other result for that id
@@ -721,6 +742,14 @@ func readRecord(path, since string, limit int) (fleet.RecordPage, error) {
 }
 
 func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPage, error) {
+	return readRecordAtIdx(path, since, limit, now, "", nil)
+}
+
+// readRecordAtIdx is readRecordAt with the conversation's index (muster #651):
+// session names it and ix, when non-nil, lets a newest page start where the
+// index says the entries it will take begin instead of widening a tail window
+// from the end of the file. A nil session or index is the plain read.
+func readRecordAtIdx(path, since string, limit int, now time.Time, session string, ix *recIndexStore) (fleet.RecordPage, error) {
 	conv := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 
 	f, err := os.Open(path)
@@ -814,7 +843,14 @@ func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPag
 		var err error
 		switch {
 		case since == "":
-			scan, err = tailScan(rd.f, rd.size, rd.sc, limit)
+			if ri == 0 {
+				// The conversation file, which is the one that grows large: start
+				// where the index says its newest page begins, or widen as before
+				// (muster #651).
+				scan, err = scanTail(rd, limit, session, ix)
+			} else {
+				scan, err = tailScan(rd.f, rd.size, rd.sc, limit)
+			}
 		case ri == 0:
 			scan, err = forwardScan(rd, cur.main, limit)
 		default:

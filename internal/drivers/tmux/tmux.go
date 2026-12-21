@@ -417,10 +417,15 @@ type Driver struct {
 	// statusLineSwept is the last sweep of its directories, under sandboxMu.
 	statusLine      statusLineConfig
 	statusLineSwept time.Time
-	shell           string
-	bareExec        bool
-	run             execFunc
-	dial            ctlDialer
+	// recIndex is the append-only offset index of each conversation's record
+	// (muster #651); recIndexSwept is the last sweep of its directory, under
+	// sandboxMu. Nil when there is no state directory to keep an index in.
+	recIndex      *recIndexStore
+	recIndexSwept time.Time
+	shell         string
+	bareExec      bool
+	run           execFunc
+	dial          ctlDialer
 	// newWatch builds the file-change watch backend the event stream uses to
 	// notice a record growing apart from the listing pass (#650). Nil means the
 	// platform's own; tests inject one (withWatchBackend).
@@ -1062,6 +1067,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.loadConversationIntents()
 	d.loadStatusLineOptIns()
 	d.loadCreateRecords()
+	d.recIndex = newRecIndexStore(d.store)
 	d.initModules()
 	return d
 }
@@ -2391,9 +2397,10 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	driver.NotePhase(ctx, "list.enumerate", phase)
 	phase = time.Now()
 	rows = d.reapDeadRows(ctx, rows, captures)
-	d.sweepSandbox(rows)     // muster #345: private directories nobody owns any more
-	d.sweepAgentSpecs(rows)  // muster #509: and agent definitions
-	d.sweepStatusLines(rows) // muster #577: and status line figures
+	d.sweepSandbox(rows)       // muster #345: private directories nobody owns any more
+	d.sweepAgentSpecs(rows)    // muster #509: and agent definitions
+	d.sweepStatusLines(rows)   // muster #577: and status line figures
+	d.sweepRecordIndexes(rows) // muster #651: and record offset indexes
 	driver.NotePhase(ctx, "list.reap", phase)
 	phase = time.Now()
 
@@ -5332,8 +5339,9 @@ func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fl
 	d.mods.closeLane(ref.ID)
 	// muster #345: a destroyed session's private directory has no reader left.
 	d.dropSandbox(ref.ID)
-	d.dropAgentSpec(ref.ID)  // muster #509: and its agent definition
-	d.dropStatusLine(ref.ID) // muster #577: and its relayed plan usage
+	d.dropAgentSpec(ref.ID)   // muster #509: and its agent definition
+	d.dropStatusLine(ref.ID)  // muster #577: and its relayed plan usage
+	d.dropRecordIndex(ref.ID) // muster #651: and its record's offset index
 	return fleet.Ack{Accepted: true}, nil
 }
 
