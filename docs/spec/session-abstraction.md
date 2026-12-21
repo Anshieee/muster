@@ -120,9 +120,10 @@ driver carries the effort alongside the model, and — where its catalogue names
 the effort values a model accepts, as the models block reports (api-http.md
 §3.1) — refuses `unsupported` an effort the model does not take and `invalid` an
 effort with no model at all, before anything starts. Where the catalogue could
-not be read the effort is carried unchecked, like any other model hint. The
-effort pin is reported **unresolved** (§2.12), with its own reason, because the
-runtime's record of a turn names the model and not the effort it ran with.
+not be read the effort is carried unchecked, like any other model hint. On such a
+runtime the effort is chosen per message, so the driver carries it on every prompt
+and the pin resolves from the turn's own record of the variant it ran with; see
+§2.12 for the one case where it stays unresolved.
 
 **`conversationId` asks a create to START a new conversation under a
 caller-chosen id, `resume` asks it to CONTINUE one — the same question
@@ -1942,13 +1943,18 @@ that passes a pin on a command line and has no channel back from the runtime
 reports `honoured` unresolved rather than asserting success it never
 confirmed.
 
-**An effort pin is unresolved by construction on a runtime that takes the
-effort as the model's `variant`** (muster #657). Measured on such a runtime: the
-create stores and echoes the variant it was given — including one it cannot run,
-so the echo is not even a validation — and the record of a turn names the model
-(provider and id) and not the variant it ran with. No record therefore says
-which effort a turn ran at, and the effort pin reports `honoured` unresolved
-with a reason of its own rather than take the create's echo for an answer.
+**An effort pin resolves from the turn's own record of the variant it ran with,
+on a runtime that takes the effort as the model's `variant`** (muster #657).
+Measured on such a runtime: the create stores and echoes the variant it was
+given, but does not apply it to a prompt — the effort is chosen per message, like
+the agent (§2.1, #362) — so the driver carries it on every prompt as the
+`variant`, and the assistant message then records the variant the turn ran with.
+The pin resolves from that record, as the model pin does. One limit: the runtime
+also records a variant it cannot run (measured: a bogus variant reached the
+assistant message), so the record is evidence only when the effort was checked
+against the model's own listed values (the `efforts` the models block reports,
+api-http.md §3.1); where the create could not check it, the pin stays unresolved
+with a reason of its own rather than take a name the runtime cannot vouch for.
 
 **`Session.agent`/`.model` are the APPLIED values now**, reported only when
 the driver observed them — the same real-answer rule `startedAt` already

@@ -386,10 +386,13 @@ func (c modelCatalog) within(p providerPolicy) modelCatalog {
 // if any answer lists it. Only an id that no answer in the window listed is
 // refused, with the nearest ids from every answer it saw — each of which this
 // check would accept.
-func (d *Driver) checkProviders(ctx context.Context, srv *server, model, effort string, cwd fleet.AbsolutePath) error {
+//
+// It also reports whether the effort was checked against the model's listed
+// values, which the session keeps to resolve the effort pin (muster #657).
+func (d *Driver) checkProviders(ctx context.Context, srv *server, model, effort string, cwd fleet.AbsolutePath) (bool, error) {
 	answer, read, err := d.readCatalog(ctx, srv)
 	if err != nil {
-		return err
+		return false, err
 	}
 	cat := answer.ids
 	switch read {
@@ -398,27 +401,27 @@ func (d *Driver) checkProviders(ctx context.Context, srv *server, model, effort 
 		// judges single models and no model was pinned: then the runtime's
 		// default must be known to be allowed, and it was not learned.
 		if model == "" {
-			return d.checkUnpinnedDefault(ctx, srv, cwd, answer, read)
+			return false, d.checkUnpinnedDefault(ctx, srv, cwd, answer, read)
 		}
 		// Nothing was learned of the catalog, so nothing is known of the effort
 		// either: the create carries it and the pin is reported unresolved.
-		return nil
+		return false, nil
 	case catalogEmpty:
-		return d.noUsableProvider(nil)
+		return false, d.noUsableProvider(nil)
 	}
 	usable := cat.within(d.providers)
 	if len(usable) == 0 {
-		return d.noUsableProvider(cat)
+		return false, d.noUsableProvider(cat)
 	}
 	if model == "" {
-		return d.checkUnpinnedDefault(ctx, srv, cwd, answer, read)
+		return false, d.checkUnpinnedDefault(ctx, srv, cwd, answer, read)
 	}
 	if usable.has(model) {
 		return d.checkEffort(model, effort, answer.efforts)
 	}
 	seen, efforts, err := d.settleModel(ctx, srv, model, usable)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if seen.has(model) {
 		return d.checkEffort(model, effort, efforts)
@@ -430,7 +433,7 @@ func (d *Driver) checkProviders(ctx context.Context, srv *server, model, effort 
 	// muster #451: a model on the provider the machine's sign-in serves is missing
 	// because of the sign-in when it is not working, and nothing else says so.
 	msg += d.grantHint(model)
-	return &fleet.Error{Kind: fleet.ErrorInvalid, Message: msg, Machine: d.machine}
+	return false, &fleet.Error{Kind: fleet.ErrorInvalid, Message: msg, Machine: d.machine}
 }
 
 // checkEffort refuses a create that pins a reasoning effort the model does not
@@ -445,16 +448,21 @@ func (d *Driver) checkProviders(ctx context.Context, srv *server, model, effort 
 // present with an empty list is one the runtime listed and named no effort for,
 // so it takes none, and a pinned effort is refused `unsupported` — never
 // silently dropped, which is the whole point of §2.1.
-func (d *Driver) checkEffort(model, effort string, efforts map[string][]string) error {
+//
+// It also reports whether the effort was CHECKED against the model's listed
+// values (true when the catalog named them), which the session keeps: the
+// runtime's record of a turn names a variant it cannot run, so only a checked
+// effort resolves the pin from that record (muster #657).
+func (d *Driver) checkEffort(model, effort string, efforts map[string][]string) (bool, error) {
 	if effort == "" {
-		return nil
+		return false, nil
 	}
 	vals, known := efforts[model]
 	if !known {
-		return nil
+		return false, nil
 	}
 	if len(vals) == 0 {
-		return &fleet.Error{
+		return true, &fleet.Error{
 			Kind: fleet.ErrorUnsupported,
 			Message: fmt.Sprintf("create: model %q takes no reasoning effort (the runtime names none for it); "+
 				"drop effort or pick a model that takes one", model),
@@ -463,10 +471,10 @@ func (d *Driver) checkEffort(model, effort string, efforts map[string][]string) 
 	}
 	for _, v := range vals {
 		if v == effort {
-			return nil
+			return true, nil
 		}
 	}
-	return &fleet.Error{
+	return true, &fleet.Error{
 		Kind: fleet.ErrorUnsupported,
 		Message: fmt.Sprintf("create: model %q does not take reasoning effort %q; it takes: %s",
 			model, effort, strings.Join(quoteAll(vals), ", ")),

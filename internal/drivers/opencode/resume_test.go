@@ -480,7 +480,8 @@ func TestResume_ARecordWithoutAModelReportsNoModelPin(t *testing.T) {
 
 // muster #657: the effort the create asked for is kept with the session's record,
 // so a session relaunched after a restart still reports its effort pin — requested,
-// and unresolved, because no record of a turn names the effort it ran at.
+// and unresolved, because no turn has run yet whose record names the variant it
+// ran with (and this create could not check the effort against a catalog).
 func TestResume_ThePinnedEffortSurvivesARestart(t *testing.T) {
 	state := t.TempDir()
 	d1 := newStateDriver(t, state)

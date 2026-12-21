@@ -193,6 +193,14 @@ type turnEvidence struct {
 	// create asks for, so the two compare directly.
 	modelRan  bool
 	modelUsed string
+
+	// effortRan is true when that message names the variant (reasoning effort) the
+	// turn ran with (muster #657); effortUsed is that name. Unlike the model, the
+	// runtime records a variant it cannot run — measured: a bogus variant reached
+	// the assistant message — so this is evidence only when the effort was checked
+	// against the model's listed values; see pinOutcomeFrom.
+	effortRan  bool
+	effortUsed string
 }
 
 // turnEvidenceTail is how many of the newest messages are read. A turn is one
@@ -236,6 +244,9 @@ func (d *Driver) readTurnEvidence(ctx context.Context, srv *server, id string) (
 		}
 		if info.ProviderID != "" && info.ModelID != "" {
 			ev.modelRan, ev.modelUsed = true, info.ProviderID+"/"+info.ModelID
+		}
+		if info.Variant != "" {
+			ev.effortRan, ev.effortUsed = true, info.Variant
 		}
 		return ev, nil
 	}
@@ -291,7 +302,7 @@ func (d *Driver) pinsOfRead(ctx context.Context, info knownSession, id string, b
 		return nil, ""
 	}
 	unread := func(why string) (*fleet.PinOutcome, string) {
-		return pinOutcomeFrom(info.specAgent, info.specModel, info.specEffort, turnEvidence{}, why), ""
+		return pinOutcomeFrom(info.specAgent, info.specModel, info.specEffort, turnEvidence{}, why, info.specEffortChecked), ""
 	}
 	switch {
 	case !byID:
@@ -307,7 +318,7 @@ func (d *Driver) pinsOfRead(ctx context.Context, info knownSession, id string, b
 	if ev.modelRan {
 		model = ev.modelUsed
 	}
-	return pinOutcomeFrom(info.specAgent, info.specModel, info.specEffort, ev, ""), model
+	return pinOutcomeFrom(info.specAgent, info.specModel, info.specEffort, ev, "", info.specEffortChecked), model
 }
 
 // pinAgentUnresolvedEvidence is the standing reason an agent pin is not resolved:
@@ -323,12 +334,18 @@ const pinModelUnresolvedEvidence = "the model is sent in the create body, but th
 	"which model it is using; no turn has run yet whose own record shows which model it ran on"
 
 // pinEffortUnresolvedEvidence is the standing reason an effort pin is not
-// resolved (muster #657). This runtime takes a reasoning effort as the model's
-// `variant`, which it stores and echoes without validating it at create, and its
-// record of a turn names the model (provider and id) but not the variant it ran
-// with — measured: the newest user message's model carries providerID and modelID
-// and no variant. So no record of a turn says which effort it ran at, and the
-// echo of the create response is not an answer (§2.12).
-const pinEffortUnresolvedEvidence = "the effort is sent as the model's variant in the create body, but the runtime's " +
-	"create response only echoes it and its record of a turn names the model and not the effort; no record shows which " +
-	"effort a turn ran at"
+// resolved: no turn has run yet whose record names the variant it ran with. The
+// effort is sent as the model's variant on every prompt (muster #657), and the
+// runtime's record of a turn names it back, so once a turn has run the pin
+// resolves — see pinEffortUncheckedEvidence for the case where it cannot.
+const pinEffortUnresolvedEvidence = "the effort is sent as the model's variant on every prompt, but no turn has run yet " +
+	"whose own record names the variant it ran with"
+
+// pinEffortUncheckedEvidence is why an effort pin stays unresolved even when the
+// turn's record names a variant (muster #657): this runtime stores and echoes a
+// variant it cannot run — measured, a bogus variant reached the assistant message
+// — so the record is evidence only when the effort was checked against the
+// model's own listed values, and this session's create could not check it.
+const pinEffortUncheckedEvidence = "the runtime's record of the turn names a variant, but it also records a variant it " +
+	"cannot run, and this create could not check the effort against the model's listed values; so the record does not " +
+	"show the turn ran at the effort"

@@ -63,11 +63,12 @@ func TestCreate_PinsReportsModelUnresolved(t *testing.T) {
 	}
 }
 
-// muster #657: an effort rides as the model's variant. The runtime stores and
-// echoes it without validating it at create, and its record of a turn names the
-// model and not the effort, so no record shows which effort a turn ran at — the
-// effort pin is reported unresolved with its own reason, and never honoured on
-// the strength of the create's echo.
+// muster #657: an effort rides as the model's variant, sent on every prompt. The
+// runtime stores and echoes it without validating it at create, and no turn has
+// run yet, so the create response cannot answer for the effort — the effort pin
+// is reported unresolved with its own reason, and never honoured on the strength
+// of the create's echo. (Once a turn has run, the pin resolves from the turn's
+// own record of the variant it ran with — see effort_test.go.)
 func TestCreate_PinsReportsEffortUnresolved(t *testing.T) {
 	f := newFakeServer(t)
 	f.catalog = map[string][]string{"anthropic": {"claude"}}

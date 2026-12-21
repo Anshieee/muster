@@ -172,13 +172,15 @@ type recordedRequest struct {
 // muster #362), its system field (absent is empty, with hasSystem false, muster
 // #371), the text of each of its parts, and the first of those as text.
 type recordedPrompt struct {
-	session   string
-	agent     string
-	hasAgent  bool
-	system    string
-	hasSystem bool
-	text      string
-	parts     []string
+	session    string
+	agent      string
+	hasAgent   bool
+	system     string
+	hasSystem  bool
+	text       string
+	parts      []string
+	variant    string
+	hasVariant bool
 }
 
 // promptsFor returns the prompts the fake received for one session.
@@ -198,9 +200,10 @@ func (f *fakeServer) promptsFor(id string) []recordedPrompt {
 // string and a list of parts.
 func decodePrompt(session string, raw []byte) recordedPrompt {
 	var body struct {
-		Agent  *string `json:"agent"`
-		System *string `json:"system"`
-		Parts  []struct {
+		Agent   *string `json:"agent"`
+		System  *string `json:"system"`
+		Variant *string `json:"variant"`
+		Parts   []struct {
 			Text string `json:"text"`
 		} `json:"parts"`
 	}
@@ -211,6 +214,9 @@ func decodePrompt(session string, raw []byte) recordedPrompt {
 	}
 	if body.System != nil {
 		p.system, p.hasSystem = *body.System, true
+	}
+	if body.Variant != nil {
+		p.variant, p.hasVariant = *body.Variant, true
 	}
 	for _, part := range body.Parts {
 		p.parts = append(p.parts, part.Text)

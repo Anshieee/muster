@@ -66,6 +66,11 @@ type sessionRecord struct {
 	// carried as the model's variant, kept so a read after a restart can still say
 	// what the effort pin requested. Optional, like SpecModel.
 	SpecEffort string `json:"specEffort,omitempty"`
+	// SpecEffortChecked is whether that effort was checked against the model's
+	// listed values (muster #657), kept so the pin resolves from a turn's record
+	// after a restart only when it was. Optional: absent reads as false, the same
+	// as a session whose catalog could not be read.
+	SpecEffortChecked bool `json:"specEffortChecked,omitempty"`
 	// StartedAtMs is the runtime's own creation time, which Close corroborates.
 	StartedAtMs int64 `json:"startedAtMs"`
 	// Dir is the session's scoped directory (HOME, TMPDIR, XDG_*).

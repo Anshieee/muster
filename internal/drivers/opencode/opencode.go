@@ -579,7 +579,12 @@ type knownSession struct {
 	// request; kept here — and in the session's record, across a restart — so a
 	// read can say what was asked for. Empty is a session that asked for none.
 	specEffort string
-	startedAt  time.Time
+	// specEffortChecked is whether that effort was checked against the model's own
+	// listed values (muster #657). Kept because the runtime's record of a turn
+	// names a variant it cannot run, so only a checked effort lets the pin resolve
+	// from that record; a session whose catalog could not be read keeps it false.
+	specEffortChecked bool
+	startedAt         time.Time
 
 	// dir is the session's scoped directory, kept for a session with no server
 	// so closing it can remove what it left (muster #282).
@@ -1168,9 +1173,9 @@ var _ driver.Driver = (*Driver)(nil)
 // screen for a raw key to land on — degrade, not emulate (§5.6). SupportsPin
 // reflects Create's own handling: Model and Agent are genuinely honoured
 // (opencode's create body carries both) and Effort is too (muster #657: it is
-// carried as the model's variant, checked against the model's own catalog),
-// though an effort pin is reported unresolved because no record of a turn names
-// the effort it ran at. ValidatesModel is true: Create checks a requested model
+// carried as the model's variant on every prompt, checked against the model's
+// own catalog, and the pin resolves from the turn's own record of the variant it
+// ran with). ValidatesModel is true: Create checks a requested model
 // against the runtime's own catalog (catalog.go) — though where a runtime offers
 // no usable catalog the create proceeds unchecked, as before.
 func (d *Driver) Capabilities() fleet.DriverCapabilities {

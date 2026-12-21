@@ -1755,9 +1755,11 @@ effort alongside the model and, when its catalog names the effort values a model
 accepts, refuses `unsupported` an effort the model does not take — naming the
 values it does — and refuses `invalid` an effort with no model at all. Where the
 catalog could not be read the effort is carried unchecked, as every model hint
-is. The effort pin is reported **unresolved** with its own reason: the runtime's
-record of a turn names the model and not the effort it ran with, so no record
-says which effort a turn ran at.
+is. On such a runtime the effort is chosen per message, so the driver carries it
+on every prompt and the effort pin resolves from the turn's own record of the
+variant it ran with — staying unresolved only where the create could not check
+the effort against the model's listed values, since the runtime will record a
+variant it cannot run.
 
 **A 201 for a create that requested remote control is not proof a
 runtime-hosted surface exists yet** — the runtime registers it, if it does at

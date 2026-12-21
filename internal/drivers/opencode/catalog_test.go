@@ -821,8 +821,9 @@ func TestCreate_EffortRidesAsTheModelVariant(t *testing.T) {
 	if model["providerID"] != "deepseek" || model["id"] != "deepseek-v4-pro" {
 		t.Errorf("the create body's model = %#v, want providerID deepseek and id deepseek-v4-pro", model)
 	}
-	// The effort pin is reported unresolved: no record of a turn names the effort
-	// it ran at, so the create's own response is not an answer (§2.12).
+	// The effort pin is reported unresolved: no turn has run yet whose record
+	// names the variant it ran with, so the create's own echo is not an answer
+	// (§2.12).
 	if sess.Pins == nil || sess.Pins.Effort == nil {
 		t.Fatalf("pins = %+v, want an effort pin", sess.Pins)
 	}

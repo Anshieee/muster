@@ -138,8 +138,8 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 	rec := it.rec
 	base := knownSession{
 		cwd: fleet.AbsolutePath(rec.Cwd), name: rec.Name, agent: rec.Agent, specAgent: rec.SpecAgent, specModel: rec.SpecModel,
-		specEffort: rec.SpecEffort,
-		startedAt:  time.UnixMilli(rec.StartedAtMs),
+		specEffort: rec.SpecEffort, specEffortChecked: rec.SpecEffortChecked,
+		startedAt: time.UnixMilli(rec.StartedAtMs),
 	}
 	if d.ownsDir(rec.Dir) {
 		base.dir = rec.Dir
