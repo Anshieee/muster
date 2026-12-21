@@ -134,7 +134,7 @@ func (s *eventStream) noteRecord(ctx context.Context, sess fleet.Session, firstS
 	if firstSight || !seen || prev == mark {
 		return
 	}
-	page, err := readRecordAt(path, "", 1, s.d.now())
+	page, err := readRecordAtIdx(path, "", 1, s.d.now(), sess.ID, s.d.recIndex)
 	if err != nil {
 		// The file went away or could not be read this instant. Keep the old mark
 		// so the next pass tries again: the growth is not forgotten, only late.

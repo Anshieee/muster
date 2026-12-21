@@ -225,6 +225,42 @@ func resultsAhead(f *os.File, size int64, sc recScope, from int64, want map[stri
 	}
 }
 
+// backKeep scans one source from `start` backward to `end` and keeps the items
+// before the cursor, and the open calls within them. It is the body a widening
+// read repeats and the one read an index start runs once.
+func backKeep(rd *recRead, rank string, start, end int64, cut recKey) (recScan, []int, error) {
+	raw, err := scanRecordSource(rd.f, rd.sc, start, 0, end, 0)
+	if err != nil {
+		return recScan{}, nil, err
+	}
+	kept, open := filterBefore(raw, rank, cut)
+	kept.from = start
+	return kept, open, nil
+}
+
+// dropAhead drops a kept call whose result lies in the file after `end`: it was
+// served already, with that result (resultsAhead).
+func dropAhead(rd *recRead, kept recScan, open []int, end int64) (recScan, error) {
+	if len(open) > 0 && end < rd.size {
+		want := map[string]bool{}
+		for _, i := range open {
+			want[kept.items[i].msg.Tool.ID] = true
+		}
+		found, err := resultsAhead(rd.f, rd.size, rd.sc, end, want)
+		if err != nil {
+			return recScan{}, err
+		}
+		drop := map[int]bool{}
+		for _, i := range open {
+			if found[kept.items[i].msg.Tool.ID] {
+				drop[i] = true
+			}
+		}
+		kept = dropItems(kept, drop)
+	}
+	return kept, nil
+}
+
 // backScan reads one source backward from `end` (a line boundary): a window that
 // widens until it holds `limit` visible items before the cursor, reaches the
 // start of the file or the ceiling.
@@ -239,39 +275,38 @@ func backScan(rd *recRead, rank string, end int64, cut recKey, limit int) (recSc
 		if err != nil {
 			return recScan{}, err
 		}
-		raw, err := scanRecordSource(rd.f, rd.sc, start, 0, end, 0)
+		kept, open, err := backKeep(rd, rank, start, end, cut)
 		if err != nil {
 			return recScan{}, err
 		}
-		kept, open := filterBefore(raw, rank, cut)
 		if kept.visible() >= limit || start == 0 || window >= turnsTailMax {
-			// A call with no result in the window whose result lies after it was
-			// served with that result.
-			if len(open) > 0 && end < rd.size {
-				want := map[string]bool{}
-				for _, i := range open {
-					want[kept.items[i].msg.Tool.ID] = true
-				}
-				found, err := resultsAhead(rd.f, rd.size, rd.sc, end, want)
-				if err != nil {
-					return recScan{}, err
-				}
-				drop := map[int]bool{}
-				for _, i := range open {
-					if found[kept.items[i].msg.Tool.ID] {
-						drop[i] = true
-					}
-				}
-				kept = dropItems(kept, drop)
-			}
-			kept.from = start
-			return kept, nil
+			return dropAhead(rd, kept, open, end)
 		}
 		window *= 4
 		if window > turnsTailMax {
 			window = turnsTailMax
 		}
 	}
+}
+
+// scanBack reads one source backward using the conversation's index when it can
+// (muster #651). For the conversation file (rank "") with an index it asks where
+// the `limit` items before the cursor begin and scans once; if the index has no
+// answer, or the scan it chose holds fewer than `limit` (the index is a hint,
+// never an authority), it widens the plain way as backScan does.
+func scanBack(rd *recRead, rank string, end int64, cut recKey, limit int, session string, ix *recIndexStore) (recScan, error) {
+	if ix != nil && rank == "" && rd.src.id == "" && session != "" {
+		if start, ok := ix.beforeStart(session, rd.src.path, rd.f, rd.size, end, cut, limit); ok {
+			kept, open, err := backKeep(rd, rank, start, end, cut)
+			if err != nil {
+				return recScan{}, err
+			}
+			if kept.visible() >= limit || start == 0 {
+				return dropAhead(rd, kept, open, end)
+			}
+		}
+	}
+	return backScan(rd, rank, end, cut, limit)
 }
 
 // anyOlder reports whether a file holds a visible item before `from`.
@@ -343,6 +378,15 @@ func olderOfTail(conv string, reads []*recRead, scans []recScan, order []itemRef
 
 // readRecordBefore answers a backward read of one conversation file.
 func readRecordBefore(path, before string, limit int) (fleet.RecordPage, error) {
+	return readRecordBeforeIdx(path, before, limit, "", nil)
+}
+
+// readRecordBeforeIdx is readRecordBefore with the conversation's index
+// (muster #651): session names it and ix, when non-nil, lets the main file's
+// page start where the index says the items before the cursor begin instead of
+// widening a window back from the cursor. A nil session or index is the plain
+// read.
+func readRecordBeforeIdx(path, before string, limit int, session string, ix *recIndexStore) (fleet.RecordPage, error) {
 	conv := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 
 	f, err := os.Open(path)
@@ -366,7 +410,7 @@ func readRecordBefore(path, before string, limit int) (fleet.RecordPage, error) 
 
 	main := &recRead{src: recSource{path: path}, f: f, size: info.Size()}
 	main.sc = main.src.scope(conv)
-	mainScan, err := backScan(main, "", cut.mainEnd, cut.key, limit)
+	mainScan, err := scanBack(main, "", cut.mainEnd, cut.key, limit, session, ix)
 	if err != nil {
 		return fleet.RecordPage{}, err
 	}

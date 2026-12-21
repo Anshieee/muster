@@ -63,7 +63,7 @@ func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		if q.Since != "" {
 			return fleet.RecordPage{}, errors.New("since and before are mutually exclusive")
 		}
-		return readRecordBefore(src.path, q.Before, limit)
+		return readRecordBeforeIdx(src.path, q.Before, limit, ref.ID, d.recIndex)
 	}
-	return readRecordAt(src.path, q.Since, limit, d.now())
+	return readRecordAtIdx(src.path, q.Since, limit, d.now(), ref.ID, d.recIndex)
 }
