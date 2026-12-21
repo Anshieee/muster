@@ -143,6 +143,12 @@ type fakeMux struct {
 	// currentCommand is a pane's #{pane_current_command} (#180 H2): the
 	// name of its foreground process. Absent means the runtime.
 	currentCommand map[string]string
+	// listGate, when set, is called at the start of a list-panes exec, while
+	// f.mu is held. A test uses it to hold a listing open so the engine's
+	// goroutine is provably inside List — the shape the "serve the watch
+	// during the pass" oracle needs (#650, rework). It must not call back
+	// into the fake: f.mu is held for the whole call.
+	listGate func()
 }
 
 // renderInComposer models what the runtime does with a paste: the text
@@ -387,6 +393,33 @@ func (f *fakeMux) callsSnapshot() [][]string {
 	return out
 }
 
+// holdListings makes the fake block inside the next list-panes call until the
+// returned release is called, so a test can prove the engine keeps serving the
+// record watch while a listing is in flight. It returns entered, closed once a
+// listing has actually reached the gate.
+//
+// The gate blocks while f.mu is held (exec holds it for the whole call), so
+// release must NOT take f.mu — it would deadlock against the blocked listing.
+// It only closes releaseCh, and it leaves the gate installed: after release the
+// gate's receive returns immediately, so later listings are unaffected.
+func (f *fakeMux) holdListings() (entered chan struct{}, release func()) {
+	entered = make(chan struct{})
+	releaseCh := make(chan struct{})
+	var once sync.Once
+	gate := func() {
+		once.Do(func() { close(entered) })
+		<-releaseCh
+	}
+	f.mu.Lock()
+	f.listGate = gate
+	f.mu.Unlock()
+
+	var relOnce sync.Once
+	return entered, func() {
+		relOnce.Do(func() { close(releaseCh) })
+	}
+}
+
 type fakeSession struct {
 	name    string
 	paneID  string
@@ -522,6 +555,9 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 		}
 		return nil, nil
 	case "list-panes":
+		if f.listGate != nil {
+			f.listGate()
+		}
 		if f.failList {
 			return nil, errors.New("multiplexer server not running")
 		}
