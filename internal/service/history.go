@@ -92,6 +92,7 @@ type seenRecord struct {
 	Name         string                 `json:"name,omitempty"`
 	Cwd          fleet.AbsolutePath     `json:"cwd,omitempty"`
 	Agent        fleet.AgentId          `json:"agent,omitempty"`
+	Labels       map[string]string      `json:"labels,omitempty"`
 	StartedAt    *fleet.Timestamp       `json:"startedAt,omitempty"`
 	Conversation *fleet.ConversationRef `json:"conversation,omitempty"`
 	LastSeen     time.Time              `json:"lastSeen"`
@@ -415,7 +416,7 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	r, had := h.seen[k]
 	if !had {
 		r = &seenRecord{Runtime: rt, ID: s.ID, Name: s.Name, Cwd: s.Cwd, Agent: s.Agent,
-			StartedAt: s.StartedAt, Conversation: conv, LastSeen: at, ObsMode: mode}
+			Labels: fleet.CopyLabels(s.Labels), StartedAt: s.StartedAt, Conversation: conv, LastSeen: at, ObsMode: mode}
 		h.seen[k] = r
 		h.syncLaunchLocked(r, at)
 		return true
@@ -432,6 +433,13 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 	}
 	if s.Agent != "" && s.Agent != r.Agent {
 		r.Agent, changed = s.Agent, true
+	}
+	// muster #613: a sighting carries the labels as of that listing. A nil
+	// means the caller read none this time (a driver-only test, a path that
+	// never learned them) and must not erase what an earlier sighting kept;
+	// only an explicit, non-nil set replaces them.
+	if s.Labels != nil && !labelsEqual(s.Labels, r.Labels) {
+		r.Labels, changed = fleet.CopyLabels(s.Labels), true
 	}
 	if s.StartedAt != nil && (r.StartedAt == nil || !r.StartedAt.Equal(*s.StartedAt)) {
 		r.StartedAt, changed = s.StartedAt, true
@@ -458,6 +466,21 @@ func observedMode(s fleet.Session) string {
 		return ""
 	}
 	return string(m)
+}
+
+// labelsEqual reports whether two label sets hold exactly the same pairs. Used
+// so a sighting that reports unchanged labels is not mistaken for a reason to
+// write a tombstone's future metadata again.
+func labelsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 // syncLaunchLocked folds a seen record into the launch record of the
@@ -573,6 +596,7 @@ func (h *historyStore) tombstoneLocked(r *seenRecord, at time.Time, by fleet.Clo
 		Runtime:      r.Runtime,
 		Cwd:          r.Cwd,
 		Agent:        r.Agent,
+		Labels:       fleet.CopyLabels(r.Labels),
 		StartedAt:    r.StartedAt,
 		Conversation: r.Conversation,
 		LastSeenAt:   r.LastSeen,
@@ -601,6 +625,7 @@ func (h *historyStore) tombstoneExitLocked(r *seenRecord, e driver.CapturedExit)
 		Runtime:      r.Runtime,
 		Cwd:          r.Cwd,
 		Agent:        r.Agent,
+		Labels:       fleet.CopyLabels(r.Labels),
 		StartedAt:    r.StartedAt,
 		Conversation: r.Conversation,
 		LastSeenAt:   r.LastSeen,
@@ -649,6 +674,23 @@ func (h *historyStore) renamed(rt fleet.RuntimeId, from, to string) {
 	r.ID, r.Name = to, to
 	h.seen[labelKey{rt, to}] = r
 	h.saveLocked(h.now())
+}
+
+// relabel refreshes what a live session's seen record carries after a label
+// write through POST …/labels (muster #613), so the tombstone it leaves when it
+// ends still carries the labels it ended with. A session this service has never
+// sighted gets a thin record, exactly as closedByRequest's fallback does; the
+// write is worth persisting only when sightLocked reports a change.
+func (h *historyStore) relabel(rt fleet.RuntimeId, s fleet.Session) {
+	if s.ID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	if h.sightLocked(rt, s, now) {
+		h.saveLocked(now)
+	}
 }
 
 // closedByRequest writes the tombstone for a close this service relayed to a
@@ -939,6 +981,21 @@ func (s *Service) ListClosedSessions(ctx context.Context, req fleet.Request, sco
 			sources = append(sources, col.Sources()...)
 		}
 		sortClosed(items)
+	}
+	// muster #613: the same `label=` filter the live list applies, over this
+	// machine's records and every peer's. A peer on a build that predates
+	// closed-session labels ignores the parameter and answers with everything
+	// it has; the remote driver already turns that into a degraded source, and
+	// filtering again here is what keeps any such answer from ever being
+	// counted as a match.
+	if len(q.Labels) > 0 {
+		kept := items[:0]
+		for _, c := range items {
+			if fleet.MatchesLabels(c.Labels, q.Labels) {
+				kept = append(kept, c)
+			}
+		}
+		items = kept
 	}
 	return fleet.NewCollection(pageClosed(items, q.Before, q.Limit), sources)
 }

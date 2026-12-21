@@ -7,7 +7,7 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
-Nothing yet.
+- **The `opencode` runtime's file watcher is off by default** (muster #682): the driver starts every runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`, because on runtime 1.19.6 the watcher hung about half of first turns. A `sessionEnv` entry or a create's `env` that sets the variable to `0` turns it back on. See `docs/install.md`.
 
 ## v0.28.1
 

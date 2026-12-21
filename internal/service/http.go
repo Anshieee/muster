@@ -920,7 +920,8 @@ func unknownMachineFilter(m fleet.MachineId) *fleet.Error {
 // retention period. `since` (RFC 3339) keeps records that closed at or after
 // it; `scope` has the live list's meaning. `limit` and `before` (muster #482)
 // bound a read to the newest records and page back through older ones; a call
-// naming neither is answered exactly as before.
+// naming neither is answered exactly as before. `label=key:value` (muster
+// #613) keeps only records carrying that pair, with the live list's semantics.
 func handleListClosedSessions(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -959,6 +960,13 @@ func handleListClosedSessions(svc *Service) http.HandlerFunc {
 			}
 			query.Limit = n
 		}
+		// muster #613: the same `label=key:value` filter the live list takes.
+		labels, lerr := parseLabelFilter(q["label"])
+		if lerr != nil {
+			writeError(w, lerr)
+			return
+		}
+		query.Labels = labels
 		col, err := svc.ListClosedSessions(r.Context(), requestFrom(r), scope, query, parseDeadline(r))
 		if err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error()})
@@ -1720,12 +1728,15 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// Labels (muster #153). A local session's are this service's to
 		// store; a relayed create's are the peer's, and arrive on its answer.
 		if via != resolvedPeer {
-			svc.history.created(resolvedRuntime, sess, launch.facts)
 			if sess.Carried == nil {
 				sess.Carried = launch.carried
 			}
+			// Labels before the history record (muster #613): created folds
+			// this session into its seen record, and a close that arrives
+			// before any listing must already have the labels to keep.
 			stored, added := svc.labels.setIfAbsent(resolvedRuntime, sess.ID, sess.StartedAt, body.Labels)
 			sess.Labels = stored
+			svc.history.created(resolvedRuntime, sess, launch.facts)
 			if added {
 				svc.publishLabels(svc.Self(), sess)
 			}
@@ -2565,6 +2576,10 @@ func handleLabels(svc *Service) http.HandlerFunc {
 		if live.Machine == "" {
 			live.Machine = machine
 		}
+		// Keep the closed-session record's copy of these labels current
+		// (muster #613), so a session that ends later still reads with the
+		// labels it was last written with.
+		svc.history.relabel(resolvedRuntime, *live)
 		svc.publishLabels(machine, *live)
 		writeJSON(w, http.StatusOK, *live)
 	}
