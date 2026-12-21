@@ -1172,8 +1172,12 @@ relayed in, whatever grants the caller holds — answers `501 unsupported` with
 caller without it learns nothing about how the machine is configured. On a machine
 with no principal table it is the only lever.
 
-**Audit.** Every read writes one line, `audit: content-read actor=… route=… target=<machine>/<id> entries=<n> outcome=… status=… took=<ms>[ reason=record-off]` — or, for any other refusal, `kind=<kind> reason="<message>"` after `took=` (#416)
-— who, which session, how many entries, never the content, a cursor or a model.
+**Audit.** Every read writes one line, `audit: content-read actor=… route=… target=<machine>/<id> entries=<n> outcome=… status=… took=<ms>[ from=newest|since|before limit=<n>][ bytes=<n>][ reason=record-off]` — or, for any other refusal, `kind=<kind> reason="<message>"` after `took=` (#416)
+— who, which session, how many entries, which kind of read and the page limit it ran
+under, and how many bytes it served, never the content, a cursor or a model. `from=`
+is the read kind (`newest`, `since` or `before`; muster #653), not `kind=`, which a
+refused line already uses for the error kind, and `bytes=` is the response's own and
+appears on a served read only.
 It is a different event from the state reads' lines and from `turns`' `read-turns`,
 so `grep 'audit: content-read'` selects exactly the record reads. A relayed read
 writes a line on each machine. A refused caller leaves a `DENIED` line. The response

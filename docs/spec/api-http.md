@@ -2248,7 +2248,9 @@ for it, and a principal that holds only `record` is served), **the switch** (`re
 asserted caller, and a relay passes the bytes only after checking they are an image of
 a type named above, at most 16 MiB). **Audit:** every read writes one `audit: content-read`
 line with `route=GET …/record/media/{ref}` — the route pattern, never the reference —
-and `entries=1` when an image left, `0` otherwise. A reference is a place in the
+`entries=1` when an image left, `0` otherwise, and `bytes=` the image's size when one
+left. A media read has no read kind and no page limit, so it carries neither. A
+reference is a place in the
 runtime's record bound to the conversation it was read from, holds no content or path,
 and is valid as long as the record holds the entry; it stops working when the
 conversation is replaced. A reference handed to another session is `404`, as is every
@@ -2261,9 +2263,11 @@ the asserted caller. **The switch:** `"refuseRecordReads": true` in the config f
 (read at start) refuses the route wholesale on that machine — local, peer target and
 relayed in alike, whatever the caller holds — with `501`, `reason: "record-off"`; the
 grant is checked first. **Audit:** every read writes one `audit: content-read` line —
-caller, session, number of entries, outcome, `took=` — never the content, a cursor or
-a model; a refused caller leaves a `DENIED` line, and a read relayed to a peer is
-audited on each machine. The response is `Cache-Control: no-store`.
+caller, session, number of entries, outcome, the read kind and page limit
+(`from=newest|since|before limit=<n>`), the bytes served (`bytes=<n>`, a served read
+only) and `took=` — never the content, a cursor or a model; a refused caller leaves a
+`DENIED` line, and a read relayed to a peer is audited on each machine. The response
+is `Cache-Control: no-store`.
 
 ```
 GET /v1/machines/{machine}/sessions/{id}?runtime=

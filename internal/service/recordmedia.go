@@ -44,12 +44,13 @@ func handleRecordMedia(svc *Service, refuse bool) http.HandlerFunc {
 		// A media read is a content read like a record read: a line with the caller,
 		// the session and how many images left (one, or none), whatever the outcome.
 		// The reference is never in it: routeOf names the route's pattern, not the
-		// path that was asked for.
+		// path that was asked for. It has no read kind and no page limit — it is not
+		// a page (muster #653) — so it passes the zero contentRead.
 		aw := &auditWriter{ResponseWriter: w}
 		w = aw
 		entries := 0
 		reason := ""
-		defer func() { logContentRead(r, machine, id, entries, aw, reason) }()
+		defer func() { logContentRead(r, machine, id, entries, aw, contentRead{}, reason) }()
 
 		if refuse {
 			reason = fleet.ReasonRecordOff
