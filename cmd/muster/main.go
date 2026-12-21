@@ -579,6 +579,13 @@ func main() {
 		// #185: the optional external delivery modules this machine enabled.
 		// The zero value (nothing enabled) is the default and changes nothing.
 		deliveryModules deliveryModuleSetup
+		// #679: the driver whose trust-seed pass runs after the listeners bind, so
+		// a slow pass cannot keep the port from answering. Nil for a runtime with
+		// no tmux driver behind it.
+		seedDriver *tmux.Driver
+		// #679: the roots that pass seeds, carried out of the tmux case so the
+		// interval loop can follow it after the listeners bind.
+		trustSeedRoots []string
 	)
 	runtimeName := getenv("FLEET_RUNTIME", defaultRuntime())
 	// Refused before anything is built, so a build that cannot run a driver never
@@ -800,15 +807,11 @@ func main() {
 		// Startup is reconciliation for trust seeding too: a worktree that
 		// existed before this process started should not have to wait for
 		// the first interval tick, any more than the reconciliation block
-		// below waits to report what it found.
-		if got, err := d.SeedTrustRoots(); err != nil {
-			log.Printf("muster: trust-seed: %v", err)
-		} else if got.Islands > 0 {
-			log.Printf("muster: trust-seed: startup pass — %s", got)
-		}
-		if len(trustRoots) > 0 {
-			go runTrustSeedLoop(d, trustSeedInterval())
-		}
+		// below waits to report what it found. The pass is recorded here and
+		// run below, once the listeners are bound (muster #679): a pass a
+		// wedged filesystem makes slow must not hold the port closed.
+		seedDriver = d
+		trustSeedRoots = trustRoots
 		localDriver, runtimeID = d, tmux.DefaultRuntime
 	case runtimeStub:
 		localDriver, runtimeID = &stub.Driver{DeadlineMs: 5000}, "stub"
@@ -1276,6 +1279,14 @@ func main() {
 	}
 	go listeners.run(addrRetryInterval)
 
+	// muster #679: the trust-seed startup pass runs here, in the background, its
+	// place in the order kept — before the reconcile — but only after the port is
+	// open, so a worktree on a wedged filesystem cannot keep /v1/health from
+	// answering within the bound the rest of startup keeps (#508).
+	if seedDriver != nil {
+		go runTrustSeedStart(seedDriver, trustSeedRoots)
+	}
+
 	// Pick up edits to the principal and peer tables without a restart (#347).
 	if rl.table != nil {
 		reloadCtx, stopReload := context.WithCancel(context.Background())
@@ -1523,6 +1534,21 @@ func trustSeedInterval() time.Duration {
 		return def
 	}
 	return d
+}
+
+// runTrustSeedStart is the trust-seed pass a start owes a worktree that existed
+// before it, run in the background after the listeners bind so a slow pass cannot
+// delay the port (muster #679). It is the same pass runTrustSeedLoop then repeats
+// on an interval; with no roots configured only this one startup pass runs.
+func runTrustSeedStart(d *tmux.Driver, roots []string) {
+	if got, err := d.SeedTrustRoots(); err != nil {
+		log.Printf("muster: trust-seed: %v", err)
+	} else if got.Islands > 0 {
+		log.Printf("muster: trust-seed: startup pass — %s", got)
+	}
+	if len(roots) > 0 {
+		runTrustSeedLoop(d, trustSeedInterval())
+	}
 }
 
 // runTrustSeedLoop is #47's "on an interval" half of the trust-seed

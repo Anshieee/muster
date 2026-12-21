@@ -4,6 +4,7 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -420,6 +421,85 @@ func TestOrphanServers_CountsServersNoRecordNames(t *testing.T) {
 	}
 	if len(pids) != 1 || pids[0] != orphan.pid {
 		t.Fatalf("with a record naming one: pids = %v; want only %d", pids, orphan.pid)
+	}
+}
+
+// muster #678: the server scan must not count a process that belongs to another
+// user — one that cannot own a scoped directory under our state root — as a
+// server of ours it could not inspect. Counting it made the doctor warn on a
+// machine nothing was wrong with, and held back the removal of directories that
+// are ours. ownerUIDOfRoot stands in for the second account, named here by a uid
+// no process on the test machine has.
+func TestScan_SkipsProcessesOfAnotherOwner(t *testing.T) {
+	needsProcessScan(t)
+	state := t.TempDir()
+	_, root := stateLayout(state)
+	p := spawnStandIn(t, standIn{tmpdir: scopedTmp(root, 7), leader: true})
+
+	t.Run("a process of the state directory's owner is found", func(t *testing.T) {
+		found, _, err := scanServers(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(found) != 1 || found[0].pid != p.pid {
+			t.Fatalf("found = %+v; want the one server under the root", found)
+		}
+	})
+
+	t.Run("a process of another owner is skipped, not counted", func(t *testing.T) {
+		restore := ownerUIDOfRoot
+		ownerUIDOfRoot = func(string) (int, error) { return 1 << 22, nil }
+		t.Cleanup(func() { ownerUIDOfRoot = restore })
+
+		found, uninspected, err := scanServers(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(found) != 0 {
+			t.Errorf("found = %+v; want none: the process under the root is another user's", found)
+		}
+		// A process of a uid that owns nothing here must not be read as one of
+		// ours that failed to be inspected.
+		if uninspected != 0 {
+			t.Errorf("uninspected = %d; want 0: another user's process is not ours to count", uninspected)
+		}
+		if !alive(p.pid) {
+			t.Error("the scan stopped a process")
+		}
+	})
+}
+
+// muster #678: a doctor run as a user who cannot read the service's directory
+// must say it could not tell, not fall back to its own uid and pass. The state
+// directory is mode 0700, so from another user the stat of it is "permission
+// denied", not "does not exist"; an unenterable parent stands in for that here.
+// Before the fix such a run counted nothing and reported a pass.
+func TestScan_UnreadableOwnerIsAnError(t *testing.T) {
+	needsProcessScan(t)
+	if os.Getuid() == 0 {
+		t.Skip("root traverses a directory whatever its mode")
+	}
+	parent := t.TempDir()
+	state := filepath.Join(parent, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, root := stateLayout(state)
+	if err := os.Chmod(parent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+	_, _, err := scanServers(root)
+	if err == nil {
+		t.Fatal("scanServers returned no error for an owner it cannot read: a row would pass without having looked")
+	}
+	if errors.Is(err, ErrScanUnsupported) {
+		t.Fatalf("err = %v; the platform can list processes, so this is not unsupported", err)
+	}
+	// A doctor row names no path, so the error must not carry one.
+	if strings.Contains(err.Error(), parent) {
+		t.Errorf("err %q names a directory", err.Error())
 	}
 }
 
