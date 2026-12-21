@@ -5,19 +5,30 @@ against **one candidate binary** and prints a versioned report. It exists to be
 run *before* a fleet takes a new runtime build, not after something has already
 quietly stopped working.
 
+It checks one of the two runtimes this service drives: the terminal runtime
+(`--claude`) and the HTTP runtime (`--opencode`). Both are checked the same way —
+against the candidate by its own absolute path, in isolation, and judged against
+a catalogue of the assumptions this service makes — but they are different
+drivers, so what each run touches differs and is described below.
+
 It only reports. Installing, pinning, switching and promoting a runtime build are
 the caller's decision; nothing here changes any of them.
 
 ## Why it exists
 
-This service does not call an API. It drives the runtime through a terminal and
-reads a small set of things the runtime writes: the screen grammar its
-classifiers read, the composer's geometry and wrap width, how a bracketed paste
-is handled, the shape of the transcript entries, and the fields of the runtime's
-per-process session record. **No public contract guarantees any of them**, and a
-new release can change any of them without raising an error — a changed glyph
-silently reclassifies, a moved field silently stops joining. The first sign is a
-fleet that has quietly stopped delivering or classifying.
+This service does not call a runtime's public API for the terminal runtime. It
+drives it through a terminal and reads a small set of things the runtime writes:
+the screen grammar its classifiers read, the composer's geometry and wrap width,
+how a bracketed paste is handled, the shape of the transcript entries, and the
+fields of the runtime's per-process session record. For the HTTP runtime it
+speaks the runtime's own HTTP API and decodes the JSON it answers with: the
+session record, the session-status map, the message envelope, the permission and
+agent lists, the provider catalog and merged configuration, and the event
+stream. **No public contract guarantees any of them**, and a new release can
+change any of them without raising an error — a changed glyph silently
+reclassifies, a moved field silently stops joining, a renamed JSON key silently
+decodes to zero. The first sign is a fleet that has quietly stopped delivering or
+classifying.
 
 The remedy is to pin one supported build and to test every candidate before the
 fleet takes it. This command is the part of that gate that belongs here: the
@@ -27,13 +38,15 @@ its business.
 ## Usage
 
 ```
-muster compat --claude <absolute path to a claude binary>
-                    [--json] [--pack <dir>] [--only <id[,id…]>] [--timeout <duration>]
+muster compat --claude   <absolute path to a claude binary>
+                    |  --opencode <absolute path to an opencode binary>
+                       [--json] [--pack <dir>] [--only <id[,id…]>] [--timeout <duration>]
 ```
 
 | Flag | Meaning |
 |---|---|
-| `--claude PATH` | The candidate. Required, and it must be an **absolute** path to an executable file. It is resolved through symlinks once and launched by that resolved path — never looked up on `PATH`, because a login shell's `PATH` would silently put the installed build back in front of the candidate. |
+| `--claude PATH` | The candidate terminal runtime. It must be an **absolute** path to an executable file. It is resolved through symlinks once and launched by that resolved path — never looked up on `PATH`, because a login shell's `PATH` would silently put the installed build back in front of the candidate. |
+| `--opencode PATH` | The candidate HTTP runtime. Also an absolute path, resolved and launched the same way. Exactly one of `--claude` and `--opencode` is required; giving both is a usage error. |
 | `--json` | Print the schema 1 report as JSON on stdout (and nothing else on stdout). Without it, a table. |
 | `--pack DIR` | Save the raw evidence each check produced (see [Pack layout](#pack-layout)). The directory must be new or empty. |
 | `--only IDS` | Run only these check IDs, comma-separated. The probes they need are pulled in automatically. The report then carries an `only` field: a partial run is not a certification. An ID that is unknown, or known but not implemented in this build, is a usage error. |
@@ -54,7 +67,7 @@ When a `must` check has failed *and* another `must` check could not run, the exi
 code is `1`: a proven failure outranks "could not certify", because retrying
 cannot clear it.
 
-## Isolation — what a run touches, and what it never does
+## Isolation — the terminal runtime (`--claude`)
 
 A check that needs a session runs it in a **private multiplexer server** started
 for that run alone:
@@ -146,6 +159,41 @@ trusts itself so that only the external-imports dialog can appear.
 A run restricted with `--only` to checks that need no session (the static ones) never
 starts a server and creates no scratch directory.
 
+## Isolation — the HTTP runtime (`--opencode`)
+
+The HTTP runtime is driven through its own server, started for that run alone and
+never the service's own:
+
+- **A server of its own.** The harness starts `opencode serve` on a free port with
+  its own throwaway working directory, and talks only to that server. It never
+  addresses the service's sessions or any other server.
+- **A minimal environment.** The server is started with a small environment built
+  for the run — a session `HOME`, `TMPDIR` and `XDG_*` inside the scratch
+  directory, a bare `PATH`, and `OPENCODE_DISABLE_AUTOUPDATE=1`, so a check can
+  never update the binary it is checking. Nothing else is inherited.
+- **The candidate by its resolved path**, as the first word of the serve command —
+  never `opencode` looked up on `PATH`.
+- **The service's own server is never addressed.** The harness only ever talks to
+  the port it started.
+- **Teardown always runs**, on failure, on a panic, and on the run's own deadline:
+  the server is stopped and the scratch directory removed.
+
+The static check (`O-SESSIONCONFIG`) needs no server at all: it drives the
+driver's own `writeSessionConfig` into a throwaway directory and reads what it
+wrote, and reads the serve command the driver would build for a bypass session —
+neither of which starts anything. A run restricted with `--only` to it never
+starts a server.
+
+### What an HTTP run does not claim
+
+A live model turn cannot be produced on demand, so the message envelope and the
+permission ask are pinned by the **shape** the driver decodes, judged against the
+runtime's own record when a check can obtain one and against the pinned wire type
+otherwise. `O-EVENT` is warn-only for the same reason: an event arrives only when
+something happens, and none may arrive within a check's window. The checks judge
+the shape of what the runtime answers; whether a given turn would populate every
+field is out of scope.
+
 ## The report
 
 The report is a **public, versioned contract**. This is a complete example:
@@ -190,6 +238,13 @@ The report is a **public, versioned contract**. This is a complete example:
 | `claude.resolved` | string | additive |
 | `claude.sha256` | string | additive |
 | `claude.arch` | string | additive |
+| `runtime` | string | additive |
+| `opencode` | object | additive |
+| `opencode.path` | string | additive |
+| `opencode.version` | string | additive |
+| `opencode.resolved` | string | additive |
+| `opencode.sha256` | string | additive |
+| `opencode.arch` | string | additive |
 | `colabFleet` | object | additive |
 | `colabFleet.version` | string | additive |
 | `colabFleet.commit` | string | additive |
@@ -211,6 +266,13 @@ The **required core** — the fields a caller may rely on — is `schema`,
 `claude.path`, `claude.version`, `checks[].id`, `checks[].pass`, `checks[].detail`
 and the top-level `pass`. Everything else is additive: a caller must ignore
 fields it does not know.
+
+The report always carries the `claude` object, because it was the first runtime
+and its fields are the required core; an `--opencode` run leaves it empty and
+fills the additive `opencode` object with the same candidate identity, and sets
+`runtime` to `opencode` so a caller can tell which runtime the report judged.
+The checks are the ones that runtime's suite implements, drawn from the same
+catalogue.
 
 ### `error` is not a failure
 
@@ -300,6 +362,14 @@ build.
 | `D2` | warn | The record's status moves off idle while a turn runs and back, with statusUpdatedAt advancing at each change. Nothing in this driver reads it yet, so this is warn-only: it is the record's own liveness signal. | `internal/drivers/tmux/terminalpath2_transcript.go#processSessionRecord` |
 | `H-RENAME` | warn | Whether, and after how long, a programmatic rename — the driver's own Rename followed by its own SyncTitle, delivered via the composer exactly as the service delivers it — is followed by a custom-title transcript entry naming the session's new id. SyncTitle already degrades honestly to pending when this has not happened within its own four-second window; this is warn-only because that degradation, not this finding, is what the driver relies on. It reads for far longer than that window so a runtime that is merely slow to write the entry is not reported the same as one that never does. | `internal/drivers/tmux/titlesync.go#transcriptTitleScan` |
 | `M-SEND-RO` | must | A send into a session delivers while a read-only client is attached to the multiplexer, as the service's own control clients are and as a person's read-only watch is. On tmux 3.7c a send that names no client of its own is refused with "client is read-only" whenever one is attached, which is every send to every session (#543). This judges the multiplexer, not the candidate, so run it against each multiplexer the service is deployed on, with `FLEET_TMUX_BIN` pointing at it. | `internal/drivers/tmux/cmdchannel.go#withoutTargetClient` |
+| `O-SESSION` | must | The candidate's session record still carries the fields this driver reads — id, directory, title, agent, parentID and the created and updated times — on the create response and on a read-back, so a session can be created and joined to its directory. | `internal/drivers/opencode/client.go#wireSession`, `internal/drivers/opencode/client.go#wireTime` |
+| `O-STATUS` | must | The candidate's session-status map still answers with the shape this driver reads — an object keyed by session id, each value a type string with the retry fields beside it — so a supervisor can tell a running turn from an idle one. | `internal/drivers/opencode/client.go#wireStatus`, `internal/drivers/opencode/client.go#statusMap` |
+| `O-MESSAGE` | must | The candidate's message list still answers with the {info, parts} envelope this driver reads — each info carrying id, role, times, an optional error, the provider and model, the agent, cost and tokens, and each part a type with optional cost and tokens — so delivery confirmation and usage can be read from the runtime's own record. | `internal/drivers/opencode/client.go#wireMessage`, `internal/drivers/opencode/client.go#wireMessageInfo`, `internal/drivers/opencode/client.go#wirePart` |
+| `O-PERMISSION` | must | The candidate's permission list still answers with the ask shape this driver reads — id, sessionID, permission and patterns — so a session parked on a tool ask can be told apart from one that is merely busy. | `internal/drivers/opencode/permission.go#wirePermissionAsk` |
+| `O-AGENT` | must | The candidate's agent list still answers with the entry shape this driver reads — a name, and a model pin of providerID and modelID when the agent carries one — so an agent pin can be judged before a session is created. | `internal/drivers/opencode/agents.go#wireAgent` |
+| `O-CONFIG` | must | The candidate's provider catalog and merged configuration still answer with the shapes this driver reads — a providers list of id and models with a per-provider default, and a configuration object that may name a model — so a create can be checked against what the runtime would accept. | `internal/drivers/opencode/catalog.go#wireProviders`, `internal/drivers/opencode/catalog.go#wireConfig` |
+| `O-EVENT` | warn | The candidate's event stream still frames each event as a type and a properties object, so the driver's subscription can read what the runtime emits. Warn-only: an event arrives only when something happens, and none may arrive within a check's window. | `internal/drivers/opencode/subscribe.go#busEvent` |
+| `O-SESSIONCONFIG` | must | The configuration this driver writes for a session is still accepted by the candidate: opencode.json under the session's own config directory carries the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers this driver writes, and a bypass session's serve command carries --pure and no --mdns. | `internal/drivers/opencode/permission.go#writeSessionConfig`, `internal/drivers/opencode/permission.go#bypassArgs` |
 <!-- compat:catalogue:end -->
 
 ## The external-imports question
@@ -397,6 +467,8 @@ sends against 3.6 and 3.7c built from source.
 replay its own classifiers over the same states without driving the candidate again. What
 those tools are is none of this repository's business. The directory must be new or empty.
 
+### The terminal runtime's pack
+
 ```
 manifest.json                     what the pack holds, file by file
 report.json                       the report this run printed
@@ -413,8 +485,26 @@ runtime vocabulary and layout and discards everything else, so a pane's prose �
 name, a reply — never reaches the pack. The record and transcript have the home directory
 and the scratch path rewritten, and only `user`, `assistant`, `queue-operation`,
 `custom-title` and `system` entries are kept: the runtime's other entries (attachments,
-snapshots) can carry environment content. The pack is local data, created `0700`. `report.json`
-records the `--claude` path exactly as it was given.
+snapshots) can carry environment content. The pack is local data, created `0700`.
+
+### The HTTP runtime's pack
+
+```
+manifest.json                     what the pack holds, file by file
+report.json                       the report this run printed
+captures/<name>.json              one runtime answer: method, route, status, content type, body
+session/opencode.json             the configuration this driver wrote for the session
+session/config-error.txt          why that configuration could not be written, if it could not
+session/serve-args.json           the serve command's argv as the driver would build it
+```
+
+Each capture is the runtime's own JSON, so an outside decoder can replay it without
+starting a server. The session's private directory is rewritten to `<session>` in every
+route and body (in raw and URL-escaped form), and the written `opencode.json` and serve
+argv are scrubbed the same way. The pack is local data, created `0700`.
+
+Both layouts record the candidate path exactly as it was given: `--claude` for the terminal
+runtime, `--opencode` for the HTTP one.
 
 ## Proving the command can fail
 
@@ -436,12 +526,18 @@ against a real build, wrap the binary in a small script that changes one behavio
 script as `--claude`. These tests need a multiplexer and are gated behind
 `FLEET_TMUX_INTEGRATION=1`, like the driver's other multiplexer tests.
 
+The HTTP runtime is proved the same way, without a binary: the test suite stands a synthetic
+server up and answers the routes the driver reads, then mutates one shape — a numeric field
+made a string, a key renamed — and requires the check that pins it to fail with that field
+named in its detail and exit `1`. `internal/drivers/opencode/compat_test.go` carries the
+pinned-shape pass and the changed-shape fail.
+
 ## Not checked
 
 The checks above are the ones that were built. Everything else the runtime does is out of
 scope **by the maintainers' ruling**, not deferred — delivery is now confirmed from the
 transcript rather than the screen, so the checks that existed to guard the screen path are
-not needed. If one is ever needed it gets a new issue. Not built:
+not needed. If one is ever needed it gets a new issue. Not built for the terminal runtime:
 
 - launch and resume: `--resume` continuing the same conversation (**B1**);
 - busy-session delivery and its queue entries (**G4**, **E-QUEUE**), interrupt (**G7**), and
@@ -451,6 +547,14 @@ not needed. If one is ever needed it gets a new issue. Not built:
 - local-command entries in general (**E-CMD**) — `/rename` itself is now measured (**H-RENAME**);
 - the umbrella comparison of every transcript entry type's key paths (**E-SCHEMA**), and replay of
   the committed classifier corpus against a candidate (**F-CORPUS**).
+
+The HTTP runtime's checks pin the shapes the driver decodes; they do not drive a model turn,
+so a field that is present but never populated by a real turn is not observed. That covers
+the message envelope and the permission ask (pinned by shape, judged against the runtime's
+own record where a check can obtain one), the event stream (warn-only, since an event may
+simply not arrive), and the configuration echo — whether the runtime reflects the
+driver-written `opencode.json` back in its own configuration answer is not asserted, only
+that the file this driver writes is well-formed and complete.
 
 Also outside every version of this command, on purpose: paths that register a bridge with an outside
 service (a check never attaches one, so the remote-control checks are static or negative-only), quota and API-error

@@ -306,13 +306,13 @@
 //	                                  directory, peers (doctor.go,
 //	                                  muster #160). Run it under the service
 //	                                  unit's environment.
-//	muster compat --claude PATH check a candidate build of the agent runtime
+//	muster compat --claude PATH     check a candidate terminal-runtime build
+//	muster compat --opencode PATH   check a candidate HTTP-runtime build
 //	                                  against the assumptions this service makes
-//	                                  about it, in an isolated multiplexer
-//	                                  server, and print a versioned report
-//	                                  (compat.go, docs/compat.md, muster
-//	                                  #183). Reports only; never installs,
-//	                                  pins or promotes a build.
+//	                                  about it, each in its own isolated runtime,
+//	                                  and print a versioned report (compat.go,
+//	                                  docs/compat.md, muster #183). Reports only;
+//	                                  never installs, pins or promotes a build.
 //	muster serve                      start the service
 //	muster --version                  print the release tag (when stamped) and the build, exit 0
 //	muster -h | --help          print usage and exit 0
@@ -1537,7 +1537,7 @@ func usageTop() string {
 	return strings.Join([]string{
 		"usage: muster serve                    start the service (configured by FLEET_* environment only)",
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
-		"       muster compat --claude PATH     check a candidate runtime build (muster compat --help)",
+		"       muster compat --claude|--opencode PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service install|status|uninstall  set up this binary as a per-user service (muster service -h)",
 		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",

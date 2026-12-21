@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/futurelastic/muster/internal/compat"
+	"github.com/futurelastic/muster/internal/drivers/opencode"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
 )
 
@@ -31,6 +32,26 @@ func withChecker(t *testing.T, rep compat.Report, err error) *checkerCall {
 		return rep, err
 	}
 	t.Cleanup(func() { runCompatFn = old })
+	return call
+}
+
+// opencodeCheckerCall records what the opencode checker was given.
+type opencodeCheckerCall struct {
+	opts     opencode.CompatOptions
+	deadline time.Time
+	hadDL    bool
+}
+
+func withOpencodeChecker(t *testing.T, rep compat.Report, err error) *opencodeCheckerCall {
+	t.Helper()
+	call := &opencodeCheckerCall{}
+	old := runOpencodeCompatFn
+	runOpencodeCompatFn = func(ctx context.Context, o opencode.CompatOptions) (compat.Report, error) {
+		call.opts = o
+		call.deadline, call.hadDL = ctx.Deadline()
+		return rep, err
+	}
+	t.Cleanup(func() { runOpencodeCompatFn = old })
 	return call
 }
 
@@ -95,26 +116,52 @@ func TestRunCompatDefaultTimeout(t *testing.T) {
 	}
 }
 
-// A bad invocation exits 2, prints the usage, and never reaches the checker.
+// --opencode selects the opencode checker and never the claude one, and the
+// shared flags reach it.
+func TestRunCompatOpencodeSelectsTheOpencodeChecker(t *testing.T) {
+	skipOnWindows(t, "muster compat is refused on Windows (ADR 303), so its flag and report paths are unreachable there; the refusal is TestWindowsCompatRefuses")
+	tmuxCall := withChecker(t, compat.Report{}, nil)
+	call := withOpencodeChecker(t, reportWith(compat.Result{ID: "O-SESSION", Pass: true, Detail: "ok"}), nil)
+	handled, code, _, stderr := run(t, "compat", "--opencode", "/opt/o/opencode", "--only", "O-SESSION", "--pack", "/tmp/op", "--timeout", "90s", "--json")
+	if !handled || code != 0 {
+		t.Fatalf("handled=%v code=%d stderr=%q", handled, code, stderr)
+	}
+	if call.opts.Bin != "/opt/o/opencode" || call.opts.PackDir != "/tmp/op" || !reflect.DeepEqual(call.opts.Only, []string{"O-SESSION"}) {
+		t.Errorf("options = %+v", call.opts)
+	}
+	if call.opts.Getenv == nil || call.opts.Log == nil {
+		t.Errorf("options = %+v, want the environment reader and the progress log wired", call.opts)
+	}
+	if !call.hadDL {
+		t.Fatal("the run has no deadline: --timeout was not applied")
+	}
+	if tmuxCall.opts.Claude != "" {
+		t.Error("the claude checker ran for --opencode")
+	}
+} // A bad invocation exits 2, prints the usage, and never reaches the checker.
 func TestRunCompatBadInvocations(t *testing.T) {
 	skipOnWindows(t, "muster compat is refused on Windows (ADR 303), so its flag and report paths are unreachable there; the refusal is TestWindowsCompatRefuses")
 	cases := map[string][]string{
-		"no --claude":               {"compat"},
-		"--claude without a value":  {"compat", "--claude"},
-		"empty --claude":            {"compat", "--claude="},
-		"unknown argument":          {"compat", "--claude", "/x", "--frobnicate"},
-		"a stray word":              {"compat", "/x"},
-		"--only naming an unknown":  {"compat", "--claude", "/x", "--only", "NOT-A-CHECK"},
-		"--only with a typo":        {"compat", "--claude", "/x", "--only", "F-LIMT"},
-		"--only empty":              {"compat", "--claude", "/x", "--only="},
-		"--only blank":              {"compat", "--claude", "/x", "--only", " "},
-		"--only without a value":    {"compat", "--claude", "/x", "--only"},
-		"bad --timeout":             {"compat", "--claude", "/x", "--timeout", "soon"},
-		"zero --timeout":            {"compat", "--claude", "/x", "--timeout", "0s"},
-		"negative --timeout":        {"compat", "--claude", "/x", "--timeout=-5m"},
-		"--timeout without a value": {"compat", "--claude", "/x", "--timeout"},
-		"--pack without a value":    {"compat", "--claude", "/x", "--pack"},
-		"--json given a value":      {"compat", "--claude", "/x", "--json=yes"},
+		"no --claude":                {"compat"},
+		"no runtime flag":            {"compat", "--json"},
+		"both runtimes":              {"compat", "--claude", "/x", "--opencode", "/y"},
+		"--opencode without a value": {"compat", "--opencode"},
+		"empty --opencode":           {"compat", "--opencode="},
+		"--claude without a value":   {"compat", "--claude"},
+		"empty --claude":             {"compat", "--claude="},
+		"unknown argument":           {"compat", "--claude", "/x", "--frobnicate"},
+		"a stray word":               {"compat", "/x"},
+		"--only naming an unknown":   {"compat", "--claude", "/x", "--only", "NOT-A-CHECK"},
+		"--only with a typo":         {"compat", "--claude", "/x", "--only", "F-LIMT"},
+		"--only empty":               {"compat", "--claude", "/x", "--only="},
+		"--only blank":               {"compat", "--claude", "/x", "--only", " "},
+		"--only without a value":     {"compat", "--claude", "/x", "--only"},
+		"bad --timeout":              {"compat", "--claude", "/x", "--timeout", "soon"},
+		"zero --timeout":             {"compat", "--claude", "/x", "--timeout", "0s"},
+		"negative --timeout":         {"compat", "--claude", "/x", "--timeout=-5m"},
+		"--timeout without a value":  {"compat", "--claude", "/x", "--timeout"},
+		"--pack without a value":     {"compat", "--claude", "/x", "--pack"},
+		"--json given a value":       {"compat", "--claude", "/x", "--json=yes"},
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
