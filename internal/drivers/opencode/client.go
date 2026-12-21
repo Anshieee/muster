@@ -186,29 +186,106 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 	// and its answer are translated at this one seam, so every call site above
 	// keeps the 1.x shapes it was written against. The telemetry key stays the
 	// 1.x path, so a call reads the same whichever line answered it.
-	sendPath, sendBody := path, body
 	if srv.wire == wire2 {
-		// muster #696: a 1.x route no part has registered is answered
-		// `unsupported`, naming the route, before any HTTP call is made. An
-		// untranslated request sent on as it was could be answered with a valid
-		// 1.x-looking shape and read as the truth, which is worse than a refusal.
-		p, b, err := wire2Request(method, path, body)
+		return d.exchangeWire2(ctx, srv, method, path, body, out, note)
+	}
+	resp, err := d.sendStatus(ctx, srv, method, path, body, path, note)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil {
+		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("opencode: decoding response from %s %s: %w", method, path, err)
+	}
+	return nil
+}
+
+// exchangeWire2 is exchange on a 2.x server (muster #696). The 1.x route is
+// translated and sent, its answer — a list the runtime pages (muster #699) —
+// followed and merged, and the whole reshaped into the 1.x bytes out decodes. A
+// route no part has registered is answered `unsupported`, naming the route,
+// before any HTTP call is made: an untranslated request sent on as it was could
+// be answered with a valid 1.x-looking shape and read as the truth, which is
+// worse than a refusal.
+func (d *Driver) exchangeWire2(ctx context.Context, srv *server, method, path string, body, out any, note bool) error {
+	r, err := wire2RouteFor(method, path)
+	if err != nil {
+		return d.unsupportedRoute(err)
+	}
+	sendPath, sendBody := r.toRequest(method, path, body)
+	resp, err := d.sendStatus(ctx, srv, method, sendPath, sendBody, path, note)
+	if err != nil {
+		return err
+	}
+	if out == nil {
+		resp.Body.Close()
+		return nil
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return fmt.Errorf("opencode: reading response from %s %s: %w", method, path, err)
+	}
+	// muster #699: only a route that says its answer is paged makes more than one
+	// request. The pages are fetched here, before the answer is reshaped, so the
+	// rest of the seam sees one 1.x-shaped list. A page that cannot be read fails
+	// the whole read: a partial list read as the whole is the failure mode.
+	if r.pages != nil {
+		get := func(pagePath string) ([]byte, error) {
+			presp, err := d.sendStatus(ctx, srv, "GET", pagePath, nil, path, note)
+			if err != nil {
+				return nil, err
+			}
+			b, err := io.ReadAll(presp.Body)
+			presp.Body.Close()
+			if err != nil {
+				return nil, fmt.Errorf("opencode: reading response from GET %s: %w", path, err)
+			}
+			return b, nil
+		}
+		raw, err = r.pages(get, path, sendPath, raw)
 		if err != nil {
 			return d.unsupportedRoute(err)
 		}
-		sendPath, sendBody = p, b
 	}
+	mapped, err := wire2Response(method, path, raw)
+	if err != nil {
+		return d.unsupportedRoute(err)
+	}
+	if err := json.Unmarshal(mapped, out); err != nil {
+		return fmt.Errorf("opencode: decoding response from %s %s: %w", method, path, err)
+	}
+	return nil
+}
+
+// sendStatus sends one request and maps its answer's status (muster #696). On a
+// 2xx it returns the response with its Body OPEN, for the caller to read and
+// close. On any other answer it closes the body and returns the typed error: a
+// transport failure is unreachable, never not_found, because nothing answered;
+// 401 is unauthorized; 404 not_found; 5xx is a runtimeFailure (unreachable on the
+// wire, but not a transport failure: see runtimeFailure); any other 4xx is
+// invalid and carries the runtime's own words (muster #477).
+//
+// path is the 1.x path the caller asked for — what the telemetry, the errors and
+// noteAnswer name — while sendPath and sendBody are the request actually sent
+// (on 2.x, the translated route). note says whether a request that runs out of
+// time counts toward the wedge check: a shared read does not, its waiters do
+// (muster #563).
+func (d *Driver) sendStatus(ctx context.Context, srv *server, method, sendPath string, sendBody any, path string, note bool) (*http.Response, error) {
 	var rdr io.Reader
 	if sendBody != nil {
 		raw, err := json.Marshal(sendBody)
 		if err != nil {
-			return fmt.Errorf("opencode: encoding request: %w", err)
+			return nil, fmt.Errorf("opencode: encoding request: %w", err)
 		}
 		rdr = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, srv.baseURL+sendPath, rdr)
 	if err != nil {
-		return fmt.Errorf("opencode: building request: %w", err)
+		return nil, fmt.Errorf("opencode: building request: %w", err)
 	}
 	req.SetBasicAuth(srv.username, srv.password)
 	if sendBody != nil {
@@ -227,14 +304,13 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 		// A transport failure is unreachable, never not_found: nothing
 		// answered, so nothing at all is known (api-http.md §2, the same
 		// rule the remote driver's `do` follows for a peer).
-		return &fleet.Error{
+		return nil, &fleet.Error{
 			Kind:      fleet.ErrorUnreachable,
 			Message:   fmt.Sprintf("no answer from the local opencode server: %v", err),
 			Machine:   d.machine,
 			Retryable: true,
 		}
 	}
-	defer resp.Body.Close()
 	d.noteAnswer(srv, path, resp.StatusCode) // muster #513: the one place every answer passes
 
 	switch {
@@ -246,13 +322,15 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 		// It still maps to unauthorized rather than a generic failure —
 		// #55's read-failure discriminator applies to this driver's own
 		// reads of ITS OWN server exactly as it would to any other.
-		return &fleet.Error{
+		resp.Body.Close()
+		return nil, &fleet.Error{
 			Kind:    fleet.ErrorUnauthorized,
 			Message: "opencode: the local server rejected this driver's own credential",
 			Machine: d.machine,
 		}
 	case resp.StatusCode == http.StatusNotFound:
-		return &fleet.Error{
+		resp.Body.Close()
+		return nil, &fleet.Error{
 			Kind:    fleet.ErrorNotFound,
 			Message: fmt.Sprintf("opencode: %s %s: no such session", method, path),
 			Machine: d.machine,
@@ -265,7 +343,8 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 		// the machine could not do it now. The body is not read: a runtime's own
 		// text can carry a directory or an address, and the path is cut at its
 		// query for the same reason (a create's names the working directory).
-		return &runtimeFailure{status: resp.StatusCode, err: &fleet.Error{
+		resp.Body.Close()
+		return nil, &runtimeFailure{status: resp.StatusCode, err: &fleet.Error{
 			Kind:      fleet.ErrorUnreachable,
 			Message:   fmt.Sprintf("opencode: %s %s: the runtime answered %d", method, pathOnly(path), resp.StatusCode),
 			Machine:   d.machine,
@@ -275,36 +354,14 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 		// A 4xx is the runtime refusing what it was asked: the one place its own
 		// words are the useful answer, so they stay.
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return &fleet.Error{
+		resp.Body.Close()
+		return nil, &fleet.Error{
 			Kind:    fleet.ErrorInvalid,
 			Message: fmt.Sprintf("opencode: %s %s: %d %s", method, path, resp.StatusCode, string(b)),
 			Machine: d.machine,
 		}
 	}
-	if out == nil {
-		return nil
-	}
-	if srv.wire == wire2 {
-		// muster #696: the 2.x answer is unwrapped and reshaped into the 1.x
-		// shape out decodes, here, because this is the one place every answer
-		// passes.
-		raw, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return fmt.Errorf("opencode: reading response from %s %s: %w", method, path, err)
-		}
-		mapped, err := wire2Response(method, path, raw)
-		if err != nil {
-			return d.unsupportedRoute(err)
-		}
-		if err := json.Unmarshal(mapped, out); err != nil {
-			return fmt.Errorf("opencode: decoding response from %s %s: %w", method, path, err)
-		}
-		return nil
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("opencode: decoding response from %s %s: %w", method, path, err)
-	}
-	return nil
+	return resp, nil
 }
 
 // runtimeFailure is the error do returns when the runtime ANSWERED with a status

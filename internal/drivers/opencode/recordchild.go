@@ -97,6 +97,23 @@ func (r *recordResolver) children(parent string, p *recordPart, depth int) ([]re
 	return recs, nil
 }
 
+// reports reports whether the session behind a call can still answer: the call
+// names a child, and that session reads as a verified child of parent. A call that
+// cannot report has no entries and will never have any — the case where a carried
+// sub-task ends as interrupted rather than carried for ever (muster #699). A child
+// that is merely empty answers (children returns a non-nil empty list), so it is
+// not mistaken for a gone one.
+func (r *recordResolver) reports(parent string, p *recordPart, depth int) (bool, error) {
+	if p.child == "" {
+		return false, nil
+	}
+	recs, err := r.children(parent, p, depth)
+	if err != nil {
+		return false, err
+	}
+	return recs != nil, nil
+}
+
 // kidMap remembers which session each sub-task's session belongs to, so that the
 // event feed can say a record grew when only the child's own session did (a child
 // is not one of the sessions the driver holds, and its events name only it).
