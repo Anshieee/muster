@@ -13,10 +13,23 @@ import (
 
 // muster #696: the 2.x line is a version the driver now knows how to run, but
 // the SERVICE keeps refusing it (the supported range is unchanged). These prove
-// the test seam (allowWire2) turns off only that refusal, and only for a 2.x
-// version — never for a build below the floor — and that the wire is read from
-// the version the same way. The stand-in runtime (fakeopencode_test.go) reports
-// whatever FAKE_OPENCODE_VERSION says, so no real binary is needed.
+// the range still refuses a 2.x runtime, that a test which holds a real 2.x
+// binary widens only that range (inside a _test.go file) to exercise the start,
+// that a build below the floor is refused either way, and that the wire is read
+// from the version the same way. The stand-in runtime (fakeopencode_test.go)
+// reports whatever FAKE_OPENCODE_VERSION says, so no real binary is needed.
+
+// widenSupportedRuntime raises the range's ceiling for one test so a start on a
+// 2.x binary can be exercised (muster #696 item 7): the service's range is
+// unchanged and the driver still refuses a 2.x runtime in production. The old
+// range is restored when the test ends, so one test's widening cannot leak into
+// the next. The floor is left alone, so a below-the-floor build stays refused.
+func widenSupportedRuntime(t *testing.T) {
+	t.Helper()
+	old := supportedRuntime
+	supportedRuntime.below = semver{major: 3, minor: 0, patch: 0, set: true}
+	t.Cleanup(func() { supportedRuntime = old })
+}
 
 func newVersionDriver(t *testing.T, version string) *Driver {
 	t.Helper()
@@ -35,34 +48,34 @@ func newVersionDriver(t *testing.T, version string) *Driver {
 	return d
 }
 
-func TestRequireSupportedRuntime_Refuses2xUnlessTheSeam(t *testing.T) {
+func TestRequireSupportedRuntime_Refuses2xUnlessTheRangeIsWidened(t *testing.T) {
 	d := newVersionDriver(t, "2.6.6")
 
 	err := d.requireSupportedRuntime(context.Background())
 	var fe *fleet.Error
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
-		t.Fatalf("a 2.x runtime was not refused without the seam: %v", err)
+		t.Fatalf("a 2.x runtime was not refused by the unchanged range: %v", err)
 	}
 
-	d.allowWire2 = true
+	widenSupportedRuntime(t)
 	if err := d.requireSupportedRuntime(context.Background()); err != nil {
-		t.Fatalf("the seam did not let the 2.x runtime through: %v", err)
+		t.Fatalf("widening the range did not let the 2.x runtime through: %v", err)
 	}
 }
 
 func TestRequireSupportedRuntime_KeepsTheRangeAndTheFloor(t *testing.T) {
-	// A supported 1.x runtime starts with no seam at all.
+	// A supported 1.x runtime starts with no widening at all.
 	if err := newVersionDriver(t, "1.19.6").requireSupportedRuntime(context.Background()); err != nil {
 		t.Fatalf("a supported 1.x runtime was refused: %v", err)
 	}
-	// The seam turns off the 2.x refusal only: a build below the floor is still
-	// genuinely unsupported and stays refused.
+	// Widening the ceiling turns off the 2.x refusal only: a build below the
+	// floor is genuinely unsupported and stays refused.
 	d := newVersionDriver(t, "1.10.0")
-	d.allowWire2 = true
+	widenSupportedRuntime(t)
 	err := d.requireSupportedRuntime(context.Background())
 	var fe *fleet.Error
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
-		t.Fatalf("the seam let a below-the-floor runtime through: %v", err)
+		t.Fatalf("widening the range let a below-the-floor runtime through: %v", err)
 	}
 }
 
@@ -81,6 +94,43 @@ func TestReadyRoute_IsTheLinesOwn(t *testing.T) {
 	}
 	if got := readyRoute(wire1); got != "/session" {
 		t.Errorf("1.x readiness route = %q, want /session", got)
+	}
+}
+
+// relaunchLineRefusal is one-directional (muster #696 item 3): a 2.x session is
+// refused by a 1.19.x runtime, but a 1.19.x session MOVES to 2.x at its first
+// relaunch there, which is the upgrade the feature exists for.
+func TestRelaunchLineRefusal_OnlyRefusesTheOneDirection(t *testing.T) {
+	oneX := &sessionRecord{Version: recordVersion, ID: "ses_x", Wire: wire1RecordName}
+	twoX := &sessionRecord{Version: recordVersion, ID: "ses_x", Wire: wire2RecordName}
+	old := &sessionRecord{Version: recordVersion, ID: "ses_x"} // from before the field existed
+
+	cases := []struct {
+		name string
+		rec  *sessionRecord
+		now  wireProtocol
+		want bool // refused
+	}{
+		{"2.x session on a 1.x runtime", twoX, wire1, true},
+		{"2.x session on a 2.x runtime", twoX, wire2, false},
+		{"1.x session on a 1.x runtime", oneX, wire1, false},
+		{"1.x session moving to 2.x", oneX, wire2, false},
+		{"an old record on a 1.x runtime", old, wire1, false},
+		{"an old record moving to 2.x", old, wire2, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := relaunchLineRefusal(tc.rec, tc.now)
+			if tc.want {
+				if err == nil || !strings.Contains(err.Error(), "not relaunched on the other line") {
+					t.Fatalf("refusal = %v, want the other-line refusal", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("refusal = %v, want nil", err)
+			}
+		})
 	}
 }
 

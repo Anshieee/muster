@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// The 2.x wire translation (muster #696, docs/adr/575).
+// The 2.x wire translation table (muster #696, docs/adr/575).
 //
 // The driver's call sites are written against the 1.x line: `/session` routes
 // answered unwrapped, a session listing standing in for readiness, a session's
@@ -14,42 +14,142 @@ import (
 // route under `/api/`, every answer wrapped in `{data: ...}`, a session's
 // directory nested under `location`, and the status map naming running sessions
 // rather than listing idle/busy/retry. Rather than fork every call site,
-// exchange (client.go) translates a request and its answer here when the server
-// it is talking to speaks 2.x, so the code above keeps the shapes it was
-// written against.
+// exchange (client.go) looks a request up here when the server it is talking to
+// speaks 2.x, so the code above keeps the shapes it was written against.
 //
-// This seam covers the routes a start, an adoption and a read-back use: create a
-// session, read one back, list them, read their status, and delete one. The
-// catalog, the transcript, the permission and question routes move on 2.x too,
-// but they are separate parts of the plan on #575 and are not this seam's job;
-// an unlisted route is passed through with only the `/api` prefix, so a future
-// part adds its shape here rather than changing a call site.
+// The table is keyed by the 1.x method and path, with id-shaped segments folded
+// to `:id` so a route is registered once however many sessions it serves. Each
+// part of the plan on #575 registers its OWN routes from its OWN file, so #697
+// to #702 add theirs here without editing this one, and two parts never register
+// the same key (registerWire2Route panics on a duplicate, at package init). A
+// route nobody has registered answers `unsupported` and names the route rather
+// than being sent untranslated: an answer the seam did not reshape would be read
+// as a valid 1.x one, which is worse than an honest refusal. A field a translator
+// does not recognise is left unknown, never guessed — the 1.x view is built from
+// the fields the driver reads, and nothing is invented for the rest.
+//
+// This file is launch's: it registers the routes a start, an adoption and a
+// read-back use — create a session, read one back, list them, read their status,
+// and delete one. The catalog, the transcript, the permission and question routes
+// move on 2.x too, but they are separate parts and are not this table's job.
 
-// wire2Path is the 2.x path for a 1.x request path, and the directory a create
-// carried in its query (which 2.x moves into the body). ok is false for a route
-// this seam does not translate, whose 2.x shape is another part's to add.
-func wire2RequestPath(method, path string) (wpath string, dir string, ok bool) {
-	p, query := splitPath(path)
-	switch {
-	case method == "POST" && p == "/session":
-		// muster #696: 2.x moves the working directory out of the query and
-		// into the body's `location`.
-		return "/api/session", query.Get("directory"), true
-	case method == "GET" && p == "/session":
-		return "/api/session" + querySuffix(query), "", true
-	case method == "GET" && p == "/session/status":
-		// muster #696: 2.x's own route lists only what is RUNNING.
-		return "/api/session/active", "", true
-	case (method == "GET" || method == "DELETE") && strings.HasPrefix(p, "/session/"):
-		return "/api" + p + querySuffix(query), "", true
-	default:
-		// A route this seam does not know: prefixed so it reaches the 2.x API,
-		// with its query kept, and its answer unwrapped only.
-		if strings.HasPrefix(p, "/") {
-			return "/api" + p + querySuffix(query), "", false
-		}
-		return path, "", false
+// wire2Route is one 1.x route's translation: how the request goes out (toRequest)
+// and how the answer comes back (fromResponse). fromResponse is nil for a route
+// whose answer the caller does not decode (a DELETE).
+type wire2Route struct {
+	toRequest    func(method, path string, body any) (wpath string, wbody any)
+	fromResponse func(path string, raw []byte) ([]byte, error)
+}
+
+// wire2Routes is the table, keyed by wire2RouteKey. Package scope and filled by
+// init, so every route a part registers is present before any exchange runs.
+var wire2Routes = map[string]wire2Route{}
+
+// registerWire2Route adds r under a 1.x method and path pattern. The key folds
+// id-shaped segments, so `/session/:id` and `/session/ses_1` are the same route.
+// Two parts never register the same key: a duplicate is a programming error and
+// panics at package init, where it is found once rather than silently ignored.
+func registerWire2Route(method, pattern string, r wire2Route) {
+	key := wire2RouteKey(method, pattern)
+	if _, dup := wire2Routes[key]; dup {
+		panic("opencode: the 2.x seam route " + key + " is registered twice")
 	}
+	wire2Routes[key] = r
+}
+
+// wire2RouteKey is the table key for a method and path: the path without its
+// query, with every id-shaped segment replaced, the same folding engineCallName
+// uses so a route reads the same however many sessions it serves.
+func wire2RouteKey(method, path string) string {
+	p, _ := splitPath(path)
+	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	for i, s := range segs {
+		if i > 0 && idSegment(s) {
+			segs[i] = ":id"
+		}
+	}
+	return method + " /" + strings.Join(segs, "/")
+}
+
+// wire2UnsupportedRoute is the error a 1.x route that no part has registered gets
+// on the 2.x line. It names the route so a caller can tell a missing translation
+// from a runtime failure.
+type wire2UnsupportedRoute struct{ method, path string }
+
+func (e *wire2UnsupportedRoute) Error() string {
+	return "the 2.x seam has no translation registered for " + e.method + " " + pathOnly(e.path)
+}
+
+// wire2Request is the 2.x request for a 1.x one, or a wire2UnsupportedRoute when
+// no part has registered the route. The caller turns that into the typed refusal.
+func wire2Request(method, path string, body any) (string, any, error) {
+	r, ok := wire2Routes[wire2RouteKey(method, path)]
+	if !ok {
+		return "", nil, &wire2UnsupportedRoute{method: method, path: path}
+	}
+	p, b := r.toRequest(method, path, body)
+	return p, b, nil
+}
+
+// wire2Response turns one 2.x answer into the 1.x shape the caller decodes, using
+// the route the request was registered under. path is the ORIGINAL 1.x path, so
+// the translation is keyed by what the caller asked for, not by the 2.x route it
+// became. A route that registered no fromResponse — and so decodes nothing — is
+// handed back as it is.
+func wire2Response(method, path string, raw []byte) ([]byte, error) {
+	r, ok := wire2Routes[wire2RouteKey(method, path)]
+	if !ok {
+		return nil, &wire2UnsupportedRoute{method: method, path: path}
+	}
+	if r.fromResponse == nil {
+		return raw, nil
+	}
+	return r.fromResponse(path, raw)
+}
+
+// wire2APIRequest is a request that keeps its 1.x shape and only moves under
+// `/api`, with its query kept.
+func wire2APIRequest(path string) string {
+	p, q := splitPath(path)
+	return "/api" + p + querySuffix(q)
+}
+
+// wire2NoBody is the toRequest of a route whose request carries no body of its
+// own (a read, a delete, a list). It moves the path and hands the body through.
+func wire2NoBody(method, path string, body any) (string, any) {
+	return wire2APIRequest(path), body
+}
+
+// The routes launch registers: create a session, list them, read their status,
+// read one back, and delete one.
+func init() {
+	registerWire2Route("POST", "/session", wire2Route{
+		toRequest:    wire2CreateRequest,
+		fromResponse: wire2SessionRoute,
+	})
+	registerWire2Route("GET", "/session", wire2Route{
+		toRequest:    wire2NoBody,
+		fromResponse: wire2SessionListRoute,
+	})
+	registerWire2Route("GET", "/session/status", wire2Route{
+		// muster #696: 2.x's own route lists only what is RUNNING.
+		toRequest:    func(method, path string, body any) (string, any) { return "/api/session/active", body },
+		fromResponse: wire2StatusRoute,
+	})
+	registerWire2Route("GET", "/session/:id", wire2Route{
+		toRequest:    wire2NoBody,
+		fromResponse: wire2SessionRoute,
+	})
+	registerWire2Route("DELETE", "/session/:id", wire2Route{
+		toRequest: wire2NoBody,
+	})
+}
+
+// wire2CreateRequest is the 2.x create request: 2.x moves the working directory
+// out of the query and into the body's `location`.
+func wire2CreateRequest(method, path string, body any) (string, any) {
+	_, query := splitPath(path)
+	return "/api/session", wire2RequestBody(body, query.Get("directory"))
 }
 
 // wire2RequestBody is body as the 2.x create route wants it: a `location`
@@ -74,30 +174,19 @@ func wire2RequestBody(body any, dir string) any {
 	return out
 }
 
-// wire2Request turns one 1.x request into the 2.x one: the path (with the
-// directory moved into the body where that route moves it) and the body.
-func wire2Request(method, path string, body any) (string, any) {
-	wpath, dir, _ := wire2RequestPath(method, path)
-	return wpath, wire2RequestBody(body, dir)
+// wire2SessionRoute is one 2.x session answer mapped to the 1.x wireSession shape.
+func wire2SessionRoute(path string, raw []byte) ([]byte, error) {
+	return wire2SessionReply(wire2Unwrap(raw))
 }
 
-// wire2Response turns one 2.x answer into the 1.x shape the caller decodes:
-// the `{data: ...}` wrapper stripped, and the routes whose payload moved
-// reshaped. path is the ORIGINAL 1.x path, so the translation is keyed by what
-// the caller asked for, not by the 2.x route it became.
-func wire2Response(method, path string, raw []byte) ([]byte, error) {
-	body := wire2Unwrap(raw)
-	p, _ := splitPath(path)
-	switch {
-	case method == "GET" && p == "/session/status":
-		return wire2ActiveToStatus(body)
-	case (method == "POST" && p == "/session") || (method == "GET" && strings.HasPrefix(p, "/session/")) && p != "/session/status":
-		return wire2SessionReply(body)
-	case method == "GET" && p == "/session":
-		return wire2SessionListReply(body)
-	default:
-		return body, nil
-	}
+// wire2SessionListRoute is a 2.x session list (paged) mapped to the 1.x list.
+func wire2SessionListRoute(path string, raw []byte) ([]byte, error) {
+	return wire2SessionListReply(wire2Unwrap(raw))
+}
+
+// wire2StatusRoute is the 2.x running-sessions answer mapped to the 1.x status map.
+func wire2StatusRoute(path string, raw []byte) ([]byte, error) {
+	return wire2ActiveToStatus(wire2Unwrap(raw))
 }
 
 // wire2Unwrap strips the `{data: ...}` wrapper 2.x puts on every answer
@@ -117,9 +206,9 @@ func wire2Unwrap(raw []byte) []byte {
 
 // wire2SessionReply maps one 2.x session object to the 1.x wireSession shape:
 // `location.directory` becomes `directory`, and the fields this driver reads
-// keep their names. Unknown fields are dropped — encoding/json would ignore
-// them anyway, and dropping them here means the caller's decode sees exactly
-// the 1.x shape.
+// keep their names. A body that is not one session object is handed back
+// untouched. Unknown fields are dropped — a field this translator does not
+// recognise is left unknown, never guessed into another.
 func wire2SessionReply(body []byte) ([]byte, error) {
 	var s map[string]any
 	if err := json.Unmarshal(body, &s); err != nil {
@@ -144,7 +233,9 @@ func wire2SessionListReply(body []byte) ([]byte, error) {
 
 // wire2SessionToWire1 is one session object as wireSession decodes it. It reads
 // only the fields the driver uses and takes the directory from where 2.x puts
-// it, under `location`.
+// it, under `location`. A field not named here — including a 2.x field this
+// driver has never seen — is left unknown: it is not copied, and nothing is put
+// in its place.
 func wire2SessionToWire1(s map[string]any) map[string]any {
 	out := map[string]any{}
 	for _, k := range []string{"id", "title", "agent", "parentID", "time"} {
@@ -167,7 +258,8 @@ func wire2SessionToWire1(s map[string]any) map[string]any {
 // the RUNNING sessions, `{<id>: {type: "running"}}` — to the 1.x status map the
 // driver's classify reads, where a present, non-idle entry means busy. A 2.x
 // session parked on an ask or a form is still "running" there (docs/adr/575),
-// so mapping running to busy keeps the driver's own reading honest.
+// so mapping running to busy keeps the driver's own reading honest. A type this
+// driver does not know is carried through unchanged, not guessed.
 func wire2ActiveToStatus(body []byte) ([]byte, error) {
 	var in map[string]map[string]any
 	if err := json.Unmarshal(body, &in); err != nil {

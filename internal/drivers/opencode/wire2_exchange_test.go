@@ -3,11 +3,15 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+
+	fleet "github.com/futurelastic/muster"
 )
 
 // These exercise the whole exchange seam against a stand-in 2.x server: the
@@ -130,5 +134,35 @@ func TestWire2Exchange_CreateMovesTheDirectoryIntoTheLocationBody(t *testing.T) 
 	// to: the driver was told `opencode`, and that is what it presented.
 	if s.lastUser != wire2Username {
 		t.Errorf("auth user = %q, want %q", s.lastUser, wire2Username)
+	}
+}
+
+// A 1.x route no part has registered is refused at the seam with the typed
+// `unsupported` answer, naming the route, and NEVER reaches the server (muster
+// #696 item 4). Sending it untranslated could return a working-looking 1.x
+// shape that the caller would read as the truth.
+func TestWire2Exchange_UnregisteredRouteIsUnsupported(t *testing.T) {
+	var called bool
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		called = true
+		w.Write([]byte(`{}`))
+	}}
+	d, srv := newWire2Driver(t, s)
+
+	// The permission route belongs to a later part, so it is unregistered here;
+	// the query is not part of the route's name.
+	err := d.do(context.Background(), srv, "GET", "/session/ses_1/permission?tool=bash", nil, nil)
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("an unregistered route gave %v, want fleet.ErrorUnsupported", err)
+	}
+	if !strings.Contains(err.Error(), "GET /session/ses_1/permission") {
+		t.Errorf("the refusal does not name the route: %v", err)
+	}
+	if strings.Contains(err.Error(), "tool=bash") {
+		t.Errorf("the refusal named the query string: %v", err)
+	}
+	if called {
+		t.Errorf("an unregistered route was sent to the server")
 	}
 }

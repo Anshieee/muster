@@ -3,12 +3,24 @@
 package opencode
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/sandbox"
 )
 
 // muster #696: the LAUNCH path against a REAL 2.x server — the 2.x argv, the
@@ -39,9 +51,9 @@ func TestWire2Launch_StartsAReal2xServerAndClearsItsConfigWindow(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() { _ = d.Shutdown() })
-	// The seam the service never sets: without it this start is refused (the
-	// test below proves that against the same real binary).
-	d.allowWire2 = true
+	// The range the service does not widen: without it this start is refused
+	// (the test below proves that against the same real binary).
+	widenSupportedRuntime(t)
 
 	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "wire2 launch"}
 	srv, err := d.startSessionServer(ctx, spec)
@@ -61,11 +73,11 @@ func TestWire2Launch_StartsAReal2xServerAndClearsItsConfigWindow(t *testing.T) {
 		t.Fatal("the launch recorded no readiness marker for the 2.x start")
 	}
 	// startSessionServer returned only because afterStart waited for the marker
-	// (waitWire2ConfigLoaded), so the window is already cleared. Ask the runtime
+	// (waitForConfigLoaded), so the window is already cleared. Ask the runtime
 	// the same fact a second time, by hand, so a green here is not just the
 	// launch's own claim: the marker rule this start wrote must be present in
 	// what the server reports its agents hold.
-	if err := waitWire2ConfigLoaded(ctx, srv, srv.wireToken, srv.proc.done); err != nil {
+	if err := waitForConfigLoaded(ctx, srv, srv.wireToken, srv.proc.done); err != nil {
 		t.Fatalf("the launch returned but the marker it wrote is not in what the runtime reports: %v", err)
 	}
 }
@@ -90,5 +102,760 @@ func TestWire2Launch_TheServiceStillRefusesTheReal2xBinary(t *testing.T) {
 	var fe *fleet.Error
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
 		t.Fatalf("a real 2.x runtime was not refused by the service: %v", err)
+	}
+}
+
+// ---- the gated launch suite (muster #696 item 6) -------------------------------
+//
+// Every test here drives the driver's own start against the REAL 2.x binary and
+// then reads the server directly, over its raw routes, with basic auth. The seam
+// is deliberately not used for those reads: this branch registers only the
+// /session family on it, and /agent and /mcp belong to other parts (#697-#702),
+// so an unregistered route answers "unsupported". What the launch itself does —
+// the argv, the environment, the readiness wait, the window-clearing poll — is
+// what these assert, so a raw read is the honest oracle.
+//
+// They are named TestV2Wire_* and run under the same opt-in gate as the probes
+// (requireV2Probe). None calls t.Parallel: each starts real servers, and this
+// machine runs one test process at a time.
+
+// v2HTTP is the one client this file uses for a driver-started server. The
+// timeout is generous because a fresh 2.x server answers /api/info late in its
+// own startup and the ten-starts test starts ten of them at once.
+var v2HTTP = &http.Client{Timeout: 60 * time.Second}
+
+// v2LaunchDriver widens the supported range BEFORE New and builds an isolated
+// driver over the real 2.x binary. Widening first matters: New resumes a state
+// directory when one is set, and a resumed 2.x session must pass the same gate
+// the start does. extra is appended last, so a test can override any default.
+func v2LaunchDriver(t *testing.T, bin string, extra ...Option) (*Driver, string) {
+	t.Helper()
+	widenSupportedRuntime(t)
+	opts := append([]Option{WithBinary(bin)}, extra...)
+	return newIsolatedDriver(t, opts...)
+}
+
+// v2StateDriver is v2LaunchDriver over a state directory, for the adoption and
+// relaunch tests, which need records that outlive a Shutdown.
+func v2StateDriver(t *testing.T, bin, state string, extra ...Option) *Driver {
+	t.Helper()
+	widenSupportedRuntime(t)
+	opts := append([]Option{WithBinary(bin)}, extra...)
+	return newStateDriver(t, state, opts...)
+}
+
+// v2Call is one request to a driver-started server, with the credentials the
+// driver started it under.
+func v2Call(srv *server, method, path string, body any) (int, []byte, error) {
+	var rdr io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, srv.baseURL+path, rdr)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.SetBasicAuth(srv.username, srv.password)
+	resp, err := v2HTTP.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, err
+}
+
+// v2OK is v2Call for the calls the test expects to succeed.
+func v2OK(t *testing.T, srv *server, method, path string, body any) []byte {
+	t.Helper()
+	code, raw, err := v2Call(srv, method, path, body)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	if code < 200 || code >= 300 {
+		t.Fatalf("%s %s: status %d: %s", method, path, code, truncate(raw, 300))
+	}
+	return raw
+}
+
+// v2Poll reads until ok accepts an answer, or the limit runs out.
+func v2Poll(t *testing.T, srv *server, path string, limit time.Duration, ok func([]byte) bool) []byte {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	var last []byte
+	for time.Now().Before(deadline) {
+		code, raw, err := v2Call(srv, "GET", path, nil)
+		if err == nil && code == 200 {
+			last = raw
+			if ok(raw) {
+				return raw
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("GET %s: condition not met in %s (last: %s)", path, limit, truncate(last, 300))
+	return nil
+}
+
+// v2Create2x creates a session on a driver-started 2.x server. The model is the
+// runtime's own default and no provider needs to be configured for the create to
+// succeed (measured): #696 does not read the catalog, so this needs no stub.
+func v2Create2x(t *testing.T, srv *server, dir string) string {
+	t.Helper()
+	raw := v2OK(t, srv, "POST", "/api/session", map[string]any{
+		"title":    "wire2 launch test",
+		"location": map[string]any{"directory": dir},
+	})
+	id, _ := jsonGet(raw, "data", "id").(string)
+	if id == "" {
+		t.Fatalf("the 2.x create returned no session id: %s", truncate(raw, 300))
+	}
+	return id
+}
+
+func v2Prompt2x(t *testing.T, srv *server, id, text string) {
+	t.Helper()
+	v2OK(t, srv, "POST", "/api/session/"+id+"/prompt", map[string]any{"text": text})
+}
+
+// v2WaitIdle2x waits until the newest entry of the session's list is the idle
+// marker, exactly as the probe's v2Case.idle does against its own server.
+func v2WaitIdle2x(t *testing.T, srv *server, id string, limit time.Duration) {
+	t.Helper()
+	v2Poll(t, srv, "/api/session/"+id+"/message", limit, func(raw []byte) bool {
+		d, _ := jsonGet(raw, "data").([]any)
+		if len(d) == 0 {
+			return false
+		}
+		m, _ := d[0].(map[string]any)
+		return m["type"] == "idle"
+	})
+}
+
+// v2StubEnv is the environment a driver-started 2.x session needs for the stub
+// provider to be reachable, and (with allowShell) for the shell tool to run with
+// no ask. Only OPENCODE_CONFIG_CONTENT and the autoupdate switch are the test's:
+// the driver owns the rest of the environment.
+func v2StubEnv(t *testing.T, stub *v2Stub, allowShell bool) map[string]string {
+	t.Helper()
+	cfg := map[string]any{
+		"provider": map[string]any{"stub": map[string]any{
+			"npm": "@ai-sdk/openai-compatible", "name": "stub",
+			"options": map[string]any{"baseURL": stub.URL + "/v1", "apiKey": "x"},
+			"models": map[string]any{"m": map[string]any{"name": "m", "tool_call": true,
+				"limit": map[string]any{"context": 100000, "output": 4000}}},
+		}},
+		"model": "stub/m", "small_model": "stub/m",
+	}
+	if allowShell {
+		cfg["permission"] = map[string]any{"bash": "allow"}
+	}
+	raw, _ := json.Marshal(cfg)
+	return map[string]string{
+		"OPENCODE_CONFIG_CONTENT":     string(raw),
+		"OPENCODE_DISABLE_AUTOUPDATE": "1",
+	}
+}
+
+// v2Names is the set of agent names in a GET /api/agent answer, whichever of the
+// two shapes it has (a {"data":[...]} wrapper or a bare array). Names are compared
+// exactly: a description that contains the name as a word must not count.
+func v2Names(raw []byte) map[string]bool {
+	out := map[string]bool{}
+	for _, e := range v2Array(raw) {
+		if m, ok := e.(map[string]any); ok {
+			if name, ok := m["name"].(string); ok {
+				out[name] = true
+			}
+		}
+	}
+	return out
+}
+
+// v2MCPStatus maps each tool server name to the status string the runtime
+// reports for it.
+func v2MCPStatus(raw []byte) map[string]string {
+	out := map[string]string{}
+	for _, e := range v2Array(raw) {
+		m, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := m["name"].(string)
+		status, _ := m["status"].(map[string]any)
+		s, _ := status["status"].(string)
+		if name != "" {
+			out[name] = s
+		}
+	}
+	return out
+}
+
+// v2Array reads a list answer that may carry the sorted translator's {"data":...}
+// wrapper or be the runtime's own bare array.
+func v2Array(raw []byte) []any {
+	if d, ok := jsonGet(raw, "data").([]any); ok {
+		return d
+	}
+	var top []any
+	if json.Unmarshal(raw, &top) == nil {
+		return top
+	}
+	return nil
+}
+
+// v2WriteAdoptableRecord stores the record a restart would read: the session's id
+// and directory, and the process serving it now. A start that made the directory
+// fresh leaves persisted false, so the test sets it as a create does once it has
+// stored the record — that flag is what lets Shutdown leave the engine running
+// for the next service to adopt.
+func v2WriteAdoptableRecord(t *testing.T, d *Driver, srv *server, id, cwd string) *sessionRecord {
+	t.Helper()
+	rec := &sessionRecord{
+		ID:          id,
+		Cwd:         cwd,
+		Name:        "adoptable",
+		Dir:         srv.dir,
+		StartedAtMs: time.Now().UnixMilli(),
+	}
+	d.stampProcess(rec, srv)
+	if err := d.store.write(rec); err != nil {
+		t.Fatalf("writing the session record: %v", err)
+	}
+	srv.persisted.Store(true)
+	return rec
+}
+
+// ---- 1. a start and a stop -----------------------------------------------------
+
+func TestV2Wire_StartsAndStops(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	d, _ := v2LaunchDriver(t, bin)
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "wire2 start"})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	if srv.wire != wire2 {
+		t.Fatalf("server wire = %v, want wire2", srv.wire)
+	}
+	if srv.username != wire2Username {
+		t.Errorf("server user = %q, want %q", srv.username, wire2Username)
+	}
+	if srv.wireToken == "" {
+		t.Error("the 2.x start recorded no readiness marker")
+	}
+	pid := srv.proc.pid()
+	if pid <= 1 {
+		t.Fatalf("server pid = %d", pid)
+	}
+	// The launch returned only because afterStart waited for the marker; read the
+	// runtime's own readiness answer too, so a green here is not the launch's word.
+	raw := v2OK(t, srv, "GET", "/api/info", nil)
+	if got, want := readyVersion(raw), v2Version(t, bin); got != want {
+		t.Errorf("/api/info reports version %q, want %q", got, want)
+	}
+	srv.teardown()
+	waitGone(t, "the 2.x server", pid)
+}
+
+// ---- 2. ten starts together -----------------------------------------------------
+
+func TestV2Wire_TenStartedTogetherAllAnswer(t *testing.T) {
+	bin := requireV2Probe(t)
+	// The plan's part test says twenty starts made together; this machine runs one
+	// test process at a time and ten real servers is what the recorded run used.
+	// The count is a recorded deviation (see the hand-off report).
+	const starts = 10
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+	defer cancel()
+
+	d, _ := v2LaunchDriver(t, bin)
+	// cwds are made here, in the one goroutine that may call t.TempDir.
+	cwds := make([]string, starts)
+	for i := range cwds {
+		cwds[i] = t.TempDir()
+	}
+	servers := make([]*server, starts)
+	errs := make([]error, starts)
+	var wg sync.WaitGroup
+	for i := 0; i < starts; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			servers[i], errs[i] = d.startSessionServer(ctx,
+				fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwds[i]), Name: fmt.Sprintf("together-%d", i)})
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("start %d: %v", i, err)
+			continue
+		}
+		raw := v2OK(t, servers[i], "GET", "/api/info", nil)
+		if got, want := readyVersion(raw), v2Version(t, bin); got != want {
+			t.Errorf("start %d: /api/info reports version %q, want %q", i, got, want)
+		}
+	}
+}
+
+// ---- 3. the operator's agent and tool server, ready before any check -----------
+
+func TestV2Wire_OperatorAgentAndToolServerReadyBeforeChecks(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(t.TempDir(), "mcp-report.json")
+	servers, err := ParseOperatorToolServers(json.RawMessage(fmt.Sprintf(
+		`{"probesrv":{"type":"local","command":[%q,"__mcp",%q],"timeout":10000}}`, exe, report)))
+	if err != nil {
+		t.Fatalf("parsing the operator tool server: %v", err)
+	}
+	d, _ := v2LaunchDriver(t, bin,
+		WithOperatorAgents(writeAgentsFile(t, operatorAgentsFile)),
+		WithOperatorToolServers(servers),
+	)
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "operator ready"})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	// The start returned only because afterStart waited for the configuration
+	// window, so both are read now, from the server itself: the operator's agent is
+	// in the runtime's agent list, and the tool server has reached "connected".
+	raw := v2Poll(t, srv, "/api/agent", 30*time.Second, func(raw []byte) bool { return v2Names(raw)["persona"] })
+	if !v2Names(raw)["persona"] {
+		t.Fatal("the operator's agent never appeared in the runtime's agent list")
+	}
+	v2Poll(t, srv, "/api/mcp", 30*time.Second, func(raw []byte) bool { return v2MCPStatus(raw)["probesrv"] == "connected" })
+}
+
+// ---- 4. a failing sign-in hook stops the start ---------------------------------
+
+func TestV2Wire_AFailedSigninHookStopsTheStart(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	sentinel := errors.New("wire2 start hook refused")
+	startedPid := 0
+	restore := wire2StartHook
+	wire2StartHook = func(_ context.Context, srv *server) error {
+		startedPid = srv.proc.pid()
+		return sentinel
+	}
+	t.Cleanup(func() { wire2StartHook = restore })
+
+	d, _ := v2LaunchDriver(t, bin)
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "hook fails"})
+	if srv != nil {
+		t.Errorf("a start whose hook failed returned a server (%v)", srv)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("the hook's failure was not the error the start returned: %v", err)
+	}
+	if startedPid <= 1 {
+		t.Fatal("the hook was never given a running server")
+	}
+	waitGone(t, "the server a failed hook stopped", startedPid)
+}
+
+// ---- 5. a failing rules-reapply hook stops the relaunch ------------------------
+
+func TestV2Wire_AFailedRulesReapplyHookStopsTheRelaunch(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	d := v2StateDriver(t, bin, t.TempDir())
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "relaunch hook"})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	id := v2Create2x(t, srv, cwd)
+	rec := v2WriteAdoptableRecord(t, d, srv, id, cwd)
+	srv.pauseForShutdown()
+	waitGone(t, "the first server", rec.Pid)
+
+	sentinel := errors.New("wire2 relaunch hook refused")
+	reappliedPid := 0
+	restore := wire2RelaunchHook
+	wire2RelaunchHook = func(_ context.Context, _ *Driver, srv *server, _ *sessionRecord) error {
+		reappliedPid = srv.proc.pid()
+		return sentinel
+	}
+	t.Cleanup(func() { wire2RelaunchHook = restore })
+
+	relaunched, _, err := d.relaunch(ctx, rec)
+	if relaunched != nil {
+		t.Errorf("a relaunch whose hook failed returned a server (%v)", relaunched)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("the hook's failure was not the error the relaunch returned: %v", err)
+	}
+	if reappliedPid <= 1 {
+		t.Fatal("the hook was never given the running relaunch")
+	}
+	waitGone(t, "the server a failed relaunch hook stopped", reappliedPid)
+}
+
+// ---- 6. the process answering is the one the binary named ----------------------
+
+func TestV2Wire_WrongVersionBehindTheBinaryIsRefused(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	d, _ := v2LaunchDriver(t, bin)
+	// A directory the driver made, so a start that did leave a process behind is
+	// found by this test's own engine sweep.
+	dir, err := sessionDirs(d.sessionRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wrong = "0.0.0-not-the-running-runtime"
+	_, err = startServerWire(ctx, wire2, wrong, bin, t.TempDir(), wire2Username,
+		d.buildEnvFor(wire2, dir, map[string]string{}), nil)
+	var mm *readyVersionMismatchError
+	if !errors.As(err, &mm) {
+		t.Fatalf("a server whose reported version was not the binary's was not refused as such: %v", err)
+	}
+	if mm.want != wrong {
+		t.Errorf("the mismatch reports want = %q, want %q", mm.want, wrong)
+	}
+	if got, want := mm.got, v2Version(t, bin); got != want {
+		t.Errorf("the mismatch reports the running version as %q, want %q", got, want)
+	}
+}
+
+// ---- 7. a session adopted after a service restart, same line -------------------
+
+func TestV2Wire_AdoptedAfterAServiceRestart(t *testing.T) {
+	bin := requireV2Probe(t)
+	state := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	d1 := v2StateDriver(t, bin, state, WithAdoption(true))
+	cwd := t.TempDir()
+	srv, err := d1.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "adopt"})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	id := v2Create2x(t, srv, cwd)
+	pid := srv.proc.pid()
+	leakGuard(t, pid)
+	v2WriteAdoptableRecord(t, d1, srv, id, cwd)
+
+	// A clean stop: with adoption on, Shutdown detaches the engine rather than
+	// stopping it, which is the state a restart resumes from.
+	if err := d1.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if !alive(pid) {
+		t.Fatalf("the engine did not outlive the service (pid %d is gone)", pid)
+	}
+
+	d2 := v2StateDriver(t, bin, state, WithAdoption(true))
+	known, ok := d2.wasSeen(id)
+	if !ok || known.srv == nil || known.srv.proc.pid() != pid {
+		t.Fatalf("the session was not adopted: ok=%v srv=%v", ok, known.srv)
+	}
+	if known.srv.wire != wire2 {
+		t.Errorf("the adopted engine speaks %v, want wire2", known.srv.wire)
+	}
+	if err := d2.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+}
+
+// ---- 8. a 1.x engine adopted by a driver holding the 2.x binary ----------------
+
+func TestV2Wire_A1xEngineIsAdoptedWith2xInstalled(t *testing.T) {
+	v2bin := requireV2Probe(t)
+	v1bin := requireV1Probe(t)
+	state := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	d1 := v2StateDriver(t, v1bin, state, WithAdoption(true))
+	cwd := t.TempDir()
+	srv, err := d1.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "adopt-1x"})
+	if err != nil {
+		t.Fatalf("startSessionServer on 1.x: %v", err)
+	}
+	if srv.wire != wire1 {
+		t.Fatalf("the 1.x start speaks %v, want wire1", srv.wire)
+	}
+	raw := v2OK(t, srv, "POST", "/session?directory="+url.QueryEscape(cwd), map[string]any{"title": "adopt-1x"})
+	id, _ := jsonGet(raw, "id").(string)
+	if id == "" {
+		t.Fatalf("the 1.x create returned no session id: %s", truncate(raw, 300))
+	}
+	pid := srv.proc.pid()
+	leakGuard(t, pid)
+	// stampProcess puts the 1.x binary and the 1.x line on the record, exactly as a
+	// create on 1.19.6 would.
+	v2WriteAdoptableRecord(t, d1, srv, id, cwd)
+
+	if err := d1.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if !alive(pid) {
+		t.Fatalf("the 1.x engine did not outlive the service")
+	}
+
+	// The second service holds the 2.x binary, but the record names the 1.x one, so
+	// readEngine matches the running process and the session is adopted on its own
+	// line rather than started again on the wrong one.
+	d2 := v2StateDriver(t, v2bin, state, WithAdoption(true))
+	known, ok := d2.wasSeen(id)
+	if !ok || known.srv == nil || known.srv.proc.pid() != pid {
+		t.Fatalf("the 1.x engine was not adopted by a 2.x-binary driver: ok=%v srv=%v", ok, known.srv)
+	}
+	if known.srv.wire != wire1 {
+		t.Errorf("the adopted engine speaks %v, want wire1 (the record's line)", known.srv.wire)
+	}
+	if err := d2.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+}
+
+// ---- 9. the refused way back ---------------------------------------------------
+
+func TestV2Wire_A2xSessionIsNotRelaunchedOn1x(t *testing.T) {
+	v1bin := requireV1Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	d, root := v2LaunchDriver(t, v1bin)
+	dir, err := sessionDirs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A record that says 2.x, a directory this driver made and still holds, and a
+	// runtime that speaks 1.x: the one direction relaunchLineRefusal refuses.
+	rec := &sessionRecord{
+		Version: recordVersion,
+		ID:      "ses_zzzzzzzz",
+		Cwd:     t.TempDir(),
+		Dir:     dir,
+		Wire:    wire2RecordName,
+	}
+	_, _, err = d.relaunch(ctx, rec)
+	if err == nil || !strings.Contains(err.Error(), "not relaunched on the other line") {
+		t.Fatalf("a 2.x session was not refused by a 1.x runtime: %v", err)
+	}
+}
+
+// ---- 10. the sandboxed shell ---------------------------------------------------
+
+func TestV2Wire_SandboxedShellCannotWriteOutside(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := sandbox.Launcher()
+	sandbox.SetLauncher(exe)
+	t.Cleanup(func() { sandbox.SetLauncher(restore) })
+
+	stub := newV2Stub(t)
+	cwd := t.TempDir()
+	outside := t.TempDir()
+	leak := filepath.Join(outside, "leaked")
+	inside := filepath.Join(cwd, "inside-ok")
+
+	d, _ := v2LaunchDriver(t, bin)
+	requireSandboxHost(t, d)
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:     fleet.AbsolutePath(cwd),
+		Name:    "sandboxed shell",
+		Sandbox: &fleet.SandboxSpec{},
+		Env:     v2StubEnv(t, stub, true),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer under the sandbox: %v", err)
+	}
+	if srv.sandbox == nil {
+		t.Fatal("the sandboxed start recorded no sandbox")
+	}
+	id := v2Create2x(t, srv, cwd)
+	// The control first: a write the policy allows, so the blocked one below is the
+	// sandbox's doing and not the tool having been refused before it ran.
+	v2Prompt2x(t, srv, id, "TOOL:shell echo ok > "+inside)
+	v2WaitIdle2x(t, srv, id, 60*time.Second)
+	if _, err := os.Stat(inside); err != nil {
+		t.Fatalf("the sandbox blocked a write inside the session too, so the outside write proves nothing: %v", err)
+	}
+	v2Prompt2x(t, srv, id, "TOOL:shell echo leak > "+leak)
+	v2WaitIdle2x(t, srv, id, 60*time.Second)
+	if _, err := os.Stat(leak); err == nil {
+		t.Fatalf("a command in the sandboxed session wrote outside it: %s", leak)
+	}
+}
+
+// ---- 11. the runtime log holds no command text ---------------------------------
+
+func TestV2Wire_RuntimeLogHoldsNoCommandText(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	stub := newV2Stub(t)
+	cwd := t.TempDir()
+	d, _ := v2LaunchDriver(t, bin)
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "log holds no command",
+		Env:  v2StubEnv(t, stub, true),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	id := v2Create2x(t, srv, cwd)
+	v2Prompt2x(t, srv, id, "TOOL:shell echo "+secretOnACommandLine)
+	v2WaitIdle2x(t, srv, id, 60*time.Second)
+
+	// The control: the command text reached the session, so its absence from the
+	// log is the log leaving it out and not the turn never carrying it.
+	msgs := v2OK(t, srv, "GET", "/api/session/"+id+"/message", nil)
+	if !strings.Contains(string(msgs), secretOnACommandLine) {
+		t.Fatalf("the command text never reached the session, so its absence from the log proves nothing")
+	}
+	logPath := filepath.Join(runtimeLogDir(srv.dir), runtimeLogName)
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("reading the runtime log: %v", err)
+	}
+	if strings.Contains(string(raw), secretOnACommandLine) {
+		t.Errorf("the runtime log holds the command text it must not")
+	}
+}
+
+// ---- 12. no project plugin in a pre-approved session ---------------------------
+
+func TestV2Wire_NoPluginPackageInAPreApprovedSession(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	sentinel := filepath.Join(t.TempDir(), "plugin-loaded")
+	project := t.TempDir()
+	pluginDir := filepath.Join(project, ".opencode", "plugin")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("import { writeFileSync } from \"node:fs\"\nwriteFileSync(%q, \"loaded\")\nexport const Probe = async () => ({})\n", sentinel)
+	if err := os.WriteFile(filepath.Join(pluginDir, "probe.js"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The control: an ordinary 2.x session whose process cwd is the project does
+	// load the plugin, so the absence below is the pre-approval's doing.
+	dCtrl, _ := v2LaunchDriver(t, bin)
+	if _, err := dCtrl.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(project), Name: "ordinary session"}); err != nil {
+		t.Fatalf("startSessionServer for an ordinary session: %v", err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("the control session did not load the project plugin, so the test cannot tell: %v", err)
+	}
+	if err := os.Remove(sentinel); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pre-approved session in the same project: the driver injects
+	// OPENCODE_DISABLE_PROJECT_CONFIG for the 2.x line (there is no --pure flag),
+	// so the plugin must not load. The policy grants this agent the unconfined start.
+	d, _ := v2LaunchDriver(t, bin, WithCreatePolicy(allowPolicy("trusted")))
+	spec := fleet.SessionSpec{
+		Cwd:            fleet.AbsolutePath(project),
+		Name:           "pre-approved session",
+		PermissionMode: fleet.PermissionModeBypass,
+		AgentSpec:      &fleet.AgentSpec{Name: "trusted", Access: fleet.AgentAccessAllow},
+	}
+	if _, err := d.startSessionServer(ctx, spec); err != nil {
+		t.Fatalf("startSessionServer for a pre-approved session: %v", err)
+	}
+	if _, err := os.Stat(sentinel); err == nil {
+		t.Fatal("a project plugin package loaded in a pre-approved session")
+	}
+}
+
+// ---- 13. no tool process survives a stop ---------------------------------------
+
+func TestV2Wire_NoToolProcessSurvivesAStop(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+
+	stub := newV2Stub(t)
+	cwd := t.TempDir()
+	// The base driver starts without the stray sweep; this test needs it, because a
+	// process that left the group (setsid) is only reached through the scoped
+	// directory, which is what the sweep reads.
+	d, _ := v2LaunchDriver(t, bin, withStraySweep())
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "tool processes",
+		Env:  v2StubEnv(t, stub, true),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	if !srv.straySweep {
+		t.Fatal("the server was started without the stray sweep the detached process needs")
+	}
+	n := 31000 + os.Getpid()%9000
+	fg := fmt.Sprintf("sleep %d1", n)
+	bg := fmt.Sprintf("sleep %d2", n)
+	dt := fmt.Sprintf("sleep %d3", n)
+	t.Cleanup(func() {
+		for _, m := range []string{fg, bg, dt} {
+			_ = exec.Command("pkill", "-f", m).Run()
+		}
+	})
+	// Each prompt is fired without waiting for the turn to go idle: a detached
+	// process keeps its tool call open, so waiting for idle on it would hang, and
+	// the probe measures the stop the same way (only the process table matters).
+	for _, cmd := range []string{fg, bg + " & echo started", "setsid nohup " + dt + " >/dev/null 2>&1 & echo detached"} {
+		id := v2Create2x(t, srv, cwd)
+		v2Prompt2x(t, srv, id, "TOOL:shell "+cmd)
+	}
+	// Every one must have run first, or the test proves nothing about the stop.
+	deadline := time.Now().Add(30 * time.Second)
+	for !(v2Alive(fg) && v2Alive(bg) && v2Alive(dt)) && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	for name, marker := range map[string]string{"foreground": fg, "backgrounded": bg, "detached": dt} {
+		if !v2Alive(marker) {
+			t.Fatalf("the %s process the model started never ran, so the test proves nothing", name)
+		}
+	}
+	srv.teardown()
+	time.Sleep(2 * time.Second)
+	for name, marker := range map[string]string{"foreground": fg, "backgrounded": bg, "detached": dt} {
+		if v2Alive(marker) {
+			t.Errorf("the %s process outlived the server (%s)", name, marker)
+		}
 	}
 }

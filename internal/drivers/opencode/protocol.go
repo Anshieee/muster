@@ -16,8 +16,8 @@ package opencode
 //
 // The service keeps refusing a 2.x runtime (musters #667/#696): the range in
 // runtimeversion.go does not change, and requireSupportedRuntime still refuses.
-// The 2.x path here is reached only through the test seam (allowWire2) the rig
-// uses to get past that refusal, while the service itself is unchanged.
+// The 2.x path here is reached in a test only by widening that range in a
+// _test.go file, so production still never starts a 2.x binary.
 type wireProtocol uint8
 
 const (
@@ -95,9 +95,3 @@ func usernameForWire(w wireProtocol, oneName string) string {
 	}
 	return oneName
 }
-
-// allowWire2 is the test seam the rig uses to get past the service's refusal of
-// a 2.x runtime (muster #696). The service never sets it — 2.x stays refused in
-// the service — so in production a start is always wire1, and only a test that
-// holds a real 2.x binary turns it on.
-type allowWire2 bool

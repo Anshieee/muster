@@ -528,13 +528,17 @@ const startAttempts = 3
 // would mean a DIFFERENT server holds the port, with a different credential)
 // and a child that exits before answering is retried on a fresh port.
 func startServer(ctx context.Context, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, error) {
-	return startServerWire(ctx, wire1, bin, workdir, username, env, launch, extraArgs...)
+	return startServerWire(ctx, wire1, "", bin, workdir, username, env, launch, extraArgs...)
 }
 
 // startServerWire is startServer for a server on w (muster #696). The wire is
 // carried onto the server it returns, so every exchange with it is translated,
 // and the readiness wait uses that line's route.
-func startServerWire(ctx context.Context, wire wireProtocol, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, error) {
+//
+// wantVersion is the version the binary reported (muster #696 item 5), checked
+// against what the readiness route says when the line reports one; empty means
+// no check (the 1.x line, whose readiness route reports no version).
+func startServerWire(ctx context.Context, wire wireProtocol, wantVersion, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, error) {
 	var lastErr error
 	for attempt := 0; attempt < startAttempts; attempt++ {
 		// Each attempt notes its own two phases, so a start that took three
@@ -547,7 +551,7 @@ func startServerWire(ctx context.Context, wire wireProtocol, bin, workdir, usern
 		}
 		p, logs := s.proc, s.logs
 		waiting := time.Now()
-		err = waitReadyWire(ctx, s.baseURL, username, s.password, wire, p.done)
+		err = waitReadyWire(ctx, s.baseURL, username, s.password, wire, wantVersion, p.done)
 		driver.NotePhase(ctx, phaseReady, waiting)
 		if err == nil {
 			return s, nil
@@ -707,7 +711,7 @@ const readyBudgetStep = 100 * time.Millisecond
 // waitReady polls the server's own session listing (authenticated) until it
 // answers 200, the child exits, or ctx / the readiness budget (readyBudget) runs out.
 func waitReady(ctx context.Context, baseURL, username, password string, exited <-chan struct{}) error {
-	return waitReadyWire(ctx, baseURL, username, password, wire1, exited)
+	return waitReadyWire(ctx, baseURL, username, password, wire1, "", exited)
 }
 
 // readyRoute is the path a line of the runtime answers 200 on once it listens
@@ -726,7 +730,15 @@ func readyRoute(wire wireProtocol) string {
 // route is the line's own. Everything else — the budget, the 401/5xx reading,
 // the exit and timeout answers — is the same, because it is about the process
 // under the wait, not about the wire.
-func waitReadyWire(ctx context.Context, baseURL, username, password string, wire wireProtocol, exited <-chan struct{}) error {
+//
+// wantVersion is the version the binary reported (muster #696 item 5). Where
+// the line's readiness route reports a version (2.x, `GET /api/info`) and
+// wantVersion is not empty, a server whose reported version differs is NOT
+// ready: the process answering is not the one this start resolved, and creating
+// against it would run the caller's session on a runtime it did not choose.
+// That refusal is final (not the lost-port retry), because another attempt on a
+// new port would meet the same binary.
+func waitReadyWire(ctx context.Context, baseURL, username, password string, wire wireProtocol, wantVersion string, exited <-chan struct{}) error {
 	budget := readyBudget(ctx)
 	cctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -741,13 +753,20 @@ func waitReadyWire(ctx context.Context, baseURL, username, password string, wire
 		if err == nil {
 			req.SetBasicAuth(username, password)
 			if resp, err := client.Do(req); err == nil {
-				resp.Body.Close()
 				// Only a 200 is "ready": the right credential was accepted by
 				// the server this driver started. A 401 means another process
 				// holds the port (the freePort race), a 5xx means not yet.
 				if resp.StatusCode == http.StatusOK {
+					if wire == wire2 && wantVersion != "" {
+						if got := readyVersionOf(resp); got != wantVersion {
+							resp.Body.Close()
+							return &readyVersionMismatchError{want: wantVersion, got: got}
+						}
+					}
+					resp.Body.Close()
 					return nil
 				}
+				resp.Body.Close()
 			}
 		}
 		select {

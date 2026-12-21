@@ -274,9 +274,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			ID: sess.ID, Cwd: string(cwd), Name: sess.Title, Agent: sess.Agent,
 			SpecAgent: string(spec.Agent), SpecMarker: spec.Marker, SpecModel: spec.Model,
 			StartedAtMs: sess.Time.Created, Dir: srv.dir, EnvNames: callerEnvNames,
-			// muster #696: the line this session's server speaks, so a restart
-			// reads it back on that line and never relaunches it on the other.
-			Wire:    srv.wire.wireRecordName(),
 			Sandbox: spec.Sandbox, PermissionMode: recordedPermissionMode(spec.PermissionMode),
 			// The path, never the text: a restart reads the file again (muster #371).
 			ContextRef: string(spec.ContextRef),

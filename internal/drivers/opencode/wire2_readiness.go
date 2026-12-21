@@ -105,7 +105,40 @@ func writeWire2ReadinessMarker(dir string) (string, error) {
 // needs no agent id and cannot be defeated by the default agent's name.
 const wire2AgentRoute = "/api/agent"
 
-// waitWire2ConfigLoaded blocks until the runtime reports the configuration this
+// readyVersionMismatchError is the refusal when the version the runtime reports
+// on its readiness route is not the version the binary reported (muster #696
+// item 5): the process answering on the port is not the one this start
+// resolved, so nothing should be created against it.
+type readyVersionMismatchError struct{ want, got string }
+
+func (e *readyVersionMismatchError) Error() string {
+	if e.got == "" {
+		return "opencode: the runtime answering the readiness route did not report a version; expected " + e.want
+	}
+	return "opencode: the runtime answering the readiness route reports version " + e.got + ", not the " + e.want + " the binary reported"
+}
+
+// readyVersionOf reads the version a readiness answer reports, from resp.
+func readyVersionOf(resp *http.Response) string {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return readyVersion(body)
+}
+
+// readyVersion reads the runtime version a readiness answer reports (muster #696
+// item 5): the `version` field of the `/api/info` object, with the 2.x
+// `{data: ...}` wrapper stripped first if it is there (docs/adr/575). An answer
+// that is not an object, or has no version, reports "" — the caller reports the
+// mismatch rather than guessing a version from another field.
+func readyVersion(body []byte) string {
+	var m map[string]any
+	if err := json.Unmarshal(wire2Unwrap(body), &m); err != nil {
+		return ""
+	}
+	v, _ := m["version"].(string)
+	return v
+}
+
+// waitForConfigLoaded blocks until the runtime reports the configuration this
 // start wrote — its marker rule present in what the agents hold — the child
 // exits, or the readiness budget runs out. It is 2.x only; the caller runs it
 // after the readiness wait and before anything is created on the server.
@@ -115,7 +148,7 @@ const wire2AgentRoute = "/api/agent"
 // agent's does: the ONE thing that ends the wait early is the token, and a
 // server that never loads this start's configuration ends it as a timeout the
 // caller reports, rather than a start that silently ran with the wrong rules.
-func waitWire2ConfigLoaded(ctx context.Context, srv *server, token string, exited <-chan struct{}) error {
+func waitForConfigLoaded(ctx context.Context, srv *server, token string, exited <-chan struct{}) error {
 	budget := readyBudget(ctx)
 	cctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()

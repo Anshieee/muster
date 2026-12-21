@@ -544,13 +544,6 @@ type Driver struct {
 	// a running service is judged again (runtimeversion.go, muster #667).
 	runtimeGate versionGate
 
-	// allowWire2 is the test seam that lets a start of an opencode 2.x runtime
-	// proceed (protocol.go, muster #696). The service never sets it: a 2.x
-	// runtime stays refused by requireSupportedRuntime, so this is reached only
-	// through the rig that holds a real 2.x binary. It does not widen the
-	// supported range — it turns the one refusal the range makes off for a test.
-	allowWire2 allowWire2
-
 	// sharedWire is the wire a WithBaseURL server speaks (protocol.go, muster
 	// #696). It defaults to the 1.x line; withSharedWire2 is the test seam that
 	// marks a caller-supplied server as 2.x so the exchange translation can be

@@ -145,7 +145,7 @@ func TestWaitWire2ConfigLoaded_EndsWhenTheTokenAppears(t *testing.T) {
 	ts := agentServer(t, `{"data":[{"permissions":[{"pattern":"muster-readiness-`+token+`/*","action":"deny"}]}]}`, http.StatusOK)
 	srv := &server{baseURL: ts.URL, username: "opencode", password: "pw"}
 
-	if err := waitWire2ConfigLoaded(context.Background(), srv, token, make(chan struct{})); err != nil {
+	if err := waitForConfigLoaded(context.Background(), srv, token, make(chan struct{})); err != nil {
 		t.Fatalf("wait = %v, want nil", err)
 	}
 }
@@ -156,7 +156,7 @@ func TestWaitWire2ConfigLoaded_EndsWhenTheChildExits(t *testing.T) {
 	exited := make(chan struct{})
 	close(exited)
 
-	if err := waitWire2ConfigLoaded(context.Background(), srv, "token", exited); !errors.Is(err, errExitedBeforeReady) {
+	if err := waitForConfigLoaded(context.Background(), srv, "token", exited); !errors.Is(err, errExitedBeforeReady) {
 		t.Fatalf("wait = %v, want errExitedBeforeReady", err)
 	}
 }
@@ -166,7 +166,7 @@ func TestWaitWire2ConfigLoaded_TimesOutAtTheConfigStep(t *testing.T) {
 	ts := agentServer(t, `{"data":[{"permissions":[]}]}`, http.StatusOK)
 	srv := &server{baseURL: ts.URL, username: "opencode", password: "pw"}
 
-	err := waitWire2ConfigLoaded(context.Background(), srv, "token", make(chan struct{}))
+	err := waitForConfigLoaded(context.Background(), srv, "token", make(chan struct{}))
 	var st *driver.StepTimeout
 	if !errors.As(err, &st) || st.Step != stepConfig {
 		t.Fatalf("wait = %v, want a StepTimeout at %q", err, stepConfig)
@@ -180,7 +180,7 @@ func TestWaitWire2ConfigLoaded_APageThatNeverCarriesTheTokenTimesOut(t *testing.
 	ts := agentServer(t, `<html>not the agent list</html>`, http.StatusOK)
 	srv := &server{baseURL: ts.URL, username: "opencode", password: "pw"}
 
-	if err := waitWire2ConfigLoaded(context.Background(), srv, "token", make(chan struct{})); err == nil {
+	if err := waitForConfigLoaded(context.Background(), srv, "token", make(chan struct{})); err == nil {
 		t.Fatal("wait returned nil for a body that never carried the token")
 	}
 }
