@@ -499,3 +499,127 @@ func containsAll(s string, subs ...string) bool {
 	}
 	return true
 }
+
+// Missing turn data is not quiet (grade round 1, finding 1). After a restart the
+// activity memory is empty and a runtime may not have read a large record yet, so
+// a state with no usage block says nothing about when the last turn ended.
+func TestCloser_MissingTurnDataIsNotQuiet(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		labels func(t0 time.Time) map[string]string
+		idle   time.Duration
+		reason string
+	}{
+		{"done", func(t0 time.Time) map[string]string { return map[string]string{fleet.LabelDone: doneLabel(t0)} },
+			5 * time.Minute, CloseReasonDone},
+		{"lease", func(t0 time.Time) map[string]string { return map[string]string{fleet.LabelIdleClose: "60"} },
+			60 * time.Minute, CloseReasonIdleLease},
+	} {
+		t.Run(tc.name+"/first pass closes nothing, a full quiet period later it closes", func(t *testing.T) {
+			r := newCloserRig(t, CloserOn)
+			t0 := r.now
+			r.session(tc.labels(t0)) // the driver's state carries no usage at all
+			restart := t0.Add(5 * time.Hour)
+			r.at(restart) // "the service just restarted": nothing followed yet, label hours old
+			r.pass()
+			if got := r.drv.closedIDs(); len(got) != 0 {
+				t.Fatalf("closed on the first pass with no turn data: %v", got)
+			}
+			r.at(restart.Add(tc.idle - time.Second))
+			r.pass()
+			if got := r.drv.closedIDs(); len(got) != 0 {
+				t.Fatalf("closed before a full quiet period since first followed: %v", got)
+			}
+			// (c) the figures never arrive: still closed after the full period.
+			r.at(restart.Add(tc.idle))
+			r.pass()
+			if got := r.drv.closedIDs(); len(got) != 1 {
+				t.Fatalf("closed = %v, want the session closed after a full quiet period", got)
+			}
+			ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+				Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: "s1"}}})
+			if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != tc.reason {
+				t.Errorf("reason = %q, want %q", p.Reason, tc.reason)
+			}
+		})
+	}
+
+	// (b) the figures arrive after the first pass with a recent turn: that turn's
+	// end sets the clock, not the moment the session was first followed.
+	t.Run("lease: a turn that arrives later sets the clock", func(t *testing.T) {
+		r := newCloserRig(t, CloserOn)
+		t0 := r.now
+		id := r.session(map[string]string{fleet.LabelIdleClose: "60"})
+		restart := t0.Add(5 * time.Hour)
+		r.at(restart)
+		r.pass() // first followed here; no usage yet
+		r.drv.set(id, idleAt(restart.Add(30*time.Minute)))
+		r.at(restart.Add(60 * time.Minute)) // a clock from first-seen alone would close here
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed %v although a turn ended 30 minutes before", got)
+		}
+		r.at(restart.Add(90 * time.Minute))
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 1 {
+			t.Fatalf("closed = %v, want the lease to run out 60m after that turn", got)
+		}
+	})
+
+	t.Run("done: a turn that arrives later brings the direct-typing veto", func(t *testing.T) {
+		r := newCloserRig(t, CloserOn)
+		t0 := r.now
+		id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+		restart := t0.Add(5 * time.Hour)
+		r.at(restart)
+		r.pass()
+		r.drv.set(id, idleAt(restart.Add(-time.Minute))) // a turn long after done+15m
+		r.at(restart.Add(30 * time.Minute))
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed %v although someone typed after the done time", got)
+		}
+	})
+}
+
+// `done` does not hide the lease (grade round 1, finding 2): the direct-typing
+// veto is about `done`, so a session it stops is judged by its lease.
+func TestCloser_DoneVetoedByTypingFallsBackToTheLease(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0), fleet.LabelIdleClose: "60"})
+	typed := t0.Add(16 * time.Minute) // after done + 15m: someone typing into it
+	r.drv.set(id, idleAt(typed))
+
+	r.at(typed.Add(10 * time.Minute)) // done is vetoed, and the lease is not up
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v before the lease ran out", got)
+	}
+	r.at(typed.Add(10 * time.Hour)) // long past the lease; `done` alone would hold for ever
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want the lease to close it", got)
+	}
+	ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}}})
+	if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != CloseReasonIdleLease {
+		t.Errorf("reason = %q, want idle-lease", p.Reason)
+	}
+}
+
+// The lease inherits every other veto: `done` being stopped by typing does not
+// make the session closable while it is held or asking.
+func TestCloser_LeaseFallbackKeepsTheOtherVetoes(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0), fleet.LabelIdleClose: "60"})
+	typed := t0.Add(16 * time.Minute)
+	r.drv.set(id, idleAt(typed))
+	r.svc.holds.add(holdRecord{ID: "hold_1", Session: id, Text: "later", CreatedAt: t0, ExpiresAt: t0.Add(24 * time.Hour)})
+	r.at(typed.Add(10 * time.Hour))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v despite held input", got)
+	}
+}

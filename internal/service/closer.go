@@ -28,12 +28,18 @@ import (
 //     closed, reason `idle-lease`. Without the label nothing changes.
 //   - "Quiet" is measured from the later of the last turn's end
 //     (state.usage.lastTurn.at) and the last input this service accepted for the
-//     session. When neither is known, from when the label last changed.
+//     session. When neither is known, from the later of the label's last change
+//     and the moment this process first followed the session — absence of turn
+//     data is never read as quiet: it is normal right after a restart, when the
+//     activity memory is empty and a runtime may still be scanning a large
+//     record, so a restart costs at most one more quiet period.
 //   - Never closed, whatever the labels say, when at close time the session has
 //     a `keep` label; input this service holds; a pending prompt, unsent text or
 //     a permission dialog; work in progress; or (for `done`) a last turn that
 //     ended more than 15 minutes after the `done` time — a person typing into
 //     it directly.
+//     That last veto belongs to `done` alone: a session that also carries
+//     `idle-close` is then judged by its lease, every other veto still applying.
 //
 // # Why it costs nothing while idle, and little when busy
 //
@@ -121,6 +127,10 @@ type closeNote struct {
 
 // activity is what the service knows about one session's recent life.
 type activity struct {
+	// firstSeen is when this process first followed the session. It is the floor
+	// of the quiet clock while no turn and no input is known, and is kept across
+	// passes and back-offs for as long as the session carries a closer label.
+	firstSeen time.Time
 	lastTurn  time.Time
 	lastInput time.Time
 	// retryAt and backoff throttle the driver reads for a session that was due
@@ -322,7 +332,7 @@ func (s *Service) noteInput(id string) {
 	}
 	a := c.act[id]
 	if a == nil {
-		a = &activity{}
+		a = &activity{firstSeen: c.now()}
 		c.act[id] = a
 	}
 	a.lastInput = c.now()
@@ -370,7 +380,15 @@ type closerCandidate struct {
 	idle   time.Duration
 	// doneAt is the time the `done` label's value carries, when it parses.
 	doneAt time.Time
+	// lease is the session's `idle-close` lease when it carries one as well as
+	// `done`, else zero. The direct-typing veto belongs to `done` alone, so a
+	// session it stops is judged by this lease instead.
+	lease time.Duration
 }
+
+// vetoDirectTyping is closerVeto's answer for the one veto that belongs to
+// `done` and not to the session: a turn ended after the done time plus 15 min.
+const vetoDirectTyping = "turn ended after done: someone is typing"
 
 // parseDoneAt reads `<signal>@<RFC3339 time>`.
 func parseDoneAt(v string) (time.Time, bool) {
@@ -406,6 +424,7 @@ func (s *Service) closerCandidates(doneIdle time.Duration) []closerCandidate {
 		if v, ok := l.labels[fleet.LabelDone]; ok {
 			cand.reason, cand.idle = CloseReasonDone, doneIdle
 			cand.doneAt, _ = parseDoneAt(v)
+			cand.lease, _ = leaseOf(l.labels[fleet.LabelIdleClose])
 		} else if d, ok := leaseOf(l.labels[fleet.LabelIdleClose]); ok {
 			cand.reason, cand.idle = CloseReasonIdleLease, d
 		} else {
@@ -465,7 +484,7 @@ func (s *Service) closerConsider(ctx context.Context, cand closerCandidate) {
 	now := c.now()
 	a := c.act[cand.id]
 	if a == nil {
-		a = &activity{}
+		a = &activity{firstSeen: now}
 		c.act[cand.id] = a
 	}
 	if now.Before(a.retryAt) {
@@ -566,7 +585,7 @@ func (s *Service) closerVeto(cand closerCandidate, st fleet.SessionState) string
 	if cand.reason == CloseReasonDone && !cand.doneAt.IsZero() &&
 		st.Usage != nil && st.Usage.LastTurn != nil &&
 		st.Usage.LastTurn.At.After(cand.doneAt.Add(doneDirectTyping)) {
-		return "turn ended after done: someone is typing"
+		return vetoDirectTyping
 	}
 	return ""
 }
@@ -582,7 +601,7 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 	c.mu.Lock()
 	a := c.act[cand.id]
 	if a == nil {
-		a = &activity{}
+		a = &activity{firstSeen: c.now()}
 		c.act[cand.id] = a
 	}
 	c.apply(a, st)
@@ -590,9 +609,11 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 	// quiet clock then restarts from it.
 	quietSince := latest(a.lastTurn, a.lastInput)
 	if quietSince.IsZero() {
-		// No turn and no input is known: the quiet clock starts when the label
-		// last changed.
-		quietSince = cand.updatedAt
+		// No turn and no input is known, which is ordinary right after a restart
+		// (the memory is empty, and a runtime may still be scanning a large
+		// record): that is not quiet. The clock starts at the later of the label's
+		// last change and the moment this process first followed the session.
+		quietSince = latest(cand.updatedAt, a.firstSeen)
 	}
 	now := c.now()
 	mode := c.mode
@@ -603,7 +624,22 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 	}
 	c.mu.Unlock()
 
-	if veto := s.closerVeto(cand, st); veto != "" {
+	veto := s.closerVeto(cand, st)
+	if veto == vetoDirectTyping && cand.lease > 0 {
+		// Only `done` is stopped by someone typing; the lease still stands, so the
+		// session is judged by it, with every other veto applying as before.
+		cand.reason, cand.idle = CloseReasonIdleLease, cand.lease
+		if now.Sub(quietSince) < cand.idle {
+			c.mu.Lock()
+			if a := c.act[cand.id]; a != nil {
+				a.retryAt = quietSince.Add(cand.idle)
+			}
+			c.mu.Unlock()
+			return
+		}
+		veto = s.closerVeto(cand, st)
+	}
+	if veto != "" {
 		s.closerBackoff(cand.id)
 		return
 	}

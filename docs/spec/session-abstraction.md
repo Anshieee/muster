@@ -382,10 +382,13 @@ sweep already applies still applies; `done` is one more reason to close, never a
 number, given at create or later through `POST …/labels`) once it has been quiet that long, reason
 `idle-lease`. Without either label nothing changes. **Quiet** is measured from the later of the last
 turn's end (`state.usage.lastTurn.at`) and the last input the service accepted; with neither known,
-from when the label last changed. At close time — a single-session read, never a listing — the closer
+from the later of the label's last change and the moment the service first followed the session —
+missing turn data is never read as quiet (it is ordinary right after a restart), so a restart costs at
+most one more quiet period. At close time — a single-session read, never a listing — the closer
 does **not** close a session that has a `keep` label (any value); input the service holds (`deferred`);
 a pending prompt or permission dialog, or unsent text in the composer; a turn in progress or a status
-it cannot read; or, for `done`, a last turn that ended more than 15 minutes after the label's time. New
+it cannot read; or, for `done`, a last turn that ended more than 15 minutes after the label's time (that veto belongs to `done` alone: a session that
+also carries `idle-close` is then judged by its lease). New
 input clears `done` and restarts the clock. The close is announced as `session.closed` with `reason`
 (`done` or `idle-lease`) and `principal: "muster"` (api-http.md §4). It is on by default and cheap
 while there is nothing to close: it runs only while some session carries one of these labels.
