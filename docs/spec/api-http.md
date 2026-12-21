@@ -332,6 +332,8 @@ RuntimeModels {
   ids      : string[]            // the runtime's own spelling; [] (never null) when source is "none"
   default  : string | null       // what the runtime uses when a create names no model, if known
   efforts? : { string: string[] } // model id -> the reasoning-effort values it takes (#657); see below
+  input?   : { string: string[] } // model id -> the input modalities it takes (#665); see below
+  context? : { string: int }      // model id -> the largest input it takes, in tokens (#665); see below
 }
 ```
 
@@ -345,6 +347,24 @@ field is omitted entirely when the source is not `runtime`, or when the read
 carried no effort names at all (a 2.x read, whose variant shape is not read; see
 `docs/adr/575-opencode-2x-wire.md`), so a client that does not know the field
 reads the same row it always did.
+
+**`input` is the input modalities each listed model takes** (muster #665), in the
+runtime's own spelling, so a client can tell a model that takes images from one
+that does not before binding a task to it. A key **present** means the runtime
+named this model's modalities, so a modality missing from the list is a
+modality the model does not take; a key **absent** means the read carried no
+modality names for that model, which a client must treat as **"not known"**,
+never as "takes no image". The field is omitted entirely when the source is not
+`runtime`, or when the read carried no modality names at all (a 2.x read, which
+carries no per-model metadata; see `docs/adr/575-opencode-2x-wire.md`).
+
+**`context` is the largest input each listed model takes, in tokens** (muster
+#665), so a client can tell a model that takes a long context from one that does
+not. A key **present** means the runtime named a positive size for this model; a
+key **absent** means the read carried none, which a client must treat as **"not
+known"**, never as "unbounded" or "zero". The field is omitted entirely when the
+source is not `runtime`, or when the read carried no sizes at all (a 2.x read;
+see `docs/adr/575-opencode-2x-wire.md`).
 
 - `runtime` — the runtime itself listed these when it was last asked. The ids are
   exactly the ones a create on this machine would accept at the time of that

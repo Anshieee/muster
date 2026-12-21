@@ -89,6 +89,17 @@ type fakeServer struct {
 	// is served with no `variants` key, like the runtime's own shape for a model
 	// that takes none.
 	catalogVariants map[string]map[string][]string
+	// catalogModalities, when non-nil, gives the input modalities GET
+	// /config/providers serves for a listed model: provider id to model id to
+	// the modalities it takes (muster #665). A model with no entry is served
+	// with no `modalities` key, like the runtime's own shape for a model whose
+	// modalities it did not name.
+	catalogModalities map[string]map[string][]string
+	// catalogContexts, when non-nil, gives the largest input in tokens GET
+	// /config/providers serves for a listed model: provider id to model id to
+	// the size (muster #665). A model with no entry is served with no `limit`
+	// key, like the runtime's own shape for a model whose size it did not name.
+	catalogContexts map[string]map[string]int
 
 	// config, when non-nil, is served by GET /config (the merged configuration);
 	// nil makes the endpoint 404, like a runtime without it. configStatus, when
@@ -906,6 +917,7 @@ func (f *fakeServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 func (f *fakeServer) handleProviders(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	catalog, status, defaults, variants := f.catalog, f.catalogStatus, f.catalogDefaults, f.catalogVariants
+	modalities, contexts := f.catalogModalities, f.catalogContexts
 	if len(f.catalogSeq) > 0 {
 		catalog = f.catalogSeq[0]
 		if len(f.catalogSeq) > 1 {
@@ -942,6 +954,12 @@ func (f *fakeServer) handleProviders(w http.ResponseWriter, r *http.Request) {
 					vs[name] = map[string]any{}
 				}
 				entry["variants"] = vs
+			}
+			if mods := modalities[id][m]; len(mods) > 0 {
+				entry["modalities"] = map[string]any{"input": mods}
+			}
+			if n := contexts[id][m]; n > 0 {
+				entry["limit"] = map[string]any{"context": n}
 			}
 			p.Models[m] = entry
 		}

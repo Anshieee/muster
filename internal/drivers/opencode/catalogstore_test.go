@@ -74,6 +74,16 @@ func unplantCatalog(t *testing.T, dir string) {
 // model takes (muster #657).
 func plantCatalogWithVariants(t *testing.T, dir string, providers map[string][]string, defaults map[string]string, variants map[string]map[string][]string) {
 	t.Helper()
+	plantCatalogWithFacts(t, dir, providers, defaults, variants, nil, nil)
+}
+
+// plantCatalogWithFacts is plantCatalog with the per-model facts the stand-in
+// serves: the reasoning-effort variants (muster #657), the input modalities and
+// the largest input in tokens (muster #665). A model with no entry for a fact is
+// served with no key for it, like the runtime's own shape for a model whose fact
+// it did not name.
+func plantCatalogWithFacts(t *testing.T, dir string, providers map[string][]string, defaults map[string]string, variants map[string]map[string][]string, modalities map[string]map[string][]string, contexts map[string]map[string]int) {
+	t.Helper()
 	type provider struct {
 		ID     string         `json:"id"`
 		Models map[string]any `json:"models"`
@@ -97,6 +107,12 @@ func plantCatalogWithVariants(t *testing.T, dir string, providers map[string][]s
 					vs[name] = map[string]any{}
 				}
 				entry["variants"] = vs
+			}
+			if mods := modalities[p][m]; len(mods) > 0 {
+				entry["modalities"] = map[string]any{"input": mods}
+			}
+			if n := contexts[p][m]; n > 0 {
+				entry["limit"] = map[string]any{"context": n}
 			}
 			models[m] = entry
 		}
@@ -632,5 +648,43 @@ func TestCatalogStore_EffortValuesSurviveARestart(t *testing.T) {
 	}
 	if got, ok := again.Efforts["openai/gpt-b"]; !ok || len(got) != 0 {
 		t.Errorf("openai/gpt-b efforts after a restart = %v (present %v), want present and empty", got, ok)
+	}
+}
+
+// muster #665: the input modalities and the largest input (context) a model
+// takes survive the stored catalog, so a restart still reports them without a
+// fresh read — and a model the runtime named none for is absent, which a client
+// reads as "not known", never as "takes no image" or "no limit".
+func TestCatalogStore_InputAndContextSurviveARestart(t *testing.T) {
+	state := t.TempDir()
+	_, root := stateLayout(state)
+	plantCatalogWithFacts(t, root,
+		map[string][]string{"openai": {"gpt-a", "gpt-b"}},
+		map[string]string{"openai": "gpt-a"},
+		nil,
+		map[string]map[string][]string{"openai": {"gpt-a": {"text", "image"}}},
+		map[string]map[string]int{"openai": {"gpt-a": 200000}})
+
+	d := catalogDriver(t, state)
+	waitFor(t, "the start-up read to list the models", func() bool { return d.Models().Source == fleet.ModelsFromRuntime })
+	refreshed(t, d)
+	if err := d.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	unplantCatalog(t, root)
+
+	again := storedDriver(t, state).Models()
+	wantIDs(t, "after a restart", again, "openai/gpt-a", "openai/gpt-b")
+	if got := again.Input["openai/gpt-a"]; len(got) != 2 || got[0] != "text" || got[1] != "image" {
+		t.Errorf("openai/gpt-a input after a restart = %v, want [text image]", got)
+	}
+	if got, ok := again.Input["openai/gpt-b"]; ok {
+		t.Errorf("openai/gpt-b input after a restart = %v present, want absent — the runtime named none", got)
+	}
+	if got, ok := again.Context["openai/gpt-a"]; !ok || got != 200000 {
+		t.Errorf("openai/gpt-a context after a restart = %d (present %v), want 200000", got, ok)
+	}
+	if got, ok := again.Context["openai/gpt-b"]; ok {
+		t.Errorf("openai/gpt-b context after a restart = %d present, want absent — the runtime named none", got)
 	}
 }
