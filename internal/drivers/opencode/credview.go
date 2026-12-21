@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -189,7 +190,17 @@ func (d *Driver) envCredentials() []fleet.RuntimeCredential {
 		if linked[e.Name] {
 			row.Source = fleet.SourceLinked
 		}
-		if st, why := sessionenv.CheckFile(e.FromFile); st != sessionenv.FileUsable {
+		if sessionenv.TemplatedFromFile(e.FromFile) {
+			// A templated entry names one file per agent (muster #647), so
+			// reading the raw fromFile would find no file at all and report a
+			// key that is present for some agent as missing. The provider is
+			// usable when ANY agent's file is: the row is of the runtime, and a
+			// session in the entry's scope gets that agent's key.
+			if why, usable := templatedKeyReason(e); !usable {
+				row.State = fleet.CredentialDegraded
+				row.Reason = why
+			}
+		} else if st, why := sessionenv.CheckFile(e.FromFile); st != sessionenv.FileUsable {
 			row.State = fleet.CredentialDegraded
 			row.Reason = keyFileReason(e, st, why, linked[e.Name])
 		}
@@ -227,4 +238,34 @@ func keyFileReason(e sessionenv.Entry, st sessionenv.FileState, why string, link
 		return reason + "; a create is refused until an operator repairs it"
 	}
 	return reason + "; sessions start without it"
+}
+
+// templatedKeyReason is keyFileReason for an entry whose fromFile carries the
+// {agent} placeholder (muster #647): the provider is usable when any agent's
+// file is, and when none is, the sentence names no path and none of the value.
+// It is the entry's own variable name and, at most, the agent names the
+// placeholder took.
+func templatedKeyReason(e sessionenv.Entry) (reason string, usable bool) {
+	suffix := ""
+	if e.Required {
+		suffix = "; a create is refused until an operator repairs it"
+	}
+	findings := sessionenv.AgentFiles(e.FromFile)
+	if findings == nil {
+		return "the key files templated for " + e.Name + " cannot be listed on this machine" + suffix, false
+	}
+	var unusable []string
+	for _, f := range findings {
+		if f.State == sessionenv.FileUsable {
+			return "", true
+		}
+		if f.State == sessionenv.FileUnusable {
+			unusable = append(unusable, f.Agent)
+		}
+	}
+	if len(unusable) > 0 {
+		return "every key file templated for " + e.Name + " is unusable (" +
+			strings.Join(unusable, ", ") + ")" + suffix, false
+	}
+	return "no key file templated for " + e.Name + " is present on this machine yet" + suffix, false
 }

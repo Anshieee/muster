@@ -27,6 +27,9 @@ func TestCheckSessionEnvFiles(t *testing.T) {
 	// Two lines that are not one JSON document: a pretty-printed one is compacted and used (#534).
 	pretty := write("pretty", "{\n  \"agent\": {}\n} x\n")
 	good := write("good", "one-line")
+	// Agent files for a templated entry (muster #647): one fine, one empty.
+	write("alpha.key", "one-line")
+	write("beta.key", "")
 
 	cases := []struct {
 		name       string
@@ -56,6 +59,20 @@ func TestCheckSessionEnvFiles(t *testing.T) {
 			entries: []map[string]any{entry("REQ_VAR", pretty, true)}, wantRow: false},
 		{name: "an entry that reads the session's identity has no file",
 			entries: []map[string]any{{"name": "ID_VAR", "fromSession": "id"}}, wantRow: false},
+		// muster #647: a templated entry has one file per agent, so the row
+		// counts them per file and names the agents, never the folder.
+		{name: "a templated entry counts its agent files and names the bad one",
+			entries: []map[string]any{entry("KEY_VAR", filepath.Join(dir, "{agent}.key"), false)},
+			wantRow: true, wantStatus: statusWarn,
+			summary: "2 agent file(s) across 1 templated sessionEnv entry(ies): 1 usable, 1 unusable",
+			detail:  "KEY_VAR: agent beta: file is empty"},
+		{name: "a templated entry with no file present passes",
+			entries: []map[string]any{entry("SPARE_VAR", filepath.Join(dir, "{agent}.none"), false)},
+			wantRow: true, wantStatus: statusPass,
+			summary: "none unusable"},
+		{name: "a templated entry whose placeholder is a directory component is left alone",
+			entries: []map[string]any{entry("NESTED_VAR", filepath.Join(dir, "{agent}", "key"), false)},
+			wantRow: false},
 		{name: "no entries, no row", entries: nil, wantRow: false},
 	}
 	for _, c := range cases {
