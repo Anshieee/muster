@@ -98,6 +98,13 @@ func (d *Driver) countOOMKills() (int64, bool) {
 // watchOOM notes the cgroup's OOM count at the server's start and, once the process is
 // gone, asks whether the kernel killed it for memory. Only isolated sessions with a
 // record are watched: a session with none could not be started again.
+//
+// It is the ONE place that decides whether a process that ended on SIGKILL was killed
+// for memory (muster #627). It arms srv.oomSettled before the server is tracked, and
+// its goroutine closes it once the decision is made, so watchExit and busSettled can
+// wait for that decision instead of racing it and announcing a death that was a stop.
+// A server this function does not watch is left with a nil channel, and the announcers
+// then do not wait.
 func (d *Driver) watchOOM(srv *server) {
 	if d.shared != nil || d.store == nil || srv == nil || srv.proc == nil {
 		return
@@ -106,7 +113,9 @@ func (d *Driver) watchOOM(srv *server) {
 	if !srv.oomBaseOK {
 		return // nothing to tell an OOM kill from another SIGKILL by
 	}
+	srv.oomSettled = make(chan struct{})
 	go func() {
+		defer close(srv.oomSettled)
 		<-srv.proc.done
 		if srv.stopping.Load() || srv.stoppedOnPurpose() || !srv.proc.killedBy(syscall.SIGKILL) {
 			return

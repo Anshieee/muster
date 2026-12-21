@@ -1097,8 +1097,15 @@ func (d *Driver) trackServer(s *server) bool {
 // the path through busSettled never doubles the event. A close, a park, a wedge and
 // the service stopping all set server.stopping, or the park/wedge note, before they
 // signal the process, so none of them reads as a death.
+//
+// muster #627: it waits for watchOOM's decision before it reads any of that. An OOM
+// kill parks the session, and the park has to be in place before this announces a
+// close; without the wait the two goroutines race and the close is sent first.
 func (d *Driver) watchExit(s *server) {
 	<-s.proc.done
+	if s.oomSettled != nil {
+		<-s.oomSettled
+	}
 	if s.stopping.Load() || s.stoppedOnPurpose() {
 		return
 	}
