@@ -227,10 +227,11 @@ func v2PromptOutsideAgents(t *testing.T) string {
 // v2WritePrompt is the first prompt: the file-writing tool, with its JSON
 // arguments naming an absolute path and the content to write. The stub parses the
 // JSON after `TOOL:write `, so the arguments reach the tool as the runtime means
-// them, not as one shell word.
+// them, not as one shell word. The path argument is `path` — the key the 2.6.6
+// runtime's own write tool reads (measured in the grade), not `filePath`.
 func v2WritePrompt(t *testing.T, path string) string {
 	t.Helper()
-	raw, err := json.Marshal(map[string]string{"filePath": path, "content": "arm-content"})
+	raw, err := json.Marshal(map[string]string{"path": path, "content": "arm-content"})
 	if err != nil {
 		t.Fatalf("marshal the write tool's arguments: %v", err)
 	}
