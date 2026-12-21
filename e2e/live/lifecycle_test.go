@@ -3,9 +3,7 @@
 package live
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -85,11 +83,31 @@ func (h *harness) runCase(st *cellState, id string) {
 	}
 	st.caseCreated = nil
 	st.caseSessions = append([]string(nil), st.sessions...)
+	st.notes = nil
 	before := st.usageSnapshot(h.ctx)
 	res := h.runner.Run(h.ctx, id, st.cell, func(ctx context.Context, attempt int) error {
 		return st.dispatch(ctx, id, attempt)
 	})
 	after := st.usageSnapshot(h.ctx)
+	switch res.Verdict.Kind {
+	case kit.KindPass:
+		// A pass can still have something to say: the notes reach the report
+		// as the reason, and a flaky pass keeps what went wrong first.
+		note := strings.Join(st.notes, "; ")
+		if res.Flaky {
+			note = joinReason(strings.Join(res.Reasons, "; "), note)
+		}
+		if note != "" {
+			res.Verdict.Reason = joinReason(res.Verdict.Reason, note)
+		}
+	case kit.KindFail:
+		// A failing case says more when the session is asked one more time: it
+		// separates "an assertion failed" from "the session is wedged". This
+		// only runs when the deadline has not passed.
+		if h.ctx.Err() == nil {
+			res.Verdict.Reason = joinReason(res.Verdict.Reason, st.followUp(h.ctx))
+		}
+	}
 	run := &cellRun{
 		cell:     st.cell,
 		sessions: append([]string(nil), st.caseSessions...),
@@ -97,6 +115,18 @@ func (h *harness) runCase(st *cellState, id string) {
 	}
 	h.record(run, res)
 	st.outcome[id] = res.Verdict.Kind
+}
+
+// joinReason appends a second reason to a first, keeping whichever is present.
+func joinReason(a, b string) string {
+	switch {
+	case b == "":
+		return a
+	case a == "":
+		return b
+	default:
+		return a + "; " + b
+	}
 }
 
 // cellState is the state one cell's cases share: the session created at L1, its
@@ -129,7 +159,10 @@ type cellState struct {
 	procsSeen bool
 	probeErr  error
 
-	turns501 bool // the runtime answered 501 to turns; use the record instead
+	// notes collects things a passing case wants to say — a switch-back that
+	// was skipped, a follow-up that proved the session was still alive. They
+	// reach the report as the case's reason without turning it red.
+	notes []string
 
 	outcome  map[string]kit.Kind // case id → verdict kind
 	closedID string              // a session L8 closed, for its retry path
@@ -219,7 +252,7 @@ func (st *cellState) create(ctx context.Context, opts kit.CreateOpts, onErr func
 		if onErr != nil {
 			return onErr(err)
 		}
-		return createErr(err)
+		return st.createErr(err)
 	}
 	st.sess = sess
 	st.h.registerSession(sess)
@@ -349,23 +382,18 @@ func (st *cellState) passed(id string) bool {
 }
 
 // takeCursor reads the turns cursor a later poll uses as `since`. A runtime
-// that answers 501 is remembered so the reply wait switches to the record.
+// that offers no turn stream answers 501; the wait then falls back to the
+// record on its own, so the cursor stays empty.
 func (st *cellState) takeCursor(ctx context.Context) string {
 	id := st.id()
 	if id == "" {
 		return ""
 	}
 	t, status, err := st.readTurns(ctx, id, "")
-	if err != nil {
+	if err != nil || status != 200 || t == nil {
 		return ""
 	}
-	if status == 200 && t != nil {
-		return t.Next
-	}
-	if status == 501 {
-		st.turns501 = true
-	}
-	return ""
+	return t.Next
 }
 
 // readTurns reads a session's turns directly, so a non-200 status is visible
@@ -389,8 +417,8 @@ func (st *cellState) readTurns(ctx context.Context, id, since string) (*kit.Turn
 	return &t, resp.Status, nil
 }
 
-// recordBody reads a session's raw record, because the 501/403 that means
-// "unsupported here" must be told from a real failure.
+// recordBody reads a session's raw record, because the 501/401 that means
+// "unsupported here" or "refused" must be told from a real failure.
 func (st *cellState) recordBody(ctx context.Context) ([]byte, int, error) {
 	resp, err := st.h.entry.Get(ctx, sessionPath(st.cell.Target, st.id())+"/record")
 	if err != nil {
@@ -418,81 +446,65 @@ func (st *cellState) ask(ctx context.Context, text, want string) error {
 	return st.awaitReply(ctx, since, sentAt, want)
 }
 
-// awaitReply polls the session's turns until a turn holds want. A runtime with
-// no turn stream falls back to the raw record; a 409 cursor is reset.
+// awaitReply waits for the session's reply in the shared kit, which owns the
+// turns/record fallback, the 404 retry and the 409 cursor reset. Keeping the
+// wait in the kit is what lets hermetic tests exercise it; the suite only
+// supplies the cell. On a relayed call a refused grant skips there.
 func (st *cellState) awaitReply(ctx context.Context, since string, sentAt time.Time, want string) error {
-	deadline := time.Now().Add(replyTimeout)
-	for {
-		if st.turns501 {
-			return st.awaitRecord(ctx, want)
-		}
-		t, status, err := st.readTurns(ctx, st.id(), since)
-		switch {
-		case err != nil:
-			// Transient; retry until the deadline.
-		case status == 200:
-			if replySeen(t, since, sentAt, want) {
-				return nil
-			}
-		case status == 501:
-			st.turns501 = true
-			continue
-		case status == 409:
-			since = ""
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("no reply containing %q within %s", want, replyTimeout)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(2 * time.Second):
-		}
-	}
+	return st.h.sessions.AwaitReply(ctx, kit.AwaitOpts{
+		Machine: st.cell.Target,
+		ID:      st.id(),
+		Since:   since,
+		SentAt:  sentAt,
+		Want:    want,
+		Timeout: replyTimeout,
+		Relayed: st.relayed(),
+	})
 }
 
-// replySeen reports whether the turns hold want. Without a cursor, only turns
-// newer than the send count; with one, the runtime's own cursor is trusted.
-func replySeen(turns *kit.Turns, since string, sentAt time.Time, want string) bool {
-	if turns == nil {
-		return false
-	}
-	if since == "" {
-		for _, text := range kit.TurnsFor(turns, sentAt) {
-			if strings.Contains(text, want) {
-				return true
-			}
-		}
-		return false
-	}
-	return kit.ReplyContains(turns, want)
+// relayed reports whether this cell's calls go through a peer. On the entry the
+// service is local; everywhere else the fleet relays, and a refused grant is the
+// peer's business, not this run's.
+func (st *cellState) relayed() bool {
+	return st.cell.Target != st.h.entryID
 }
 
-// awaitRecord is the fallback when the runtime has no turn stream: the sent
-// token must appear in the raw record. If the record is also unsupported, the
-// case skips with both statuses named.
-func (st *cellState) awaitRecord(ctx context.Context, want string) error {
-	deadline := time.Now().Add(replyTimeout)
-	for {
-		body, status, err := st.recordBody(ctx)
-		switch {
-		case err != nil:
-		case status == 200:
-			if bytes.Contains(body, []byte(want)) {
-				return nil
-			}
-		case status == 403 || status == 501:
-			return kit.Skipf("turns and record both unavailable: %d", status)
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("no record containing %q within %s", want, replyTimeout)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(2 * time.Second):
-		}
+// note records something a passing case wants to say. It reaches the report as
+// the case's reason without turning the case red.
+func (st *cellState) note(format string, args ...any) {
+	st.notes = append(st.notes, fmt.Sprintf(format, args...))
+}
+
+// followUp is what a failed case does next: if the session is still alive, send
+// one more prompt so the report can say whether the session itself answered at
+// all. That separates "this case's assertion failed" from "the session is
+// wedged". The result is a sentence folded into the case's reason, never a
+// verdict of its own.
+func (st *cellState) followUp(ctx context.Context) string {
+	id := st.id()
+	if id == "" {
+		return ""
 	}
+	sess, err := st.h.sessions.Get(ctx, st.cell.Target, id)
+	if err != nil {
+		return fmt.Sprintf("follow-up: session not readable: %v", err)
+	}
+	switch sess.State.Status {
+	case "closed", "exited", "failed":
+		return fmt.Sprintf("follow-up: session is %s", sess.State.Status)
+	}
+	nonce := kit.Nonce()
+	rec, err := st.h.sessions.Send(ctx, st.cell.Target, id, "Reply with exactly: "+nonce)
+	if err != nil {
+		return fmt.Sprintf("follow-up: send failed: %v", err)
+	}
+	if err := checkReceipt(rec); err != nil {
+		return fmt.Sprintf("follow-up: %v", err)
+	}
+	if err := st.awaitReply(ctx, "", time.Now(), nonce); err != nil {
+		return fmt.Sprintf("follow-up: %v", err)
+	}
+	return "follow-up: the session still answered a fresh prompt"
 }
 
 // captureProcs remembers whether a runtime process has been seen under the
@@ -555,32 +567,105 @@ func (st *cellState) usageSnapshot(ctx context.Context) map[string]kit.Usage {
 	return out
 }
 
-// switchHalf tries two of a switch's advertised values. It returns whether the
-// switch worked and, when it did not, a reason to skip with.
+// switchHalf exercises one switch (model or effort): it reads the value the
+// session is using, switches to a different advertised value, polls until the
+// session reads that value back, then switches back to where it started. A
+// runtime that offers no other value leaves the half unrun; a switch accepted
+// but never observed is a failure, because the service then claimed an effect
+// it did not have. When the starting value was never reported, the switch back
+// is skipped and said so rather than guessed.
 func (st *cellState) switchHalf(ctx context.Context, id, kind string, g kit.Grant, values []string) (bool, string, error) {
 	if err := st.requireGrant(g); err != nil {
 		return false, kind + ": grant missing", nil
 	}
-	if len(values) < 2 {
-		return false, kind + ": no values offered", nil
+	sess, err := st.h.sessions.Get(ctx, st.cell.Target, id)
+	if err != nil {
+		return false, "", fmt.Errorf("read applied %s: %w", kind, err)
 	}
-	for _, v := range values[:2] {
-		resp, err := st.h.entry.Post(ctx, sessionPath(st.cell.Target, id)+"/"+kind, map[string]any{kind: v})
-		if err != nil {
-			return false, "", err
+	start := applied(sess, kind)
+	target := ""
+	for _, v := range values {
+		if v != start {
+			target = v
+			break
 		}
-		switch resp.Status {
-		case 200:
-			// accepted
-		case 403, 501:
-			return false, kind + ": " + bodyReason(resp.Body), nil
-		case 400:
-			return false, "", fmt.Errorf("%s %q: %s", kind, v, bodyReason(resp.Body))
-		default:
-			return false, "", fmt.Errorf("%s %q: unexpected status %d: %s", kind, v, resp.Status, bodyReason(resp.Body))
-		}
+	}
+	if target == "" {
+		return false, kind + ": no value other than the current one", nil
+	}
+	if why, err := st.switchTo(ctx, id, kind, target); err != nil {
+		return false, "", err
+	} else if why != "" {
+		return false, why, nil
+	}
+	if start == "" {
+		st.note("%s switch-back skipped: the starting %s was not reported", kind, kind)
+		return true, "", nil
+	}
+	if why, err := st.switchTo(ctx, id, kind, start); err != nil {
+		return false, "", err
+	} else if why != "" {
+		return false, "", fmt.Errorf("%s switch-back: %s", kind, why)
 	}
 	return true, "", nil
+}
+
+// switchTo sends one switch and waits for the session to read the value back.
+// A 501 means the runtime cannot switch at all, which leaves the half unrun
+// (the other half still gets its chance); a refused grant is a skip on a
+// relayed call and a failure on the entry; a value the allow-list itself
+// rejected is a real failure, because the advertised capability lied.
+func (st *cellState) switchTo(ctx context.Context, id, kind, value string) (string, error) {
+	resp, err := st.h.entry.Post(ctx, sessionPath(st.cell.Target, id)+"/"+kind, map[string]any{kind: value})
+	if err != nil {
+		return "", err
+	}
+	switch resp.Status {
+	case 200:
+	default:
+		if err := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); err != nil {
+			return "", err
+		}
+		if resp.Status == 501 {
+			return fmt.Sprintf("%s switch unsupported: %s", kind, kit.ErrorReason(resp.Body)), nil
+		}
+		return "", fmt.Errorf("%s %q: unexpected status %d: %s", kind, value, resp.Status, kit.ErrorReason(resp.Body))
+	}
+	return "", st.waitSwitch(ctx, id, kind, value)
+}
+
+// waitSwitch polls the session's applied value until it reads want.
+func (st *cellState) waitSwitch(ctx context.Context, id, kind, want string) error {
+	deadline := time.Now().Add(switchWait)
+	for {
+		sess, err := st.h.sessions.Get(ctx, st.cell.Target, id)
+		if err == nil && applied(sess, kind) == want {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			got := "<unreadable>"
+			if err == nil {
+				got = fmt.Sprintf("%q", applied(sess, kind))
+			}
+			return fmt.Errorf("%s did not become %q within %s (read %s)", kind, want, switchWait, got)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// applied reads the value a session reports for one switch.
+func applied(sess *kit.Session, kind string) string {
+	switch kind {
+	case "model":
+		return sess.Model
+	case "effort":
+		return sess.Effort
+	}
+	return ""
 }
 
 // l1 creates the cell's session and proves the create is idempotent: the same
@@ -629,10 +714,11 @@ func (st *cellState) l2(ctx context.Context) error {
 	switch resp.Status {
 	case 200, 501:
 		return nil
-	case 403:
-		return kit.Skipf("environment refused: %s", bodyReason(resp.Body))
 	default:
-		return fmt.Errorf("environment: unexpected status %d: %s", resp.Status, bodyReason(resp.Body))
+		if err := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); err != nil {
+			return err
+		}
+		return fmt.Errorf("environment: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
 	}
 }
 
@@ -649,7 +735,9 @@ func (st *cellState) l3(ctx context.Context) error {
 	return st.reply(ctx, st.nonce2)
 }
 
-// l4 checks the raw record holds both sent tokens.
+// l4 checks the raw record holds both sent tokens in a user entry and an
+// assistant entry. The prompt itself puts each token in the user entry, so only
+// a matching assistant entry proves the reply came back.
 func (st *cellState) l4(ctx context.Context) error {
 	if err := st.requireGrant(kit.GrantRecord); err != nil {
 		return err
@@ -665,16 +753,16 @@ func (st *cellState) l4(ctx context.Context) error {
 	case 200:
 	case 501:
 		return kit.Skip{Reason: "record unsupported here"}
-	case 403:
-		return kit.Skipf("record refused: %s", bodyReason(body))
 	default:
-		return fmt.Errorf("record: unexpected status %d", status)
+		if err := kit.GrantRefusal(status, body, st.relayed()); err != nil {
+			return err
+		}
+		return fmt.Errorf("record: unexpected status %d: %s", status, kit.ErrorReason(body))
 	}
-	if !bytes.Contains(body, []byte(st.nonce1)) {
-		return errors.New("record does not hold the first sent token")
-	}
-	if !bytes.Contains(body, []byte(st.nonce2)) {
-		return errors.New("record does not hold the second sent token")
+	for _, nonce := range []string{st.nonce1, st.nonce2} {
+		if !kit.RecordHolds(body, nonce) {
+			return fmt.Errorf("record does not hold %s in both a user and an assistant entry", nonce)
+		}
 	}
 	return nil
 }
@@ -691,7 +779,7 @@ func (st *cellState) l5a(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := renameVerdict(resp); err != nil {
+	if err := renameVerdict(resp, st.relayed()); err != nil {
 		return err
 	}
 	if _, err := st.h.sessions.Get(ctx, st.cell.Target, old); err == nil {
@@ -727,7 +815,7 @@ func (st *cellState) l5b(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := labelsVerdict(resp); err != nil {
+	if err := labelsVerdict(resp, st.relayed()); err != nil {
 		return err
 	}
 	var sess kit.Session
@@ -745,7 +833,7 @@ func (st *cellState) l5b(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := labelsVerdict(resp); err != nil {
+	if err := labelsVerdict(resp, st.relayed()); err != nil {
 		return err
 	}
 	if err := resp.Decode(&sess); err != nil {
@@ -783,6 +871,14 @@ func (st *cellState) l6(ctx context.Context) error {
 	if !modelRan && !effortRan {
 		return kit.Skipf("no switch to exercise: %s; %s", modelWhy, effortWhy)
 	}
+	// One half passing is enough for the case; say which half did not run so
+	// the report does not read as if both did.
+	if modelRan && !effortRan {
+		st.note("effort switch not exercised: %s", effortWhy)
+	}
+	if effortRan && !modelRan {
+		st.note("model switch not exercised: %s", modelWhy)
+	}
 	return nil
 }
 
@@ -807,10 +903,14 @@ func (st *cellState) l7(ctx context.Context) error {
 	}
 	switch resp.Status {
 	case 200, 202:
-	case 403, 409, 501:
-		return kit.Skipf("interrupt unavailable: %s", bodyReason(resp.Body))
 	default:
-		return fmt.Errorf("interrupt: unexpected status %d: %s", resp.Status, bodyReason(resp.Body))
+		if err := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); err != nil {
+			return err
+		}
+		if resp.Status == 409 || resp.Status == 501 {
+			return kit.Skipf("interrupt unavailable: %s", kit.ErrorReason(resp.Body))
+		}
+		return fmt.Errorf("interrupt: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
 	}
 	if _, err := st.h.sessions.WaitState(ctx, st.cell.Target, id, idle, startTimeout); err != nil {
 		return err
@@ -861,10 +961,11 @@ func (st *cellState) checkClosedListing(ctx context.Context, id string) error {
 	case 200:
 	case 501:
 		return kit.Skip{Reason: "closed listing unsupported here"}
-	case 403:
-		return kit.Skipf("closed listing refused: %s", bodyReason(resp.Body))
 	default:
-		return fmt.Errorf("closed listing: unexpected status %d: %s", resp.Status, bodyReason(resp.Body))
+		if err := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); err != nil {
+			return err
+		}
+		return fmt.Errorf("closed listing: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
 	}
 	var list kit.SessionList
 	if err := resp.Decode(&list); err != nil {
@@ -897,7 +998,14 @@ func (st *cellState) l10(ctx context.Context) error {
 	if !st.procsSeen {
 		return kit.Skip{Reason: "no process was ever seen in the session directory"}
 	}
-	deadline := time.Now().Add(closeWait)
+	return st.waitNoProcs(ctx, closeWait)
+}
+
+// waitNoProcs polls the cell's directory until no process is under it, which is
+// what proves a close reaped the runtime. L10 uses it for the session it closed,
+// and L9 for the resumed session it closed itself.
+func (st *cellState) waitNoProcs(ctx context.Context, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
 	for {
 		procs, err := st.host.ProcsUnder(st.dir)
 		if err != nil {
@@ -917,6 +1025,12 @@ func (st *cellState) l10(ctx context.Context) error {
 	}
 }
 
+// probeAvailable reports whether the process probe can be trusted here: a host
+// we can act on, a per-session directory, and a probe that worked at least once.
+func (st *cellState) probeAvailable() bool {
+	return st.hostKnown && st.perSession && st.probeErr == nil && st.haveProcs
+}
+
 // l9 resumes the cell's conversation in a new session and requires the token
 // L3 was asked to repeat, then closes the new session.
 func (st *cellState) l9(ctx context.Context) error {
@@ -926,7 +1040,7 @@ func (st *cellState) l9(ctx context.Context) error {
 	if err := st.requireGrant(kit.GrantSend); err != nil {
 		return err
 	}
-	if err := st.create(ctx, kit.CreateOpts{Case: "L9", Attempt: st.attempt, Resume: st.convID}, resumeErr); err != nil {
+	if err := st.create(ctx, kit.CreateOpts{Case: "L9", Attempt: st.attempt, Resume: st.convID}, st.resumeErr); err != nil {
 		return err
 	}
 	id := st.id()
@@ -955,6 +1069,16 @@ func (st *cellState) l9(ctx context.Context) error {
 	st.caseCreated = removeString(st.caseCreated, id)
 	st.closedID = id
 	st.sess = nil
+	// A resumed session runs in the same directory as L1's, so closing it must
+	// reap its process too, not leave one for teardown to find. L10 has already
+	// proved the directory empty, so this re-check is about this close.
+	if st.probeAvailable() {
+		if err := st.waitNoProcs(ctx, closeWait); err != nil {
+			return fmt.Errorf("resumed session close: %w", err)
+		}
+	} else {
+		st.note("process re-check skipped: no usable process probe")
+	}
 	return nil
 }
 
@@ -980,30 +1104,6 @@ func sessionPath(machine kit.MachineID, id string) string {
 	return base + "/" + url.PathEscape(id)
 }
 
-// bodyReason reads the service's error message out of a body, falling back to
-// the raw text. The wire envelope is `{"error":{"kind":…,"message":…}}`.
-func bodyReason(body []byte) string {
-	var env struct {
-		Error struct {
-			Message string `json:"message"`
-			Kind    string `json:"kind"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(body, &env); err == nil {
-		if env.Error.Message != "" {
-			return env.Error.Message
-		}
-		if env.Error.Kind != "" {
-			return env.Error.Kind
-		}
-	}
-	s := strings.TrimSpace(string(body))
-	if len(s) > 200 {
-		s = s[:200] + "…"
-	}
-	return s
-}
-
 // checkReceipt accepts the outcomes that mean the input was taken.
 func checkReceipt(r *kit.Receipt) error {
 	if r == nil {
@@ -1019,63 +1119,76 @@ func checkReceipt(r *kit.Receipt) error {
 	}
 }
 
-// renameVerdict accepts a rename answer: 200/202 worked, 403/501 means the
-// fleet cannot rename and the case skips.
-func renameVerdict(resp *kit.Response) error {
+// renameVerdict accepts a rename answer: 200/202 worked, 501 means the fleet
+// cannot rename and the case skips. A refused grant skips on a relayed call and
+// fails on the entry.
+func renameVerdict(resp *kit.Response, relayed bool) error {
 	switch resp.Status {
 	case 200, 202:
 		return nil
-	case 403, 501:
-		return kit.Skipf("rename unavailable: %s", bodyReason(resp.Body))
+	case 501:
+		return kit.Skipf("rename unavailable: %s", kit.ErrorReason(resp.Body))
 	default:
-		return fmt.Errorf("rename: unexpected status %d: %s", resp.Status, bodyReason(resp.Body))
+		if err := kit.GrantRefusal(resp.Status, resp.Body, relayed); err != nil {
+			return err
+		}
+		return fmt.Errorf("rename: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
 	}
 }
 
-// labelsVerdict accepts a labels answer; 403/501 means the fleet cannot label.
-func labelsVerdict(resp *kit.Response) error {
+// labelsVerdict accepts a labels answer; 501 means the fleet cannot label.
+func labelsVerdict(resp *kit.Response, relayed bool) error {
 	switch resp.Status {
 	case 200:
 		return nil
-	case 403, 501:
-		return kit.Skipf("labels unavailable: %s", bodyReason(resp.Body))
+	case 501:
+		return kit.Skipf("labels unavailable: %s", kit.ErrorReason(resp.Body))
 	default:
-		return fmt.Errorf("labels: unexpected status %d: %s", resp.Status, bodyReason(resp.Body))
+		if err := kit.GrantRefusal(resp.Status, resp.Body, relayed); err != nil {
+			return err
+		}
+		return fmt.Errorf("labels: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
 	}
 }
 
-// createErr decides whether a refused create is a skip or a failure: a 501 or
-// 403 is the fleet saying it cannot, a 400 that names a credential is the
-// provider saying so; anything else is a real failure.
-func createErr(err error) error {
-	status, ok := statusOf(err)
-	if !ok {
+// createErr decides whether a refused create is a skip or a failure: a 501, or
+// a refused grant on a relayed call, is the fleet saying it cannot; a 400 that
+// names a credential is the provider saying so; anything else is a real
+// failure.
+func (st *cellState) createErr(err error) error {
+	var se *kit.StatusError
+	if !errors.As(err, &se) {
 		return err
 	}
-	reason := statusReason(err)
-	switch status {
+	switch se.Status {
 	case 501:
-		return kit.Skipf("create unsupported here: %s", reason)
-	case 403:
-		return kit.Skipf("create refused: %s", reason)
+		return kit.Skipf("create unsupported here: %s", kit.ErrorReason(se.Body))
 	case 400:
-		if credentialIsh(reason) {
+		if reason := kit.ErrorReason(se.Body); credentialIsh(reason) {
 			return kit.Skipf("create refused for a credential reason: %s", reason)
 		}
+		return err
+	}
+	if gerr := kit.GrantRefusal(se.Status, se.Body, st.relayed()); gerr != nil {
+		return gerr
 	}
 	return err
 }
 
-// resumeErr decides whether a refused resume is a skip: a 400, 403 or 501 means
-// the runtime cannot resume here, which is not this suite's failure.
-func resumeErr(err error) error {
-	status, ok := statusOf(err)
-	if !ok {
+// resumeErr decides whether a refused resume is a skip: a 501, or a refused
+// grant on a relayed call, means the runtime cannot resume here, which is not
+// this suite's failure. Every other status — including a 400 — is a real
+// failure.
+func (st *cellState) resumeErr(err error) error {
+	var se *kit.StatusError
+	if !errors.As(err, &se) {
 		return err
 	}
-	switch status {
-	case 400, 403, 501:
-		return kit.Skipf("resume not supported here: %s", statusReason(err))
+	if se.Status == 501 {
+		return kit.Skipf("resume not supported here: %s", kit.ErrorReason(se.Body))
+	}
+	if gerr := kit.GrantRefusal(se.Status, se.Body, st.relayed()); gerr != nil {
+		return gerr
 	}
 	return err
 }
@@ -1093,27 +1206,6 @@ func credentialIsh(s string) bool {
 		}
 	}
 	return false
-}
-
-// statusOf extracts the HTTP status a kit call answered with.
-func statusOf(err error) (int, bool) {
-	var se *kit.StatusError
-	if errors.As(err, &se) {
-		return se.Status, true
-	}
-	return 0, false
-}
-
-// statusReason renders a StatusError as its body reason, else its status.
-func statusReason(err error) string {
-	var se *kit.StatusError
-	if !errors.As(err, &se) {
-		return err.Error()
-	}
-	if r := bodyReason(se.Body); r != "" {
-		return r
-	}
-	return fmt.Sprintf("status %d", se.Status)
 }
 
 // procList names processes for a failure reason.

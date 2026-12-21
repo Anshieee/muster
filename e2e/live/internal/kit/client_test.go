@@ -116,3 +116,68 @@ func TestClientDecodesJSONReply(t *testing.T) {
 		t.Fatalf("Decode = %v %v", err, v)
 	}
 }
+
+func TestErrorKindAndReason(t *testing.T) {
+	body := []byte(`{"error":{"kind":"unauthorized","message":"grant missing: create"}}`)
+	if got := ErrorKind(body); got != ErrorUnauthorized {
+		t.Errorf("ErrorKind = %q, want %q", got, ErrorUnauthorized)
+	}
+	if got := ErrorReason(body); got != "grant missing: create" {
+		t.Errorf("ErrorReason = %q", got)
+	}
+	// A body with no message falls back to the kind, then to the raw text.
+	if got := ErrorReason([]byte(`{"error":{"kind":"not_found"}}`)); got != "not_found" {
+		t.Errorf("ErrorReason(kind only) = %q", got)
+	}
+	if got := ErrorReason([]byte(`plain text`)); got != "plain text" {
+		t.Errorf("ErrorReason(raw) = %q", got)
+	}
+	if got := ErrorKind([]byte(`not json`)); got != "" {
+		t.Errorf("ErrorKind(bad) = %q, want empty", got)
+	}
+	long := ErrorReason([]byte(strings.Repeat("x", 500)))
+	if len(long) > 203 || !strings.HasSuffix(long, "…") {
+		t.Errorf("ErrorReason did not cap a long body: %d bytes %q", len(long), long[len(long)-3:])
+	}
+}
+
+func TestGrantRefusal(t *testing.T) {
+	body := []byte(`{"error":{"kind":"unauthorized","message":"grant missing: relay"}}`)
+
+	// A relayed refusal is a Skip carrying the service's message.
+	err := GrantRefusal(401, body, true)
+	if err == nil {
+		t.Fatalf("relayed 401 was not classified")
+	}
+	sk, ok := Skipped(err)
+	if !ok {
+		t.Fatalf("relayed 401 should skip, got %T: %v", err, err)
+	}
+	if !strings.Contains(sk.Reason, "grant missing: relay") {
+		t.Fatalf("skip reason = %q, want the service's message", sk.Reason)
+	}
+
+	// The entry's own refusal is a plain error, so the case fails.
+	err = GrantRefusal(401, body, false)
+	if err == nil {
+		t.Fatalf("entry 401 was not classified")
+	}
+	if _, ok := Skipped(err); ok {
+		t.Fatalf("entry 401 must not skip: %v", err)
+	}
+
+	// A 403 is accepted defensively, even with no parseable body.
+	if err := GrantRefusal(403, nil, true); err == nil {
+		t.Fatalf("a 403 was not classified")
+	}
+	// A kind of `unauthorized` at any status is a refusal.
+	if err := GrantRefusal(400, body, true); err == nil {
+		t.Fatalf("kind unauthorized at 400 was not classified")
+	}
+	// Anything else is not this helper's business.
+	for _, status := range []int{200, 400, 404, 409, 500, 501} {
+		if err := GrantRefusal(status, []byte(`{"error":{"kind":"invalid"}}`), true); err != nil {
+			t.Errorf("status %d wrongly classified: %v", status, err)
+		}
+	}
+}

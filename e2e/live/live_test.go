@@ -39,6 +39,9 @@ const (
 	replyTimeout = 120 * time.Second
 	// closeWait is how long a closed session's processes may take to exit.
 	closeWait = 10 * time.Second
+	// switchWait is how long a session may take to report a switched
+	// model/effort as applied.
+	switchWait = 30 * time.Second
 )
 
 // liveHarness is built once by TestMain and driven by TestLive. TestMain is the

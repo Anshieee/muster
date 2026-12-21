@@ -133,3 +133,20 @@ func TestMarkdownOrdersXPassBeforeFail(t *testing.T) {
 		t.Fatalf("xpass should come before fail:\n%s", md)
 	}
 }
+
+func TestMarkdownShowsPassNotes(t *testing.T) {
+	r := &Report{RunID: "r", Tier: "smoke"}
+	r.AddCase(CaseReport{ID: "L6", Entry: "machine-a", Machine: "machine-a",
+		Runtime: "claude-code", Kind: string(KindPass),
+		Reason: "effort switch not exercised: no value other than the current one"})
+	r.AddCase(CaseReport{ID: "L1", Entry: "machine-a", Machine: "machine-a",
+		Runtime: "claude-code", Kind: string(KindPass)})
+	md := r.Markdown(NewSanitizer(nil))
+	if !strings.Contains(md, "notes:") || !strings.Contains(md, "effort switch not exercised") {
+		t.Fatalf("a pass note was not rendered:\n%s", md)
+	}
+	// A note must not be mistaken for a failure.
+	if strings.Contains(md, "## fail (1)") {
+		t.Fatalf("a pass note landed in the fail section:\n%s", md)
+	}
+}

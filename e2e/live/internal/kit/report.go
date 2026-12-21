@@ -227,6 +227,15 @@ func (r *Report) Markdown(san *Sanitizer) string {
 	for _, k := range SortedKeys(byCell) {
 		fmt.Fprintf(&b, "- %s: %d\n", k, byCell[k])
 	}
+	// A pass can carry a reason: a switch-back that was skipped, a follow-up
+	// that kept the session alive. Those lines are not failures, so they live
+	// under the pass count rather than in a section of their own.
+	if noted := passNotes(r.Cases); len(noted) > 0 {
+		fmt.Fprintf(&b, "\nnotes:\n")
+		for _, c := range noted {
+			fmt.Fprintf(&b, "- %s/%s/%s — %s\n", c.ID, s(c.Machine), s(c.Runtime), s(c.Reason))
+		}
+	}
 	writeGrid(&b, s, r.Cases)
 	writeCoverage(&b, s, r.Cases)
 	writeUsage(&b, s, r.Sessions)
@@ -249,6 +258,17 @@ func (r *Report) Markdown(san *Sanitizer) string {
 		}
 	}
 	return b.String()
+}
+
+// passNotes are the passing cases that still carry a reason, in run order.
+func passNotes(cases []CaseReport) []CaseReport {
+	var out []CaseReport
+	for _, c := range cases {
+		if c.Kind == string(KindPass) && strings.TrimSpace(c.Reason) != "" {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func writeSection(b *strings.Builder, san func(string) string, title string, cases []CaseReport, kind Kind) {

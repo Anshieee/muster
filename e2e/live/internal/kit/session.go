@@ -2,6 +2,8 @@ package kit
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
@@ -53,6 +55,12 @@ type (
 		Labels       map[string]string `json:"labels"`
 		Conversation Conversation      `json:"conversation"`
 		State        State             `json:"state"`
+		// Model and Effort are the applied values — what the runtime is
+		// actually using — not an echo of what create or a switch requested.
+		// They are empty until the driver observed them, which is what lets
+		// L6 poll the session after a switch and prove the change happened.
+		Model  string `json:"model"`
+		Effort string `json:"effort"`
 	}
 
 	// SessionList is `GET /v1/sessions`.
@@ -482,4 +490,189 @@ func ReplyContains(t *Turns, text string) bool {
 		}
 	}
 	return false
+}
+
+// RecordHolds reports whether a raw record carries want in both a user entry
+// and an assistant entry. The prompt itself puts the token in the user entry,
+// so a check that searched the whole body would pass on the input alone; the
+// reply is the claim, and requiring an assistant entry is what proves it. A
+// body that is not the record shape can hold neither.
+func RecordHolds(body []byte, want string) bool {
+	var rec struct {
+		Messages []struct {
+			Role string `json:"role"`
+			Text string `json:"text"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &rec); err != nil {
+		return false
+	}
+	var user, assistant bool
+	for _, m := range rec.Messages {
+		if !strings.Contains(m.Text, want) {
+			continue
+		}
+		switch m.Role {
+		case "user":
+			user = true
+		case "assistant":
+			assistant = true
+		}
+	}
+	return user && assistant
+}
+
+// DefaultReplyTimeout bounds AwaitReply when the caller names none.
+const DefaultReplyTimeout = 2 * time.Minute
+
+// AwaitOpts is what AwaitReply needs to recognize one reply.
+type AwaitOpts struct {
+	Machine MachineID
+	ID      string
+	// Since is the turns cursor the wait trusts. Empty means match only turns
+	// newer than SentAt.
+	Since string
+	// SentAt is when the prompt was sent, used when Since is empty.
+	SentAt time.Time
+	// Want is the token the reply must contain.
+	Want string
+	// Timeout bounds the wait; zero means DefaultReplyTimeout.
+	Timeout time.Duration
+	// Poll is the pause between attempts; zero means 2s.
+	Poll time.Duration
+	// Relayed is set when the call goes through a peer: a refused grant skips
+	// with the service's message instead of failing (see GrantRefusal).
+	Relayed bool
+}
+
+// AwaitReply polls a session until a reply holds the token Want. It prefers the
+// turns stream and falls back to the raw record when a runtime answers 501; a
+// 404 is retried (a just-sent input may not be indexed yet) and a 409 resets
+// the cursor. The wait is deliberately here, in the service-free kit, so its
+// logic is exercised by hermetic tests rather than only vetted with the tagged
+// suite.
+func (s *Sessions) AwaitReply(ctx context.Context, o AwaitOpts) error {
+	if o.ID == "" {
+		return errors.New("AwaitReply: no session id")
+	}
+	if o.Timeout <= 0 {
+		o.Timeout = DefaultReplyTimeout
+	}
+	if o.Poll <= 0 {
+		o.Poll = 2 * time.Second
+	}
+	deadline := time.Now().Add(o.Timeout)
+	useRecord := false
+	since := o.Since
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if useRecord {
+			body, status, err := s.recordRaw(ctx, o.Machine, o.ID)
+			switch {
+			case err != nil:
+				// transitory; retry until the deadline
+			case status == 200:
+				if RecordHolds(body, o.Want) {
+					return nil
+				}
+			case status == 404:
+				// a just-closed or not-yet-indexed record; retry
+			case status == 501:
+				return Skipf("turns and record both unavailable: %d", status)
+			default:
+				if gerr := GrantRefusal(status, body, o.Relayed); gerr != nil {
+					return gerr
+				}
+				return fmt.Errorf("record: unexpected status %d: %s", status, ErrorReason(body))
+			}
+		} else {
+			turns, body, status, err := s.turnsRaw(ctx, o.Machine, o.ID, since)
+			switch {
+			case err != nil:
+				// transitory; retry until the deadline
+			case status == 200:
+				if replySeen(turns, since, o.SentAt, o.Want) {
+					return nil
+				}
+			case status == 404:
+				// retry
+			case status == 501:
+				// no turn stream here: switch to the record at once
+				useRecord = true
+				continue
+			case status == 409:
+				// the cursor is stale; drop it and match against SentAt
+				since = ""
+			default:
+				if gerr := GrantRefusal(status, body, o.Relayed); gerr != nil {
+					return gerr
+				}
+				return fmt.Errorf("turns: unexpected status %d: %s", status, ErrorReason(body))
+			}
+		}
+		if time.Now().After(deadline) {
+			what := "reply"
+			if useRecord {
+				what = "record"
+			}
+			return fmt.Errorf("no %s containing %q within %s", what, o.Want, o.Timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(o.Poll):
+		}
+	}
+}
+
+// replySeen reports whether the turns hold want. Without a cursor, only turns
+// newer than sentAt count; with one, the runtime's own cursor is trusted.
+func replySeen(turns *Turns, since string, sentAt time.Time, want string) bool {
+	if turns == nil {
+		return false
+	}
+	if since == "" {
+		for _, text := range TurnsFor(turns, sentAt) {
+			if strings.Contains(text, want) {
+				return true
+			}
+		}
+		return false
+	}
+	return ReplyContains(turns, want)
+}
+
+// turnsRaw reads a session's turns, returning the raw status so the wait can
+// tell a 200 from the 501 (no stream), 409 (stale cursor) and 404 (not indexed
+// yet) it must handle differently. The raw body comes back too, so a refusal
+// served with an unexpected status is still read as one by kind.
+func (s *Sessions) turnsRaw(ctx context.Context, machine MachineID, id, since string) (*Turns, []byte, int, error) {
+	u := sessionPath(machine, id) + "/turns"
+	if since != "" {
+		u += "?since=" + url.QueryEscape(since)
+	}
+	resp, err := s.Client.Get(ctx, u)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if resp.Status != 200 {
+		return nil, resp.Body, resp.Status, nil
+	}
+	var t Turns
+	if err := resp.Decode(&t); err != nil {
+		return nil, resp.Body, resp.Status, err
+	}
+	return &t, resp.Body, resp.Status, nil
+}
+
+// recordRaw reads a session's raw record, returning the raw status for the same
+// reason: 501 (no record) and a refused grant must be told from a real failure.
+func (s *Sessions) recordRaw(ctx context.Context, machine MachineID, id string) ([]byte, int, error) {
+	resp, err := s.Client.Get(ctx, sessionPath(machine, id)+"/record")
+	if err != nil {
+		return nil, 0, err
+	}
+	return resp.Body, resp.Status, nil
 }

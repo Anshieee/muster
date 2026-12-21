@@ -317,3 +317,209 @@ func TestRunStampTime(t *testing.T) {
 		t.Fatalf("bad stamp not zero")
 	}
 }
+
+func TestRecordHoldsNeedsBothRoles(t *testing.T) {
+	const tok = "abc123"
+	userOnly := []byte(`{"messages":[{"role":"user","text":"say abc123"}]}`)
+	if RecordHolds(userOnly, tok) {
+		t.Errorf("a token only in the user entry was accepted")
+	}
+	both := []byte(`{"messages":[{"role":"user","text":"say abc123"},{"role":"assistant","text":"abc123"}]}`)
+	if !RecordHolds(both, tok) {
+		t.Errorf("a token in both entries was rejected")
+	}
+	if RecordHolds(both, "absent") {
+		t.Errorf("an absent token was accepted")
+	}
+	if RecordHolds([]byte(`not json`), tok) {
+		t.Errorf("a non-record body was accepted")
+	}
+}
+
+// awaitFleet serves turns and record for an AwaitReply test. Each field decides
+// the answer for one request; a nil answer is a 404.
+type awaitFleet struct {
+	turnsStatus  int
+	turns        Turns
+	recordStatus int
+	recordBody   string
+}
+
+func (a awaitFleet) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/turns"):
+			if a.turnsStatus != 0 {
+				w.WriteHeader(a.turnsStatus)
+				if a.turnsStatus == 200 {
+					_ = json.NewEncoder(w).Encode(a.turns)
+				}
+				return
+			}
+			w.WriteHeader(404)
+		case strings.HasSuffix(r.URL.Path, "/record"):
+			w.WriteHeader(a.recordStatus)
+			if a.recordBody != "" {
+				_, _ = io.WriteString(w, a.recordBody)
+			}
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	return mux
+}
+
+func awaitSessions(t *testing.T, a awaitFleet) (*Sessions, func()) {
+	t.Helper()
+	srv := httptest.NewServer(a.handler())
+	return NewSessions(NewClient(srv.URL, "", time.Second), "run"), srv.Close
+}
+
+func TestAwaitReplyIgnoresAnOldNonce(t *testing.T) {
+	// The token is already in a turn that predates the prompt: matching it
+	// would make the wait pass before the input it is waiting on was answered.
+	sentAt := time.Date(2026, 12, 22, 6, 0, 0, 0, time.UTC)
+	s, done := awaitSessions(t, awaitFleet{
+		turnsStatus: 200,
+		turns:       Turns{Turns: []Turn{{At: "2026-12-22T05:00:00Z", Text: "old nonce"}}},
+	})
+	defer done()
+	err := s.AwaitReply(context.Background(), AwaitOpts{
+		Machine: "machine-a", ID: "s1", SentAt: sentAt, Want: "old nonce",
+		Timeout: 150 * time.Millisecond, Poll: 20 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatalf("an old turn satisfied the wait")
+	}
+	if _, ok := Skipped(err); ok {
+		t.Fatalf("a timeout must not skip: %v", err)
+	}
+}
+
+func TestAwaitReplyRetries404ThenSeesTheReply(t *testing.T) {
+	var calls int
+	sentAt := time.Date(2026, 12, 22, 6, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls < 3 {
+			w.WriteHeader(404)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(Turns{Turns: []Turn{
+			{At: "2026-12-22T06:00:01Z", Text: "echo good-nonce"},
+		}})
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "", time.Second), "run")
+	err := s.AwaitReply(context.Background(), AwaitOpts{
+		Machine: "machine-a", ID: "s1", SentAt: sentAt, Want: "good-nonce",
+		Timeout: 2 * time.Second, Poll: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("AwaitReply: %v", err)
+	}
+	if calls < 3 {
+		t.Fatalf("the wait stopped before the reply appeared (%d calls)", calls)
+	}
+}
+
+func TestAwaitReplyResetsAStaleCursor(t *testing.T) {
+	// With a cursor the runtime answers 409 until it is dropped; the reply then
+	// arrives. Dropping it must not lose the reply.
+	var calls int
+	sentAt := time.Date(2026, 12, 22, 6, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(409)
+			return
+		}
+		if r.URL.Query().Get("since") != "" {
+			t.Errorf("cursor was not dropped: %q", r.URL.RawQuery)
+		}
+		_ = json.NewEncoder(w).Encode(Turns{Turns: []Turn{
+			{At: "2026-12-22T06:00:01Z", Text: "reply good-nonce"},
+		}})
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "", time.Second), "run")
+	err := s.AwaitReply(context.Background(), AwaitOpts{
+		Machine: "machine-a", ID: "s1", Since: "stale", SentAt: sentAt, Want: "good-nonce",
+		Timeout: 2 * time.Second, Poll: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("AwaitReply: %v", err)
+	}
+}
+
+func TestAwaitReplyFallsBackToTheRecord(t *testing.T) {
+	s, done := awaitSessions(t, awaitFleet{
+		turnsStatus:  501,
+		recordStatus: 200,
+		recordBody:   `{"messages":[{"role":"user","text":"say n1"},{"role":"assistant","text":"n1"}]}`,
+	})
+	defer done()
+	err := s.AwaitReply(context.Background(), AwaitOpts{
+		Machine: "machine-a", ID: "s1", Want: "n1",
+		Timeout: 2 * time.Second, Poll: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("AwaitReply(record fallback): %v", err)
+	}
+}
+
+func TestAwaitReplyRecordNeedsAnAssistantEntry(t *testing.T) {
+	// The record holds only the input; without an assistant entry it is not a
+	// reply, so the wait must time out rather than pass on the prompt.
+	s, done := awaitSessions(t, awaitFleet{
+		turnsStatus:  501,
+		recordStatus: 200,
+		recordBody:   `{"messages":[{"role":"user","text":"say n1"}]}`,
+	})
+	defer done()
+	err := s.AwaitReply(context.Background(), AwaitOpts{
+		Machine: "machine-a", ID: "s1", Want: "n1",
+		Timeout: 150 * time.Millisecond, Poll: 20 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatalf("a record with no assistant entry satisfied the wait")
+	}
+}
+
+func TestAwaitReplyRelayedRefusalSkips(t *testing.T) {
+	body := `{"error":{"kind":"unauthorized","message":"grant missing: read"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "", time.Second), "run")
+
+	// Relayed: a refused grant skips with the service's message.
+	err := s.AwaitReply(context.Background(), AwaitOpts{
+		Machine: "machine-a", ID: "s1", Want: "x", Relayed: true,
+		Timeout: 500 * time.Millisecond, Poll: 10 * time.Millisecond,
+	})
+	if _, ok := Skipped(err); !ok {
+		t.Fatalf("relayed refusal should skip: %v", err)
+	}
+	// On the entry the same answer fails the case.
+	err = s.AwaitReply(context.Background(), AwaitOpts{
+		Machine: "machine-a", ID: "s1", Want: "x", Relayed: false,
+		Timeout: 500 * time.Millisecond, Poll: 10 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatalf("entry refusal was not an error")
+	}
+	if _, ok := Skipped(err); ok {
+		t.Fatalf("entry refusal must not skip: %v", err)
+	}
+}
+
+func TestAwaitReplyNoSession(t *testing.T) {
+	s := NewSessions(NewClient("http://127.0.0.1:1", "", time.Second), "run")
+	if err := s.AwaitReply(context.Background(), AwaitOpts{Want: "x"}); err == nil {
+		t.Fatalf("AwaitReply with no id did not error")
+	}
+}

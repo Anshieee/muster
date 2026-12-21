@@ -169,6 +169,74 @@ func (r *Response) AsStatusError() error {
 	return &StatusError{Status: r.Status, Body: r.Body}
 }
 
+// ErrorUnauthorized is the wire kind a refused grant carries. The service's
+// DefaultHTTPStatus has no 403 at all: a missing or denied grant is a 401 of
+// this kind, so a suite that only looks for 403 sees nothing.
+const ErrorUnauthorized = "unauthorized"
+
+// errorEnvelope is the service's error body, `{"error":{"kind":…,"message":…}}`.
+type errorEnvelope struct {
+	Error struct {
+		Kind    string `json:"kind"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// ErrorKind reads the error kind out of a body, or "" when the body is not the
+// service's envelope.
+func ErrorKind(body []byte) string {
+	var env errorEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		return ""
+	}
+	return env.Error.Kind
+}
+
+// ErrorReason reads the service's message out of a body, falling back to the
+// kind and then to a short, trimmed slice of the raw body. It never returns the
+// whole body: a reason travels into the public report, so it is capped.
+func ErrorReason(body []byte) string {
+	var env errorEnvelope
+	if err := json.Unmarshal(body, &env); err == nil {
+		if env.Error.Message != "" {
+			return env.Error.Message
+		}
+		if env.Error.Kind != "" {
+			return env.Error.Kind
+		}
+	}
+	s := strings.TrimSpace(string(body))
+	if len(s) > 200 {
+		s = s[:200] + "…"
+	}
+	return s
+}
+
+// GrantRefusal classifies an answer that could be a refused grant. It returns
+// nil when the answer is not one, so a caller keeps its own handling for every
+// other status. A refusal is a 401 (the service's status for kind
+// `unauthorized`, and its only one — there is no 403) or, defensively, a 403.
+//
+// On a relayed call — one that goes through a peer — a refusal skips the case
+// with the service's own message: the peer's grants are not this run's to fix,
+// and an `assumed` peer (one nobody read) must not read a refusal as a failure.
+// On the entry the same refusal is a plain error, because the entry's own grant
+// is the setup the run must hold; a case then fails, as it should.
+func GrantRefusal(status int, body []byte, relayed bool) error {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden &&
+		ErrorKind(body) != ErrorUnauthorized {
+		return nil
+	}
+	reason := ErrorReason(body)
+	if reason == "" {
+		reason = fmt.Sprintf("status %d", status)
+	}
+	if relayed {
+		return Skipf("grant refused: %s", reason)
+	}
+	return fmt.Errorf("grant refused: %s", reason)
+}
+
 func truncate(b []byte, n int) string {
 	if len(b) <= n {
 		return string(b)

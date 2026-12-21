@@ -429,8 +429,9 @@ func (h *harness) p5() {
 		}
 		it, ok := h.machineRow(id)
 		if !ok || it.Peer.Source == "assumed" {
-			// `assumed` means nobody read the peer: skip nothing, so a real
-			// 403 on the call itself decides.
+			// `assumed` means nobody read the peer: skip nothing, so a refused
+			// grant on the relayed call itself (a 401 of kind `unauthorized`)
+			// decides.
 			continue
 		}
 		g := kit.NewGrantSet(it.Peer.GrantsToMe)

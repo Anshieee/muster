@@ -45,8 +45,11 @@ machine:
     cases in `full`; a missing one skips just that case.
   - `record`, `rename` and `label` are needed for `L4`, `L5a` and `L5b`.
 - **The peer's principals.** The entry reads each peer's `grantsToMe` and only
-  trusts it when it is not `assumed`. A peer that has not listed the suite
-  principal, or has not been verified, has its cells skipped.
+  trusts it when it is not `assumed`. An `assumed` peer is one the entry could
+  not vouch for — not one that refused — so it skips nothing: the peer's calls
+  decide, and a relayed call whose grant is refused skips with the service's own
+  message. A peer that has listed the suite principal and is missing a core
+  grant has the cells that need it skipped.
 - **Same user as the service.** The scratch directories and the process probe
   read the service user's own processes; run it as that user.
 - **`ssh` to each peer** for the checks that look at a remote machine's
