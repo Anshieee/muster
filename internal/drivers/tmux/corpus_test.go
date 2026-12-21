@@ -81,6 +81,12 @@ type corpusObservation struct {
 	WantKind string `json:"wantKind,omitempty"`
 	// WantQuestion is compared as a string; a pointer so that "" can be asserted.
 	WantQuestion *string `json:"wantQuestion,omitempty"`
+	// WantQuestionPartial, when present, is what the observation's prompt must
+	// report as the question being only its tail (muster#581, #661). Absent
+	// means the case does not speak to it, like the other optional flags. A
+	// question the driver read whole is the negative control the review screen
+	// pins after #661 anchors at its opening rule.
+	WantQuestionPartial *bool `json:"wantQuestionPartial,omitempty"`
 	// WantPreviewPane is whether the prompt's options were drawn beside a
 	// preview pane — the fact that changes how it is answered.
 	WantPreviewPane *bool `json:"wantPreviewPane,omitempty"`
@@ -256,6 +262,13 @@ func TestCorpusReplaysToItsStatedState(t *testing.T) {
 					if gotQ != *obs.WantQuestion {
 						t.Errorf("observation %d (t+%ds): question = %q, want %q",
 							i, obs.AfterSeconds, gotQ, *obs.WantQuestion)
+					}
+				}
+				if obs.WantQuestionPartial != nil {
+					gotPartial := got.Prompt != nil && got.Prompt.QuestionPartial
+					if gotPartial != *obs.WantQuestionPartial {
+						t.Errorf("observation %d (t+%ds): questionPartial = %v, want %v (prompt: %+v)",
+							i, obs.AfterSeconds, gotPartial, *obs.WantQuestionPartial, got.Prompt)
 					}
 				}
 				if obs.WantPreviewPane != nil || obs.WantTab != nil {

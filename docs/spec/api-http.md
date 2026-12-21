@@ -3540,7 +3540,8 @@ opening rule is above the capture is still anchored by its footer: `question`
 keeps the rows from the top of the capture down to the options, bounded by the
 driver's question row limit from the options' side, with the runtime's hook
 settings hint row omitted. `questionPartial: true` reports that the top was cut
-off; absent means the driver did not report it as partial. Neither field is in
+off — above the capture, or by the driver's own row bound on a shape with no rule
+to anchor; absent means the driver did not report it as partial. Neither field is in
 `nonce`.
 
 Answer it with `{"choices": [...], "nonce": "..."}`: exactly the options that
@@ -3627,7 +3628,10 @@ divider itself is not part of the text. Its `kind` is `tool-permission` whether
 the runtime prints the option's apostrophe as ASCII or typographic. The text is
 the screen's, as every other `question` is: it is for showing to a person, and
 nothing here is a reason to match on it. `nonce` digests it, so two calls that
-share a leading word no longer share a nonce. A dialog with no divider reads as
+share a leading word no longer share a nonce. A dividerless dialog that opens
+with a rule is anchored at that rule, so its question is read whole rather than
+kept as only the rows nearest the options (muster issue #661); rows above the
+rule are not part of it. A dialog with neither a divider nor a rule reads as
 before. `GET …/turns` still carries no `pending` for this dialog; `question` is
 the only place the call is reported.
 
