@@ -57,96 +57,236 @@ type watchBackend interface {
 	close() error
 }
 
-// recordWatcher turns one backend's changed paths into a stream of paths on a
-// channel the stream's engine reads. It exists so the engine never blocks on a
-// syscall and so closing the watcher is one place: stop, wake, wait, release.
-type recordWatcher struct {
-	backend watchBackend
-	out     chan string
-	stop    chan struct{}
-	done    chan struct{}
-	once    sync.Once
+// watchHub is the ONE file-change backend a driver shares between all of its
+// event streams (#650, round 3).
+//
+// Why shared: the notification mechanism is a per-user resource with a small
+// limit (inotify instances: 128 by default), and a service with one stream per
+// open viewer would otherwise spend one instance per stream, taking a limit it
+// shares with every other program of the same user. So the hub builds a backend
+// when the first path is added, counts the users of each path, sends a change to
+// every stream that watches it, and closes the backend when the last stream
+// leaves.
+//
+// A failure to build the backend is returned to the caller, real error and all,
+// and NOT remembered: the next add tries again, so a machine that had no free
+// instance a minute ago gets its watch as soon as one is free. Only
+// errWatchUnsupported (a platform with no mechanism) is final, and that is the
+// stream's decision, not the hub's.
+type watchHub struct {
+	factory func() (watchBackend, error)
+
+	mu    sync.Mutex
+	subs  map[*recordWatcher]bool
+	paths map[string]map[*recordWatcher]bool
+	gen   *watchGen // the live backend, nil until the first add succeeds
 }
 
-// newRecordWatcher starts a watcher over a backend from factory. A nil factory
-// uses the platform's own backend (newWatchBackend). A factory that fails
-// leaves a watcher with no backend: add reports errWatchUnsupported and close
-// is a no-op, so the caller keeps the pass's fallback without special-casing.
-func newRecordWatcher(factory func() (watchBackend, error)) *recordWatcher {
+// watchGen is one backend and the goroutine that forwards its changes. A hub
+// builds a new generation after the last one was closed or failed.
+type watchGen struct {
+	backend watchBackend
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func newWatchHub(factory func() (watchBackend, error)) *watchHub {
 	if factory == nil {
 		factory = newWatchBackend
 	}
-	w := &recordWatcher{
-		out:  make(chan string, 128),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+	return &watchHub{
+		factory: factory,
+		subs:    map[*recordWatcher]bool{},
+		paths:   map[string]map[*recordWatcher]bool{},
 	}
-	if b, err := factory(); err == nil {
-		w.backend = b
-	}
-	go w.run()
+}
+
+// attach registers one stream's view of the hub. It builds nothing: the backend
+// is built by the first add, so a subscription that watches no record costs no
+// descriptor.
+func (h *watchHub) attach() *recordWatcher {
+	w := &recordWatcher{hub: h, pending: map[string]bool{}, sig: make(chan struct{}, 1)}
+	h.mu.Lock()
+	h.subs[w] = true
+	h.mu.Unlock()
 	return w
 }
 
-// run forwards changed paths until the watcher is closed. It is the only reader
-// of the backend, so the backend needs no lock of its own beyond protecting its
-// path tables against add/remove from the engine goroutine.
-func (w *recordWatcher) run() {
-	defer close(w.done)
-	if w.backend == nil {
+// add starts watching path for w. It always reaches the backend, even for a path
+// w already holds: a record replaced at the same path loses its kernel watch and
+// the backend's own add is what restores it (a no-op while the watch is live).
+func (h *watchHub) add(w *recordWatcher, path string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.subs[w] {
+		return errWatcherClosed
+	}
+	if h.gen == nil {
+		b, err := h.factory()
+		if err != nil {
+			return err
+		}
+		g := &watchGen{backend: b, stop: make(chan struct{}), done: make(chan struct{})}
+		h.gen = g
+		go h.forward(g)
+	}
+	if err := h.gen.backend.add(path); err != nil {
+		return err
+	}
+	if h.paths[path] == nil {
+		h.paths[path] = map[*recordWatcher]bool{}
+	}
+	h.paths[path][w] = true
+	return nil
+}
+
+// remove stops watching path for w, and releases it from the backend once no
+// stream watches it.
+func (h *watchHub) remove(w *recordWatcher, path string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.removeLocked(w, path)
+}
+
+func (h *watchHub) removeLocked(w *recordWatcher, path string) {
+	users := h.paths[path]
+	if !users[w] {
 		return
 	}
+	delete(users, w)
+	if len(users) == 0 {
+		delete(h.paths, path)
+		if h.gen != nil {
+			h.gen.backend.remove(path)
+		}
+	}
+}
+
+// detach removes w and everything it watched. The last stream out closes the
+// backend, so an idle service holds no notification instance at all.
+func (h *watchHub) detach(w *recordWatcher) {
+	h.mu.Lock()
+	if !h.subs[w] {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.subs, w)
+	for path := range h.paths {
+		h.removeLocked(w, path)
+	}
+	var g *watchGen
+	if len(h.subs) == 0 {
+		g, h.gen = h.gen, nil
+	}
+	h.mu.Unlock()
+	if g == nil {
+		return
+	}
+	// stop is closed before the wake, so the forwarder that the wake releases
+	// sees it. Not under mu: the forwarder takes mu to deliver.
+	close(g.stop)
+	g.backend.wake()
+	<-g.done
+	_ = g.backend.close()
+}
+
+// forward is the only reader of one backend generation. It hands each changed
+// path to every stream watching it.
+func (h *watchHub) forward(g *watchGen) {
+	defer close(g.done)
 	for {
-		paths, err := w.backend.wait()
-		if err != nil {
-			return
-		}
-		for _, p := range paths {
-			select {
-			case w.out <- p:
-			case <-w.stop:
-				return
-			}
-		}
+		paths, err := g.backend.wait()
 		select {
-		case <-w.stop:
+		case <-g.stop:
 			return
 		default:
 		}
-	}
-}
-
-// changes is the channel of changed paths the engine reads.
-func (w *recordWatcher) changes() <-chan string { return w.out }
-
-// add starts watching path.
-func (w *recordWatcher) add(path string) error {
-	if w.backend == nil {
-		return errWatchUnsupported
-	}
-	return w.backend.add(path)
-}
-
-// remove stops watching path.
-func (w *recordWatcher) remove(path string) {
-	if w.backend == nil {
-		return
-	}
-	w.backend.remove(path)
-}
-
-// close stops the forwarding goroutine and releases the backend. Idempotent.
-func (w *recordWatcher) close() error {
-	w.once.Do(func() {
-		close(w.stop)
-		if w.backend != nil {
-			w.backend.wake()
+		if err != nil {
+			h.fail(g, err)
+			return
 		}
-	})
-	<-w.done
-	if w.backend != nil {
-		return w.backend.close()
+		h.mu.Lock()
+		for _, p := range paths {
+			for w := range h.paths[p] {
+				w.push(p)
+			}
+		}
+		h.mu.Unlock()
 	}
+}
+
+// fail retires a backend whose wait broke. Every stream is told about every path
+// it held, so each re-syncs: the re-add builds a new backend, and the watches
+// come back without a restart.
+func (h *watchHub) fail(g *watchGen, err error) {
+	log.Printf("tmux: the record file-change watch stopped (%v); watches are re-added on the next change or pass", err)
+	h.mu.Lock()
+	if h.gen == g {
+		h.gen = nil
+	}
+	for path, users := range h.paths {
+		for w := range users {
+			w.push(path)
+		}
+	}
+	h.paths = map[string]map[*recordWatcher]bool{}
+	h.mu.Unlock()
+	_ = g.backend.close()
+}
+
+// errWatcherClosed is returned by a watch used after its stream closed it.
+var errWatcherClosed = errors.New("tmux: record watch is closed")
+
+// recordWatcher is one event stream's handle on the shared hub: its own set of
+// changed paths, so one slow stream never holds up another, and a path that
+// changes twice before the engine reads is reported once.
+type recordWatcher struct {
+	hub *watchHub
+
+	mu      sync.Mutex
+	pending map[string]bool
+	sig     chan struct{}
+}
+
+// newRecordWatcher builds a hub of its own over factory (nil: the platform's
+// backend) and attaches one handle. Tests use it for a watcher apart from a
+// driver.
+func newRecordWatcher(factory func() (watchBackend, error)) *recordWatcher {
+	return newWatchHub(factory).attach()
+}
+
+func (w *recordWatcher) push(path string) {
+	w.mu.Lock()
+	w.pending[path] = true
+	w.mu.Unlock()
+	select {
+	case w.sig <- struct{}{}:
+	default:
+	}
+}
+
+// ready signals that take has something. Lossless: a path is held in the set
+// until taken, so nothing is dropped however slowly the engine reads.
+func (w *recordWatcher) ready() <-chan struct{} { return w.sig }
+
+// take returns and clears the changed paths.
+func (w *recordWatcher) take() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]string, 0, len(w.pending))
+	for p := range w.pending {
+		out = append(out, p)
+	}
+	w.pending = map[string]bool{}
+	return out
+}
+
+func (w *recordWatcher) add(path string) error { return w.hub.add(w, path) }
+func (w *recordWatcher) remove(path string)    { w.hub.remove(w, path) }
+
+// close leaves the hub. Idempotent.
+func (w *recordWatcher) close() error {
+	w.hub.detach(w)
 	return nil
 }
 
@@ -229,6 +369,7 @@ func (s *eventStream) watchAdd(id, path string) {
 	if s.watchPaths[id] == nil {
 		s.watchPaths[id] = map[string]bool{}
 	}
+	s.watchWarned = false // a later failure is news again
 	s.watchPaths[id][path] = true
 	if s.pathSessions[path] == nil {
 		s.pathSessions[path] = map[string]bool{}
@@ -264,21 +405,23 @@ func (s *eventStream) dropWatches(id string) {
 }
 
 // ensureWatcher creates the watcher on first use, and reports whether a backend
-// is available. A platform with no notification mechanism sets watchFailed so
-// the stream stops trying and keeps the pass's fallback.
+// is available. A platform with no notification mechanism sets watchFailed (see
+// warnWatch) so the stream stops trying and keeps the pass's fallback; any other
+// failure is retried by the next sync.
 func (s *eventStream) ensureWatcher() bool {
 	if s.watchFailed {
 		return false
 	}
 	if s.watcher == nil {
-		s.watcher = newRecordWatcher(s.d.newWatch)
+		s.watcher = s.d.watchHubFor().attach()
 	}
 	return true
 }
 
-// warnWatch says once that a record watch could not be set up. An unsupported
-// platform is remembered, because retrying a mechanism that does not exist
-// would warn on every pass.
+// warnWatch says once, with the real error, that a record watch could not be set
+// up. Only an unsupported platform is remembered as final; any other failure (no
+// free notification instance, a path that vanished) is tried again on the next
+// pass and logged again only after a success has intervened.
 func (s *eventStream) warnWatch(err error) {
 	if errors.Is(err, errWatchUnsupported) {
 		s.watchFailed = true
@@ -290,4 +433,19 @@ func (s *eventStream) warnWatch(err error) {
 	log.Printf("tmux: cannot watch a record for file-change notifications (%v); "+
 		"session.record is emitted from the listing pass only, so a record that grows "+
 		"behind a static screen waits for the next repaint", err)
+}
+
+// watchHubFor is the driver's shared hub, created on first use. The factory is
+// read when a backend is built, not now, so an option applied after New still
+// takes effect.
+func (d *Driver) watchHubFor() *watchHub {
+	d.hubOnce.Do(func() {
+		d.watchHub = newWatchHub(func() (watchBackend, error) {
+			if d.newWatch == nil {
+				return newWatchBackend()
+			}
+			return d.newWatch()
+		})
+	})
+	return d.watchHub
 }

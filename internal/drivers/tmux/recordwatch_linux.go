@@ -23,9 +23,15 @@ import (
 // conversation being rotated in; IN_DELETE catches one going away. IN_IGNORED
 // is how the kernel says a watch was removed (its file was deleted), which this
 // backend reports like any other change so the stream can re-sync.
+//
+// IN_MOVE_SELF is the other half: a record renamed AWAY keeps its watch on the
+// old inode, and the kernel says nothing more, so a file recreated at the path
+// is never seen. On IN_MOVE_SELF the backend drops the watch and reports the
+// path, exactly as it does for IN_IGNORED, and the stream's re-add finds the new
+// file (#650).
 const recordWatchMask = uint32(syscall.IN_MODIFY | syscall.IN_CLOSE_WRITE |
 	syscall.IN_CREATE | syscall.IN_MOVED_TO | syscall.IN_MOVED_FROM |
-	syscall.IN_DELETE | syscall.IN_IGNORED)
+	syscall.IN_DELETE | syscall.IN_IGNORED | syscall.IN_MOVE_SELF)
 
 // inotifyBackend watches paths with one inotify instance and a wake pipe, both
 // watched by one epoll instance.
@@ -178,11 +184,16 @@ func (b *inotifyBackend) parse() ([]string, error) {
 
 		b.mu.Lock()
 		path, ok := b.wdPath[int(raw.Wd)]
-		if ok && raw.Mask&syscall.IN_IGNORED != 0 {
-			// The kernel removed the watch: its file is gone. Forget it here
-			// and report it, so the stream re-syncs and drops the path.
+		if ok && raw.Mask&(syscall.IN_IGNORED|syscall.IN_MOVE_SELF) != 0 {
+			// The kernel removed the watch (its file is gone), or the file it
+			// names was renamed away and the watch followed the old inode.
+			// Forget the path here and report it, so the stream re-syncs and
+			// re-adds whatever is at the path now.
 			delete(b.paths, path)
 			delete(b.wdPath, int(raw.Wd))
+			if raw.Mask&syscall.IN_IGNORED == 0 {
+				_, _ = syscall.InotifyRmWatch(b.fd, uint32(raw.Wd))
+			}
 		}
 		b.mu.Unlock()
 		if !ok || seen[path] {

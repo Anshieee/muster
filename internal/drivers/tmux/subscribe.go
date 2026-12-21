@@ -893,12 +893,12 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 		})
 	}
 
-	// watchChannel is the watcher's changed-path channel, or nil when no
-	// watcher exists yet: a receive on a nil channel blocks forever, so the
-	// engine simply never selects it until the first watch is added.
-	watchChannel := func() <-chan string {
+	// watchChannel is the watcher's ready signal, or nil when no watcher exists
+	// yet: a receive on a nil channel blocks forever, so the engine simply never
+	// selects it until the first watch is added.
+	watchChannel := func() <-chan struct{} {
 		if s.watcher != nil {
-			return s.watcher.changes()
+			return s.watcher.ready()
 		}
 		return nil
 	}
@@ -907,9 +907,11 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 	// the same noteRecord the pass uses, so the cursor and the "did it grow"
 	// question have one answer either way. Both run on this goroutine, so they
 	// own watchPending and watchArmed like the rest of run().
-	takeWatchPath := func(path string) {
-		for id := range s.pathSessions[path] {
-			watchPending[id] = true
+	takeWatchPaths := func() {
+		for _, path := range s.watcher.take() {
+			for id := range s.pathSessions[path] {
+				watchPending[id] = true
+			}
 		}
 		armWatch()
 	}
@@ -945,11 +947,11 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 					delete(settling, id)
 				}
 			}
-		case path := <-watchChannel():
+		case <-watchChannel():
 			// A watched record changed. Name the session(s) and coalesce a
 			// burst, apart from the listing pass — this is the whole point of
 			// the watch: no pass in between (#650).
-			takeWatchPath(path)
+			takeWatchPaths()
 			continue
 		case <-watchTick:
 			flushWatch()
@@ -995,8 +997,8 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 			case r := <-resC:
 				cur, err, listCost = r.cur, r.err, r.cost
 				break waiting
-			case path := <-watchChannel():
-				takeWatchPath(path)
+			case <-watchChannel():
+				takeWatchPaths()
 			case <-watchTick:
 				flushWatch()
 			}

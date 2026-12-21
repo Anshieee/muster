@@ -2,9 +2,11 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"os"
 	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,30 +26,58 @@ func watched(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no file-change backend on " + runtime.GOOS)
 	}
+	// A busy machine can have no notification instance free (the per-user limit
+	// is small). That is the machine, not the code: skip here and let a runner
+	// with free instances judge the live tests. The hub tests below inject their
+	// backends and never depend on this.
+	b, err := newWatchBackend()
+	if err != nil {
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOSPC) {
+			t.Skipf("no free file-change instance on this machine: %v", err)
+		}
+		t.Fatalf("newWatchBackend: %v", err)
+	}
+	_ = b.close()
 }
 
 // fakeWatchBackend is a watchBackend a test drives by hand, so the stream's
-// watch bookkeeping can be asserted without the OS.
+// watch bookkeeping can be asserted without the OS: it records what was added,
+// removed and closed, reports the paths a test hands to fire, and can fail its
+// next add.
 type fakeWatchBackend struct {
-	mu     sync.Mutex
-	added  []string
-	closed bool
-	stop   chan struct{}
-	wakeC  chan struct{}
+	mu      sync.Mutex
+	added   []string
+	removed []string
+	closed  bool
+	failAdd error
+	changed chan []string
+	stop    chan struct{}
+	wakeC   chan struct{}
 }
 
 func newFakeWatchBackend() *fakeWatchBackend {
-	return &fakeWatchBackend{stop: make(chan struct{}), wakeC: make(chan struct{}, 1)}
+	return &fakeWatchBackend{
+		changed: make(chan []string, 16),
+		stop:    make(chan struct{}),
+		wakeC:   make(chan struct{}, 1),
+	}
 }
 
 func (b *fakeWatchBackend) add(path string) error {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.failAdd != nil {
+		return b.failAdd
+	}
 	b.added = append(b.added, path)
-	b.mu.Unlock()
 	return nil
 }
 
-func (b *fakeWatchBackend) remove(path string) {}
+func (b *fakeWatchBackend) remove(path string) {
+	b.mu.Lock()
+	b.removed = append(b.removed, path)
+	b.mu.Unlock()
+}
 
 func (b *fakeWatchBackend) wait() ([]string, error) {
 	select {
@@ -55,8 +85,13 @@ func (b *fakeWatchBackend) wait() ([]string, error) {
 		return nil, nil
 	case <-b.wakeC:
 		return nil, nil
+	case p := <-b.changed:
+		return p, nil
 	}
 }
+
+// fire makes the backend report paths as changed, as the OS would.
+func (b *fakeWatchBackend) fire(paths ...string) { b.changed <- paths }
 
 func (b *fakeWatchBackend) wake() {
 	select {
@@ -75,11 +110,25 @@ func (b *fakeWatchBackend) close() error {
 	return nil
 }
 
+func (b *fakeWatchBackend) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
 func (b *fakeWatchBackend) addedPaths() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := make([]string, len(b.added))
 	copy(out, b.added)
+	return out
+}
+
+func (b *fakeWatchBackend) removedPaths() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]string, len(b.removed))
+	copy(out, b.removed)
 	return out
 }
 
@@ -385,11 +434,16 @@ func writeTempRecord(t *testing.T) string {
 
 func nextChangedPath(t *testing.T, w *recordWatcher, within time.Duration) (string, bool) {
 	t.Helper()
-	select {
-	case p := <-w.changes():
-		return p, true
-	case <-time.After(within):
-		return "", false
+	deadline := time.After(within)
+	for {
+		if got := w.take(); len(got) > 0 {
+			return got[0], true
+		}
+		select {
+		case <-w.ready():
+		case <-deadline:
+			return "", false
+		}
 	}
 }
 
@@ -400,9 +454,227 @@ func settleWatch(w *recordWatcher, quiet time.Duration) {
 	deadline := time.Now().Add(quiet)
 	for time.Now().Before(deadline) {
 		select {
-		case <-w.changes():
+		case <-w.ready():
+			w.take()
 			deadline = time.Now().Add(quiet)
 		case <-time.After(5 * time.Millisecond):
 		}
+	}
+}
+
+// Round 3 (the ruling on #650): one backend per driver, shared by every stream.
+// These four oracles use injected backends, so none of them depends on how many
+// notification instances the machine has free.
+
+// Several subscriptions on one hub open ONE backend, and a change to a shared
+// path reaches every one of them.
+func TestWatchHubSharesOneBackendAndFansOutAChange(t *testing.T) {
+	fb := newFakeWatchBackend()
+	var mu sync.Mutex
+	built := 0
+	h := newWatchHub(func() (watchBackend, error) {
+		mu.Lock()
+		built++
+		mu.Unlock()
+		return fb, nil
+	})
+	a, b, c := h.attach(), h.attach(), h.attach()
+	t.Cleanup(func() { _ = a.close(); _ = b.close(); _ = c.close() })
+
+	for _, w := range []*recordWatcher{a, b} {
+		if err := w.add("/rec/one"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.add("/rec/other"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got := built
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("three streams built %d backends, want one shared", got)
+	}
+
+	fb.fire("/rec/one")
+	for name, w := range map[string]*recordWatcher{"a": a, "b": b} {
+		if p, ok := nextChangedPath(t, w, 2*time.Second); !ok || p != "/rec/one" {
+			t.Fatalf("stream %s got (%q, %v), want /rec/one", name, p, ok)
+		}
+	}
+	if p, ok := nextChangedPath(t, c, 100*time.Millisecond); ok {
+		t.Fatalf("stream c, which does not watch /rec/one, was told about %q", p)
+	}
+}
+
+// Closing one subscription leaves the others watching; the backend closes with
+// the last one, and a path is released only when no stream still watches it.
+func TestWatchHubClosingOneLeavesTheOthersWatching(t *testing.T) {
+	fb := newFakeWatchBackend()
+	h := newWatchHub(func() (watchBackend, error) { return fb, nil })
+	a, b := h.attach(), h.attach()
+	for _, w := range []*recordWatcher{a, b} {
+		if err := w.add("/rec/shared"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_ = a.close()
+	if got := fb.removedPaths(); len(got) != 0 {
+		t.Fatalf("a path another stream still watches was released: %v", got)
+	}
+	if fb.isClosed() {
+		t.Fatal("the backend closed while a stream still used it")
+	}
+	fb.fire("/rec/shared")
+	if p, ok := nextChangedPath(t, b, 2*time.Second); !ok || p != "/rec/shared" {
+		t.Fatalf("the remaining stream got (%q, %v), want /rec/shared", p, ok)
+	}
+
+	_ = b.close()
+	if got := fb.removedPaths(); len(got) != 1 || got[0] != "/rec/shared" {
+		t.Fatalf("released paths = %v, want the shared path once", got)
+	}
+	if !fb.isClosed() {
+		t.Fatal("the last stream leaving did not close the backend")
+	}
+}
+
+// A backend that fails once with "too many open files" is tried again, and the
+// real error is what the caller sees — not "unsupported".
+func TestWatchHubRetriesABackendThatFailedForWantOfAnInstance(t *testing.T) {
+	fb := newFakeWatchBackend()
+	var mu sync.Mutex
+	calls := 0
+	h := newWatchHub(func() (watchBackend, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			return nil, syscall.EMFILE
+		}
+		return fb, nil
+	})
+	w := h.attach()
+	t.Cleanup(func() { _ = w.close() })
+
+	err := w.add("/rec/x")
+	if !errors.Is(err, syscall.EMFILE) {
+		t.Fatalf("first add = %v, want the real EMFILE", err)
+	}
+	if errors.Is(err, errWatchUnsupported) {
+		t.Fatal("a full instance table was reported as an unsupported platform")
+	}
+	if err := w.add("/rec/x"); err != nil {
+		t.Fatalf("the retry failed: %v", err)
+	}
+	fb.fire("/rec/x")
+	if p, ok := nextChangedPath(t, w, 2*time.Second); !ok || p != "/rec/x" {
+		t.Fatalf("after the retry got (%q, %v), want /rec/x", p, ok)
+	}
+}
+
+// The same through a stream: a subscription whose first backend build fails with
+// EMFILE does not give up (watchFailed stays false), and the next sync adds the
+// watch.
+func TestSubscribeRetriesTheWatchAfterATransientFailure(t *testing.T) {
+	rig := newRecordEventRig(t)
+	fb := newFakeWatchBackend()
+	var mu sync.Mutex
+	calls := 0
+	d := New("testbox",
+		withExec(rig.mux.exec),
+		withCtlDialer(rig.r.dial),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
+		WithRecordRoot(rig.root),
+		withWatchBackend(func() (watchBackend, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls++
+			if calls == 1 {
+				return nil, syscall.EMFILE
+			}
+			return fb, nil
+		}),
+	)
+	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{Sessions: []string{"alpha💬"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if s.(*eventStream).watchFailed {
+		t.Fatal("a full instance table made the stream give up on watching for good")
+	}
+
+	appendRecord(t, rig.path, user(t, 1, "a question after the failure", nil))
+	fire(rig.r.contentFor("alpha💬"), "output") // a pass re-syncs the watches
+	if _, ok := rig.nextRecordEvent(s, 3*time.Second); !ok {
+		t.Fatal("no event after the transient failure")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(fb.addedPaths()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(fb.addedPaths()) == 0 {
+		t.Fatal("the watch was never added once the backend could be built")
+	}
+}
+
+// A record renamed away and recreated at the same path is watched again. The
+// real inotify backend would lose it without IN_MOVE_SELF; this uses it live
+// where an instance is free, and the hub-level behaviour with the fake
+// regardless.
+func TestWatchHubReAddsAPathAfterTheBackendDroppedIt(t *testing.T) {
+	fb := newFakeWatchBackend()
+	h := newWatchHub(func() (watchBackend, error) { return fb, nil })
+	w := h.attach()
+	t.Cleanup(func() { _ = w.close() })
+	if err := w.add("/rec/r"); err != nil {
+		t.Fatal(err)
+	}
+	// The backend reports the path (its watch was dropped); the stream re-adds,
+	// and the re-add must reach the backend again rather than be short-circuited.
+	fb.fire("/rec/r")
+	if _, ok := nextChangedPath(t, w, 2*time.Second); !ok {
+		t.Fatal("the drop was not reported")
+	}
+	if err := w.add("/rec/r"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fb.addedPaths(); len(got) != 2 {
+		t.Fatalf("backend adds = %v, want the path added again", got)
+	}
+}
+
+func TestRecordWatcherSeesARecordRenamedAwayAndRecreated(t *testing.T) {
+	watched(t)
+	path := writeTempRecord(t)
+	w := newRecordWatcher(nil)
+	t.Cleanup(func() { _ = w.close() })
+	if err := w.add(path); err != nil {
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENOSPC) {
+			t.Skipf("no free notification instance here: %v", err)
+		}
+		t.Fatalf("add: %v", err)
+	}
+
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := nextChangedPath(t, w, 2*time.Second); !ok || got != path {
+		t.Fatalf("a record renamed away reported (%q, %v), want %q", got, ok, path)
+	}
+	// Recreate and re-add, as the stream's sync does; then growth must be seen.
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.add(path); err != nil {
+		t.Fatalf("re-add: %v", err)
+	}
+	settleWatch(w, 100*time.Millisecond)
+	appendRecord(t, path, user(t, 1, "growth after the recreate", nil))
+	if got, ok := nextChangedPath(t, w, 2*time.Second); !ok || got != path {
+		t.Fatalf("growth of the recreated record reported (%q, %v), want %q", got, ok, path)
 	}
 }

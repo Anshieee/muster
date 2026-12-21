@@ -425,6 +425,10 @@ type Driver struct {
 	// notice a record growing apart from the listing pass (#650). Nil means the
 	// platform's own; tests inject one (withWatchBackend).
 	newWatch func() (watchBackend, error)
+	// watchHub is the one backend all of this driver's event streams share,
+	// built on first use (watchHubFor).
+	hubOnce  sync.Once
+	watchHub *watchHub
 	// settleDelays overrides defaultSettleDelays for the event stream; tests only.
 	settleDelays []time.Duration
 	// backstopInterval overrides defaultBackstopInterval (#533); negative
