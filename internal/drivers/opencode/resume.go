@@ -245,6 +245,18 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	if err := d.checkRelaunchable(rec); err != nil {
 		return nil, nil, err
 	}
+	// muster #696: a session is relaunched only on the line of the runtime it
+	// ran on. The two lines do not share a session store, and a start on the
+	// wrong one would hand the runtime an id its own store does not name. The
+	// refusal is made before any process exists, from the record's protocol
+	// against the one this machine's runtime speaks — so a session that ran on
+	// the 2.x line is NOT relaunched on a 1.19.x runtime. A record from before
+	// the field existed is the 1.x line and matches a 1.x runtime, so every
+	// session created before #696 relaunches exactly as it always did.
+	if from, now := wireFromRecordName(rec.Wire), d.runtimeWireFor(ctx); from != now {
+		return nil, nil, fmt.Errorf("its record says this session ran on the %s line of the runtime, and this machine's runtime speaks the %s line; "+
+			"a session is not relaunched on the other line", from, now)
+	}
 	// A server the previous service left running holds this database too; it was
 	// stopped by resumeOne before this was called (muster #398).
 
@@ -432,6 +444,10 @@ func (d *Driver) serverShellFor(rec *sessionRecord) *server {
 		return nil
 	}
 	srv := &server{dir: rec.Dir, credential: d.credentialOfRecord(spec, env)}
+	// muster #696: a session read back from disk speaks the wire its record kept,
+	// so a state read, an adoption probe or a revive translates against the right
+	// line. A record from before the field existed reads as the 1.x line.
+	srv.wire = wireFromRecordName(rec.Wire)
 	if spec.PermissionMode == fleet.PermissionModeBypass {
 		srv.permission = fleet.PermissionModeBypass
 	}

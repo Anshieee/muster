@@ -543,6 +543,19 @@ type Driver struct {
 	// version, keyed to the file it was made against so a binary swapped under
 	// a running service is judged again (runtimeversion.go, muster #667).
 	runtimeGate versionGate
+
+	// allowWire2 is the test seam that lets a start of an opencode 2.x runtime
+	// proceed (protocol.go, muster #696). The service never sets it: a 2.x
+	// runtime stays refused by requireSupportedRuntime, so this is reached only
+	// through the rig that holds a real 2.x binary. It does not widen the
+	// supported range — it turns the one refusal the range makes off for a test.
+	allowWire2 allowWire2
+
+	// sharedWire is the wire a WithBaseURL server speaks (protocol.go, muster
+	// #696). It defaults to the 1.x line; withSharedWire2 is the test seam that
+	// marks a caller-supplied server as 2.x so the exchange translation can be
+	// exercised against one. It has no effect without WithBaseURL.
+	sharedWire wireProtocol
 }
 
 // knownSession is what this driver remembers locally about a session it has
@@ -831,6 +844,12 @@ func WithProbeTimeout(d time.Duration) Option {
 // require a real opencode install or a paid credential.
 func WithBaseURL(url string) Option { return func(d *Driver) { d.baseURL = url } }
 
+// withSharedWire2 marks the server WithBaseURL points at as speaking the 2.x
+// line (protocol.go, muster #696), so the exchange translation can be exercised
+// against a stand-in 2.x server without a real binary. It is a test seam and has
+// no effect on its own.
+func withSharedWire2() Option { return func(d *Driver) { d.sharedWire = wire2 } }
+
 // WithHTTPClient replaces the HTTP client. See WithBaseURL.
 func WithHTTPClient(c *http.Client) Option {
 	return func(d *Driver) {
@@ -919,7 +938,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		// Test/advanced seam: the caller already has a server (real or
 		// fake) and told us where it is. Nothing to spawn or probe, and
 		// nothing to isolate: one server serves every session.
-		d.shared = &server{baseURL: d.baseURL, username: d.username, password: d.password}
+		d.shared = &server{baseURL: d.baseURL, username: d.username, password: d.password, wire: d.sharedWire}
 		d.sandbox, d.sandboxWhy = sandboxSupport(true)
 		return d, nil
 	}

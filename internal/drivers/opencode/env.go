@@ -236,12 +236,30 @@ func sessionDirs(root string) (dir string, err error) {
 // whose scoped directory is dir and whose caller/sessionEnv-merged variables
 // are extra. It is the only place that decides it. The server credential is
 // appended by buildServeCmd.
+//
+// It is the 1.x line's environment; buildEnvFor is the one place that decides
+// it, and this keeps the 1.x call shape every existing caller and test uses.
 func (d *Driver) buildEnv(dir string, extra map[string]string) []string {
+	return d.buildEnvFor(wire1, dir, extra)
+}
+
+// buildEnvFor is buildEnv for a server on w (muster #696). The one thing the
+// protocol changes is the file-watcher variable (muster #682): 1.x takes
+// OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER and 2.x takes
+// OPENCODE_DISABLE_FILEWATCHER — the older name has NO effect on 2.x
+// (docs/adr/575 §"the file watcher"), so setting the wrong one would leave the
+// watcher on and hang first turns exactly as before #682. Everything else a
+// session gets is the same on both lines.
+func (d *Driver) buildEnvFor(wire wireProtocol, dir string, extra map[string]string) []string {
 	path := append(append([]string(nil), d.runtimePath...), systemPath()...)
 	m := scopedEnv(dir)
 	m["PATH"] = strings.Join(path, string(os.PathListSeparator))
 	m["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
-	m["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] = "1"
+	if wire == wire2 {
+		m["OPENCODE_DISABLE_FILEWATCHER"] = "1"
+	} else {
+		m["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] = "1"
+	}
 	if lang := os.Getenv("LANG"); lang != "" {
 		m["LANG"] = lang
 	}

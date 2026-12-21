@@ -182,20 +182,28 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 	// Every call this driver makes to one of its engines, by method and path with
 	// the ids and the query left out of the key by engineCallName (#555).
 	defer telemetry.Loop(engineCallName(method, path))()
+	// muster #696: a server on the 2.x line speaks a different wire. The request
+	// and its answer are translated at this one seam, so every call site above
+	// keeps the 1.x shapes it was written against. The telemetry key stays the
+	// 1.x path, so a call reads the same whichever line answered it.
+	sendPath, sendBody := path, body
+	if srv.wire == wire2 {
+		sendPath, sendBody = wire2Request(method, path, body)
+	}
 	var rdr io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
+	if sendBody != nil {
+		raw, err := json.Marshal(sendBody)
 		if err != nil {
 			return fmt.Errorf("opencode: encoding request: %w", err)
 		}
 		rdr = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, srv.baseURL+path, rdr)
+	req, err := http.NewRequestWithContext(ctx, method, srv.baseURL+sendPath, rdr)
 	if err != nil {
 		return fmt.Errorf("opencode: building request: %w", err)
 	}
 	req.SetBasicAuth(srv.username, srv.password)
-	if body != nil {
+	if sendBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
@@ -266,6 +274,23 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 		}
 	}
 	if out == nil {
+		return nil
+	}
+	if srv.wire == wire2 {
+		// muster #696: the 2.x answer is unwrapped and reshaped into the 1.x
+		// shape out decodes, here, because this is the one place every answer
+		// passes.
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fmt.Errorf("opencode: reading response from %s %s: %w", method, path, err)
+		}
+		mapped, err := wire2Response(method, path, raw)
+		if err != nil {
+			return fmt.Errorf("opencode: translating response from %s %s: %w", method, path, err)
+		}
+		if err := json.Unmarshal(mapped, out); err != nil {
+			return fmt.Errorf("opencode: decoding response from %s %s: %w", method, path, err)
+		}
 		return nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {

@@ -208,14 +208,19 @@ func (d *Driver) adoptEngine(ctx context.Context, rec *sessionRecord) (*server, 
 	if eng.port != rec.Port || eng.dir != filepath.Base(rec.Dir) {
 		return nil, nil, false
 	}
-	if user == "" {
-		user = d.username
-	}
 	srv := d.serverShellFor(rec)
 	if srv == nil {
 		d.say("opencode: session %s: the runtime an earlier service left running (pid %d) is not adopted: "+
 			"its sandbox or environment cannot be rebuilt as it was; a new one is started", rec.ID, rec.Pid)
 		return nil, nil, false
+	}
+	if user == "" || srv.wire == wire2 {
+		// muster #696: a 2.x server answers to `opencode` whatever user it was
+		// started with (docs/adr/575 §2: any other name gets a 401), and the 1.x
+		// line uses the driver's own name — read here when the engine's own
+		// environment did not carry one. The record's wire (set by serverShellFor)
+		// says which line this server is on.
+		user = usernameForWire(srv.wire, d.username)
 	}
 	srv.baseURL = fmt.Sprintf("http://127.0.0.1:%d", rec.Port)
 	srv.username, srv.password = user, password

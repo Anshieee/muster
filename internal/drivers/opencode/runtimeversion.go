@@ -304,10 +304,39 @@ func (d *Driver) requireSupportedRuntime(ctx context.Context) error {
 	if !refused {
 		return nil
 	}
+	// muster #696: the 2.x line is a version this driver now knows how to run,
+	// but the SERVICE keeps refusing it (the supported range does not change).
+	// The test seam allowWire2 turns only that refusal off, and only for a
+	// version the range refuses because it is 2.x or newer — never for one below
+	// the floor, which is a genuinely unsupported build. The service never sets
+	// the seam, so in production nothing here changes.
+	if bool(d.allowWire2) && v.set && v.major >= 2 {
+		return nil
+	}
 	return &fleet.Error{
 		Kind:    fleet.ErrorUnsupported,
 		Machine: d.machine,
 		Reason:  fleet.ReasonRuntimeUnavailable,
 		Message: reason,
 	}
+}
+
+// runtimeWireFor reports the wire protocol of the runtime a start will run on
+// (muster #696): the 2.x line when the binary's version reads as 2.x, the 1.x
+// line this driver was written for otherwise — including a version that could
+// not be read, which is not a claim about the binary. It is consulted only
+// after requireSupportedRuntime, so a 2.x version here means the test seam
+// (allowWire2) let it through; the service would have refused one.
+//
+// In shared mode the protocol is the shared server's own, fixed by the caller
+// that built it (WithBaseURL defaults to the 1.x line).
+func (d *Driver) runtimeWireFor(ctx context.Context) wireProtocol {
+	if d.baseURL != "" {
+		if d.shared == nil {
+			return wire1
+		}
+		return d.shared.wire
+	}
+	v, _ := d.runtimeGate.checkForStart(ctx, d.bin, d.probeTimeout)
+	return wireForVersion(v)
 }
