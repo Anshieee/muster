@@ -417,7 +417,22 @@ func pinOutcomeFrom(agent, model string, ev turnEvidence, unread string) *fleet.
 // none. It rides on EVERY prompt as the runtime's own system field and never in
 // the user part: the field applies to the one prompt that carries it, so a prompt
 // sent without it runs without the context (context.go has the measurement).
+//
+// On 2.x neither is a per-prompt field: both are session state (docs/adr/575 §3,
+// muster #698). This is the one place that difference lives — on the 2.x line the
+// agent and the context are set as state before the prompt and the context is
+// cleared when none is carried, so the meaning the 1.x field had (it applies to
+// this prompt alone) survives the move. The state is set under the same session
+// lock the caller already holds, so nothing writes between it and the prompt.
+// See wire2_prompt.go's applyPromptState.
 func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, system string) error {
+	path := "/session/" + url.PathEscape(id) + "/prompt_async"
+	if srv.wire == wire2 {
+		if err := d.applyPromptState(ctx, srv, id, agent, system); err != nil {
+			return err
+		}
+		return d.do(ctx, srv, "POST", path, map[string]any{"text": text}, nil)
+	}
 	body := map[string]any{
 		"parts": []map[string]string{{"type": "text", "text": text}},
 	}
@@ -427,7 +442,6 @@ func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, s
 	if system != "" {
 		body["system"] = system
 	}
-	path := "/session/" + url.PathEscape(id) + "/prompt_async"
 	return d.do(ctx, srv, "POST", path, body, nil)
 }
 
@@ -568,6 +582,15 @@ func (d *Driver) readState(ctx context.Context, ref fleet.SessionRef) (fleet.Ses
 		return fleet.SessionState{}, d.explainReadFailure(srv, err)
 	}
 	ws, present := statuses[ref.ID]
+	if !present && srv.wire == wire2 && d.childrenRunning(statuses, ref.ID) {
+		// muster #698 (docs/adr/575): 2.x's active map lists only RUNNING
+		// sessions, and a sub-task is a session of its own whose events name only
+		// it (muster #531). A parent whose own turn has ended but whose subagent
+		// still runs is therefore ABSENT from the map, which would classify as
+		// idle. It is busy while the sub-task runs.
+		present = true
+		ws = wireStatus{Type: "busy"}
+	}
 	d.observeStatus(srv, ref.ID, present, ws) // muster #458
 	if present {
 		// muster #283: busy is the runtime's word for "its turn has not ended",
