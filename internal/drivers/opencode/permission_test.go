@@ -389,6 +389,26 @@ func TestBuildServeCmd_ExtraArgsFollowTheFixedOnes(t *testing.T) {
 	}
 }
 
+// A pre-approved session keeps project plugins out per wire (muster #283, #696):
+// the 1.x line adds --pure, the 2.x line — which has no such flag (docs/adr/575)
+// — disables the project's own configuration in the environment instead. Each
+// line gets exactly its own mechanism and not the other's.
+func TestBypass_KeepsProjectPluginsOutPerWire(t *testing.T) {
+	if got := bypassSessionArgs(wire1); !contains(got, pureFlag) {
+		t.Errorf("1.x bypass args = %v, want %s", got, pureFlag)
+	}
+	if got := bypassSessionArgs(wire2); len(got) != 0 {
+		t.Errorf("2.x bypass args = %v, want none: 2.x has no --pure", got)
+	}
+	if got := bypassSessionEnv(wire1); len(got) != 0 {
+		t.Errorf("1.x bypass env = %v, want none: --pure is the argument", got)
+	}
+	env := bypassSessionEnv(wire2)
+	if env[envKey(disableProjectConfigEnv)] != "1" {
+		t.Errorf("2.x bypass env = %v, want %s=1", env, disableProjectConfigEnv)
+	}
+}
+
 // ---- answering a parked ask (muster #296) ---------------------------------
 
 // parkOnAsk creates a session, parks its turn on one ask, and returns it with

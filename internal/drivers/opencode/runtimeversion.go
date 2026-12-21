@@ -311,3 +311,21 @@ func (d *Driver) requireSupportedRuntime(ctx context.Context) error {
 		Message: reason,
 	}
 }
+
+// runtimeWireFor reports the wire protocol of the runtime a start will run on
+// (muster #696): the 2.x line when the binary's version reads as 2.x, the 1.x
+// line this driver was written for otherwise — including a version that could
+// not be read, which is not a claim about the binary.
+//
+// In shared mode the protocol is the shared server's own, fixed by the caller
+// that built it (WithBaseURL defaults to the 1.x line).
+func (d *Driver) runtimeWireFor(ctx context.Context) wireProtocol {
+	if d.baseURL != "" {
+		if d.shared == nil {
+			return wire1
+		}
+		return d.shared.wire
+	}
+	v, _ := d.runtimeGate.checkForStart(ctx, d.bin, d.probeTimeout)
+	return wireForVersion(v)
+}

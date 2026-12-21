@@ -66,6 +66,12 @@ type sessionRecord struct {
 	StartedAtMs int64 `json:"startedAtMs"`
 	// Dir is the session's scoped directory (HOME, TMPDIR, XDG_*).
 	Dir string `json:"dir"`
+	// Wire is the protocol the session's server spoke, as a person reads it
+	// ("1.x" or "2.x"), so a restart reads a session back on the line it ran on
+	// and never relaunches it on the other (muster #696). Optional: a record from
+	// before the field existed has none and reads as the 1.x line every session
+	// created before it ran on.
+	Wire string `json:"wire,omitempty"`
 	// EnvNames are the NAMES of the variables the create carried. Never values.
 	EnvNames []string `json:"envNames,omitempty"`
 	// Sandbox is the profile the create asked for: paths and a network posture.

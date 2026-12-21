@@ -202,6 +202,17 @@ type server struct {
 
 	baseURL  string
 	username string
+	// wire is the protocol this server speaks (protocol.go, muster #696): chosen
+	// from the runtime's version when the server is started or adopted from a
+	// record, and read by exchange (client.go) and the readiness wait to
+	// translate. The zero value is the 1.x line, so a server built by a path
+	// that predates this reads and starts as it always did.
+	wire wireProtocol
+	// wireToken is the marker this start wrote into the session's configuration
+	// and now waits for the runtime to report (wire2_readiness.go, muster #696).
+	// Empty on the 1.x line, which has no configuration window to close, and on a
+	// shared server. Read by afterStart.
+	wireToken string
 	// password is this server's own credential. Generated per process, held
 	// only in memory, and handed to the child through its environment — never
 	// argv, never a file this driver writes (the provider ruling on #55).
@@ -421,23 +432,47 @@ const runtimeLogLevel = "WARN"
 // own server credential, and nothing is inherited from this process. A nil env
 // is therefore an empty environment, not "inherit".
 func buildServeCmd(bin, workdir string, port int, username, password string, env []string, wrap []string, extraArgs ...string) *exec.Cmd {
+	return buildServeCmdFor(wire1, bin, workdir, port, username, password, env, wrap, extraArgs...)
+}
+
+// buildServeCmdFor is buildServeCmd for a server on w (muster #696). The whole
+// of the argv decision lives here; the difference by line is exactly the start
+// flags docs/adr/575 measured against a real 2.x server:
+//
+//   - 2.x refuses the upper-case log level (`--log-level WARN` is an error,
+//     `warn` is not), so the level is lower-cased for it;
+//   - `--pure` is not a 2.x flag, so a bypass session's extraArgs are dropped
+//     for it (the caller passes none on the 2.x line);
+//   - `--print-logs` is a 1.x serve flag. On 2.x the server's own log prints
+//     only under `--standalone`; `serve` still writes its "listening" line, and
+//     the readiness wait watches the process rather than the flag, so dropping
+//     it costs only the error NAME the 1.x bounded capture reads on a crash
+//     (muster #288) — a degraded diagnostic, not a lost one, and passing a flag
+//     2.x does not know would refuse the start outright.
+func buildServeCmdFor(wire wireProtocol, bin, workdir string, port int, username, password string, env []string, wrap []string, extraArgs ...string) *exec.Cmd {
 	serve := []string{"serve",
 		"--port", strconv.Itoa(port),
 		"--hostname", "127.0.0.1",
+	}
+	level := runtimeLogLevel
+	if wire == wire2 {
+		level = strings.ToLower(runtimeLogLevel)
+	} else {
 		// muster #288: without this the runtime logs nothing to stderr, and
 		// the bounded capture (logcapture.go) has no error name to read.
 		// One slice feeds both the plain and the sandboxed command.
-		"--print-logs",
-		// muster #420: at its default level the runtime logs every permission it
-		// evaluates, the FULL bash command included, into its per-session log. A
-		// command that carries a credential (an auth header, a token in a URL)
-		// then sits in plaintext for as long as the session directory lives.
-		// The cap keeps ERROR (what #288 reads) and drops those lines.
-		"--log-level", runtimeLogLevel,
-		// Deliberately no --mdns: it defaults the bind to 0.0.0.0
-		// (measured on #55), which nothing here wants — this server is
-		// reached only by this driver, over loopback.
+		serve = append(serve, "--print-logs")
 	}
+	// muster #420: at its default level the runtime logs every permission it
+	// evaluates, the FULL bash command included, into its per-session log. A
+	// command that carries a credential (an auth header, a token in a URL)
+	// then sits in plaintext for as long as the session directory lives.
+	// The cap keeps ERROR (what #288 reads) and drops those lines.
+	serve = append(serve, "--log-level", level)
+	// Deliberately no --mdns: it defaults the bind to 0.0.0.0
+	// (measured on #55), which nothing here wants — this server is
+	// reached only by this driver, over loopback.
+	//
 	// muster #283: arguments a session's create asked for (a bypass session's
 	// --pure). Never anything secret; the credential stays in the environment.
 	serve = append(serve, extraArgs...)
@@ -493,19 +528,30 @@ const startAttempts = 3
 // would mean a DIFFERENT server holds the port, with a different credential)
 // and a child that exits before answering is retried on a fresh port.
 func startServer(ctx context.Context, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, error) {
+	return startServerWire(ctx, wire1, "", bin, workdir, username, env, launch, extraArgs...)
+}
+
+// startServerWire is startServer for a server on w (muster #696). The wire is
+// carried onto the server it returns, so every exchange with it is translated,
+// and the readiness wait uses that line's route.
+//
+// wantVersion is the version the binary reported (muster #696 item 5), checked
+// against what the readiness route says when the line reports one; empty means
+// no check (the 1.x line, whose readiness route reports no version).
+func startServerWire(ctx context.Context, wire wireProtocol, wantVersion, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, error) {
 	var lastErr error
 	for attempt := 0; attempt < startAttempts; attempt++ {
 		// Each attempt notes its own two phases, so a start that took three
 		// attempts shows three of each on the audit line (muster #476).
 		begun := time.Now()
-		s, wrap, err := spawnServer(bin, workdir, username, env, launch, extraArgs...)
+		s, wrap, err := spawnServerWire(wire, bin, workdir, username, env, launch, extraArgs...)
 		driver.NotePhase(ctx, phaseStart, begun)
 		if err != nil {
 			return nil, err
 		}
 		p, logs := s.proc, s.logs
 		waiting := time.Now()
-		err = waitReady(ctx, s.baseURL, username, s.password, p.done)
+		err = waitReadyWire(ctx, s.baseURL, username, s.password, wire, wantVersion, p.done)
 		driver.NotePhase(ctx, phaseReady, waiting)
 		if err == nil {
 			return s, nil
@@ -548,6 +594,12 @@ func startServer(ctx context.Context, bin, workdir, username string, env []strin
 // ran, so none of them is a request the caller got wrong, and the driver's
 // startFailure answers each by its cause (muster #479).
 func spawnServer(bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, []string, error) {
+	return spawnServerWire(wire1, bin, workdir, username, env, launch, extraArgs...)
+}
+
+// spawnServerWire is spawnServer for a server on w (muster #696): the argv is
+// built for that line and the wire is put on the server it returns.
+func spawnServerWire(wire wireProtocol, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, []string, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, nil, spawnFailed(spawnStepPort, err)
@@ -565,7 +617,7 @@ func spawnServer(bin, workdir, username string, env []string, launch launchFunc,
 			return nil, nil, spawnFailed(spawnStepSandbox, fmt.Errorf("opencode: preparing the sandbox: %w", err))
 		}
 	}
-	cmd := buildServeCmd(bin, workdir, port, username, cred, env, wrap, extraArgs...)
+	cmd := buildServeCmdFor(wire, bin, workdir, port, username, cred, env, wrap, extraArgs...)
 	logs := newLogCapture()
 	cmd.Stderr = logs
 	// A tool the session ran can hold the stderr pipe open after the server
@@ -593,6 +645,7 @@ func spawnServer(bin, workdir, username string, env []string, launch launchFunc,
 		baseURL:  fmt.Sprintf("http://127.0.0.1:%d", port),
 		username: username,
 		password: cred,
+		wire:     wire,
 		proc:     p,
 		logs:     logs,
 	}, wrap, nil
@@ -658,6 +711,34 @@ const readyBudgetStep = 100 * time.Millisecond
 // waitReady polls the server's own session listing (authenticated) until it
 // answers 200, the child exits, or ctx / the readiness budget (readyBudget) runs out.
 func waitReady(ctx context.Context, baseURL, username, password string, exited <-chan struct{}) error {
+	return waitReadyWire(ctx, baseURL, username, password, wire1, "", exited)
+}
+
+// readyRoute is the path a line of the runtime answers 200 on once it listens
+// (muster #696): 1.x has no route of its own for it — its session list is a
+// route that happens to answer 200 once the server is up — while 2.x has a real
+// one, `GET /api/info`, that needs the password (docs/adr/575). One place, so
+// the readiness probe and the runtime-observation test cannot drift apart.
+func readyRoute(wire wireProtocol) string {
+	if wire == wire2 {
+		return "/api/info"
+	}
+	return "/session"
+}
+
+// waitReadyWire is waitReady for a server on w (muster #696): the readiness
+// route is the line's own. Everything else — the budget, the 401/5xx reading,
+// the exit and timeout answers — is the same, because it is about the process
+// under the wait, not about the wire.
+//
+// wantVersion is the version the binary reported (muster #696 item 5). Where
+// the line's readiness route reports a version (2.x, `GET /api/info`) and
+// wantVersion is not empty, a server whose reported version differs is NOT
+// ready: the process answering is not the one this start resolved, and creating
+// against it would run the caller's session on a runtime it did not choose.
+// That refusal is final (not the lost-port retry), because another attempt on a
+// new port would meet the same binary.
+func waitReadyWire(ctx context.Context, baseURL, username, password string, wire wireProtocol, wantVersion string, exited <-chan struct{}) error {
 	budget := readyBudget(ctx)
 	cctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -666,18 +747,26 @@ func waitReady(ctx context.Context, baseURL, username, password string, exited <
 	ticker := time.NewTicker(readyPollInterval)
 	defer ticker.Stop()
 
+	route := readyRoute(wire)
 	for {
-		req, err := http.NewRequestWithContext(cctx, http.MethodGet, baseURL+"/session", nil)
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, baseURL+route, nil)
 		if err == nil {
 			req.SetBasicAuth(username, password)
 			if resp, err := client.Do(req); err == nil {
-				resp.Body.Close()
 				// Only a 200 is "ready": the right credential was accepted by
 				// the server this driver started. A 401 means another process
 				// holds the port (the freePort race), a 5xx means not yet.
 				if resp.StatusCode == http.StatusOK {
+					if wire == wire2 && wantVersion != "" {
+						if got := readyVersionOf(resp); got != wantVersion {
+							resp.Body.Close()
+							return &readyVersionMismatchError{want: wantVersion, got: got}
+						}
+					}
+					resp.Body.Close()
 					return nil
 				}
+				resp.Body.Close()
 			}
 		}
 		select {
@@ -703,6 +792,7 @@ func waitReady(ctx context.Context, baseURL, username, password string, exited <
 // caller reads (driver.StepTimeout, muster #476).
 const (
 	stepReady      = "the wait for the runtime to become ready"
+	stepConfig     = "the wait for the runtime to load this session's configuration"
 	stepCatalog    = "the wait for the runtime's model catalog to settle"
 	stepCredential = "the renewal of this machine's sign-in"
 	stepMeasure    = "the measurement of whether the runtime starts under the sandbox"
