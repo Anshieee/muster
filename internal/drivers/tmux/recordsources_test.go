@@ -772,7 +772,7 @@ func TestReadRecordCursor_AnEmptySinceReadFindsWhatArrives(t *testing.T) {
 		t.Fatalf("an empty read returned %s", recs(poll))
 	}
 	if poll.Next == "" || poll.Format != fleet.RecordFormat {
-		t.Fatalf("empty page: Next=%q Format=%q", poll.Next, poll.Format)
+		t.Fatalf("empty page: Next=%q Format=%d", poll.Next, poll.Format)
 	}
 
 	// A line in the conversation is returned by the next read.

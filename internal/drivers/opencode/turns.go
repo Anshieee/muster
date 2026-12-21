@@ -308,7 +308,7 @@ func classifyMessage(raw json.RawMessage) turnRec {
 		rec.held = true
 		return rec
 	}
-	if errored || m.Info.Summary || m.Info.ModelID == "" || m.Info.Time.Completed <= 0 {
+	if errored || bool(m.Info.Summary) || m.Info.ModelID == "" || m.Info.Time.Completed <= 0 {
 		return rec
 	}
 
