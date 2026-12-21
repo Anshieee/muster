@@ -242,3 +242,38 @@ func TestWire2Fixture_MissingFieldIsNotInvented(t *testing.T) {
 		t.Errorf("a directory was invented for a session the wire gave none: %v (out=%s)", v, out)
 	}
 }
+
+// muster #698: in isolated mode a server serves ONE session's tree, so any other
+// running session on it is a sub-task's — the parent of a running subagent reads
+// busy. The parent's own running state, and a session the map calls idle, are not.
+func TestChildrenRunning_IsolatedReadsAnyOtherRunningSessionAsAChild(t *testing.T) {
+	d := &Driver{} // isolated: d.shared is nil
+	if !d.childrenRunning(statusMap{"ses_c": {Type: "busy"}}, "ses_p") {
+		t.Error("a running session on the parent's own server was not read as its sub-task")
+	}
+	if d.childrenRunning(statusMap{"ses_p": {Type: "busy"}}, "ses_p") {
+		t.Error("the parent's own running state was read as a sub-task")
+	}
+	if d.childrenRunning(statusMap{"ses_c": {Type: "idle"}}, "ses_p") {
+		t.Error("an idle session was read as a running sub-task")
+	}
+	if d.childrenRunning(statusMap{}, "ses_p") {
+		t.Error("an empty status map reads as a running sub-task")
+	}
+}
+
+// muster #698: in shared mode one server serves every session, so a running session
+// is a child only when the record's kid map says so — an unrelated busy session is
+// not read as one. The map is filled lazily, which the isolated case above covers
+// the gap for.
+func TestChildrenRunning_SharedNeedsTheRecordToKnowTheChild(t *testing.T) {
+	d := &Driver{shared: &server{}}
+	m := statusMap{"ses_c": {Type: "busy"}}
+	if d.childrenRunning(m, "ses_p") {
+		t.Error("an unrelated running session was read as a sub-task in shared mode")
+	}
+	d.kids.note("ses_c", "ses_p")
+	if !d.childrenRunning(m, "ses_p") {
+		t.Error("a running sub-task the record knows was not read as busy")
+	}
+}
