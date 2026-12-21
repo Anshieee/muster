@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // muster #534: a runtime over its memory limit, or killed by the kernel for memory,
@@ -158,6 +160,107 @@ func TestMemoryLimit_ASigkillWithNoOOMEvidenceStaysADeath(t *testing.T) {
 	if got := d.phaseOf(srv); got != phaseExited {
 		t.Errorf("phase = %d, want exited (%d): without OOM evidence it is a death", got, phaseExited)
 	}
+}
+
+// noClosed reads for a short window and fails the test if a session.closed arrives
+// (muster #627). Other events — a state the runtime moved to — are allowed through.
+// A stream that ends before the window does is a failure too: a stop for memory keeps
+// the session and its stream, so nothing here ends it.
+func noClosed(t *testing.T, s driver.EventStream, why string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	for {
+		ev, err := s.Next(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				t.Fatalf("%s: the stream ended: %v", why, err)
+			}
+			return
+		}
+		if ev.Kind == fleet.EventSessionClosed {
+			t.Fatalf("%s: got session.closed %+v", why, ev.Payload)
+		}
+	}
+}
+
+// muster #627: the announcers (watchExit, busSettled) must wait for the one place
+// that decides a death was an OOM kill, so a subscriber is never told a stopped
+// session closed before it is parked.
+
+func TestMemoryLimit_AKernelOOMKillWithASubscriberIsAStopAndNotAClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a kernel OOM kill is a SIGKILL; Windows has no such signal to read, and the cgroup count is Linux's")
+	}
+	var rss, oom atomic.Int64
+	d, _ := memDriver(t, t.TempDir(), &rss, &oom)
+	s := subscribe(t, d, driver.SubscribeFilter{})
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{Name: "victim"})
+	next(t, s) // session.created
+	known, _ := d.wasSeen(sess.ID)
+	srv := known.srv
+
+	oom.Add(1) // the kernel counts it as it picks the victim, before the signal lands
+	if err := srv.proc.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitPhase(t, d, srv, phaseParked)
+	if st := parkState(t, d, sess.SessionRef); !strings.HasPrefix(st.Evidence, "stopped:") ||
+		!strings.Contains(st.Evidence, "killed the session's runtime process for memory") {
+		t.Errorf("evidence = %q, want the OOM kill named and the session stopped", st.Evidence)
+	}
+	// The client following events is never told the session closed: it was stopped
+	// for memory, and its next input starts it again.
+	noClosed(t, s, "an OOM kill is a stop, not a close")
+}
+
+func TestMemoryLimit_AKernelOOMKillOfASessionNeedingItsCallersEnvironmentIsNotAClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a kernel OOM kill is a SIGKILL; Windows has no such signal to read, and the cgroup count is Linux's")
+	}
+	var rss, oom atomic.Int64
+	d, _ := memDriver(t, t.TempDir(), &rss, &oom)
+	s := subscribe(t, d, driver.SubscribeFilter{})
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{Name: "needs-env", Env: map[string]string{"SOME_TOKEN": "x"}})
+	next(t, s) // session.created
+	known, _ := d.wasSeen(sess.ID)
+	srv := known.srv
+
+	oom.Add(1)
+	if err := srv.proc.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	// It is listed unknown, not closed: its create carried caller-supplied
+	// environment, so only its caller can start it again (a revive).
+	waitFor(t, "the session to be listed unknown", func() bool {
+		k, _ := d.wasSeen(sess.ID)
+		return k.srv == nil && k.recreate == recreateWedgedCallerEnv
+	})
+	noClosed(t, s, "a session that needs its caller's environment is stopped, not closed")
+}
+
+func TestMemoryLimit_ASigkillWithNoOOMEvidenceWithASubscriberIsExactlyOneClosed(t *testing.T) {
+	var rss, oom atomic.Int64
+	d, _ := memDriver(t, t.TempDir(), &rss, &oom)
+	s := subscribe(t, d, driver.SubscribeFilter{})
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{Name: "killed-by-hand"})
+	next(t, s) // session.created
+	known, _ := d.wasSeen(sess.ID)
+	srv := known.srv
+
+	// An operator's kill -9: the OOM count did not move, so this is a death and it
+	// is announced once, by whichever announcer gets there first.
+	if err := srv.proc.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	ev := next(t, s)
+	if ev.Kind != fleet.EventSessionClosed {
+		t.Fatalf("event = %s, want session.closed", ev.Kind)
+	}
+	if p := statePayload(t, ev); p.Ref.ID != sess.ID || p.State.Status != fleet.StatusDead {
+		t.Errorf("closed payload = %+v, want the session dead", p)
+	}
+	silent(t, s, "a death is exactly one closed event")
 }
 
 func TestMemoryLimit_ASessionNeedingItsCallersEnvironmentIsListedUnknown(t *testing.T) {
