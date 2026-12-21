@@ -4793,7 +4793,10 @@ func TestResumeSubmitsOnlyWhatThisDriverStranded(t *testing.T) {
 // A usage limit belongs to the account and lasts days; the notice is on screen
 // for seconds. Measured on a live fleet: 51 sessions, the notice visible in 2
 // panes, 0 reported blocked, 48 reporting idle — the status that means "send it
-// work" — while the account had four days left to run.
+// work" — while the account had four days left to run. #622: the block is the
+// account's, not each session's. The session whose own screen shows the notice
+// is the one the runtime refused; the others keep the status their own screen
+// shows and carry the block beside it.
 func TestQuotaBlockOutlivesTheNoticeThatAnnouncedIt(t *testing.T) {
 	ctx := context.Background()
 	const rule = "────────────────────"
@@ -4807,22 +4810,40 @@ func TestQuotaBlockOutlivesTheNoticeThatAnnouncedIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range col.Items() {
-		if s.State.Status != fleet.StatusQuotaBlocked {
-			t.Errorf("%s reported %s; every session on a refusing account is blocked",
-				s.ID, s.State.Status)
-		}
+	// The session the runtime refused reads quota_blocked, with its own cut-off
+	// time — the moment this refusal is held against it.
+	beta := sessionOf(t, col, "beta").State
+	if beta.Status != fleet.StatusQuotaBlocked {
+		t.Errorf("beta reads %s, want quota_blocked — the notice is on its own screen", beta.Status)
+	}
+	if beta.Quota == nil || beta.Quota.CutOffAt == nil {
+		t.Errorf("beta quota = %+v, want the cut-off time beside the block", beta.Quota)
+	}
+	// The session that merely shares the credential keeps its own status and
+	// carries the block beside it; its cut-off time is absent, because nothing
+	// refused it.
+	alpha := sessionOf(t, col, "alpha💬").State
+	if alpha.Status != fleet.StatusIdle {
+		t.Errorf("alpha reads %s, want idle — its own screen shows nothing wrong", alpha.Status)
+	}
+	if alpha.Quota == nil || alpha.Quota.ResetHint == "" {
+		t.Errorf("alpha quota = %+v, want the account block with its reset hint", alpha.Quota)
+	}
+	if alpha.Quota != nil && alpha.Quota.CutOffAt != nil {
+		t.Errorf("alpha carries cutOffAt %v; the notice is not on its screen", alpha.Quota.CutOffAt)
 	}
 
-	// The notice scrolls away, which is what actually happened.
+	// The notice scrolls away, which is what actually happened. No session is
+	// cut off any more — an unread screen is not a refusal — but the account is
+	// still blocked, because nothing has answered it.
 	f.setCapture("%2", idleFixtureFor("beta"))
 	col, err = d.List(ctx, testCaller, driver.ListFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range col.Items() {
-		if s.State.Status != fleet.StatusQuotaBlocked {
-			t.Errorf("%s went back to %s once the notice scrolled away — the block is remembered, not read",
+		if s.State.Status != fleet.StatusIdle {
+			t.Errorf("%s went to %s once the notice scrolled away; no session is cut off without its own notice",
 				s.ID, s.State.Status)
 		}
 		if s.State.Quota == nil || s.State.Quota.ResetHint == "" {
@@ -4873,7 +4894,7 @@ func TestOneFinishedTurnClearsTheQuotaBlock(t *testing.T) {
 		t.Errorf("beta reads %s on a refusing account, want quota_blocked", st)
 	}
 
-	// The turn ends clean. Now the account is proved serving, and the block
+	// The turn ends clean. Now the ACCOUNT is proved serving, and its block
 	// clears even though beta's notice never moved.
 	tick()
 	f.setCapture("%1", idleFixtureFor("alpha"))
@@ -4884,22 +4905,35 @@ func TestOneFinishedTurnClearsTheQuotaBlock(t *testing.T) {
 	if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
 		t.Fatalf("a turn that began after the refusal and ended clean did not clear the block: %+v", q)
 	}
-	for _, s := range col.Items() {
-		if s.State.Status == fleet.StatusQuotaBlocked || s.State.Quota != nil {
-			t.Errorf("%s still reads %s with quota %+v; the account was proved serving",
-				s.ID, s.State.Status, s.State.Quota)
-		}
-	}
 	if q := quotaOnlyOf(col); q != nil {
 		t.Errorf("the source still reports a block: %+v", q)
+	}
+	// alpha, whose own turn ended clean, reads idle with nothing beside it.
+	if st := sessionOf(t, col, "alpha💬").State; st.Status != fleet.StatusIdle || st.Quota != nil {
+		t.Errorf("alpha reads %s with quota %+v; its own turn ended clean", st.Status, st.Quota)
+	}
+	// beta's OWN screen still shows the notice and its record dates no answer,
+	// so it stays cut off even though the account's block is lifted: another
+	// session's answer ends the account block, not this session's cut-off
+	// (#622). Lifted is how a caller tells the block no longer exists.
+	beta := sessionOf(t, col, "beta").State
+	if beta.Status != fleet.StatusQuotaBlocked {
+		t.Errorf("beta reads %s; its own notice never moved and nothing answered it", beta.Status)
+	}
+	if beta.Quota == nil || beta.Quota.CutOffAt == nil || !beta.Quota.Lifted {
+		t.Errorf("beta quota = %+v, want the cut-off with the block marked lifted", beta.Quota)
 	}
 }
 
 // A notice outlives the limit it announced: nobody types into a session that
 // refused them, so the screen never changes. Read literally it says "blocked"
 // forever — measured on a working machine as two sessions blocked by expired
-// notices while two others on that account worked.
-func TestWorkingSessionOverrulesAnExpiredNoticeOnAnotherScreen(t *testing.T) {
+// notices while two others on that account worked. #621 answered this from a
+// session's own record; #622 answers it per session and reverses the older
+// rule: a notice on this session's OWN screen is this session's cut-off, and
+// another session merely seen working does not end it (comment 9: a working
+// screen ends no cut-off).
+func TestAWorkingSessionDoesNotEndAnotherSessionsCutOff(t *testing.T) {
 	ctx := context.Background()
 	const rule = "────────────────────"
 	f := twoSessions()
@@ -4914,18 +4948,30 @@ func TestWorkingSessionOverrulesAnExpiredNoticeOnAnotherScreen(t *testing.T) {
 	}
 	var sawWorking bool
 	for _, s := range col.Items() {
-		switch s.State.Status {
-		case fleet.StatusWorking:
+		if s.State.Status == fleet.StatusWorking {
 			sawWorking = true
-		case fleet.StatusQuotaBlocked:
-			t.Errorf("%s reported blocked while another session on the account works", s.ID)
-		}
-		if s.State.Quota != nil {
-			t.Errorf("%s: an overruled notice left a quota block behind", s.ID)
+			if s.State.Quota != nil {
+				t.Errorf("%s is working and carries a quota block %+v; nothing refused it",
+					s.ID, s.State.Quota)
+			}
 		}
 	}
 	if !sawWorking {
 		t.Fatal("fixture never produced a working session; the test proves nothing")
+	}
+	// beta's notice is on its own screen, so beta is cut off, and alpha working
+	// elsewhere does not lift it. The account itself is not blocked — a working
+	// screen stops the screen-only block (#621) — so beta's block reads lifted
+	// even while beta stays quota_blocked.
+	beta := sessionOf(t, col, "beta").State
+	if beta.Status != fleet.StatusQuotaBlocked {
+		t.Errorf("beta reads %s, want quota_blocked — the notice is on its own screen", beta.Status)
+	}
+	if beta.Quota == nil || beta.Quota.CutOffAt == nil {
+		t.Errorf("beta quota = %+v, want its own cut-off time", beta.Quota)
+	}
+	if q := quotaOnlyOf(col); q != nil {
+		t.Errorf("the source reports an account block %+v; no screen dated one while a session works", q)
 	}
 }
 
@@ -4957,9 +5003,12 @@ func TestQuotaBlockCarriesARealSince(t *testing.T) {
 }
 
 // unknown is not a competing truth — it is this driver saying it could not
-// determine one, and an account fact is more specific than that. Left out at
-// first, which showed up as four sessions flapping between unknown and
-// quota_blocked across consecutive reads, on panes that redraw a counter.
+// determine one. #621 first answered it by overwriting unknown with
+// quota_blocked, which made a pane that redraws a counter flap between the two
+// across consecutive reads. #622 answers it without a lie: the session keeps
+// the status its own screen showed, and the account's block travels beside it
+// in state.quota, where a caller reads it without pretending to know the
+// session's own state.
 func TestAccountBlockCoversSessionsItCouldNotClassify(t *testing.T) {
 	ctx := context.Background()
 	const rule = "────────────────────"
@@ -4974,20 +5023,32 @@ func TestAccountBlockCoversSessionsItCouldNotClassify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range col.Items() {
-		if s.State.Status == fleet.StatusUnknown {
-			t.Errorf("%s left unknown while the account is refusing work — "+
-				"unknown is the absence of a truth, not a better one", s.ID)
-		}
+	// The session whose own screen shows the notice is the one refused.
+	alpha := sessionOf(t, col, "alpha💬").State
+	if alpha.Status != fleet.StatusQuotaBlocked || alpha.Quota == nil || alpha.Quota.CutOffAt == nil {
+		t.Errorf("alpha = %s %+v, want quota_blocked with its own cut-off", alpha.Status, alpha.Quota)
+	}
+	// The pane the driver could not classify keeps unknown and carries the
+	// account's block beside it, with no cut-off of its own.
+	beta := sessionOf(t, col, "beta").State
+	if beta.Status != fleet.StatusUnknown {
+		t.Errorf("beta reads %s, want unknown — nothing settled its own screen", beta.Status)
+	}
+	if beta.Quota == nil {
+		t.Errorf("beta carries no quota block; the account is refusing work and the session's own state is unknown")
+	}
+	if beta.Quota != nil && beta.Quota.CutOffAt != nil {
+		t.Errorf("beta carries cutOffAt %v; nothing refused it", beta.Quota.CutOffAt)
 	}
 }
 
 // #10.a: a create must not be silently refused because the account behind
 // the machine is refusing work — the caller is told and decides. This is
 // the "told" half: the state read back for a session just created while the
-// account is blocked must say so, not "starting", which is exactly what a
-// caller reading the state embedded in Create's own 201 response sees
-// first.
+// account is blocked must carry the block. #622: the new session was not
+// itself refused, so its own status stays "starting" and the account's block
+// travels in state.quota — which is what a caller reading the state embedded
+// in Create's own 201 response sees first.
 func TestCreateOnARefusingAccountReportsTheBlockRatherThanSwallowingIt(t *testing.T) {
 	ctx := context.Background()
 	const rule = "────────────────────"
@@ -5028,9 +5089,17 @@ func TestCreateOnARefusingAccountReportsTheBlockRatherThanSwallowingIt(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Status != fleet.StatusQuotaBlocked {
+	// The session was not itself refused, so it keeps its own status; the
+	// account's block rides beside it and is what the caller reads.
+	if st.Quota == nil {
+		t.Errorf("the account's refusal was swallowed: the created session carries no quota block")
+	}
+	if st.Status != fleet.StatusStarting {
 		t.Errorf("a session created while the account is refusing work read %q, "+
-			"not quota_blocked — the fact was swallowed rather than reported", st.Status)
+			"want starting — its own pane is still coming up", st.Status)
+	}
+	if st.Quota != nil && st.Quota.CutOffAt != nil {
+		t.Errorf("the created session carries cutOffAt %v; no notice was ever on its screen", st.Quota.CutOffAt)
 	}
 }
 

@@ -494,6 +494,12 @@ type Driver struct {
 	quotas map[string]*quotaAccount
 	// quotaProbe memoises that read per record (see recordProbe).
 	quotaProbe recordProbe
+	// cutOffs is, per SESSION, the runtime's refusal of that one session
+	// (#622, quotacutoff.go). The credential block above says the account is
+	// refusing work; this says which sessions it actually refused, so a whole
+	// fleet on one blocked credential does not all read quota_blocked. Durable
+	// for the same reason, and guarded by mu.
+	cutOffs map[string]*quotaCutOff
 
 	// stranded remembers, per session, text this driver delivered and could
 	// not confirm — the record a resume is checked against.
@@ -2791,6 +2797,10 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	for i := range sessions {
 		creds[i] = rowCredential(rowByName[sessions[i].ID])
 	}
+	// #622: forget cut-offs whose session is gone or whose id now holds a
+	// different process, off the UNFILTERED rows — a caller's list filter must
+	// not be able to forget a session's refusal.
+	d.pruneCutOffs(rows)
 	d.settleQuota(sessions, creds, now)
 	driver.NotePhase(ctx, "list.recordfacts", phase)
 
@@ -2904,6 +2914,10 @@ func (d *Driver) reassertNames(ctx context.Context, rows []paneRow, drift []name
 			d.observed[nd.want] = o
 			delete(d.observed, nd.live.session)
 		}
+		// #622: this identity-reassert rename does not go through
+		// rekeySessionState, so the cut-off has to be carried here too or a
+		// renamed session would be read as one that was never refused.
+		d.moveCutOffLocked(nd.live.session, nd.want)
 		d.mu.Unlock()
 		d.recordReassertAttempt(nd.live.session, nd.rec, true)
 		d.counters.incr(counterIdentityReasserted)
@@ -2997,7 +3011,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		// work. This is the read Create's own HTTP handler makes to build
 		// the state it hands back in a 201 — without this, a create
 		// reported nothing and the fact was swallowed until a later poll.
-		return d.quotaStateFor(st, r), nil
+		return d.quotaStateFor(ctx, st, r), nil
 	}
 	// §5.7 applied to a singular read, and then applied a second time to its
 	// own answer.
@@ -3056,6 +3070,12 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 // set); the public Send passes "", so no request that arrives through `input`
 // can reach it.
 func (d *Driver) sendAllowing(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions, allowCmd string) (fleet.DeliveryReceipt, error) {
+	// #622: the moment this send STARTS is what ends a cut-off, not the moment
+	// a record later appears. A caller who deliberately sent ordinary text has
+	// made an attempt at the account, so the entry that said the session is
+	// still stopped is over from here — read before send, applied after, so a
+	// send whose own record is not written yet still ends the entry.
+	started := d.now()
 	var note routeNote
 	receipt, err := d.send(ctx, req, ref, text, opts, &note, allowCmd)
 	// #184: every Send is counted under route.* exactly once, whichever return
@@ -3064,6 +3084,12 @@ func (d *Driver) sendAllowing(ctx context.Context, req fleet.Request, ref fleet.
 	// #368: and logged once, naming its session, so a fallback to the built-in
 	// path can be traced to the session whose send it was.
 	d.logSend(ref, opts.Route, receipt, err, &note)
+	// #622: only a send that counts ends the cut-off — the caller submitted
+	// ordinary text and the runtime accepted it. A session command, runtime
+	// syntax, or a refused/queued-and-dropped send leaves the entry standing.
+	if sendEndsCutOff(text, opts.Submit, receipt.Outcome) {
+		d.endCutOff(ref.ID, started)
+	}
 	return receipt, err
 }
 
@@ -5347,6 +5373,8 @@ func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fl
 	}
 	d.mu.Lock()
 	delete(d.observed, ref.ID)
+	// #622: a destroyed session's own cut-off has no process left to apply to.
+	d.clearCutOffLocked(ref.ID)
 	d.mu.Unlock()
 	// #11: a destroyed session's composer is gone with it, so any stranded
 	// record for this id has nothing left to resume into. Forgetting it here
@@ -7426,144 +7454,45 @@ func (d *Driver) settleCredential(credential string, sessions []fleet.Session, i
 	// noteQuotaBlock; only a RECORDED answer (or, with no record store, a turn
 	// seen to finish) ends a usage block, and noteQuotaBlock applies that.
 	d.noteRefusal(credential, refused, working, screenWorking || ev.verdict == recordCleanTurn)
-	d.noteQuotaBlock(credential, ev, hint, screenWorking, now)
+	d.noteQuotaBlock(credential, ev, hint, screenWorking)
 
-	// Apply it. A session that reads idle on a credential that is refusing work
-	// is not available, and idle is the status that means send it work — the
-	// whole failure this exists to prevent.
-	//
-	// Two statuses are rewritten, and the second was left out at first.
-	//
-	// idle, because idle is the status that means send it work.
-	//
-	// unknown, because unknown is not a competing truth — it is this driver
-	// saying it could not determine one (§5.7), and an account fact IS more
-	// specific than that. Leaving it out had a visible cost: four sessions on
-	// a blocked machine flapped unknown → quota_blocked → unknown across
-	// consecutive reads, because their panes redraw a counter, so the digest
-	// changed and the ambiguity that resolves to idle never settled. Eight
-	// spurious state events per cycle on a fleet where nothing was happening.
-	//
-	// Nothing else is rewritten. working, waiting_input and unsent text each
-	// carry something observed just now, and a remembered fact must not
-	// overwrite an observation.
-	//
-	// The same corroboration works in reverse, and must. A limit notice sits
-	// on the screen long after the limit lifts — nobody types into a session
-	// that refused them, so nothing overwrites it — and read literally it says
-	// "blocked" forever. Measured on a working machine: two sessions reporting
-	// quota_blocked from notices that had already expired, while two others on
-	// that same account were working.
-	//
-	// A session working NOW used to be proof the credential is not refusing
-	// work, and it outranked a screen that had not changed since it was refused.
-	// #621 narrowed that: a turn that only just started is not an answer — a
-	// retry a still-refusing account will fail looks the same — so a stale
-	// notice is rewritten only when the account is shown to have SERVED (a
-	// record, or with no record store a turn this driver saw finish) after the
-	// refusal. A working session still rewrites a stale notice, but only when no
-	// block is in force to be that notice's reason: with one, the block is the
-	// truth and the notice is just its pigment.
-	if ev.verdict == recordCleanTurn || (screenWorking && !d.blockInForce(credential)) {
-		for _, i := range idx {
-			switch sessions[i].State.Status {
-			case fleet.StatusQuotaBlocked:
-				st := sessions[i].State
-				st.Status = fleet.StatusIdle
-				st.Quota = nil
-				if ev.verdict == recordCleanTurn {
-					st.Evidence = "a limit notice is on screen, but a later turn on this credential " +
-						"already succeeded, so the notice is history"
-				} else {
-					st.Evidence = "a limit notice is on screen, but another session on this credential is working now, so the notice is history"
-				}
-				sessions[i].State = st
-			case fleet.StatusWaitingInput:
-				// #625: the same stale notice can share a screen with unsent
-				// text, so this session is not rewritten above — the text wins
-				// the status. The notice is history here all the same, and the
-				// credential fact must go with it: keeping it would report a
-				// block the account has already cleared, on a session whose own
-				// status says it is ready for a human.
-				if sessions[i].State.Quota != nil {
-					st := sessions[i].State
-					st.Quota = nil
-					sessions[i].State = st
-				}
-			}
-		}
+	// A stale notice no longer needs a rewrite loop here (#622). Whether THIS
+	// session keeps reading quota_blocked is settled per session, from its own
+	// record and its own cut-off, by settleCutOffs and applyQuotaFacts below:
+	// a session the account has served since reads idle, and — the change
+	// #622 makes — another session working no longer ends this one's cut-off
+	// (comment 9: another session's answer ends nothing).
+
+	// Settle each session's OWN cut-off (#622), from its own record: the block
+	// below says the account refuses work, and this says which sessions it
+	// actually refused. A record read here counts toward keeping the probe's
+	// memo keyed to the records of the fleet as it is now.
+	if d.settleCutOffs(credential, sessions, idx, now) {
+		read = true
 	}
 
 	// q is read once and reused below, so the block a session is told is the one
 	// the source reports, from a single lock acquisition rather than two.
 	q, sinceObserved := d.quotaBlockFor(credential)
-	if q != nil {
-		for _, i := range idx {
-			sessions[i].State = quotaBlockedState(sessions[i].State, q, sinceObserved)
-		}
-	}
-
-	// Every block carries a real since, and names its credential. The
-	// per-session path builds its QuotaBlock in classify, which has no clock and
-	// no notion of a credential, so it left both zero — and a zero time
-	// serialises as year 1, which is worse than absent: a caller computing
-	// "blocked for how long" gets two millennia.
-	//
-	// This is exactly the session whose OWN screen showed the notice
-	// directly (quotaBlockedState's rewrite only touches idle/unknown/
-	// starting, by design — a session already reporting quota_blocked keeps
-	// classify.go's own evidence phrase). q's own Since/sinceObserved — the
-	// account-level fact noteQuotaBlock just finished maintaining, whether
-	// from THIS cycle's record or restored from a restart — is the
-	// authoritative answer (#56) and applies here first; the status's own
-	// since (this driver's first observed TRANSITION into the status, still
-	// a sighting rather than the refusal) and the read time are fallbacks
-	// for when there is no account-level block to consult at all.
 	for _, i := range idx {
-		st := sessions[i].State.Quota
-		if st == nil {
-			continue
+		cut := d.cutOffFor(sessions[i].ID)
+		if !cut.live() {
+			cut = nil
 		}
-		blocked := *st
-		blocked.Credential = credential
-		if blocked.Since.IsZero() {
-			recordConfirmed := false
-			switch {
-			case q != nil && !q.Since.IsZero():
-				blocked.Since = q.Since
-				recordConfirmed = sinceObserved
-				if q.ResetHint != "" && blocked.ResetHint == "" {
-					blocked.ResetHint = q.ResetHint
-				}
-			case sessions[i].State.Since != nil && !sessions[i].State.Since.IsZero():
-				blocked.Since = *sessions[i].State.Since
-			default:
-				blocked.Since = now
-			}
-			if recordConfirmed {
-				sessions[i].State.Evidence += "; since is the runtime's own record of the refusal"
-			} else {
-				sessions[i].State.Evidence += "; since is when this driver first observed the notice, " +
-					"not when the refusal happened — the runtime's own record could not confirm it"
-			}
-		}
-		sessions[i].State.Quota = &blocked
+		sessions[i].State = applyQuotaFacts(sessions[i].State, credential, q, sinceObserved, cut)
 	}
 	return read
 }
 
-// quotaStateFor applies quotaBlockedState to a one-session read, for the
-// credential the session r runs on (#10, #490).
-func (d *Driver) quotaStateFor(st fleet.SessionState, r paneRow) fleet.SessionState {
+// quotaStateFor applies the account's block and the session's own cut-off to a
+// one-session read, for the credential r runs on (#10, #490, #622). It is the
+// read-only twin of settleCredential: same rule, same single applyQuotaFacts,
+// and it changes no memory because only List and Send do.
+func (d *Driver) quotaStateFor(ctx context.Context, st fleet.SessionState, r paneRow) fleet.SessionState {
 	credential := rowCredential(r)
 	q, sinceObserved := d.quotaBlockFor(credential)
-	st = quotaBlockedState(st, q, sinceObserved)
-	if st.Quota != nil && st.Quota.Credential == "" {
-		blocked := *st.Quota
-		blocked.Credential = credential
-		st.Quota = &blocked
-	}
-	return st
+	cut := d.cutOffVerdict(ctx, st, r, q != nil)
+	return applyQuotaFacts(st, credential, q, sinceObserved, cut)
 }
 
 // quotaAccount is what this driver remembers about one credential's usage limit.
@@ -7633,10 +7562,13 @@ func (d *Driver) accountLocked(credential string) *quotaAccount {
 // sessions the screen flagged and, while a block is in force, from every
 // session on the credential. Three things follow from it —
 //
-//   - recordAPIError with category "rate_limit" dates the block at the
+//   - ev.refusal is the newest refusal there is evidence of and ev.refusalObserved
+//     says whether a record dates it. A record-dated one dates the block at the
 //     refusal's own timestamp, and its ResetHint at the record's own words,
 //     rather than trusting the screen's window-scraped copy of the same
-//     sentence.
+//     sentence. An undated notice newer than every record-dated refusal gives
+//     the block the notice's own time and leaves it undated, so an answer that
+//     predates the notice cannot end it (#621 ship-grade finding 1).
 //   - recordCleanTurn is durable, positive proof the credential is not
 //     refusing work: a turn the account served after the newest refusal there
 //     is evidence of. #621 makes this the ONLY thing that ends a usage block;
@@ -7645,7 +7577,7 @@ func (d *Driver) accountLocked(credential string) *quotaAccount {
 //   - recordUnavailable changes nothing here; the caller falls back to
 //     first-sighting semantics and says so in SessionState.Evidence
 //     (quotaBlockedState), never presenting one as the other.
-func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint string, screenWorking bool, now time.Time) {
+func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint string, screenWorking bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	a := d.accountLocked(credential)
@@ -7665,25 +7597,36 @@ func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint 
 			a.sinceObserved = false
 			d.saveQuotaLocked()
 		}
-	case recordRefusal && (a.block == nil || !a.sinceObserved || ev.fact.at.After(a.block.Since)):
-		// A refusal the record dates. It creates the block, corrects an undated
-		// one to the refusal's own time, or moves a dated one forward to a newer
-		// refusal — always at the refusal's own timestamp, with the record's own
-		// words for the reset hint when it carries one.
+	case ev.refusalObserved && (a.block == nil || !a.sinceObserved || ev.refusal.After(a.block.Since)):
+		// A refusal the record dates, and the newest refusal known. It creates
+		// the block, corrects an undated one to the refusal's own time, or moves
+		// a dated one forward to a newer refusal — always at the refusal's own
+		// timestamp, with the record's own words for the reset hint when it
+		// carries one. A dated refusal does this however a session on the
+		// credential reads: a working screen does not outrank a recorded refusal
+		// (plan step 5).
 		resetHint := hint
 		if h := ev.fact.resetHintText(); h != "" {
 			resetHint = h
 		}
-		a.block = &fleet.QuotaBlock{Credential: credential, Since: ev.fact.at, ResetHint: resetHint}
+		a.block = &fleet.QuotaBlock{Credential: credential, Since: ev.refusal, ResetHint: resetHint}
 		a.sinceObserved = true
 		d.saveQuotaLocked()
-	case a.block == nil && ev.sawLimit && !screenWorking:
+	case recordRefusal && !ev.refusalObserved && a.block == nil && ev.sawLimit && !screenWorking:
 		// A notice no record could date, and no session on the credential is
 		// working: the screen is the only evidence, so it blocks — with since
-		// honestly the driver's first sighting of the notice, not the refusal. A
-		// working session stops this: a turn is running, and though it may still
-		// fail, nothing has yet said this account is blocking work.
-		a.block = &fleet.QuotaBlock{Credential: credential, Since: now, ResetHint: hint}
+		// honestly the newest moment the notice can have appeared, never the
+		// time of an older refusal a record dates. A working session stops this:
+		// a turn is running, and though it may still fail, nothing has yet said
+		// this account is blocking work.
+		a.block = &fleet.QuotaBlock{Credential: credential, Since: ev.refusal, ResetHint: hint}
+		a.sinceObserved = false
+		d.saveQuotaLocked()
+	case recordRefusal && !ev.refusalObserved && a.block != nil && ev.refusal.After(a.block.Since):
+		// A newer undated notice takes the block to the notice's own time and
+		// leaves it undated, so an answer that predates the notice cannot end it
+		// (#621 ship-grade finding 1).
+		a.block.Since = ev.refusal
 		a.sinceObserved = false
 		d.saveQuotaLocked()
 	case a.block != nil && ev.sawLimit && hint != "" && a.block.ResetHint == "":
@@ -7861,67 +7804,6 @@ func (d *Driver) credentialGeneration() *fleet.Timestamp {
 	return &t
 }
 
-// quotaBlockedState rewrites st to quota_blocked when q is non-nil and st's
-// own status is silence about the account rather than evidence about it —
-// generalising List's per-session rewrite so State (a single-session read)
-// applies the identical rule (#10).
-//
-// Three statuses qualify, and the third is the one List never needed to
-// consider on its own. idle and unknown are exactly List's original two —
-// see its own comment for why. starting is idle's condition at the earliest
-// possible moment: a session this driver just spawned, for an account
-// already known to be refusing work, paints nothing yet — and "starting" is
-// what a caller reads for it. That caller is very often the one who just
-// called Create, reading the state embedded in its 201 response (built from
-// this exact function, by way of Driver.State) — the response #10 exists to
-// keep honest. Swallowing the account fact behind "starting" until the next
-// poll notices "idle" would report an unqualified success, which is exactly
-// what #10 says a create must not do.
-//
-// Nothing else is rewritten, unchanged from List: working, waiting_input and
-// unsent text each carry something OBSERVED just now, and a remembered fact
-// must not overwrite an observation.
-//
-// sinceObserved says which source q.Since came from (#56's quotaBlock
-// accessor) and is spelled out in Evidence rather than added as a new field
-// on the wire QuotaBlock — the same "say so in evidence, do not add a
-// silent field" rule this issue was written to enforce.
-func quotaBlockedState(st fleet.SessionState, q *fleet.QuotaBlock, sinceObserved bool) fleet.SessionState {
-	if q == nil {
-		return st
-	}
-	var seen string
-	switch st.Status {
-	case fleet.StatusIdle:
-		seen = "the session itself looks idle"
-	case fleet.StatusUnknown:
-		seen = "the session's own screen was inconclusive"
-	case fleet.StatusStarting:
-		seen = "the session had not yet painted anything of its own"
-	default:
-		return st
-	}
-	st.Status = fleet.StatusQuotaBlocked
-	st.Quota = q
-	if q.Cause == fleet.QuotaCauseCredentialRefused {
-		// Not a usage limit: no reset time exists, and the block's start is
-		// this driver's own first sighting of the screen by construction.
-		st.Evidence = "the credential this session runs on was refused by the runtime (a session on it stopped on the sign-in-required screen); " + seen
-		return st
-	}
-	st.Evidence = "the credential this session runs on is refusing work; " + seen
-	if sinceObserved {
-		st.Evidence += "; since is the runtime's own record of the refusal"
-	} else {
-		st.Evidence += "; since is when this driver first observed the notice, " +
-			"not when the refusal happened — the runtime's own record could not confirm it"
-	}
-	if q.ResetHint != "" {
-		st.Evidence += " (reported reset: " + q.ResetHint + ")"
-	}
-	return st
-}
-
 // quotaPersisted is what this driver writes to the "quota" key of the state
 // store: one entry per credential holding a block (muster #490).
 //
@@ -7947,6 +7829,14 @@ func quotaBlockedState(st fleet.SessionState, q *fleet.QuotaBlock, sinceObserved
 type quotaPersisted struct {
 	// Credentials is the new shape.
 	Credentials map[string]quotaPersistedBlock `json:"credentials,omitempty"`
+
+	// CutOffs is, per session id, the session's own cut-off (#622). It is a
+	// separate map from Credentials because a block belongs to a credential
+	// and a cut-off to a session. Only record-dated (observed) entries are
+	// written; a screen-only one has no refusal to survive a restart with.
+	// Absent in a file an older build wrote, which is simply "no session was
+	// cut off yet".
+	CutOffs map[string]quotaPersistedCutOff `json:"cutOffs,omitempty"`
 
 	// The old, single-block shape. Read, never written.
 	Since         time.Time `json:"since,omitzero"`
@@ -7985,6 +7875,18 @@ func (d *Driver) saveQuotaLocked() {
 			Cause: a.block.Cause, Generation: a.generation,
 		}
 	}
+	for id, c := range d.cutOffs {
+		if !c.observed {
+			continue
+		}
+		if p.CutOffs == nil {
+			p.CutOffs = map[string]quotaPersistedCutOff{}
+		}
+		p.CutOffs[id] = quotaPersistedCutOff{
+			Credential: c.credential, Created: c.created,
+			Refusal: c.refusal, EndedAt: c.endedAt, ResetHint: c.hint,
+		}
+	}
 	_ = d.store.Save("quota", p)
 }
 
@@ -8009,6 +7911,20 @@ func (d *Driver) loadQuota() {
 		a.block = &fleet.QuotaBlock{Credential: credential, Since: b.Since, ResetHint: b.ResetHint, Cause: b.Cause}
 		a.sinceObserved = b.SinceObserved
 		a.generation = b.Generation
+	}
+	if len(p.CutOffs) > 0 {
+		d.mu.Lock()
+		if d.cutOffs == nil {
+			d.cutOffs = map[string]*quotaCutOff{}
+		}
+		for id, c := range p.CutOffs {
+			d.cutOffs[id] = &quotaCutOff{
+				credential: c.Credential, created: c.Created,
+				refusal: c.Refusal, hint: c.ResetHint, observed: true,
+				endedAt: c.EndedAt,
+			}
+		}
+		d.mu.Unlock()
 	}
 }
 
@@ -8453,6 +8369,10 @@ func (d *Driver) rekeySessionState(from, to string) {
 		d.delivered[to] = rec
 	}
 	d.saveDeliveryLocked()
+
+	// #622: a cut-off belongs to the process, not the name, like the lane
+	// records above.
+	d.moveCutOffLocked(from, to)
 }
 
 // sweepStrandedLocked drops records older than strandedRetention. Caller

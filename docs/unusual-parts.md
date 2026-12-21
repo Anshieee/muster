@@ -41,6 +41,19 @@ abandoned work goes unnoticed for a day.
 So they are different states, each carrying its evidence, and every state says
 whether it was `observed` from a structured read or `inferred` from a screen.
 
+One more separation inside that, because the temptation is to collapse it too:
+**a blocked account and a refused session are different facts, and the API keeps
+them apart.** A usage limit belongs to a credential, so it is stated once —
+machine-wide, on `sources[].quotas` and `machine.quota` — and rides on each of
+that credential's sessions as an annotation. A refusal belongs to a single
+session, and only that session's `status` becomes `quota_blocked`. The naive
+version copies the account's state onto every session on it, which is where this
+was first written: 97 sessions reported `quota_blocked`, and 2 had been refused.
+A consumer reading the status as "the account is out" got the right answer 97
+times and the wrong shape once; one reading it as "this session is stuck" was
+wrong 95 times. Stating a fact at the level it is true of is why a client asks
+the account with `state.quota` and the session with `quota_blocked`.
+
 ### Sending a prompt is not fire-and-forget
 
 ```mermaid

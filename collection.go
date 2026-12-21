@@ -66,10 +66,15 @@ type SourceStatus struct {
 	// single block could only be the machine's, and that is what stopped every
 	// session when one credential ran out.
 	//
-	// It is the same fact StatusQuotaBlocked already reports per session,
-	// surfaced here per machine, and readable without enumerating a single
-	// session on it: a scheduler reads it to learn which credentials to stop
-	// dispatching to, and dispatches to the rest.
+	// It is the ACCOUNT-level fact, surfaced per machine and readable without
+	// enumerating a single session on it: a scheduler reads it to learn which
+	// credentials to stop dispatching to. Since muster #622 it is not the same
+	// thing as a session reporting StatusQuotaBlocked: that status now means
+	// the session's OWN record shows the runtime refused it, and a session on
+	// a blocked credential that was not itself refused keeps its own status
+	// and carries this block as state.quota. So a client that used to read
+	// "quota_blocked" to mean "the account is blocked" reads this field (or a
+	// session's `quota`, which is always set while a block is in force).
 	//
 	// Deliberately a field of its own, not folded into Status. A machine can
 	// be reachable and answering (Status: SourceOK) while every session on

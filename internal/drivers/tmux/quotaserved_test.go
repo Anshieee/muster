@@ -80,7 +80,9 @@ func (s *servedFixture) blocked(t *testing.T) bool {
 
 // The headline: a session listed first whose record still ends in the refusal
 // must not decide for the fleet, and a block must not outlive a real turn that
-// another session completed after it began.
+// another session completed after it began. #622: clearing the ACCOUNT block
+// does not clear alpha's own cut-off — its record still ends in the refusal —
+// so alpha keeps reading quota_blocked while the block itself is gone.
 func TestQuotaBlockClearsWhenAnySessionsRecordShowsATurnAfterIt(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -98,8 +100,8 @@ func TestQuotaBlockClearsWhenAnySessionsRecordShowsATurnAfterIt(t *testing.T) {
 			if !s.blocked(t) {
 				t.Fatal("fixture never reached a blocked account; the test proves nothing")
 			}
-			if q := sessionOf(t, col, "beta").State.Quota; q == nil || !q.Since.Equal(s.refusedAt) {
-				t.Fatalf("beta's block = %+v, want one dated at the refusal %v", q, s.refusedAt)
+			if q := sessionOf(t, col, "beta").State.Quota; q == nil || !q.Since.Equal(s.refusedAt) || q.CutOffAt != nil {
+				t.Fatalf("beta's block = %+v, want the account block dated at the refusal %v with no cut-off of its own", q, s.refusedAt)
 			}
 			if !tc.staleNoticeStaysOnScreen {
 				s.f.setCapture("%1", idleFixtureFor("alpha"))
@@ -118,26 +120,29 @@ func TestQuotaBlockClearsWhenAnySessionsRecordShowsATurnAfterIt(t *testing.T) {
 			if s.blocked(t) {
 				t.Fatal("the block outlived a turn another session completed after it began")
 			}
-			for _, sess := range col.Items() {
-				if sess.State.Status == fleet.StatusQuotaBlocked || sess.State.Quota != nil {
-					t.Errorf("%s still reads %s with quota %+v", sess.ID, sess.State.Status, sess.State.Quota)
-				}
-			}
 			if q := quotaOnlyOf(col); q != nil {
 				t.Errorf("the source still reports a block: %+v", q)
 			}
+			// beta carries no block now the account block is gone.
+			if st := sessionOf(t, col, "beta").State; st.Status != fleet.StatusIdle || st.Quota != nil {
+				t.Errorf("beta reads %s with quota %+v, want an idle session with no block", st.Status, st.Quota)
+			}
+			// alpha's own record still ends in the refusal: its cut-off stands.
+			if st := sessionOf(t, col, "alpha💬").State; st.Status != fleet.StatusQuotaBlocked ||
+				st.Quota == nil || st.Quota.CutOffAt == nil || !st.Quota.CutOffAt.Equal(s.refusedAt) {
+				t.Errorf("alpha reads %s with quota %+v, want its own cut-off dated %v", st.Status, st.Quota, s.refusedAt)
+			}
 
-			// And it stays cleared: alpha's notice (and its record's last entry,
-			// the old refusal) is history now, not a fresh refusal to promote.
+			// And the ACCOUNT block stays cleared: the refusal is older than a
+			// turn that was served, so it never re-asserts itself. alpha's own
+			// cut-off is unaffected — it outlives the account's recovery.
 			for i := 0; i < 3; i++ {
 				col = s.list(t)
 				if s.blocked(t) {
-					t.Fatalf("read %d: the block re-asserted itself from a refusal older than a turn that was served", i+1)
+					t.Fatalf("read %d: the account block re-asserted itself from a refusal older than a turn that was served", i+1)
 				}
-				for _, sess := range col.Items() {
-					if sess.State.Status == fleet.StatusQuotaBlocked {
-						t.Fatalf("read %d: %s flipped back to quota_blocked", i+1, sess.ID)
-					}
+				if st := sessionOf(t, col, "beta").State; st.Status != fleet.StatusIdle || st.Quota != nil {
+					t.Fatalf("read %d: beta reads %s with quota %+v, want an idle session with no block", i+1, st.Status, st.Quota)
 				}
 			}
 		})
@@ -165,24 +170,28 @@ func TestQuotaBlockStaysWhenNothingProvesTheAccountServes(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		lines func(s *servedFixture) []map[string]any
+		// The case that appends a refusal of beta's own leaves beta cut off;
+		// every other case leaves beta with no refusal of its own, so it keeps
+		// its own status and merely carries the account block.
+		betaCutOff bool
 	}{
 		{"a turn recorded exactly when the refusal was", func(s *servedFixture) []map[string]any {
 			return []map[string]any{cleanTurnEntry("conv-beta", s.refusedAt)}
-		}},
+		}, false},
 		{"an entry the runtime composed itself rather than a model answer", func(s *servedFixture) []map[string]any {
 			return []map[string]any{syntheticEntry("conv-beta", s.refusedAt.Add(20*time.Minute))}
-		}},
+		}, false},
 		{"a turn that was followed by a refusal of its own", func(s *servedFixture) []map[string]any {
 			return []map[string]any{
 				cleanTurnEntry("conv-beta", s.refusedAt.Add(20*time.Minute)),
 				rateLimitEntry("conv-beta", s.refusedAt.Add(25*time.Minute), "9:50pm (Asia/Saigon)"),
 			}
-		}},
+		}, true},
 		{"a turn whose time cannot be read", func(s *servedFixture) []map[string]any {
 			e := cleanTurnEntry("conv-beta", s.refusedAt.Add(20*time.Minute))
 			e["timestamp"] = "yesterday-ish"
 			return []map[string]any{e}
-		}},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newServedFixture(t)
@@ -198,8 +207,14 @@ func TestQuotaBlockStaysWhenNothingProvesTheAccountServes(t *testing.T) {
 			if !s.blocked(t) {
 				t.Fatal("the block cleared without proof the account serves")
 			}
-			if st := sessionOf(t, col, "beta").State.Status; st != fleet.StatusQuotaBlocked {
-				t.Errorf("beta reads %s on a refusing account", st)
+			// The account block does not decide a session's own status.
+			st := sessionOf(t, col, "beta").State
+			if tc.betaCutOff {
+				if st.Status != fleet.StatusQuotaBlocked || st.Quota == nil || st.Quota.CutOffAt == nil {
+					t.Errorf("beta reads %s with quota %+v, want its own cut-off from the refusal it ended on", st.Status, st.Quota)
+				}
+			} else if st.Status != fleet.StatusIdle || st.Quota == nil || st.Quota.CutOffAt != nil {
+				t.Errorf("beta reads %s with quota %+v, want its own idle status carrying the account block", st.Status, st.Quota)
 			}
 		})
 	}
@@ -365,11 +380,13 @@ func TestAToolRunningThroughABlockDoesNotClearIt(t *testing.T) {
 		if !s.blocked(t) {
 			t.Fatalf("read %d: the block cleared with no recorded answer after the refusal", i+1)
 		}
-		for _, sess := range col.Items() {
-			if sess.State.Status != fleet.StatusQuotaBlocked {
-				t.Fatalf("read %d: %s reads %s on a refusing account, want quota_blocked",
-					i+1, sess.ID, sess.State.Status)
-			}
+		// alpha's own record ends in the refusal: it is cut off and reads
+		// quota_blocked. beta never refused: it keeps its own status.
+		if st := sessionOf(t, col, "alpha💬").State.Status; st != fleet.StatusQuotaBlocked {
+			t.Fatalf("read %d: alpha reads %s, want quota_blocked", i+1, st)
+		}
+		if st := sessionOf(t, col, "beta").State.Status; st != fleet.StatusIdle {
+			t.Fatalf("read %d: beta reads %s, want idle with no refusal of its own", i+1, st)
 		}
 	}
 }
@@ -424,12 +441,17 @@ func TestAStaticNoticeOlderThanTheLastServedTurnDoesNotBlockWithoutARecordStore(
 		tick()
 		col := list()
 		if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
-			t.Fatalf("read %d: a notice that predates the served turn re-created the block", i+1)
+			t.Fatalf("read %d: a notice that predates the served turn re-created the account block", i+1)
 		}
-		for _, sess := range col.Items() {
-			if sess.State.Status == fleet.StatusQuotaBlocked {
-				t.Fatalf("read %d: %s reads quota_blocked again", i+1, sess.ID)
-			}
+		// #622: clearing the account block leaves alpha's own cut-off standing.
+		// alpha has no record and its own screen still shows the notice, so
+		// alpha is cut off and reads quota_blocked while beta, which serves,
+		// keeps its own idle status.
+		if st := sessionOf(t, col, "alpha💬").State.Status; st != fleet.StatusQuotaBlocked {
+			t.Fatalf("read %d: alpha reads %s; with no record its own notice keeps it cut off", i+1, st)
+		}
+		if st := sessionOf(t, col, "beta").State.Status; st != fleet.StatusIdle {
+			t.Fatalf("read %d: beta reads %s, want idle", i+1, st)
 		}
 	}
 
@@ -582,26 +604,29 @@ func TestARealRecoveryClearsTheBlock(t *testing.T) {
 	if s.blocked(t) {
 		t.Fatal("the block outlived a recorded answer dated after the refusal")
 	}
-	for _, sess := range col.Items() {
-		if sess.State.Status == fleet.StatusQuotaBlocked || sess.State.Quota != nil {
-			t.Errorf("%s still reads %s with quota %+v", sess.ID, sess.State.Status, sess.State.Quota)
-		}
-	}
 	if q := quotaOnlyOf(col); q != nil {
 		t.Errorf("the source still reports a block: %+v", q)
 	}
+	// beta carries no block now the account block is gone; alpha's own record
+	// still ends in the refusal, so its own cut-off stands.
+	if st := sessionOf(t, col, "beta").State; st.Status != fleet.StatusIdle || st.Quota != nil {
+		t.Errorf("beta reads %s with quota %+v, want an idle session with no block", st.Status, st.Quota)
+	}
+	if st := sessionOf(t, col, "alpha💬").State; st.Status != fleet.StatusQuotaBlocked ||
+		st.Quota == nil || st.Quota.CutOffAt == nil || !st.Quota.CutOffAt.Equal(s.refusedAt) || !st.Quota.Lifted {
+		t.Errorf("alpha reads %s with quota %+v, want its own cut-off dated %v over a block that has lifted", st.Status, st.Quota, s.refusedAt)
+	}
 
-	// And it stays ended: alpha's old notice (its record ends in the refusal that
-	// the answer outlived) is history, not a fresh refusal.
+	// And the ACCOUNT block stays ended: alpha's old notice (its record ends in
+	// the refusal that the answer outlived) is history, not a fresh refusal, so
+	// the block never re-asserts itself. alpha's own cut-off is unaffected.
 	for i := 0; i < 3; i++ {
-		col := s.list(t)
+		col = s.list(t)
 		if s.blocked(t) {
-			t.Fatalf("read %d: the block re-asserted itself from a refusal older than the answer", i+1)
+			t.Fatalf("read %d: the account block re-asserted itself from a refusal older than the answer", i+1)
 		}
-		for _, sess := range col.Items() {
-			if sess.State.Status == fleet.StatusQuotaBlocked {
-				t.Fatalf("read %d: %s flipped back to quota_blocked", i+1, sess.ID)
-			}
+		if st := sessionOf(t, col, "beta").State; st.Status != fleet.StatusIdle || st.Quota != nil {
+			t.Fatalf("read %d: beta reads %s with quota %+v, want an idle session with no block", i+1, st.Status, st.Quota)
 		}
 	}
 }
@@ -647,13 +672,16 @@ func TestWithoutARecordAFinishedTurnClearsTheBlock(t *testing.T) {
 			if r.blocked() {
 				t.Fatal("a turn that began after the refusal and ended clean did not clear the block")
 			}
-			for _, sess := range col.Items() {
-				if sess.State.Status == fleet.StatusQuotaBlocked || sess.State.Quota != nil {
-					t.Errorf("%s still reads %s with quota %+v", sess.ID, sess.State.Status, sess.State.Quota)
-				}
-			}
 			if q := quotaOnlyOf(col); q != nil {
 				t.Errorf("the source still reports a block: %+v", q)
+			}
+			// #622: with no record, alpha's own screen still showing the notice
+			// keeps alpha cut off; beta, which served, keeps its own status.
+			if st := sessionOf(t, col, "alpha💬").State.Status; st != fleet.StatusQuotaBlocked {
+				t.Errorf("alpha reads %s; with no record its own notice keeps it cut off", st)
+			}
+			if st := sessionOf(t, col, "beta").State; st.Status != fleet.StatusIdle || st.Quota != nil {
+				t.Errorf("beta reads %s with quota %+v, want an idle session with no block", st.Status, st.Quota)
 			}
 		})
 	}
@@ -888,8 +916,11 @@ func TestAnUnansweredRecordIsNotProofTheAccountServes(t *testing.T) {
 }
 
 // #621 step 8 / test 10: a refusal keeps its own recorded time, so an answer on
-// the credential dated after it outranks it. A notice repainted by a session
-// resumed later creates no block, and the source stays empty.
+// the credential dated after it outranks it for the ACCOUNT. A notice repainted
+// by a session resumed later creates no account block, and the source stays
+// empty. #622: alpha's own record still ends in the refusal, so alpha stays cut
+// off and reads quota_blocked with its own cut-off even though the account is
+// serving.
 func TestARepaintedNoticeAfterTheAccountServesCreatesNoBlock(t *testing.T) {
 	f := twoSessions()
 	f.captures["%1"] = refusalScreen
@@ -918,8 +949,90 @@ func TestARepaintedNoticeAfterTheAccountServesCreatesNoBlock(t *testing.T) {
 		if q := quotaOnlyOf(col); q != nil {
 			t.Fatalf("read %d: the source reports a block: %+v", i+1, q)
 		}
-		if st := sessionOf(t, col, "alpha💬").State.Status; st != fleet.StatusIdle {
-			t.Errorf("read %d: alpha reads %s; its own record answered after the refusal", i+1, st)
+		// The account served, but alpha's own record still ends in the refusal:
+		// alpha is cut off, carrying its own cut-off over a lifted block.
+		if st := sessionOf(t, col, "alpha💬").State; st.Status != fleet.StatusQuotaBlocked ||
+			st.Quota == nil || st.Quota.CutOffAt == nil || !st.Quota.Lifted {
+			t.Errorf("read %d: alpha reads %s with quota %+v, want its own cut-off over a lifted account block", i+1, st.Status, st.Quota)
 		}
+	}
+}
+
+// A rework finding (#621 ship grade): a NEW undated refusal must not inherit the
+// time of an OLDER record-dated one. beta's record shows a refusal at +0:10 and
+// then an answer at +1:00, so the block clears. At +2:00 alpha, which has no
+// record, paints a fresh limit notice. That block is alpha's own sighting (+2:00,
+// undated), not beta's outlived +0:10 refusal: the branch used to date it at
+// +0:10 and a later read then ended it against beta's +1:00 answer.
+func TestANewUndatedRefusalKeepsItsOwnTime(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = idleFixtureFor("alpha")
+	f.captures["%2"] = refusalScreen
+	root := t.TempDir()
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		rateLimitEntry("conv-beta", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+	var clock atomic.Int64
+	clock.Store(int64(20 * time.Minute))
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(time.Duration(clock.Load())) }), WithRecordRoot(root))
+	list := func(step string) {
+		if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+			t.Fatal(err)
+		}
+		q, obs := d.quotaBlockFor(credentialDefault)
+		if q == nil {
+			t.Logf("%s: no block", step)
+		} else {
+			t.Logf("%s: block since +%v observed=%v", step, q.Since.Sub(sessionStart), obs)
+		}
+	}
+	list("beta refused")
+	clock.Store(int64(70 * time.Minute))
+	appendRecordLine(t, root, "/work/beta", "conv-beta", cleanTurnEntry("conv-beta", sessionStart.Add(time.Hour)))
+	f.setCapture("%2", idleFixtureFor("beta"))
+	list("beta answered at +1h")
+	if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
+		t.Fatal("setup: not cleared")
+	}
+	clock.Store(int64(120 * time.Minute))
+	f.setCapture("%1", refusalScreen)
+	list("alpha new undated notice at +2h")
+	q, _ := d.quotaBlockFor(credentialDefault)
+	if q == nil {
+		t.Fatal("setup: no block")
+	}
+	if q.Since.Before(sessionStart.Add(time.Hour)) {
+		t.Errorf("new block dated at the OLD refusal +%v", q.Since.Sub(sessionStart))
+	}
+	clock.Store(int64(121 * time.Minute))
+	f.setCapture("%1", idleFixtureFor("alpha"))
+	list("notice left the screen, no new answer")
+	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+		t.Error("block cleared by an answer OLDER than the newest refusal")
+	}
+}
+
+// A rework finding (#621 ship grade): a notice on a session whose record opens
+// but holds no answer yet must still block the account. alpha's record resolves
+// (title + dated user line) but has no assistant entry, so it says nothing about
+// either fact; its own screen showing the notice is direct evidence it was cut
+// off, and the block must be created. beta, with no record, keeps its own status.
+func TestANoticeOverAnUnansweredRecordBlocks(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeRecord(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart)
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	col, err := d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range col.Items() {
+		t.Logf("%s %s quota=%+v", s.ID, s.State.Status, s.State.Quota)
+	}
+	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+		t.Error("a notice whose record holds no answer created no block")
 	}
 }

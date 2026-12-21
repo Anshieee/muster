@@ -286,9 +286,11 @@ const (
 // on several at once: the sign-in the service runs under, and any token a create
 // hands a session. One of them reaching its limit says nothing about the
 // others, so a block belongs to the credential in Credential and only the
-// sessions started with that credential read quota_blocked; the rest of the
+// sessions started with that credential can read quota_blocked; the rest of the
 // machine keeps working, and a supervisor that stops dispatching to a blocked
-// credential must not stop dispatching to the machine.
+// credential must not stop dispatching to the machine. (#622 narrows this one
+// step further: even on that credential, only the session the runtime actually
+// refused reads quota_blocked — see "A block is not a session's status".)
 //
 // # How it clears, and why that is not a timer
 //
@@ -305,6 +307,19 @@ const (
 // the runtime is free to reword it, and a supervisor next door parsed the same
 // line into "Aug 10 at 12am (Asia/Tokyo)      /usage-" with the next widget
 // glued on. A hint is worth showing a human and is not worth acting on.
+//
+// # A block is not a session's status (#622)
+//
+// A block belongs to a credential, and a whole fleet runs on it: measured, 97
+// sessions read quota_blocked while only 2 had actually been refused. So a
+// block is reported as its credential's fact, on SourceStatus.Quotas, and as
+// `state.quota` on every session that runs on the credential — but it is only
+// this session's STATUS when this session is the one refusing. A session whose
+// own newest served-or-refused record entry is a refusal reads quota_blocked,
+// carries CutOffAt, and is the one a scheduler must not dispatch to. Every
+// other session on the credential keeps its own status (idle, working,
+// waiting_input) and carries the block as a credential annotation. See
+// CutOffAt and Lifted.
 type QuotaBlock struct {
 	// Credential names the credential this block belongs to (muster #490): an
 	// opaque identity, comparable for equality and good for nothing else. It
@@ -325,6 +340,24 @@ type QuotaBlock struct {
 	// has a ResetHint, and it ends only when the credential is shown to work
 	// again (muster #614).
 	Cause QuotaCause `json:"cause,omitempty"`
+
+	// CutOffAt, when present, is when THIS SESSION was personally cut off by
+	// the runtime's refusal, as opposed to merely running on a credential that
+	// is refusing work (muster #622). It is set only on a session's own
+	// `state.quota`, only for a session whose own newest served-or-refused
+	// record entry is a usage-limit refusal (or, with no readable record, one
+	// still showing the notice), and only when that session is being held back
+	// rather than observed working. Its absence means the block reported here
+	// is the credential's, shared by every session on it: read it as "the
+	// account this runs on is blocked", never "this session was cut off".
+	CutOffAt *Timestamp `json:"cutOffAt,omitempty"`
+	// Lifted is true when this session remembers its own cut-off but the
+	// CREDENTIAL's block is no longer in force (muster #622): the session's
+	// refusal was real and is still reported at CutOffAt, while the account-wide
+	// block has since cleared. It is only ever set together with CutOffAt, and
+	// never on a credential's own SourceStatus.Quotas entry, which lists blocks
+	// in force and nothing else.
+	Lifted bool `json:"lifted,omitempty"`
 }
 
 // QuotaCause is why one credential is listed as refusing work.
@@ -1002,12 +1035,27 @@ func samePrompt(a, b *SessionPrompt) bool {
 
 // sameQuota compares an account-level block. ResetHint is scraped prose the
 // runtime is free to reword (see QuotaBlock) and is not compared; the block
-// beginning or ending, and the moment it began, are what a caller acts on.
+// beginning or ending, the moment it began, whether this session's own cut-off
+// is being reported, and whether that cut-off is now lifted, are what a caller
+// acts on (#622).
 func sameQuota(a, b *QuotaBlock) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.Credential == b.Credential && a.Since.Equal(b.Since)
+	if a.Credential != b.Credential || !a.Since.Equal(b.Since) || a.Lifted != b.Lifted {
+		return false
+	}
+	return sameCutOffTime(a.CutOffAt, b.CutOffAt)
+}
+
+// sameCutOffTime compares two optional cut-off timestamps, treating nil as
+// distinct from a zero time so "never cut off" never reads as "cut off at the
+// zero instant".
+func sameCutOffTime(a, b *Timestamp) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
 }
 
 // sameTurnEnd compares how the last turn finished. Reason is the runtime's own

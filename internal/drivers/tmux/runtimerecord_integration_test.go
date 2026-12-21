@@ -439,9 +439,11 @@ func TestOldFlatQuotaFileStillLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range col.Items() {
-		if s.State.Status != fleet.StatusQuotaBlocked {
-			t.Errorf("%s: an old-format persisted block was silently dropped, status = %s", s.ID, s.State.Status)
-			continue
+		// #622: the loaded block is the account's, not each session's status.
+		// The sessions on the credential keep the status their own idle
+		// screens showed and carry the loaded block beside it.
+		if s.State.Status != fleet.StatusIdle {
+			t.Errorf("%s: status = %s, want idle with the loaded block beside it", s.ID, s.State.Status)
 		}
 		if s.State.Quota == nil || !s.State.Quota.Since.Equal(oldRefusedAt) {
 			t.Errorf("%s: since = %+v, want the old file's own %v preserved", s.ID, s.State.Quota, oldRefusedAt)
