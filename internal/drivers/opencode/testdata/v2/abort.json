@@ -1,0 +1,293 @@
+{
+  "case": "abort",
+  "binary": "2.6.6",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "body": {
+        "model": {
+          "id": "m",
+          "providerID": "stub"
+        },
+        "title": "probe"
+      },
+      "status": 200,
+      "response": {
+        "data": {
+          "cost": 0,
+          "id": "\u003cses#1\u003e",
+          "location": "\u003cvolatile\u003e",
+          "model": {
+            "id": "m",
+            "providerID": "stub",
+            "variant": "default"
+          },
+          "projectID": "\u003cvolatile\u003e",
+          "time": {
+            "created": 0,
+            "updated": 0
+          },
+          "title": "probe",
+          "tokens": {
+            "cache": {
+              "read": 0,
+              "write": 0
+            },
+            "input": 0,
+            "output": 0,
+            "reasoning": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/\u003cses#1\u003e/prompt",
+      "body": {
+        "text": "SLOW go"
+      },
+      "status": 200,
+      "response": {
+        "data": {
+          "delivery": "steer",
+          "id": "\u003cmsg#1\u003e",
+          "payload": {
+            "text": "SLOW go"
+          },
+          "sessionID": "\u003cses#1\u003e",
+          "time": {
+            "created": 0
+          },
+          "type": "user"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/active",
+      "status": 200,
+      "response": {
+        "data": {
+          "\u003cses#1\u003e": {
+            "type": "running"
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/\u003cses#1\u003e/interrupt",
+      "body": {},
+      "status": 200,
+      "response": {
+        "interrupted": true
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/\u003cses#1\u003e/message",
+      "status": 200,
+      "response": {
+        "cursor": "\u003cvolatile\u003e",
+        "data": [
+          {
+            "id": "\u003cmsg#2\u003e",
+            "outcome": "interrupted",
+            "time": {
+              "created": 0
+            },
+            "type": "idle"
+          },
+          {
+            "agent": "build",
+            "content": [
+              {
+                "text": "w0 ",
+                "type": "text"
+              }
+            ],
+            "error": {
+              "message": "Step interrupted",
+              "type": "aborted"
+            },
+            "finish": "error",
+            "id": "\u003cmsg#3\u003e",
+            "model": {
+              "id": "m",
+              "providerID": "stub",
+              "variant": "default"
+            },
+            "time": {
+              "completed": 0,
+              "created": 0,
+              "firstToken": 0,
+              "streamed": 0
+            },
+            "type": "assistant"
+          },
+          {
+            "id": "\u003cmsg#1\u003e",
+            "text": "SLOW go",
+            "time": {
+              "created": 0
+            },
+            "type": "user"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/\u003cses#1\u003e",
+      "status": 200,
+      "response": {
+        "data": {
+          "cost": 0,
+          "id": "\u003cses#1\u003e",
+          "location": "\u003cvolatile\u003e",
+          "model": {
+            "id": "m",
+            "providerID": "stub",
+            "variant": "default"
+          },
+          "outcome": "interrupted",
+          "projectID": "\u003cvolatile\u003e",
+          "time": {
+            "busy": 0,
+            "created": 0,
+            "idle": 0,
+            "updated": 0
+          },
+          "title": "probe",
+          "tokens": {
+            "cache": {
+              "read": 0,
+              "write": 0
+            },
+            "input": 0,
+            "output": 0,
+            "reasoning": 0
+          }
+        }
+      }
+    }
+  ],
+  "events": [
+    {
+      "data": {
+        "location": "\u003cvolatile\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub"
+        },
+        "projectID": "\u003cvolatile\u003e",
+        "sessionID": "\u003cses#1\u003e",
+        "slug": "\u003cvolatile\u003e",
+        "subpath": "",
+        "title": "probe",
+        "version": "\u003cversion\u003e"
+      },
+      "type": "session.created"
+    },
+    {
+      "data": {
+        "inboxID": "\u003cmsg#1\u003e",
+        "item": {
+          "delivery": "steer",
+          "payload": {
+            "text": "SLOW go"
+          },
+          "type": "user"
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.inbox.enqueued"
+    },
+    {
+      "data": {
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.execution.started"
+    },
+    {
+      "data": {
+        "inboxID": "\u003cmsg#1\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.inbox.delivered"
+    },
+    {
+      "data": {
+        "agent": "build",
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub",
+          "variant": "default"
+        },
+        "sessionID": "\u003cses#1\u003e",
+        "started": 0
+      },
+      "type": "session.step.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.first-token"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.text.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "delta": "w0 ",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.text.delta"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e",
+        "text": "w0 "
+      },
+      "type": "session.text.ended"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.streamed"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "error": {
+          "message": "Step interrupted",
+          "type": "aborted"
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.failed"
+    },
+    {
+      "data": {
+        "reason": "user",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.execution.interrupted"
+    }
+  ]
+}
