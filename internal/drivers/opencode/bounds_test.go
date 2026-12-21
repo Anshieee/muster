@@ -125,6 +125,66 @@ func TestMessageReads_AfterTheRecordMovedOneFreshReadServesEveryone(t *testing.T
 	}
 }
 
+// A read is announced as ended only after it has left its slot: a caller that wakes
+// on the announcement and asks again must find an empty slot (or the read queued
+// behind), never the finished read it was just handed (muster #681). The status
+// cache's lock is held across the moment the runtime answers, so a driver that
+// announces first has done so by the time the lock is looked at again, while the
+// read is still in its slot; one that empties the slot first is still waiting for
+// the lock and has announced nothing.
+func TestMessageReads_AReadIsOutOfItsSlotBeforeItIsAnnouncedEnded(t *testing.T) {
+	f, d, ref := newRecordSession(t)
+	known, _ := d.wasSeen(ref.ID)
+	release := f.holdMessages()
+	defer release()
+	path := messagePath(ref.ID, "limit=32")
+	cache := &known.srv.status
+	before := f.messageReads(anyQuery)
+
+	done := make(chan error, 1)
+	go func() {
+		var out []wireMessage
+		done <- d.do(context.Background(), known.srv, "GET", path, nil, &out)
+	}()
+	waitFor(t, "the read to reach the runtime", func() bool { return f.messageReads(anyQuery) == before+1 })
+
+	cache.mu.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			cache.mu.Unlock()
+		}
+	}
+	defer unlock()
+	slot := cache.msgSlots[path]
+	if slot == nil || slot.cur == nil {
+		t.Fatal("the running read is not in its slot")
+	}
+	fl := slot.cur
+	release()
+	time.Sleep(200 * time.Millisecond) // the runtime has answered; the driver is at its next step
+	announced := false
+	select {
+	case <-fl.done:
+		announced = true
+	default:
+	}
+	inSlot := cache.msgSlots[path] != nil && cache.msgSlots[path].cur == fl
+	unlock()
+	if announced && inSlot {
+		t.Fatal("the read was announced as ended while still in its slot: a caller arriving now would be handed an answer read before it asked")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("the caller: %v", err)
+	}
+	if fresh, start := cache.joinMessageRead(path); !start {
+		t.Fatalf("a caller arriving after the read ended joined %+v, want a read of its own", fresh)
+	} else {
+		cache.endMessageRead(path, fresh)
+	}
+}
+
 // The runtime is never asked for more than engineMaxInflight requests at once.
 func TestEngineRequests_AreCappedPerRuntime(t *testing.T) {
 	f, d, ref := newRecordSession(t)

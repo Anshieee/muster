@@ -157,7 +157,11 @@ type recordEntry struct {
 	title string
 	// began is the first timestamp in the file; zero when it carries none,
 	// which means the record cannot be dated and therefore cannot be ruled
-	// out.
+	// out — and, on its own, cannot be told apart from any other record, so
+	// it never resolves (#671). The runtime writes the title lines first and
+	// the first dated line later, so entryFor does NOT cache an entry whose
+	// began is zero: the date has not been written yet, and caching the read
+	// would keep the record undatable for the life of the store.
 	began time.Time
 }
 
@@ -245,9 +249,13 @@ type conversationStore struct {
 	root string
 
 	mu sync.Mutex
-	// entries caches per FILE. The lines being read are written once, at the
-	// top of a record, and never rewritten — so a cached entry cannot go
-	// stale, only be deleted with its file.
+	// entries caches per FILE, and only COMPLETE reads: one whose top lines
+	// already carry the identifier, the title and the first timestamp. The
+	// runtime writes the title lines first and the first dated line later
+	// (#671), so a read that lands between them is not the file's final
+	// answer and is not kept — the file is read again on the next listing
+	// until it is whole. A complete entry's top lines are written once and
+	// never rewritten, so it cannot go stale, only be deleted with its file.
 	entries map[string]recordEntry
 	// memo remembers per SESSION, and only successes. A failure must be
 	// retried: the record for a session created moments ago has not been
@@ -448,7 +456,11 @@ func (s *conversationStore) derive(cwd, name string, started time.Time) *fleet.C
 	// Eliminate the impossible: a conversation runs inside the session, so a
 	// record that existed before the session did belongs to something else.
 	// A record carrying no timestamp cannot be dated and so cannot be ruled
-	// out — being unable to date it is not evidence against it.
+	// out — being unable to date it is not evidence against it, and it stays
+	// a candidate so that an ambiguity is counted rather than hidden. What it
+	// must NOT do is win: undated means it cannot be told apart from any other
+	// record, so a lone undated candidate is unknown, never a resolution
+	// (#671).
 	var possible []recordEntry
 	for _, c := range candidates {
 		if c.began.IsZero() || !c.began.Before(started.Add(-recordDateSlack)) {
@@ -467,6 +479,10 @@ func (s *conversationStore) derive(cwd, name string, started time.Time) *fleet.C
 			"%d records carrying this session's name could each be this conversation; "+
 				"choosing one of them would be a guess, and a guess is what this field exists to avoid",
 			len(possible)))
+	case possible[0].began.IsZero():
+		return fleet.UnresolvedConversation(
+			"the only record carrying this session's name carries no date, so it cannot be told apart " +
+				"from any other record this session could have written; an undated record is unknown, not this session's")
 	case ruledOut > 0:
 		return fleet.ResolvedConversation(possible[0].id, fleet.ConversationDerived, fmt.Sprintf(
 			"the only record carrying this session's name that the session could have written; "+
@@ -517,15 +533,23 @@ func (s *conversationStore) entryFor(path string) (recordEntry, bool) {
 
 	entry, ok := readRecordEntry(path)
 	if !ok {
-		// Remember the miss too: an unreadable or untitled file is re-read
-		// on every listing otherwise, and its top lines are as immutable as
-		// anyone else's.
-		entry = recordEntry{}
+		// A file whose top lines carry no identifier or no title yet is not
+		// remembered as the file's final answer: the runtime writes the
+		// title lines first, so a read that arrived before them must be
+		// repeated (#671). Only a complete read is cached.
+		return recordEntry{}, false
+	}
+	if entry.began.IsZero() {
+		// The identifier and the title are there but the first dated line is
+		// not yet. Caching this would keep the record undatable — and so a
+		// candidate for every later session of that name — for the life of
+		// the store (#671). Read the file again until it has a date.
+		return entry, true
 	}
 	s.mu.Lock()
 	s.entries[path] = entry
 	s.mu.Unlock()
-	return entry, entry.id != ""
+	return entry, true
 }
 
 // readRecordEntry reads the top of one record file.

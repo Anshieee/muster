@@ -544,6 +544,19 @@ func (d *Driver) busSettled(ctx context.Context, srv *server) bool {
 		case <-ctx.Done():
 			return true
 		}
+		// muster #627: once the process is gone, wait for the one place that decides
+		// whether its end was the kernel's OOM kill, so an OOM stop is parked before
+		// this announces a close. A connection that ended while the runtime is still
+		// alive is a gap: nothing here waits on a decision that has not come, and
+		// exited() is false then. A server no decision is made about (an adopted
+		// runtime) has no channel and does not wait.
+		if srv.proc.exited() && srv.oomSettled != nil {
+			select {
+			case <-srv.oomSettled:
+			case <-ctx.Done():
+				return true
+			}
+		}
 		if srv.stoppedOnPurpose() {
 			// muster #421: stopped on purpose, to be started again by the next input; or
 			// (muster #513) replaced because it answered nothing useful. Not a gap and

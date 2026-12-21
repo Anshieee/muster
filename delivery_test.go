@@ -340,3 +340,20 @@ func TestDeferredReceiptWire(t *testing.T) {
 		t.Errorf("Clearing() = %+v", refused)
 	}
 }
+
+// muster #609: `Accepted` is the exact set of outcomes that mean new work
+// arrived — the set the service clears `done` on. A refusal, a stall, an
+// unknown and an ended delivery accepted nothing.
+func TestOutcome_AcceptedIsTheDoneClearingSet(t *testing.T) {
+	accepted := []Outcome{OutcomeSubmitted, OutcomeQueued, OutcomeDelivered, OutcomeDeferred}
+	for _, o := range accepted {
+		if !o.Accepted() {
+			t.Errorf("%q: Accepted() = false, want true", o)
+		}
+	}
+	for _, o := range []Outcome{OutcomeRefused, OutcomeStalled, OutcomeUnknown, OutcomeEnded, OutcomeHeld, OutcomeDenied, OutcomeExpired, OutcomeDropped, ""} {
+		if o.Accepted() {
+			t.Errorf("%q: Accepted() = true, want false", o)
+		}
+	}
+}

@@ -100,8 +100,11 @@ func (c *statusCache) joinMessageRead(path string) (fl *msgFlight, start bool) {
 	}
 }
 
-// endMessageRead closes cur and hands the slot to the flight waiting behind it,
-// returning that flight when one has to be started.
+// endMessageRead empties the slot of fl and hands it to the flight waiting behind
+// it, returning that flight when one has to be started. It does not announce
+// anything: the caller closes fl.done AFTER this returns, so that a caller woken
+// by the announcement finds the slot empty (or holding the read queued behind),
+// never the finished read it was just handed (muster #681).
 func (c *statusCache) endMessageRead(path string, fl *msgFlight) *msgFlight {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -129,8 +132,13 @@ func (d *Driver) runMessageRead(srv *server, path string, fl *msgFlight) {
 		if fl.err == nil {
 			fl.raw = raw
 		}
+		// Out of the slot first, announced second. The other order leaves a window
+		// in which a caller still finds this finished read in its slot, joins it
+		// under the unchanged record generation, and is handed an answer read
+		// before it asked (muster #681).
+		next := srv.status.endMessageRead(path, fl)
 		close(fl.done)
-		fl = srv.status.endMessageRead(path, fl)
+		fl = next
 	}
 }
 

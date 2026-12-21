@@ -114,6 +114,22 @@ func (o Outcome) valid() bool {
 	}
 }
 
+// Accepted reports whether an outcome means the service ACCEPTED the caller's
+// input: it was submitted, queued for the runtime, delivered, or held by the
+// service for later delivery (`deferred`). These are the outcomes that mean
+// new work arrived, and they are exactly the set on which the service clears
+// the `done` label (muster #609, api-http.md §3.3). A refusal, a stall, an
+// `unknown`, an `ended` delivery or any other value accepted nothing, so it
+// leaves `done` where it was.
+func (o Outcome) Accepted() bool {
+	switch o {
+	case OutcomeSubmitted, OutcomeQueued, OutcomeDelivered, OutcomeDeferred:
+		return true
+	default:
+		return false
+	}
+}
+
 func (o Outcome) MarshalJSON() ([]byte, error) {
 	if !o.valid() {
 		return nil, fmt.Errorf("fleet: %q is not a valid Outcome", string(o))

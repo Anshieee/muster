@@ -51,20 +51,38 @@ type recordMark struct {
 	subs string // "id:size" of the sub-task files, in id order
 }
 
+// recordPathOf is the path of a session's conversation file, and whether this
+// driver can name one. ok is false when there is no record root, no
+// conversation identified yet, or no such file. It is the gate recordMarkOf
+// applies, without the sub-task listing: a watch wants the path, not the mark.
+func (d *Driver) recordPathOf(sess fleet.Session) (string, bool) {
+	if d.conversations == nil || sess.Conversation == nil || !sess.Conversation.Known {
+		return "", false
+	}
+	path, ok := d.conversations.recordPathWithin(string(sess.Cwd), sess.Conversation.ID)
+	if !ok {
+		return "", false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", false
+	}
+	return path, true
+}
+
 // recordMarkOf reads a session's mark and the path of its conversation file. ok is
 // false when this driver cannot say anything about the session's record: no record
 // root, no conversation identified yet, or no such file. Such a session is neither
 // seeded nor reported on — what it will have to say begins when its record exists.
 func (d *Driver) recordMarkOf(sess fleet.Session) (mark recordMark, path string, ok bool) {
-	if d.conversations == nil || sess.Conversation == nil || !sess.Conversation.Known {
-		return recordMark{}, "", false
-	}
-	path, ok = d.conversations.recordPathWithin(string(sess.Cwd), sess.Conversation.ID)
+	path, ok = d.recordPathOf(sess)
 	if !ok {
 		return recordMark{}, "", false
 	}
 	fi, err := os.Stat(path)
 	if err != nil || !fi.Mode().IsRegular() {
+		// The file went away between the two stats; a watch, or the next pass,
+		// will pick it up when it is back.
 		return recordMark{}, "", false
 	}
 

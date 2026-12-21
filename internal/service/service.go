@@ -979,6 +979,28 @@ func (s *Service) publishLabels(machine fleet.MachineId, sess fleet.Session) {
 	})
 }
 
+// clearDoneOnAcceptedInput clears the `done` label when this service accepts
+// new input for a session (muster #609). New input means new work, so the
+// caller's own "work is finished" signal must not survive it.
+//
+// It is a no-op when the session carries no `done`: nothing is written and no
+// event is published. A relayed send is not this machine's to clear — the
+// machine that OWNS the session clears there, so the input handler only calls
+// this for a send it resolved locally. Driver-internal sends (title sync,
+// finishing a stranded delivery, remote control) never pass through the input
+// handler at all, so they cannot reach here.
+func (s *Service) clearDoneOnAcceptedInput(machine fleet.MachineId, runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp) {
+	labels, changed := s.labels.clear(runtime, id, startedAt, fleet.LabelDone)
+	if !changed {
+		return
+	}
+	s.publishLabels(machine, fleet.Session{
+		SessionRef: fleet.SessionRef{Machine: machine, ID: id},
+		StartedAt:  startedAt,
+		Labels:     labels,
+	})
+}
+
 // callList invokes one driver's List and folds its result into the
 // aggregate envelope ListSessions is building.
 //
