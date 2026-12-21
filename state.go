@@ -292,11 +292,14 @@ const (
 //
 // # How it clears, and why that is not a timer
 //
-// One session on the credential observed WORKING clears it, because a running
-// turn is proof the account works — direct evidence, from the same reads already
-// being made. So does a turn the credential served, recorded by any session on
-// it, after the block began (#489). Evidence from a session on another
-// credential proves nothing about this one and clears nothing.
+// A block ends on an ANSWER, not on a spinner: a model's turn the credential
+// actually served, recorded by any session on it and dated after the newest
+// refusal (#489, #621). A session merely observed WORKING does not clear it —
+// a spinner is a turn that only just started, and a retry a still-refusing
+// account will fail looks exactly the same — but where no record store exists
+// to hold an answer, a turn this driver saw begin after the refusal and then
+// finish clean counts as one. Evidence from a session on another credential
+// proves nothing about this one and clears nothing.
 //
 // ResetHint is not used to clear it. It is scraped prose ("Aug 10 at 12am"),
 // the runtime is free to reword it, and a supervisor next door parsed the same

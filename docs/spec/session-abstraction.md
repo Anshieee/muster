@@ -926,8 +926,12 @@ Stall {
 > session whose screen announced the notice: an account-level block is
 > taken out of `quota_blocked` by a turn the account served after the
 > refusal in ANY session's record on the machine (#489), because the
-> account is what the block is about and a turn is positive proof of it, or
-> by a session observed working. "The account" is a CREDENTIAL (muster #490):
+> account is what the block is about and a turn is positive proof of it.
+> A session merely observed working does not take it out (#621): a spinner
+> is a turn that only just started, and a retry a still-refusing account
+> will fail looks the same — only where no record store exists does a turn
+> this driver saw begin after the refusal and then finish clean stand in
+> for the record. "The account" is a CREDENTIAL (muster #490):
 > evidence from a session started with another credential proves nothing about
 > this one and clears nothing. A notice on a screen that has not changed
 > since the account was last shown serving is that old refusal, so it does
@@ -1317,8 +1321,9 @@ in the machine's quotas with `cause: "credential-refused"` and `machine.quota`
 is sent. The block ends on exactly two conditions: a session that stood on the
 screen is now working (its retry left the screen into a turn), or the credential
 store's generation changed since the block began **and** a session on the
-credential was served. A session seen working, or a clean turn, does not end it
-alone, as it ends a usage limit. A screen a session has not left does not raise
+credential was served. Neither a session seen working nor a clean turn ends it
+alone — unlike a usage limit, which a clean turn ends and a session merely seen
+working no longer does (#621). A screen a session has not left does not raise
 the block again once it has ended.
 
 The question a session is blocked on, carried **on `SessionState`** so every
@@ -5247,8 +5252,13 @@ otherwise read `idle`. Only `idle` is rewritten: a session mid-turn, at a
 prompt, or holding unsent text has a more specific truth observed just now, and
 a remembered fact must not overwrite it.
 
-**It clears on evidence, not on a clock.** One session observed WORKING proves
-the account works. The scraped reset time is deliberately not used to expire it
+**It clears on evidence, not on a clock.** An ANSWER proves the account works —
+a turn the account served, recorded after the refusal, in any session's record
+on the credential (#621). A session merely observed WORKING is not that answer:
+a spinner is a turn that only just started, and a retry a still-refusing account
+will fail looks the same; where no record store exists, a turn this driver saw
+begin after the refusal and then finish clean stands in for the record. The
+scraped reset time is deliberately not used to expire it
 — a supervisor next door parsed the same line into `"Aug 10 at 12am
 (Asia/Tokyo)      /usage-"`, with the next widget glued on. That hint is worth
 showing a human and is not worth acting on, so it travels as a field a caller
@@ -5289,8 +5299,9 @@ after the limit lifts, because nobody types into a session that refused them, so
 nothing overwrites it. Measured on a working machine: two sessions reporting
 `quota_blocked` from expired notices while two others on that account worked. A
 session working NOW outranks a screen that has not changed since it was refused
-— the same divider as above, with the evidence in another pane instead of a
-lower line.
+— when no account-level block is in force to be that notice's reason; with one,
+only a turn the account served ends it (#621) — the same divider as above, with
+the evidence in another pane instead of a lower line.
 
 > **A rule about freshness needs a clock on both ends.** F54 asked how long the
 > condition outlives its evidence. It did not ask how long the evidence outlives

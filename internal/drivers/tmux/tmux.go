@@ -772,6 +772,27 @@ type observation struct {
 	// instead of claiming nothing was ever being asked. Zero until a prompt is
 	// seen; never read after promptSightingTTL.
 	prompt promptSighting
+
+	// turnStart is when the turn currently in progress began, from the first
+	// read that saw this pane WORKING after a settled, non-working status. A
+	// turn already running the first time this driver looked has no known
+	// start and is left zero — it may have begun before any refusal a block
+	// carries, so it proves nothing (#621). See turnTracking.
+	turnStart time.Time
+
+	// cleanTurnStart is when the most recent turn this driver saw the pane
+	// FINISH cleanly began — a turn that ran and then the pane read idle with
+	// no failed last turn. It is the no-record half of #621's rule: with no
+	// record store, a finished turn is the only proof the account serves after
+	// a refusal, and it is the turn's own beginning that has to be later than
+	// the refusal for the proof to count. Overwritten only by a newer clean
+	// turn.
+	cleanTurnStart time.Time
+
+	// lastTurnFailed is whether this read's screen read the last turn as failed
+	// (st.LastTurn != nil). A turn that ended on a failure is not an answer the
+	// account served, so it must not be recorded as a clean turn.
+	lastTurnFailed bool
 }
 
 // promptSighting is one reported prompt: what a state read published, and when.
@@ -2516,6 +2537,10 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 			digestSince:   digestSince,
 			sinceRestored: carried,
 			prompt:        promptSightingOf(st, now),
+			// #621: the screen's own read of the last turn, before the record
+			// upgrade below may clear it — a turn that ended on a failure is
+			// not a clean turn a block may be cleared with.
+			lastTurnFailed: st.LastTurn != nil,
 		}, captured, *st.Since)
 		st.Stalled = d.stallVerdict(st, digest, digestSince, now) // muster #391
 		started := r.created
@@ -2934,9 +2959,10 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		d.recordObservationLocked(r.session, observation{
 			created: r.created, cwd: r.cwd, at: now,
 			status: st.Status, statusSince: *st.Since, digest: digest,
-			digestSince:   digestSince,
-			sinceRestored: carried,
-			prompt:        promptSightingOf(st, now),
+			digestSince:    digestSince,
+			sinceRestored:  carried,
+			prompt:         promptSightingOf(st, now),
+			lastTurnFailed: st.LastTurn != nil,
 		}, captured, *st.Since)
 		st.Stalled = d.stallVerdict(st, digest, digestSince, now) // muster #391
 		d.mu.Unlock()
@@ -7295,9 +7321,10 @@ func composerHoldsCollapsedPaste(painted string) bool {
 // hours after one began: 51 sessions, the notice still visible in 2 panes, and
 // every other session showing an ordinary idle screen it would happily accept
 // work into. So it is a remembered fact, not a screen read: any session on the
-// credential showing the notice sets the block, any session on it actually
-// working clears it, and what a block says is applied to the sessions that
-// cannot say otherwise.
+// credential showing the notice sets the block, a turn the credential served —
+// recorded by any session on it after the refusal, or, with no record store, a
+// turn this driver saw begin after the refusal and finish clean — ends it, and
+// what a block says is applied to the sessions that cannot say otherwise (#621).
 //
 // It is also not a property of the machine. One machine runs sessions on
 // several credentials, and one of them running out says nothing about the rest:
@@ -7353,70 +7380,53 @@ func (d *Driver) settleQuota(sessions []fleet.Session, creds []string, now time.
 // settleCredential is settleQuota for one credential, over the sessions idx
 // names. It reports whether it read any session's record.
 func (d *Driver) settleCredential(credential string, sessions []fleet.Session, idx []int, now time.Time) bool {
-	var sawLimit, sawWorking bool
+	var screenLimit, screenWorking bool
 	var hint string
 	// refused: the sessions sitting on the sign-in-required screen; working:
 	// the ones seen working (muster #614).
 	var refused, working []string
 	for _, i := range idx {
-		switch sessions[i].State.Status {
-		case fleet.StatusQuotaBlocked:
-			// A session rewritten to quota_blocked because of a REFUSED
-			// credential is the driver's own fact read back, not a notice on a
-			// screen: it is not a usage limit and says nothing new.
-			if q := sessions[i].State.Quota; q != nil && q.Cause == fleet.QuotaCauseCredentialRefused {
-				break
-			}
-			sawLimit = true
-			if q := sessions[i].State.Quota; q != nil && q.ResetHint != "" {
+		st := sessions[i].State
+		if noticeOnScreen(st) {
+			screenLimit = true
+			if q := st.Quota; q != nil && q.ResetHint != "" {
 				hint = q.ResetHint
 			}
+		}
+		switch st.Status {
 		case fleet.StatusWorking:
-			sawWorking = true
+			screenWorking = true
 			working = append(working, sessions[i].ID)
 		case fleet.StatusWaitingInput:
-			if p := sessions[i].State.Prompt; p != nil && p.Kind == fleet.PromptSignInRequired {
+			if p := st.Prompt; p != nil && p.Kind == fleet.PromptSignInRequired {
 				refused = append(refused, sessions[i].ID)
-			}
-			// #625: a session holding unsent text over a usage-limit notice
-			// reports waiting_input, not quota_blocked — the text is the more
-			// specific truth observed just now, and a remembered fact must not
-			// overwrite it (see the spec's F54 note). The notice still rides on
-			// Quota, and it is still a sighting of the credential's block, so it
-			// must promote the account exactly as a quota_blocked screen does.
-			// Without this the notice would be hidden from noteQuotaBlock
-			// whenever the only pane showing it also held a human's draft, and
-			// the block would never be recorded from a screen at all.
-			if q := sessions[i].State.Quota; q != nil && q.Cause != fleet.QuotaCauseCredentialRefused {
-				sawLimit = true
-				if q.ResetHint != "" {
-					hint = q.ResetHint
-				}
 			}
 		}
 	}
 	// What the runtime's own records say about the credential, settled once for
-	// the sessions on it (#489): see quotaEvidence. Read only when there is
-	// something to settle.
-	var quotaRecord apiErrorFact
-	quotaVerdict := recordUnavailable
+	// the sessions on it (#489, #621): see quotaEvidence. Read only when there is
+	// something to settle. The gate is the RAW screen sighting, not the
+	// evidence's own sawLimit: a notice on screen whose record shows the account
+	// has since served must still read the record, so a clean answer can end a
+	// block (#621).
+	var ev quotaEvidenceResult
 	read := false
-	if q, _ := d.quotaBlockFor(credential); q != nil || sawLimit || len(refused) > 0 {
+	if q, _ := d.quotaBlockFor(credential); q != nil || screenLimit || len(refused) > 0 {
 		members := make([]fleet.Session, len(idx))
 		for k, i := range idx {
 			members[k] = sessions[i]
 		}
-		quotaRecord, quotaVerdict = d.quotaEvidence(credential, members)
+		ev = d.quotaEvidence(credential, members)
 		read = true
 	}
-	if sawWorking {
-		// A session seen working is the account serving, and it stays proof for
-		// the reads after it: a notice still on an idle screen that has not
-		// changed since is the refusal the block was about, not a new one.
-		d.noteServed(credential, now, now)
-	}
-	d.noteRefusal(credential, refused, working, sawWorking || quotaVerdict == recordCleanTurn)
-	d.noteQuotaBlock(credential, sawLimit, hint, sawWorking, quotaRecord, quotaVerdict, now)
+	// A session seen working is no longer proof on its own that the account is
+	// serving (#621): a turn that just started can be a retry a still-refusing
+	// account will fail, so it is no longer remembered as a served turn here.
+	// The refusal's own memory and the block are kept by noteRefusal and
+	// noteQuotaBlock; only a RECORDED answer (or, with no record store, a turn
+	// seen to finish) ends a usage block, and noteQuotaBlock applies that.
+	d.noteRefusal(credential, refused, working, screenWorking || ev.verdict == recordCleanTurn)
+	d.noteQuotaBlock(credential, ev, hint, screenWorking, now)
 
 	// Apply it. A session that reads idle on a credential that is refusing work
 	// is not available, and idle is the status that means send it work — the
@@ -7445,25 +7455,23 @@ func (d *Driver) settleCredential(credential string, sessions []fleet.Session, i
 	// quota_blocked from notices that had already expired, while two others on
 	// that same account were working.
 	//
-	// A session working NOW is proof the credential is not refusing work, and it
-	// outranks a screen that has not changed since it was refused. So the
-	// notice becomes what it is — history — and the session reports what it
-	// otherwise is: settled, with nothing running and no question pending.
-	// This is F53's divider again, with the evidence in another pane instead
-	// of a lower line.
-	//
-	// recordCleanTurn joins sawWorking as an equally sufficient reason (#56):
-	// the credential's durable records showing a turn it served after the
-	// refusal is the same kind of positive proof, from a source that
-	// outlives the notice scrolling off the one pane that showed it.
-	if sawWorking || quotaVerdict == recordCleanTurn {
+	// A session working NOW used to be proof the credential is not refusing
+	// work, and it outranked a screen that had not changed since it was refused.
+	// #621 narrowed that: a turn that only just started is not an answer — a
+	// retry a still-refusing account will fail looks the same — so a stale
+	// notice is rewritten only when the account is shown to have SERVED (a
+	// record, or with no record store a turn this driver saw finish) after the
+	// refusal. A working session still rewrites a stale notice, but only when no
+	// block is in force to be that notice's reason: with one, the block is the
+	// truth and the notice is just its pigment.
+	if ev.verdict == recordCleanTurn || (screenWorking && !d.blockInForce(credential)) {
 		for _, i := range idx {
 			switch sessions[i].State.Status {
 			case fleet.StatusQuotaBlocked:
 				st := sessions[i].State
 				st.Status = fleet.StatusIdle
 				st.Quota = nil
-				if quotaVerdict == recordCleanTurn {
+				if ev.verdict == recordCleanTurn {
 					st.Evidence = "a limit notice is on screen, but a later turn on this credential " +
 						"already succeeded, so the notice is history"
 				} else {
@@ -7576,6 +7584,12 @@ type quotaAccount struct {
 	// A block or a refusal dated before it is history. Memory only: a restarted
 	// driver reads it back from the records on its first full listing.
 	served time.Time
+	// refused is the newest refusal any record dated on this credential (#621),
+	// the counterpart to served for the other kind of evidence. It is a
+	// high-water mark so a later listing that omits the session whose record
+	// carried the refusal cannot read the account as unblocked; memory only, and
+	// a restarted driver reads it back from the records on its first listing.
+	refused time.Time
 	// generation is the credential store's modification time when a refused
 	// block began (muster #614), zero when the store could not be read then or is
 	// not configured. A refused block needs a changed store AND a served turn to
@@ -7610,33 +7624,28 @@ func (d *Driver) accountLocked(credential string) *quotaAccount {
 //
 // Called with what the current read saw of the sessions on that credential
 // ALONE (muster #490): whether any session's SCREEN showed a limit notice
-// (sawLimit/hint — upgrade-only per #54: this is what may promote the
-// credential INTO a block, never what clears one) and whether any session was
-// observed working (sawWorking). Evidence from a session on another credential
-// proves nothing about this one and is never passed in.
+// (hint, and the sawLimit the evidence carries) and whether any session was
+// observed working (screenWorking). Evidence from a session on another
+// credential proves nothing about this one and is never passed in.
 //
-// record and verdict are #56's structured source: what the runtime's own
-// records say about the credential, settled once per read by quotaEvidence
-// (#489) from the sessions the screen flagged and, while a block is in force,
-// from every session on the credential. Three things follow from it —
+// ev is #56/#621's structured source: what the runtime's own records say about
+// the credential, settled once per read by quotaEvidence (#489, #621) from the
+// sessions the screen flagged and, while a block is in force, from every
+// session on the credential. Three things follow from it —
 //
-//   - recordAPIError with category "rate_limit" corrects Since to the
-//     refusal's own timestamp, and ResetHint to the record's own words,
+//   - recordAPIError with category "rate_limit" dates the block at the
+//     refusal's own timestamp, and its ResetHint at the record's own words,
 //     rather than trusting the screen's window-scraped copy of the same
 //     sentence.
 //   - recordCleanTurn is durable, positive proof the credential is not
-//     refusing work — the same authority sawWorking already has, from a
-//     source that survives the notice scrolling off the one pane that
-//     showed it. It clears the block alongside sawWorking, never in place
-//     of it: a driver with no record store configured must keep exactly
-//     today's behaviour. It is also what keeps a block from being
-//     promoted again by a notice that is still on some screen: quotaEvidence
-//     returns it whenever a turn was served after the refusal that notice
-//     announced.
+//     refusing work: a turn the account served after the newest refusal there
+//     is evidence of. #621 makes this the ONLY thing that ends a usage block;
+//     a session merely seen working no longer does, because a turn that just
+//     started can be a retry a still-refusing account will fail.
 //   - recordUnavailable changes nothing here; the caller falls back to
 //     first-sighting semantics and says so in SessionState.Evidence
 //     (quotaBlockedState), never presenting one as the other.
-func (d *Driver) noteQuotaBlock(credential string, sawLimit bool, hint string, sawWorking bool, record apiErrorFact, verdict recordVerdict, now time.Time) {
+func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint string, screenWorking bool, now time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	a := d.accountLocked(credential)
@@ -7646,37 +7655,38 @@ func (d *Driver) noteQuotaBlock(credential string, sawLimit bool, hint string, s
 		// not by itself end it. noteRefusal owns it, and its conditions.
 		return
 	}
+	recordRefusal := ev.verdict == recordAPIError && ev.fact.category == "rate_limit"
 	switch {
-	case sawWorking, verdict == recordCleanTurn:
+	case ev.verdict == recordCleanTurn:
+		// A turn the account served after the newest refusal there is evidence
+		// of. This is the only thing that ends a usage block (#621).
 		if a.block != nil {
 			a.block = nil
 			a.sinceObserved = false
 			d.saveQuotaLocked()
 		}
-	case sawLimit && a.block == nil:
-		since, sinceObserved, resetHint := now, false, hint
-		if verdict == recordAPIError && record.category == "rate_limit" {
-			since, sinceObserved = record.at, true
-			if h := record.resetHintText(); h != "" {
-				resetHint = h
-			}
+	case recordRefusal && (a.block == nil || !a.sinceObserved || ev.fact.at.After(a.block.Since)):
+		// A refusal the record dates. It creates the block, corrects an undated
+		// one to the refusal's own time, or moves a dated one forward to a newer
+		// refusal — always at the refusal's own timestamp, with the record's own
+		// words for the reset hint when it carries one.
+		resetHint := hint
+		if h := ev.fact.resetHintText(); h != "" {
+			resetHint = h
 		}
-		a.block = &fleet.QuotaBlock{Credential: credential, Since: since, ResetHint: resetHint}
-		a.sinceObserved = sinceObserved
-		d.saveQuotaLocked()
-	case sawLimit && verdict == recordAPIError && record.category == "rate_limit" && !a.sinceObserved:
-		// A block already exists from an earlier cycle's first sighting,
-		// and the record has only now resolved (a conversation lookup can
-		// legitimately lag a cycle, or the block was carried in from a
-		// restart before a record was ever consulted). Upgrade Since in
-		// place rather than waiting for the block to clear and re-enter.
-		a.block.Since = record.at
+		a.block = &fleet.QuotaBlock{Credential: credential, Since: ev.fact.at, ResetHint: resetHint}
 		a.sinceObserved = true
-		if h := record.resetHintText(); h != "" && a.block.ResetHint == "" {
-			a.block.ResetHint = h
-		}
 		d.saveQuotaLocked()
-	case sawLimit && hint != "" && a.block.ResetHint == "":
+	case a.block == nil && ev.sawLimit && !screenWorking:
+		// A notice no record could date, and no session on the credential is
+		// working: the screen is the only evidence, so it blocks — with since
+		// honestly the driver's first sighting of the notice, not the refusal. A
+		// working session stops this: a turn is running, and though it may still
+		// fail, nothing has yet said this account is blocking work.
+		a.block = &fleet.QuotaBlock{Credential: credential, Since: now, ResetHint: hint}
+		a.sinceObserved = false
+		d.saveQuotaLocked()
+	case a.block != nil && ev.sawLimit && hint != "" && a.block.ResetHint == "":
 		// A later notice may carry a reset time the first one did not.
 		a.block.ResetHint = hint
 		d.saveQuotaLocked()
@@ -7780,6 +7790,32 @@ func (d *Driver) quotaBlockFor(credential string) (*fleet.QuotaBlock, bool) {
 	}
 	q := *a.block
 	return &q, a.sinceObserved
+}
+
+// blockInForce reports whether credential currently has a remembered block of
+// any cause. It is the gate #621's rewrite uses: while any block is in force a
+// session's stale notice keeps reading quota_blocked, because the block is the
+// reason it does.
+func (d *Driver) blockInForce(credential string) bool {
+	q, _ := d.quotaBlockFor(credential)
+	return q != nil
+}
+
+// noticeOnScreen reports whether st's screen still shows a usage-limit notice
+// that counts as a sighting of the credential's block (#621).
+//
+// It is a NOTICE, not the driver's own refused-credential fact: a session
+// rewritten to quota_blocked because its credential was REFUSED is the driver's
+// fact read back, not something the account's usage limit said, so it never
+// counts. A session holding unsent text over a notice reports waiting_input, not
+// quota_blocked (#625), but the notice still rides on Quota and still counts —
+// without it the block would be hidden whenever the only pane showing the notice
+// also held a human's draft.
+func noticeOnScreen(st fleet.SessionState) bool {
+	if st.Quota == nil || st.Quota.Cause == fleet.QuotaCauseCredentialRefused {
+		return false
+	}
+	return st.Status == fleet.StatusQuotaBlocked || st.Status == fleet.StatusWaitingInput
 }
 
 // quotaBlocks lists every credential's remembered block, ordered by credential
@@ -8961,14 +8997,72 @@ func (d *Driver) recordObservationLocked(id string, o observation, captured bool
 			return
 		}
 	}
+	prior, had := d.observed[id]
 	// A read that saw no prompt keeps the last one that did (muster#467); a
 	// read that saw one replaces it. See observation.prompt.
-	if o.prompt.at.IsZero() {
-		if prior, ok := d.observed[id]; ok {
-			o.prompt = prior.prompt
-		}
+	if o.prompt.at.IsZero() && had {
+		o.prompt = prior.prompt
 	}
+	// #621: a turn's start is what lets a session with no record prove the
+	// account served after a refusal — by FINISHING a turn, never by merely
+	// being seen working. Derived here, from the previous observation and this
+	// read, so both callers get the same answer. See turnTracking.
+	o.turnStart, o.cleanTurnStart = turnTracking(prior, had, o)
 	d.observed[id] = o
+}
+
+// turnTracking derives, from the previous observation of a pane and this read,
+// the start of the turn currently in progress and the start of the most recent
+// turn this driver saw the pane FINISH cleanly (#621).
+//
+// The point is the no-record case: with no record store, a session's proof that
+// the account serves after a refusal is a turn this driver saw running and then
+// saw end. Two rules follow.
+//
+// A turn already running the first time this driver looks at a session has no
+// known start — it may have begun before the refusal a block carries — so it
+// proves nothing and is given none. A start is recorded only at a transition
+// INTO working from a settled, non-working status, which is the first read that
+// can honestly date it. It is then kept through every read that still finds the
+// pane working, and through a read that observed nothing (unknown).
+//
+// A clean turn's start is that turn's own beginning, replaced only when a newer
+// turn ends cleanly. A turn that ends on a notice (quota_blocked) or with a
+// failed last turn is not an answer the account served, so neither is recorded;
+// a non-idle end, clean or not, still ends the turn in progress.
+func turnTracking(prior observation, had bool, o observation) (turnStart, cleanTurnStart time.Time) {
+	if !had {
+		return time.Time{}, time.Time{}
+	}
+	turnStart = prior.turnStart
+	cleanTurnStart = prior.cleanTurnStart
+	switch o.status {
+	case fleet.StatusWorking:
+		if prior.status != fleet.StatusWorking && prior.status != fleet.StatusUnknown {
+			// A transition into working from a settled, non-working status.
+			turnStart = o.at
+		}
+		return turnStart, cleanTurnStart
+	case fleet.StatusUnknown:
+		// A read that observed nothing says nothing about the turn.
+		return turnStart, cleanTurnStart
+	}
+	// Settled and not working: the turn, if one was running, ended here.
+	if !turnStart.IsZero() && o.status == fleet.StatusIdle && !o.lastTurnFailed {
+		cleanTurnStart = turnStart
+	}
+	return time.Time{}, cleanTurnStart
+}
+
+// cleanTurnSince is the start of the most recent turn this driver saw session id
+// FINISH cleanly (observation.cleanTurnStart), or the zero time for a session
+// never observed or never seen to finish one. It is the no-record half of
+// #621's proof: a record-free session proves the account serves by ending a
+// turn whose beginning is later than the refusal.
+func (d *Driver) cleanTurnSince(id string) time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.observed[id].cleanTurnStart
 }
 
 // reportedPrompt is the prompt a state read of this session published within

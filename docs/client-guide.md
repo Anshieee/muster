@@ -368,9 +368,11 @@ Two rules that will save you an incident:
   so `state.quota.credential` names which one a session is blocked on and a
   session on another credential never reads `quota_blocked` because of it. The
   service remembers the block from whichever session on the credential announced
-  it, keeps it across restarts, and clears it when any session on that
-  credential is seen working again, or when any session's own record on it
-  shows the credential served a real turn after the refusal began. Once cleared
+  it and keeps it across restarts. It clears only when a session's own record on
+  that credential shows the credential served a real answer after the refusal
+  began — a session merely *seen working* does not clear it, because a spinner
+  only means a turn started and can be a retry the account is about to fail.
+  Once cleared
   it stays cleared: a limit notice still on an idle screen that has not changed
   since the credential was last seen serving is the old refusal, not a new one,
   and does not bring the block back. `credential` is an opaque name — compare it
@@ -1771,11 +1773,12 @@ earliest signal that exists; if you want a margin, keep it in your own dispatch
 budget, not in this event.  And
 `quota.resetHint` is prose the runtime printed (`"aug 10 at 12am (asia/tokyo)"`),
 so show it to a human rather than parsing it into a timer — the service itself
-never uses it to expire a block. What clears a block is a session on that
-credential being observed working, or any session's runtime record on it
-showing a turn the credential served after the block began — so a credential
-whose sessions all sit idle still reports `blocked: false` once it serves again.
-Evidence from a session on another credential clears nothing.
+never uses it to expire a block. What clears a block is any session's runtime
+record on that credential showing an answer the credential served after the
+block began — not a session merely observed *working*, which is only a turn that
+has started. So a credential whose sessions all sit idle still reports
+`blocked: false` once it serves again. Evidence from a session on another
+credential clears nothing.
 
 ### `machine.account` tells you which identity, never whether it still works
 

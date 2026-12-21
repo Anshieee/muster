@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -4830,30 +4831,67 @@ func TestQuotaBlockOutlivesTheNoticeThatAnnouncedIt(t *testing.T) {
 	}
 }
 
-// One working session is proof the account works. Nothing else clears the
-// block — least of all the scraped reset time, which is prose the runtime may
-// reword and which a supervisor next door already parsed into garbage.
-func TestOneWorkingSessionClearsTheQuotaBlock(t *testing.T) {
+// A session merely SEEN working does not clear the block: a spinner is a turn
+// that only just started, and a retry a still-refusing account will fail looks
+// exactly the same. The account is proved serving only when a turn this driver
+// saw begin after the refusal then ENDS clean — while the notice that announced
+// the block may still sit on another screen the whole time (#621).
+func TestOneFinishedTurnClearsTheQuotaBlock(t *testing.T) {
 	ctx := context.Background()
 	const rule = "────────────────────"
 	f := twoSessions()
+	// The limit notice stays on beta's screen throughout: nobody types into a
+	// session that refused them, so it never changes.
 	f.captures["%2"] = "transcript\nYou've hit your weekly limit\n" + rule + "\n❯ \n" + rule + "\n"
-	d := newTestDriver(f)
+	var clock atomic.Int64
+	clock.Store(1785760000)
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(0, clock.Load()) }))
+	tick := func() { clock.Add(int64(time.Minute)) }
 	if _, err := d.List(ctx, testCaller, driver.ListFilter{}); err != nil {
 		t.Fatal(err)
 	}
+	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+		t.Fatal("fixture never reached a blocked account; the test proves nothing")
+	}
 
-	// The account recovers: a session starts working again.
-	f.setCapture("%1", "transcript\n✻ Brewing… (3s · ↓ 1.2k tokens)\n"+rule+"\n❯ \n"+rule+"\n")
-	f.setCapture("%2", idleFixtureFor("beta"))
+	// alpha starts a turn. Seen working, it is not proof: the turn may be a
+	// retry the account is about to fail. The block stays.
+	tick()
+	f.setCapture("%1", fixtureWorking)
 	col, err := d.List(ctx, testCaller, driver.ListFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+		t.Fatal("a session seen working cleared the block; a spinner is not an answer")
+	}
+	if st := sessionOf(t, col, "alpha💬").State.Status; st != fleet.StatusWorking {
+		t.Errorf("alpha reads %s; a working session keeps its own status", st)
+	}
+	if st := sessionOf(t, col, "beta").State.Status; st != fleet.StatusQuotaBlocked {
+		t.Errorf("beta reads %s on a refusing account, want quota_blocked", st)
+	}
+
+	// The turn ends clean. Now the account is proved serving, and the block
+	// clears even though beta's notice never moved.
+	tick()
+	f.setCapture("%1", idleFixtureFor("alpha"))
+	col, err = d.List(ctx, testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
+		t.Fatalf("a turn that began after the refusal and ended clean did not clear the block: %+v", q)
+	}
 	for _, s := range col.Items() {
-		if s.State.Status == fleet.StatusQuotaBlocked {
-			t.Errorf("%s still blocked after a session was observed working", s.ID)
+		if s.State.Status == fleet.StatusQuotaBlocked || s.State.Quota != nil {
+			t.Errorf("%s still reads %s with quota %+v; the account was proved serving",
+				s.ID, s.State.Status, s.State.Quota)
 		}
+	}
+	if q := quotaOnlyOf(col); q != nil {
+		t.Errorf("the source still reports a block: %+v", q)
 	}
 }
 

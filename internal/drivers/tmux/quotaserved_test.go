@@ -330,44 +330,55 @@ func TestSubscribeRetractsABlockWhenARecordShowsTheAccountServing(t *testing.T) 
 // block again — 107 of 124 sessions blocked while others completed turns.
 // A notice on an idle screen whose own record has no newer turn is history.
 
-// A session seen working is proof the account served at that read, and it
-// stays proof for the reads after it: the notice on a screen that has not
-// changed since before that is the old refusal, not a new one — even when no
-// record shows a turn after it.
-func TestASessionSeenWorkingOutranksTheOldNoticeStillOnAnIdleScreen(t *testing.T) {
+// #621: a session seen working is NOT proof the account served. A spinner is a
+// turn that only just started — a retry a still-refusing account will fail looks
+// exactly the same — so it cannot end a block. Records exist here, so the only
+// thing that ends the block is an ANSWER dated after the refusal, and beta's
+// record holds none: its last turn predates the refusal. The block stays while
+// beta works, and still stays after beta goes idle with no new answer.
+func TestAToolRunningThroughABlockDoesNotClearIt(t *testing.T) {
 	s := newServedFixture(t)
 	s.list(t)
 	if !s.blocked(t) {
 		t.Fatal("fixture never reached a blocked account; the test proves nothing")
 	}
 
-	// beta is caught mid-turn: the block clears.
+	// beta is caught mid-turn. A spinner is not an answer, so the block stays.
 	s.f.setCapture("%2", fixtureWorking)
-	s.list(t)
-	if s.blocked(t) {
-		t.Fatal("a session seen working did not clear the block; the test proves nothing")
+	col := s.list(t)
+	if !s.blocked(t) {
+		t.Fatal("a session seen working cleared the block; a spinner is not an answer")
+	}
+	if st := sessionOf(t, col, "beta").State.Status; st != fleet.StatusWorking {
+		t.Errorf("beta reads %s; a working session keeps its own status", st)
+	}
+	if st := sessionOf(t, col, "alpha💬").State.Status; st != fleet.StatusQuotaBlocked {
+		t.Errorf("alpha reads %s on a refusing account, want quota_blocked", st)
 	}
 
-	// beta finishes and goes idle. Its record shows no turn after the refusal
-	// (nothing was written to it), nothing reads working this cycle, and alpha
-	// still shows the old notice with its record still ending in the refusal.
+	// beta finishes and goes idle. Its record still holds no answer after the
+	// refusal (nothing was written to it), so it still proves nothing, and the
+	// old notice on alpha's screen is history rather than a fresh refusal.
 	s.f.setCapture("%2", idleFixtureFor("beta"))
 	for i := 0; i < 3; i++ {
 		col := s.list(t)
-		if s.blocked(t) {
-			t.Fatalf("read %d: the old notice on an idle screen re-created a block the account had outlived", i+1)
+		if !s.blocked(t) {
+			t.Fatalf("read %d: the block cleared with no recorded answer after the refusal", i+1)
 		}
 		for _, sess := range col.Items() {
-			if sess.State.Status == fleet.StatusQuotaBlocked {
-				t.Fatalf("read %d: %s reads quota_blocked again", i+1, sess.ID)
+			if sess.State.Status != fleet.StatusQuotaBlocked {
+				t.Fatalf("read %d: %s reads %s on a refusing account, want quota_blocked",
+					i+1, sess.ID, sess.State.Status)
 			}
 		}
 	}
 }
 
 // With no record store at all there is no refusal time to compare; the only
-// dating is the screen's own. A screen that has not changed since before the
-// account was seen serving cannot be showing a refusal newer than that.
+// dating is the screen's own. #621: the only proof the account serves is a turn
+// this driver saw run AND end clean — a turn merely seen working proves nothing,
+// and its own start is what has to be later than the refusal. A screen that has
+// not changed since before that turn ended cannot be a refusal newer than it.
 func TestAStaticNoticeOlderThanTheLastServedTurnDoesNotBlockWithoutARecordStore(t *testing.T) {
 	f := twoSessions()
 	f.captures["%1"] = refusalScreen
@@ -390,15 +401,25 @@ func TestAStaticNoticeOlderThanTheLastServedTurnDoesNotBlockWithoutARecordStore(
 	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
 		t.Fatal("fixture never reached a blocked account; the test proves nothing")
 	}
+
+	// beta starts a turn after the refusal. Merely seen working, it is not yet
+	// proof: the turn may be a retry the account is about to fail.
 	tick()
 	f.setCapture("%2", fixtureWorking)
 	list()
-	if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
-		t.Fatal("a session seen working did not clear the block; the test proves nothing")
+	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+		t.Fatal("a turn merely seen running cleared the block; only a finished turn is proof")
 	}
 
+	// The turn ends clean. Now the account is proved serving, and the block
+	// clears.
 	tick()
 	f.setCapture("%2", idleFixtureFor("beta"))
+	list()
+	if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
+		t.Fatal("a turn that began after the refusal and ended clean did not clear the block")
+	}
+
 	for i := 0; i < 3; i++ {
 		tick()
 		col := list()
@@ -420,5 +441,485 @@ func TestAStaticNoticeOlderThanTheLastServedTurnDoesNotBlockWithoutARecordStore(
 	list()
 	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
 		t.Fatal("a refusal that appeared after the account was last seen serving did not block")
+	}
+}
+
+// quotaRig is a two-session driver on a movable clock with no record store by
+// default: the no-record half of #621's proof. tick moves the clock a minute at
+// a time so a turn can begin strictly after the refusal a block carries.
+type quotaRig struct {
+	f     *fakeMux
+	d     *Driver
+	clock *atomic.Int64
+}
+
+func newQuotaRig(t *testing.T, opts ...Option) *quotaRig {
+	t.Helper()
+	f := twoSessions()
+	var clock atomic.Int64
+	clock.Store(sessionStart.Add(2 * time.Hour).UnixNano())
+	d := New("testbox", append([]Option{
+		withExec(f.exec),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(0, clock.Load()) }),
+	}, opts...)...)
+	return &quotaRig{f: f, d: d, clock: &clock}
+}
+
+func (r *quotaRig) tick() { r.clock.Add(int64(time.Minute)) }
+
+func (r *quotaRig) list(t *testing.T) fleet.Collection[fleet.Session] {
+	t.Helper()
+	col, err := r.d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return col
+}
+
+func (r *quotaRig) blocked() bool {
+	q, _ := r.d.quotaBlockFor(credentialDefault)
+	return q != nil
+}
+
+// #621 step 6: a working session stops an UNDATED notice from creating a block —
+// a turn is running and nothing has said the account is refusing — but a refusal
+// a record dates is created regardless, because the record outranks the spinner.
+func TestADatedRefusalBlocksWhileAnotherSessionWorks(t *testing.T) {
+	s := newServedFixture(t)
+	s.f.setCapture("%2", fixtureWorking)
+
+	col := s.list(t)
+	q, _ := s.d.quotaBlockFor(credentialDefault)
+	if q == nil {
+		t.Fatal("a refusal the record dates did not block, though another session was working")
+	}
+	if !q.Since.Equal(s.refusedAt) {
+		t.Errorf("since = %v, want the refusal's own time %v", q.Since, s.refusedAt)
+	}
+	if st := sessionOf(t, col, "beta").State.Status; st != fleet.StatusWorking {
+		t.Errorf("beta reads %s; a working session keeps its own status", st)
+	}
+}
+
+// #621 step 1: a flagged session whose own record ends in a served answer (or a
+// different failure) is showing an OLD notice. It neither promotes a block nor
+// dates one. Here alpha's notice is old and its record shows a later answer,
+// while beta refused AFTER that answer: the block stands, dated by beta.
+func TestAnOldNoticeWithACleanTurnDoesNotClearANewerRefusal(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	// alpha's notice is old: its own record shows a served turn after the refusal.
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		rateLimitEntry("conv-alpha", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+	appendRecordLine(t, root, "/work/alpha", "conv-alpha",
+		cleanTurnEntry("conv-alpha", sessionStart.Add(30*time.Minute)))
+	// beta refused after alpha served.
+	refusedAgain := sessionStart.Add(50 * time.Minute)
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		cleanTurnEntry("conv-beta", sessionStart.Add(5*time.Minute)))
+	appendRecordLine(t, root, "/work/beta", "conv-beta",
+		rateLimitEntry("conv-beta", refusedAgain, "9:50pm (Asia/Saigon)"))
+
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	list := func() fleet.Collection[fleet.Session] {
+		col, err := d.List(context.Background(), testCaller, driver.ListFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return col
+	}
+
+	list()
+	q, _ := d.quotaBlockFor(credentialDefault)
+	if q == nil {
+		t.Fatal("an old notice next to a later refusal did not block; the test proves nothing")
+	}
+	if !q.Since.Equal(refusedAgain) {
+		t.Errorf("since = %v, want the newer refusal %v", q.Since, refusedAgain)
+	}
+
+	// It stays over further reads: alpha's record keeps ending in its answer, and
+	// beta's keeps ending in the refusal.
+	for i := 0; i < 3; i++ {
+		col := list()
+		if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+			t.Fatalf("read %d: the block cleared on alpha's old notice and its answer", i+1)
+		}
+		if st := sessionOf(t, col, "beta").State.Status; st != fleet.StatusQuotaBlocked {
+			t.Errorf("read %d: beta reads %s on a refusing account", i+1, st)
+		}
+	}
+}
+
+// #621 test 4: after the block is in force, a real answer dated after the
+// refusal — in another session's record — ends it, `sources[].quotas` empties,
+// and it stays ended with the old notice still on a screen.
+func TestARealRecoveryClearsTheBlock(t *testing.T) {
+	s := newServedFixture(t)
+	s.list(t)
+	if !s.blocked(t) {
+		t.Fatal("fixture never reached a blocked account; the test proves nothing")
+	}
+
+	// A turn runs and ends with no answer recorded: the block stays.
+	s.f.setCapture("%2", fixtureWorking)
+	s.list(t)
+	s.f.setCapture("%2", idleFixtureFor("beta"))
+	s.list(t)
+	if !s.blocked(t) {
+		t.Fatal("the block cleared without a recorded answer after the refusal")
+	}
+
+	// beta's record gains an answer dated after the refusal. The account is
+	// proved serving.
+	appendRecordLine(t, s.root, "/work/beta", "conv-beta",
+		cleanTurnEntry("conv-beta", s.refusedAt.Add(20*time.Minute)))
+	col := s.list(t)
+	if s.blocked(t) {
+		t.Fatal("the block outlived a recorded answer dated after the refusal")
+	}
+	for _, sess := range col.Items() {
+		if sess.State.Status == fleet.StatusQuotaBlocked || sess.State.Quota != nil {
+			t.Errorf("%s still reads %s with quota %+v", sess.ID, sess.State.Status, sess.State.Quota)
+		}
+	}
+	if q := quotaOnlyOf(col); q != nil {
+		t.Errorf("the source still reports a block: %+v", q)
+	}
+
+	// And it stays ended: alpha's old notice (its record ends in the refusal that
+	// the answer outlived) is history, not a fresh refusal.
+	for i := 0; i < 3; i++ {
+		col := s.list(t)
+		if s.blocked(t) {
+			t.Fatalf("read %d: the block re-asserted itself from a refusal older than the answer", i+1)
+		}
+		for _, sess := range col.Items() {
+			if sess.State.Status == fleet.StatusQuotaBlocked {
+				t.Fatalf("read %d: %s flipped back to quota_blocked", i+1, sess.ID)
+			}
+		}
+	}
+}
+
+// #621 test 5: with no usable record the proof is a turn this driver saw begin
+// after the refusal and then END clean. Run both without a record store and with
+// a store that resolves no conversation at all.
+func TestWithoutARecordAFinishedTurnClearsTheBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		store bool
+	}{
+		{"no record store", false},
+		{"a record store that matches no conversation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []Option
+			if tc.store {
+				opts = append(opts, WithRecordRoot(t.TempDir()))
+			}
+			r := newQuotaRig(t, opts...)
+			r.f.captures["%1"] = refusalScreen
+			r.f.captures["%2"] = idleFixtureFor("beta")
+
+			// T0: the undated notice blocks; no session is working.
+			r.list(t)
+			if !r.blocked() {
+				t.Fatal("fixture never reached a blocked account; the test proves nothing")
+			}
+
+			// T1: beta begins a turn after the refusal. Not proof yet.
+			r.tick()
+			r.f.setCapture("%2", fixtureWorking)
+			r.list(t)
+			if !r.blocked() {
+				t.Fatal("a turn merely seen running cleared the block")
+			}
+
+			// T2: the turn ends clean. Now the account is proved serving.
+			r.tick()
+			r.f.setCapture("%2", idleFixtureFor("beta"))
+			col := r.list(t)
+			if r.blocked() {
+				t.Fatal("a turn that began after the refusal and ended clean did not clear the block")
+			}
+			for _, sess := range col.Items() {
+				if sess.State.Status == fleet.StatusQuotaBlocked || sess.State.Quota != nil {
+					t.Errorf("%s still reads %s with quota %+v", sess.ID, sess.State.Status, sess.State.Quota)
+				}
+			}
+			if q := quotaOnlyOf(col); q != nil {
+				t.Errorf("the source still reports a block: %+v", q)
+			}
+		})
+	}
+}
+
+// #621 test 6: what is NOT proof, with no record store. Each leaves the block in
+// force.
+func TestWithoutARecordThisIsNotProof(t *testing.T) {
+	// (a) A turn already running the first time this driver looked has no known
+	// start — it may have begun before the refusal — so it proves nothing. The
+	// block exists because alpha's record dates the refusal; beta has no record.
+	t.Run("a turn already running at first sight", func(t *testing.T) {
+		f := twoSessions()
+		f.captures["%1"] = refusalScreen
+		f.captures["%2"] = fixtureWorking
+		root := t.TempDir()
+		writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+			rateLimitEntry("conv-alpha", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+		var clock atomic.Int64
+		clock.Store(sessionStart.Add(2 * time.Hour).UnixNano())
+		d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+			withClock(func() time.Time { return time.Unix(0, clock.Load()) }), WithRecordRoot(root))
+		list := func() {
+			if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		list()
+		if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+			t.Fatal("fixture never reached a blocked account; the test proves nothing")
+		}
+		// beta's turn ends. Its start was never seen, so it proves nothing.
+		clock.Add(int64(time.Minute))
+		f.setCapture("%2", idleFixtureFor("beta"))
+		list()
+		if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+			t.Fatal("a turn already running at first sight was taken as proof the account serves")
+		}
+	})
+
+	// (b) A turn that began BEFORE the refusal: the block is created at the
+	// refusal, which is later than the turn's known start, so the turn cannot
+	// prove the account serves after it.
+	t.Run("a turn that began before the refusal", func(t *testing.T) {
+		r := newQuotaRig(t)
+		r.f.captures["%1"] = idleFixtureFor("alpha")
+		r.f.captures["%2"] = idleFixtureFor("beta")
+
+		// T0: nothing refused yet.
+		r.list(t)
+		if r.blocked() {
+			t.Fatal("fixture blocked with no notice anywhere; the test proves nothing")
+		}
+
+		// T1: beta starts a turn.
+		r.tick()
+		r.f.setCapture("%2", fixtureWorking)
+		r.list(t)
+
+		// T2: the notice appears as beta's turn ends. The block is created NOW,
+		// so beta's turn began before it and proves nothing.
+		r.tick()
+		r.f.setCapture("%1", refusalScreen)
+		r.f.setCapture("%2", idleFixtureFor("beta"))
+		r.list(t)
+		if !r.blocked() {
+			t.Fatal("a notice that appeared while a turn was ending did not block; the test proves nothing")
+		}
+		for i := 0; i < 3; i++ {
+			r.tick()
+			r.list(t)
+			if !r.blocked() {
+				t.Fatalf("read %d: a turn that began before the refusal cleared the block", i+1)
+			}
+		}
+	})
+
+	// (c) A turn still running is never proof.
+	t.Run("a turn still running", func(t *testing.T) {
+		r := newQuotaRig(t)
+		r.f.captures["%1"] = refusalScreen
+		r.f.captures["%2"] = idleFixtureFor("beta")
+		r.list(t)
+		if !r.blocked() {
+			t.Fatal("fixture never reached a blocked account; the test proves nothing")
+		}
+		r.tick()
+		r.f.setCapture("%2", fixtureWorking)
+		r.list(t)
+		for i := 0; i < 3; i++ {
+			r.tick()
+			r.list(t) // still working
+			if !r.blocked() {
+				t.Fatalf("read %d: a turn still running cleared the block", i+1)
+			}
+		}
+	})
+
+	// (d) A turn that ended on a notice is no clean answer.
+	t.Run("a turn that ended on a notice", func(t *testing.T) {
+		r := newQuotaRig(t)
+		r.f.captures["%1"] = refusalScreen
+		r.f.captures["%2"] = idleFixtureFor("beta")
+		r.list(t)
+		if !r.blocked() {
+			t.Fatal("fixture never reached a blocked account; the test proves nothing")
+		}
+		r.tick()
+		r.f.setCapture("%2", fixtureWorking)
+		r.list(t)
+		r.tick()
+		r.f.setCapture("%2", refusalScreen)
+		for i := 0; i < 3; i++ {
+			r.list(t)
+			if !r.blocked() {
+				t.Fatalf("read %d: a turn that ended on a notice cleared the block", i+1)
+			}
+		}
+	})
+}
+
+// #621 test 7, the trap in step 1: a notice on screen whose own record shows a
+// later answer is history. A fresh driver creates no block, and that session
+// stops reading quota_blocked — the clean answer is the verdict.
+func TestAnOldNoticeWithACleanRecordCreatesNoBlockAfterARestart(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		rateLimitEntry("conv-alpha", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+	appendRecordLine(t, root, "/work/alpha", "conv-alpha",
+		cleanTurnEntry("conv-alpha", sessionStart.Add(30*time.Minute)))
+
+	// A fresh driver with no block carried in, two hours on: the record's answer
+	// is the newest thing this session says.
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	col, err := d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
+		t.Fatalf("an old notice whose record shows a later answer created a block: %+v", q)
+	}
+	if st := sessionOf(t, col, "alpha💬").State.Status; st != fleet.StatusIdle {
+		t.Errorf("alpha reads %s; a notice outlived by its own record's answer must read idle", st)
+	}
+}
+
+// #621 step 2: the newest record-dated refusal is remembered in memory, so a
+// later listing that omits the session that dated it cannot read the account as
+// unblocked when an older answer is the only thing left.
+func TestAFilteredListingKeepsTheNewestRefusal(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = idleFixtureFor("alpha")
+	f.captures["%2"] = refusalScreen
+	root := t.TempDir()
+	servedAt := sessionStart.Add(30 * time.Minute)
+	refusedAt := sessionStart.Add(50 * time.Minute)
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		cleanTurnEntry("conv-alpha", servedAt))
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		rateLimitEntry("conv-beta", refusedAt, "9:50pm (Asia/Saigon)"))
+
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+		t.Fatal(err)
+	}
+	q, _ := d.quotaBlockFor(credentialDefault)
+	if q == nil || !q.Since.Equal(refusedAt) {
+		t.Fatalf("after the full listing the block is %+v, want one dated at beta's refusal %v", q, refusedAt)
+	}
+
+	// The refused session drops out of the listing. alpha's OLDER answer must
+	// not clear the block.
+	col, err := d.List(context.Background(), testCaller, driver.ListFilter{CwdPrefix: "/work/alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(col.Items()) != 1 {
+		t.Fatalf("filtered listing = %d sessions, want only alpha", len(col.Items()))
+	}
+	q, _ = d.quotaBlockFor(credentialDefault)
+	if q == nil {
+		t.Fatal("a listing without the refused session cleared the block")
+	}
+	if !q.Since.Equal(refusedAt) {
+		t.Errorf("since = %v, want the remembered refusal %v", q.Since, refusedAt)
+	}
+}
+
+// #621 test 9: a record that opens but holds no answer yet is not proof the
+// account serves, and it does NOT fall back to the screen. beta's record
+// resolves but has no assistant entry; beta runs and finishes a turn on screen,
+// yet the block another session's refusal created stays.
+func TestAnUnansweredRecordIsNotProofTheAccountServes(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		rateLimitEntry("conv-alpha", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+	// beta's record resolves (title + a dated line) but holds no assistant entry.
+	writeRecord(t, root, "/work/beta", "conv-beta", "beta", sessionStart)
+
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	list := func() {
+		if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	list()
+	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+		t.Fatal("fixture never reached a blocked account; the test proves nothing")
+	}
+
+	// beta runs a turn and finishes cleanly on screen. If the empty record fell
+	// back to the screen, this would clear the block.
+	f.setCapture("%2", fixtureWorking)
+	list()
+	f.setCapture("%2", idleFixtureFor("beta"))
+	list()
+
+	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
+		t.Fatal("an unanswered record was taken as proof the account serves")
+	}
+}
+
+// #621 step 8 / test 10: a refusal keeps its own recorded time, so an answer on
+// the credential dated after it outranks it. A notice repainted by a session
+// resumed later creates no block, and the source stays empty.
+func TestARepaintedNoticeAfterTheAccountServesCreatesNoBlock(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		rateLimitEntry("conv-alpha", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		cleanTurnEntry("conv-beta", sessionStart.Add(time.Hour)))
+
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	list := func() fleet.Collection[fleet.Session] {
+		col, err := d.List(context.Background(), testCaller, driver.ListFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return col
+	}
+
+	for i := 0; i < 4; i++ {
+		col := list()
+		if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
+			t.Fatalf("read %d: a repainted notice on a credential that has served created a block: %+v", i+1, q)
+		}
+		if q := quotaOnlyOf(col); q != nil {
+			t.Fatalf("read %d: the source reports a block: %+v", i+1, q)
+		}
+		if st := sessionOf(t, col, "alpha💬").State.Status; st != fleet.StatusIdle {
+			t.Errorf("read %d: alpha reads %s; its own record answered after the refusal", i+1, st)
+		}
 	}
 }
