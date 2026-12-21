@@ -1,0 +1,248 @@
+{
+  "case": "failed-turn",
+  "binary": "2.6.6",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "body": {
+        "model": {
+          "id": "m",
+          "providerID": "stub"
+        },
+        "title": "probe"
+      },
+      "status": 200,
+      "response": {
+        "data": {
+          "cost": 0,
+          "id": "\u003cses#1\u003e",
+          "location": "\u003cvolatile\u003e",
+          "model": {
+            "id": "m",
+            "providerID": "stub",
+            "variant": "default"
+          },
+          "projectID": "\u003cvolatile\u003e",
+          "time": {
+            "created": 0,
+            "updated": 0
+          },
+          "title": "probe",
+          "tokens": {
+            "cache": {
+              "read": 0,
+              "write": 0
+            },
+            "input": 0,
+            "output": 0,
+            "reasoning": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/\u003cses#1\u003e/prompt",
+      "body": {
+        "text": "FAILTURN"
+      },
+      "status": 200,
+      "response": {
+        "data": {
+          "delivery": "steer",
+          "id": "\u003cmsg#1\u003e",
+          "payload": {
+            "text": "FAILTURN"
+          },
+          "sessionID": "\u003cses#1\u003e",
+          "time": {
+            "created": 0
+          },
+          "type": "user"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/\u003cses#1\u003e/message",
+      "status": 200,
+      "response": {
+        "cursor": "\u003cvolatile\u003e",
+        "data": [
+          {
+            "error": {
+              "message": "stub provider refused",
+              "response": {
+                "body": "{\"error\":{\"message\":\"stub provider refused\",\"type\":\"invalid_request_error\",\"code\":\"bad\"}}"
+              },
+              "status": 400,
+              "type": "provider.invalid-request"
+            },
+            "id": "\u003cmsg#2\u003e",
+            "outcome": "failed",
+            "time": {
+              "created": 0
+            },
+            "type": "idle"
+          },
+          {
+            "agent": "build",
+            "content": [],
+            "error": {
+              "message": "stub provider refused",
+              "response": {
+                "body": "{\"error\":{\"message\":\"stub provider refused\",\"type\":\"invalid_request_error\",\"code\":\"bad\"}}"
+              },
+              "status": 400,
+              "type": "provider.invalid-request"
+            },
+            "finish": "error",
+            "id": "\u003cmsg#3\u003e",
+            "model": {
+              "id": "m",
+              "providerID": "stub",
+              "variant": "default"
+            },
+            "time": {
+              "completed": 0,
+              "created": 0
+            },
+            "type": "assistant"
+          },
+          {
+            "id": "\u003cmsg#1\u003e",
+            "text": "FAILTURN",
+            "time": {
+              "created": 0
+            },
+            "type": "user"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/\u003cses#1\u003e",
+      "status": 200,
+      "response": {
+        "data": {
+          "cost": 0,
+          "id": "\u003cses#1\u003e",
+          "location": "\u003cvolatile\u003e",
+          "model": {
+            "id": "m",
+            "providerID": "stub",
+            "variant": "default"
+          },
+          "outcome": "failed",
+          "projectID": "\u003cvolatile\u003e",
+          "time": {
+            "busy": 0,
+            "created": 0,
+            "idle": 0,
+            "updated": 0
+          },
+          "title": "probe",
+          "tokens": {
+            "cache": {
+              "read": 0,
+              "write": 0
+            },
+            "input": 0,
+            "output": 0,
+            "reasoning": 0
+          }
+        }
+      }
+    }
+  ],
+  "events": [
+    {
+      "data": {
+        "location": "\u003cvolatile\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub"
+        },
+        "projectID": "\u003cvolatile\u003e",
+        "sessionID": "\u003cses#1\u003e",
+        "slug": "\u003cvolatile\u003e",
+        "subpath": "",
+        "title": "probe",
+        "version": "\u003cversion\u003e"
+      },
+      "type": "session.created"
+    },
+    {
+      "data": {
+        "inboxID": "\u003cmsg#1\u003e",
+        "item": {
+          "delivery": "steer",
+          "payload": {
+            "text": "FAILTURN"
+          },
+          "type": "user"
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.inbox.enqueued"
+    },
+    {
+      "data": {
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.execution.started"
+    },
+    {
+      "data": {
+        "inboxID": "\u003cmsg#1\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.inbox.delivered"
+    },
+    {
+      "data": {
+        "agent": "build",
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub",
+          "variant": "default"
+        },
+        "sessionID": "\u003cses#1\u003e",
+        "started": 0
+      },
+      "type": "session.step.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "error": {
+          "message": "stub provider refused",
+          "response": {
+            "body": "{\"error\":{\"message\":\"stub provider refused\",\"type\":\"invalid_request_error\",\"code\":\"bad\"}}"
+          },
+          "status": 400,
+          "type": "provider.invalid-request"
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.failed"
+    },
+    {
+      "data": {
+        "error": {
+          "message": "stub provider refused",
+          "response": {
+            "body": "{\"error\":{\"message\":\"stub provider refused\",\"type\":\"invalid_request_error\",\"code\":\"bad\"}}"
+          },
+          "status": 400,
+          "type": "provider.invalid-request"
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.execution.failed"
+    }
+  ]
+}

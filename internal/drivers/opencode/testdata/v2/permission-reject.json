@@ -1,0 +1,492 @@
+{
+  "case": "permission-reject",
+  "binary": "2.6.6",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "body": {
+        "model": {
+          "id": "m",
+          "providerID": "stub"
+        },
+        "permissions": [
+          {
+            "action": "shell",
+            "effect": "ask",
+            "resource": "*"
+          }
+        ],
+        "title": "probe"
+      },
+      "status": 200,
+      "response": {
+        "data": {
+          "cost": 0,
+          "id": "\u003cses#1\u003e",
+          "location": "\u003cvolatile\u003e",
+          "model": {
+            "id": "m",
+            "providerID": "stub",
+            "variant": "default"
+          },
+          "permissions": [
+            {
+              "action": "shell",
+              "effect": "ask",
+              "resource": "*"
+            }
+          ],
+          "projectID": "\u003cvolatile\u003e",
+          "time": {
+            "created": 0,
+            "updated": 0
+          },
+          "title": "probe",
+          "tokens": {
+            "cache": {
+              "read": 0,
+              "write": 0
+            },
+            "input": 0,
+            "output": 0,
+            "reasoning": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/\u003cses#1\u003e/prompt",
+      "body": {
+        "text": "TOOL:shell echo hi"
+      },
+      "status": 200,
+      "response": {
+        "data": {
+          "delivery": "steer",
+          "id": "\u003cmsg#1\u003e",
+          "payload": {
+            "text": "TOOL:shell echo hi"
+          },
+          "sessionID": "\u003cses#1\u003e",
+          "time": {
+            "created": 0
+          },
+          "type": "user"
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/\u003cses#1\u003e/permission/\u003cper#1\u003e/reply",
+      "body": {
+        "decision": "reject",
+        "message": "not here"
+      },
+      "status": 204
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/\u003cses#1\u003e/message",
+      "status": 200,
+      "response": {
+        "cursor": "\u003cvolatile\u003e",
+        "data": [
+          {
+            "id": "\u003cmsg#2\u003e",
+            "outcome": "succeeded",
+            "time": {
+              "created": 0
+            },
+            "type": "idle"
+          },
+          {
+            "agent": "build",
+            "content": [
+              {
+                "text": "done ok",
+                "type": "text"
+              }
+            ],
+            "cost": 0,
+            "finish": "stop",
+            "id": "\u003cmsg#3\u003e",
+            "model": {
+              "id": "m",
+              "providerID": "stub",
+              "variant": "default"
+            },
+            "rawFinish": "stop",
+            "time": {
+              "completed": 0,
+              "created": 0,
+              "firstToken": 0,
+              "streamed": 0
+            },
+            "tokens": {
+              "cache": {
+                "read": 0,
+                "write": 0
+              },
+              "input": 10,
+              "output": 5,
+              "reasoning": 0
+            },
+            "type": "assistant"
+          },
+          {
+            "agent": "build",
+            "content": [
+              {
+                "executed": false,
+                "id": "\u003ccall#1\u003e",
+                "name": "shell",
+                "state": {
+                  "error": {
+                    "message": "not here",
+                    "type": "permission.rejected"
+                  },
+                  "input": {
+                    "command": "echo hi",
+                    "description": "probe"
+                  },
+                  "status": "error"
+                },
+                "time": {
+                  "completed": 0,
+                  "created": 0,
+                  "ran": 0
+                },
+                "type": "tool"
+              }
+            ],
+            "cost": 0,
+            "finish": "tool-calls",
+            "id": "\u003cmsg#4\u003e",
+            "model": {
+              "id": "m",
+              "providerID": "stub",
+              "variant": "default"
+            },
+            "rawFinish": "tool_calls",
+            "time": {
+              "completed": 0,
+              "created": 0,
+              "firstToken": 0,
+              "streamed": 0
+            },
+            "tokens": {
+              "cache": {
+                "read": 0,
+                "write": 0
+              },
+              "input": 10,
+              "output": 5,
+              "reasoning": 0
+            },
+            "type": "assistant"
+          },
+          {
+            "id": "\u003cmsg#1\u003e",
+            "text": "TOOL:shell echo hi",
+            "time": {
+              "created": 0
+            },
+            "type": "user"
+          }
+        ]
+      }
+    }
+  ],
+  "events": [
+    {
+      "data": {
+        "location": "\u003cvolatile\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub"
+        },
+        "permissions": [
+          {
+            "action": "shell",
+            "effect": "ask",
+            "resource": "*"
+          }
+        ],
+        "projectID": "\u003cvolatile\u003e",
+        "sessionID": "\u003cses#1\u003e",
+        "slug": "\u003cvolatile\u003e",
+        "subpath": "",
+        "title": "probe",
+        "version": "\u003cversion\u003e"
+      },
+      "type": "session.created"
+    },
+    {
+      "data": {
+        "inboxID": "\u003cmsg#1\u003e",
+        "item": {
+          "delivery": "steer",
+          "payload": {
+            "text": "TOOL:shell echo hi"
+          },
+          "type": "user"
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.inbox.enqueued"
+    },
+    {
+      "data": {
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.execution.started"
+    },
+    {
+      "data": {
+        "inboxID": "\u003cmsg#1\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.inbox.delivered"
+    },
+    {
+      "data": {
+        "agent": "build",
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub",
+          "variant": "default"
+        },
+        "sessionID": "\u003cses#1\u003e",
+        "started": 0
+      },
+      "type": "session.step.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.first-token"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "id": "\u003ccall#1\u003e",
+        "name": "shell",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.tool.input.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "id": "\u003ccall#1\u003e",
+        "sessionID": "\u003cses#1\u003e",
+        "text": "{\"command\":\"echo hi\",\"description\":\"probe\"}"
+      },
+      "type": "session.tool.input.ended"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "executed": false,
+        "id": "\u003ccall#1\u003e",
+        "input": {
+          "command": "echo hi",
+          "description": "probe"
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.tool.called"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.streamed"
+    },
+    {
+      "data": {
+        "action": "shell",
+        "id": "\u003cper#1\u003e",
+        "resources": [
+          "echo hi"
+        ],
+        "save": [
+          "echo *"
+        ],
+        "sessionID": "\u003cses#1\u003e",
+        "source": {
+          "id": "\u003ccall#1\u003e",
+          "messageID": "\u003cmsg#4\u003e",
+          "type": "tool"
+        }
+      },
+      "type": "permission.asked"
+    },
+    {
+      "data": {
+        "reply": "reject",
+        "requestID": "\u003cper#1\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "permission.replied"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "error": {
+          "message": "not here",
+          "type": "permission.rejected"
+        },
+        "executed": false,
+        "id": "\u003ccall#1\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.tool.failed"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "cost": 0,
+        "finish": "tool-calls",
+        "rawFinish": "tool_calls",
+        "sessionID": "\u003cses#1\u003e",
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 10,
+          "output": 5,
+          "reasoning": 0
+        }
+      },
+      "type": "session.step.ended"
+    },
+    {
+      "data": {
+        "cost": 0,
+        "sessionID": "\u003cses#1\u003e",
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 10,
+          "output": 5,
+          "reasoning": 0
+        }
+      },
+      "type": "session.usage.updated"
+    },
+    {
+      "data": {
+        "agent": "build",
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub",
+          "variant": "default"
+        },
+        "sessionID": "\u003cses#1\u003e",
+        "started": 0
+      },
+      "type": "session.step.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.first-token"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.text.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "delta": "done",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.text.delta"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "delta": " ok",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.text.delta"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e",
+        "text": "done ok"
+      },
+      "type": "session.text.ended"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.streamed"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#3\u003e",
+        "cost": 0,
+        "finish": "stop",
+        "rawFinish": "stop",
+        "sessionID": "\u003cses#1\u003e",
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 10,
+          "output": 5,
+          "reasoning": 0
+        }
+      },
+      "type": "session.step.ended"
+    },
+    {
+      "data": {
+        "cost": 0,
+        "sessionID": "\u003cses#1\u003e",
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 20,
+          "output": 10,
+          "reasoning": 0
+        }
+      },
+      "type": "session.usage.updated"
+    },
+    {
+      "data": {
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.execution.succeeded"
+    }
+  ]
+}
