@@ -2056,10 +2056,20 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			body.Expect == ""
 		holdPrincipal := svc.auditPrincipal(r)
 		holdKey := r.Header.Get("Idempotency-Key")
+		// #609: input the service accepts is new work, so it clears the
+		// caller's own `done` label. A send relayed to a peer is not this
+		// machine's to clear: the machine that owns the session clears there
+		// (via == resolvedPeer), so this one leaves its store alone.
+		clearDone := func() {
+			if via != resolvedPeer {
+				svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)
+			}
+		}
 		if deferrable {
 			// A repeat while its hold is open is the same send: it gets that hold's
 			// receipt and nothing is queued twice.
 			if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey); ok {
+				clearDone()
 				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
 				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID})
 				return
@@ -2120,6 +2130,12 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			// reaches here.
 			writeDriverError(w, machine, deadline, err)
 			return
+		}
+		// #609: an accepted receipt — submitted, queued, delivered, or a held
+		// `deferred` — is new input, so the `done` label goes. A refusal,
+		// stall, unknown or ended accepted nothing and leaves it in place.
+		if receipt.Outcome.Accepted() {
+			clearDone()
 		}
 		if receipt.Outcome != fleet.OutcomeDeferred || receipt.HoldID == "" || via == resolvedPeer {
 			svc.inputAudit.finish(auditID, string(receipt.Outcome))
