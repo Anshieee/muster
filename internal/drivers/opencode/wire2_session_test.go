@@ -56,19 +56,19 @@ func TestWire2Request_RoutesByMethodAndPath(t *testing.T) {
 }
 
 // A 1.x route no part has registered is answered `unsupported`, naming the
-// route, rather than sent on untranslated (muster #696 item 4). The message
-// route belongs to a later part, so it is unregistered here.
+// route, rather than sent on untranslated (muster #696 item 4). The agent
+// catalog route belongs to a later part, so it is unregistered here.
 func TestWire2Request_UnregisteredRouteNamesTheRoute(t *testing.T) {
-	_, _, err := wire2Request("GET", "/session/ses_1/message?limit=1", nil)
+	_, _, err := wire2Request("GET", "/agent?directory=%2Fw", nil)
 	var missing *wire2UnsupportedRoute
 	if !errors.As(err, &missing) {
 		t.Fatalf("an unregistered route gave %v, want a wire2UnsupportedRoute", err)
 	}
-	if !strings.Contains(err.Error(), "GET /session/ses_1/message") {
+	if !strings.Contains(err.Error(), "GET /agent") {
 		t.Errorf("the refusal does not name the route: %q", err)
 	}
 	// The query is not part of the route's name.
-	if strings.Contains(err.Error(), "limit=1") {
+	if strings.Contains(err.Error(), "directory") {
 		t.Errorf("the refusal named the query string: %q", err)
 	}
 }

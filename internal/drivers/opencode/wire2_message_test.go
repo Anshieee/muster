@@ -1,0 +1,607 @@
+package opencode
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// ---- the request side ---------------------------------------------------------
+
+// A message list is read whole: the caller's `limit` is dropped so 2.x cannot page
+// the list from the tail, and the 1.x tail is taken in the translator instead
+// (wire2_message.go). Without this, a paged answer would look short and the
+// readers' `len(raw) < window` would stop widening over a list that was never
+// whole (muster #699, docs/adr/575).
+func TestWire2Request_MessageListDropsTheLimit(t *testing.T) {
+	got, _, err := wire2Request("GET", "/session/ses_1/message?limit=8", nil)
+	if err != nil {
+		t.Fatalf("wire2Request: %v", err)
+	}
+	if got != "/api/session/ses_1/message" {
+		t.Errorf("path = %q, want /api/session/ses_1/message", got)
+	}
+	// No limit asked for is the whole list too.
+	got, _, err = wire2Request("GET", "/session/ses_1/message", nil)
+	if err != nil {
+		t.Fatalf("wire2Request: %v", err)
+	}
+	if got != "/api/session/ses_1/message" {
+		t.Errorf("path = %q, want /api/session/ses_1/message", got)
+	}
+}
+
+// One message under the list moves under /api with its message id kept.
+func TestWire2Request_MessageRoute(t *testing.T) {
+	got, _, err := wire2Request("GET", "/session/ses_1/message/msg_2", nil)
+	if err != nil {
+		t.Fatalf("wire2Request: %v", err)
+	}
+	if got != "/api/session/ses_1/message/msg_2" {
+		t.Errorf("path = %q, want /api/session/ses_1/message/msg_2", got)
+	}
+}
+
+// ---- the answer side, over synthetic lists ------------------------------------
+
+// wire2RawList translates a 2.x list body (the `data` array) for a message route
+// and returns each translated message as it will be decoded — raw, so a test can
+// read fields the driver's own structs (wirePart) do not carry.
+func wire2RawList(t *testing.T, path string, data []any) []json.RawMessage {
+	t.Helper()
+	raw := []byte(mustJSON(t, map[string]any{"cursor": "c1", "data": data}))
+	out, err := wire2Response("GET", path, raw)
+	if err != nil {
+		t.Fatalf("wire2Response: %v", err)
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(out, &arr); err != nil {
+		t.Fatalf("decode the translated list: %v (out=%s)", err, out)
+	}
+	return arr
+}
+
+// wire2List is wire2RawList decoded into the driver's own message type.
+func wire2List(t *testing.T, path string, data []any) []wireMessage {
+	t.Helper()
+	arr := wire2RawList(t, path, data)
+	msgs := make([]wireMessage, len(arr))
+	for i, r := range arr {
+		if err := json.Unmarshal(r, &msgs[i]); err != nil {
+			t.Fatalf("decode message %d: %v", i, err)
+		}
+	}
+	return msgs
+}
+
+// wire2Parts is one translated message's parts as raw maps, the way the record's
+// allow-list decodes them (wireRecordPart reads text, callID, tool, state).
+func wire2Parts(t *testing.T, raw json.RawMessage) []map[string]any {
+	t.Helper()
+	var env struct {
+		Parts []map[string]any `json:"parts"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("decode parts: %v", err)
+	}
+	return env.Parts
+}
+
+func wire2Idle(outcome string) map[string]any {
+	return map[string]any{"type": "idle", "id": "msg_idle", "outcome": outcome, "time": map[string]any{"created": 9}}
+}
+
+func wire2User(id, text string) map[string]any {
+	return map[string]any{"type": "user", "id": id, "text": text, "time": map[string]any{"created": 1}}
+}
+
+func wire2Assistant(id string, content []any) map[string]any {
+	return map[string]any{
+		"type": "assistant", "id": id, "agent": "build", "cost": 0.5,
+		"model":   map[string]any{"id": "m", "providerID": "stub"},
+		"tokens":  map[string]any{"input": 10, "output": 5, "reasoning": 0, "cache": map[string]any{"read": 1, "write": 2}},
+		"time":    map[string]any{"created": 2, "completed": 8},
+		"content": content,
+	}
+}
+
+// The `idle` marker a 2.x turn ends with has no 1.x counterpart and is dropped, and
+// the newest-first list is reversed to the 1.x oldest-first record (wire2_message.go).
+func TestWire2MessageList_DropsIdleAndReverses(t *testing.T) {
+	msgs := wire2List(t, "/session/ses_1/message", []any{
+		wire2Idle("succeeded"),
+		wire2Assistant("msg_a", []any{map[string]any{"type": "text", "text": "hi"}}),
+		wire2User("msg_u", "hello"),
+	})
+	if len(msgs) != 2 {
+		t.Fatalf("the idle marker was not dropped: %d messages", len(msgs))
+	}
+	if msgs[0].Info.Role != "user" || msgs[1].Info.Role != "assistant" {
+		t.Fatalf("the list was not reversed to oldest-first: %q then %q", msgs[0].Info.Role, msgs[1].Info.Role)
+	}
+	if msgs[0].Info.ID != "msg_u" || msgs[1].Info.ID != "msg_a" {
+		t.Errorf("ids = %q, %q", msgs[0].Info.ID, msgs[1].Info.ID)
+	}
+}
+
+// The caller's tail is applied by the translator, after the reversal, so a
+// `?limit=1` read is the newest message — the one state.go's turnVerdict and
+// resume.go's interruptedTurn read.
+func TestWire2MessageList_TailKeepsTheNewest(t *testing.T) {
+	list := []any{
+		wire2Idle("succeeded"),
+		wire2Assistant("msg_a", []any{map[string]any{"type": "text", "text": "hi"}}),
+		wire2User("msg_u", "hello"),
+	}
+	msgs := wire2List(t, "/session/ses_1/message?limit=1", list)
+	if len(msgs) != 1 {
+		t.Fatalf("limit=1 gave %d messages", len(msgs))
+	}
+	if msgs[0].Info.ID != "msg_a" || msgs[0].Info.Role != "assistant" {
+		t.Errorf("the tail is %q/%q, want the newest assistant msg_a", msgs[0].Info.Role, msgs[0].Info.ID)
+	}
+}
+
+// No limit is the whole translated record.
+func TestWire2MessageList_NoLimitIsWhole(t *testing.T) {
+	list := []any{
+		wire2Idle("succeeded"),
+		wire2Assistant("msg_a", []any{map[string]any{"type": "text", "text": "hi"}}),
+		wire2User("msg_u", "hello"),
+	}
+	if msgs := wire2List(t, "/session/ses_1/message", list); len(msgs) != 2 {
+		t.Fatalf("a no-limit read gave %d messages, want the whole list", len(msgs))
+	}
+}
+
+// A long history is read whole: the request asks for all of it (no limit reaches
+// 2.x), and the reply keeps every non-idle message rather than a page. This is the
+// seam-level half of TestWire2Message_LongHistoryIsReadWhole (muster #699).
+func TestWire2Message_LongHistoryIsReadWhole(t *testing.T) {
+	const n = turnsWindowStart + 5 // longer than the window the readers start with
+	list := make([]any, 0, n+1)
+	list = append(list, wire2Idle("succeeded"))
+	for i := n; i > 0; i-- { // newest-first: msg_uN is the newest
+		list = append(list, wire2User("msg_u"+strconv.Itoa(i), "line "+strconv.Itoa(i)))
+	}
+	// The request carries no limit, so 2.x is asked for the whole list.
+	if got, _, _ := wire2Request("GET", "/session/ses_1/message", nil); strings.Contains(got, "limit") {
+		t.Errorf("the whole-list read still asked for a limit: %q", got)
+	}
+	msgs := wire2List(t, "/session/ses_1/message", list)
+	if len(msgs) != n {
+		t.Fatalf("a long history gave %d messages, want the whole %d", len(msgs), n)
+	}
+	// len(raw) >= the window is what tells the readers this is the whole record.
+	if len(msgs) < turnsWindowStart {
+		t.Fatalf("the translated list is shorter than the window: %d", len(msgs))
+	}
+	if want := "msg_u" + strconv.Itoa(n); msgs[len(msgs)-1].Info.ID != want {
+		t.Errorf("the newest message is %q, want %q", msgs[len(msgs)-1].Info.ID, want)
+	}
+}
+
+// An assistant message's info and parts: the model and its provider under the
+// names the readers use, the message's own time, and text, reasoning and tool parts.
+func TestWire2Message_AssistantInfoAndParts(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Assistant("msg_a", []any{
+			map[string]any{"type": "text", "text": "the answer"},
+			map[string]any{"type": "reasoning", "text": "weighing it up"},
+			map[string]any{"type": "tool", "id": "call_1", "name": "shell",
+				"state": map[string]any{
+					"status":  "completed",
+					"input":   map[string]any{"command": "echo hi"},
+					"content": []any{map[string]any{"type": "text", "text": "hi\n"}},
+				},
+				"time": map[string]any{"created": 3, "completed": 4},
+			},
+		}),
+	})
+	if len(raws) != 1 {
+		t.Fatalf("messages = %d", len(raws))
+	}
+	var env struct {
+		Info wireMessageInfo `json:"info"`
+	}
+	if err := json.Unmarshal(raws[0], &env); err != nil {
+		t.Fatalf("decode info: %v", err)
+	}
+	info := env.Info
+	if info.Role != "assistant" || info.ModelID != "m" || info.ProviderID != "stub" || info.Agent != "build" {
+		t.Errorf("info = %+v", info)
+	}
+	if info.Time.Created != 2 || info.Time.Completed != 8 {
+		t.Errorf("time = %+v", info.Time)
+	}
+	if info.Tokens == nil || info.Tokens.Input != 10 || info.Tokens.Output != 5 {
+		t.Errorf("tokens = %+v", info.Tokens)
+	}
+	parts := wire2Parts(t, raws[0])
+	if len(parts) != 3 {
+		t.Fatalf("parts = %d, want text, reasoning and tool", len(parts))
+	}
+	if parts[0]["type"] != "text" || parts[0]["text"] != "the answer" {
+		t.Errorf("text part = %v", parts[0])
+	}
+	if parts[1]["type"] != "reasoning" || parts[1]["text"] != "weighing it up" {
+		t.Errorf("reasoning part = %v", parts[1])
+	}
+	tool := parts[2]
+	if tool["type"] != "tool" || tool["callID"] != "call_1" || tool["tool"] != "shell" {
+		t.Errorf("tool part = %v", tool)
+	}
+	st := tool["state"].(map[string]any)
+	if st["status"] != "completed" || st["output"] != "hi\n" {
+		t.Errorf("tool state = %v", st)
+	}
+	tm := st["time"].(map[string]any)
+	if tm["start"] != float64(3) || tm["end"] != float64(4) {
+		t.Errorf("tool time = %v", tm)
+	}
+}
+
+// A user message's text is its one part.
+func TestWire2Message_UserTextIsOnePart(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", []any{wire2User("msg_u", "hello there")})
+	if len(raws) != 1 {
+		t.Fatalf("messages = %d", len(raws))
+	}
+	parts := wire2Parts(t, raws[0])
+	if len(parts) != 1 || parts[0]["type"] != "text" || parts[0]["text"] != "hello there" {
+		t.Errorf("parts = %v", parts)
+	}
+}
+
+// A 2.x error becomes the 1.x `{name, data:{message}}` the readers decode, and the
+// assistant message that carries it is the newest non-idle message.
+func TestWire2Message_ErrorMapsToNameAndMessage(t *testing.T) {
+	failed := wire2Assistant("msg_a", []any{})
+	failed["error"] = map[string]any{"message": "stub provider refused", "status": 400, "type": "provider.invalid-request"}
+	msgs := wire2List(t, "/session/ses_1/message?limit=1", []any{wire2Idle("failed"), failed, wire2User("msg_u", "go")})
+	if len(msgs) != 1 {
+		t.Fatalf("limit=1 gave %d messages", len(msgs))
+	}
+	if msgs[0].Info.Role != "assistant" || msgs[0].Info.Error == nil {
+		t.Fatalf("the newest message is not the failed assistant: %+v", msgs[0].Info)
+	}
+	if msgs[0].Info.Error.Name != "provider.invalid-request" || msgs[0].Info.Error.Data.Message != "stub provider refused" {
+		t.Errorf("error = %+v", msgs[0].Info.Error)
+	}
+}
+
+// A content item of a type this translator does not know contributes nothing —
+// never a guessed part.
+func TestWire2Message_UnknownContentIsLeftOut(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Assistant("msg_a", []any{
+			map[string]any{"type": "step-finish", "cost": 1},
+			map[string]any{"type": "text", "text": "kept"},
+		}),
+	})
+	parts := wire2Parts(t, raws[0])
+	if len(parts) != 1 || parts[0]["text"] != "kept" {
+		t.Errorf("parts = %v, want only the text", parts)
+	}
+}
+
+// The single-message route answers one message, and an `idle` marker — no 1.x
+// counterpart — as JSON `null`.
+func TestWire2Message_SingleRouteDropsIdleToNull(t *testing.T) {
+	one := wire2Assistant("msg_a", []any{map[string]any{"type": "text", "text": "hi"}})
+	raw := []byte(mustJSON(t, map[string]any{"data": one}))
+	out, err := wire2Response("GET", "/session/ses_1/message/msg_a", raw)
+	if err != nil {
+		t.Fatalf("wire2Response: %v", err)
+	}
+	var m wireMessage
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("decode: %v (out=%s)", err, out)
+	}
+	if m.Info.ID != "msg_a" || m.Info.Role != "assistant" {
+		t.Errorf("message = %+v", m.Info)
+	}
+
+	idle := []byte(mustJSON(t, map[string]any{"data": wire2Idle("succeeded")}))
+	out, err = wire2Response("GET", "/session/ses_1/message/msg_idle", idle)
+	if err != nil {
+		t.Fatalf("wire2Response: %v", err)
+	}
+	if strings.TrimSpace(string(out)) != "null" {
+		t.Errorf("an idle message translated to %s, want null", out)
+	}
+}
+
+// ---- the subagent record ------------------------------------------------------
+
+func wire2TaskCall(id, child, status string) map[string]any {
+	st := map[string]any{
+		"status":   status,
+		"input":    map[string]any{"description": "sub", "prompt": "go", "subagent_type": "general"},
+		"metadata": map[string]any{"sessionId": child},
+	}
+	return map[string]any{"type": "tool", "id": id, "name": "task", "state": st,
+		"time": map[string]any{"created": 3, "completed": 4}}
+}
+
+func wire2Result(child, body string) map[string]any {
+	return wire2User("msg_r", `<background-result kind="subagent" sessionID="`+child+`">`+body+`</background-result>`)
+}
+
+// A `task` call names its child session, which the record walks. While the child
+// has not reported, the call is held running — never completed on a 2.x status
+// that arrived before the child answered (muster #699).
+func TestWire2Message_SubagentHeldRunningUntilResult(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "completed")}),
+		wire2User("msg_u", "delegate"),
+	})
+	tool := wire2Parts(t, raws[1])[0] // assistant, after the reversal
+	st := tool["state"].(map[string]any)
+	if st["status"] != "running" {
+		t.Errorf("a sub-task with no result is %v, want running", st["status"])
+	}
+	if _, guessed := st["output"]; guessed {
+		t.Errorf("an output was invented for a sub-task that has not answered: %v", st)
+	}
+	if md := st["metadata"].(map[string]any); md["sessionId"] != "ses_child" {
+		t.Errorf("the child session id was not passed through: %v", md)
+	}
+}
+
+// When the child's result message is in the list, the call completes with it —
+// and the result message itself is dropped, not turned into a spurious user turn
+// (1.x has no message for a sub-task's report; the result is the call's output).
+func TestWire2Message_SubagentCompletedWithResult(t *testing.T) {
+	// The result message is the newest (the child reports back after the call), so
+	// it is last after the reversal; the call sits just before it.
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Result("ses_child", "the child's final words"),
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "completed")}),
+		wire2User("msg_u", "delegate"),
+	})
+	if len(raws) != 2 {
+		t.Fatalf("the list gave %d messages, want the user and the assistant; the sub-task result message must be dropped", len(raws))
+	}
+	var tool map[string]any
+	for _, r := range raws {
+		for _, p := range wire2Parts(t, r) {
+			if p["type"] == "tool" {
+				tool = p
+			}
+		}
+	}
+	if tool == nil {
+		t.Fatal("the task call was not translated")
+	}
+	st := tool["state"].(map[string]any)
+	if st["status"] != "completed" || st["output"] != "the child's final words" {
+		t.Errorf("sub-task state = %v, want completed with the child's result", st)
+	}
+}
+
+// A foreground sub-task — 2.x completed it WITH its own output — is taken as
+// completed, no result message needed.
+func TestWire2Message_SubagentWithItsOwnOutputIsComplete(t *testing.T) {
+	call := wire2TaskCall("call_task", "ses_child", "completed")
+	call["state"].(map[string]any)["content"] = []any{map[string]any{"type": "text", "text": "done in the foreground"}}
+	raws := wire2RawList(t, "/session/ses_1/message", []any{wire2Assistant("msg_a", []any{call})})
+	st := wire2Parts(t, raws[0])[0]["state"].(map[string]any)
+	if st["status"] != "completed" || st["output"] != "done in the foreground" {
+		t.Errorf("sub-task state = %v", st)
+	}
+}
+
+// A running sub-task whose result has not come is not completed on a partial
+// output: only a `completed` status may complete a call.
+func TestWire2Message_SubagentPartialOutputStaysRunning(t *testing.T) {
+	call := wire2TaskCall("call_task", "ses_child", "running")
+	call["state"].(map[string]any)["content"] = []any{map[string]any{"type": "text", "text": "half a thought"}}
+	raws := wire2RawList(t, "/session/ses_1/message", []any{wire2Assistant("msg_a", []any{call})})
+	st := wire2Parts(t, raws[0])[0]["state"].(map[string]any)
+	if st["status"] != "running" {
+		t.Errorf("a running sub-task with partial output is %v, want running", st["status"])
+	}
+}
+
+// ---- over the recorded 2.x wire -----------------------------------------------
+
+// v2MessageData is the recorded answer to GET /api/session/{id}/message out of a
+// testdata/v2 fixture — the wire a real 2.x server sent, not a hand-written shape.
+func v2MessageData(t *testing.T, name string) []any {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "v2", name+".json"))
+	if err != nil {
+		t.Fatalf("reading the fixture: %v", err)
+	}
+	var rec struct {
+		Steps []struct {
+			Method   string          `json:"method"`
+			Path     string          `json:"path"`
+			Response json.RawMessage `json:"response"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("parsing the fixture: %v", err)
+	}
+	for _, s := range rec.Steps {
+		if s.Method != "GET" || !strings.HasSuffix(s.Path, "/message") {
+			continue
+		}
+		var resp struct {
+			Data []any `json:"data"`
+		}
+		if err := json.Unmarshal(s.Response, &resp); err != nil {
+			t.Fatalf("parsing the message answer: %v", err)
+		}
+		if resp.Data == nil {
+			t.Fatalf("the fixture's message answer holds no data: %s", name)
+		}
+		return resp.Data
+	}
+	t.Fatalf("the fixture holds no GET .../message answer: %s", name)
+	return nil
+}
+
+// The recorded text turn reads as the 1.x record does: a user text, then the
+// assistant text, the idle marker dropped.
+func TestWire2Fixture_TextTurnReadsAsOneAssistantTurn(t *testing.T) {
+	data := v2MessageData(t, "text-turn")
+	msgs := wire2List(t, "/session/ses_1/message", data)
+	if len(msgs) != 2 {
+		t.Fatalf("the text turn gave %d messages, want user then assistant", len(msgs))
+	}
+	if msgs[0].Info.Role != "user" || msgs[1].Info.Role != "assistant" || msgs[1].Info.ModelID != "m" {
+		t.Fatalf("messages = %+v, %+v", msgs[0].Info, msgs[1].Info)
+	}
+	raws := wire2RawList(t, "/session/ses_1/message", data)
+	parts := wire2Parts(t, raws[1])
+	if len(parts) != 1 || parts[0]["type"] != "text" || parts[0]["text"] != "done ok" {
+		t.Errorf("assistant parts = %v", parts)
+	}
+}
+
+// The recorded tool call reads as a completed `shell` call carrying its result.
+func TestWire2Fixture_ToolCallIsClassified(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", v2MessageData(t, "tool-call"))
+	var tool map[string]any
+	for _, r := range raws {
+		for _, p := range wire2Parts(t, r) {
+			if p["type"] == "tool" {
+				tool = p
+			}
+		}
+	}
+	if tool == nil {
+		t.Fatal("the tool call was not translated")
+	}
+	if tool["tool"] != "shell" || tool["callID"] == "" {
+		t.Errorf("tool = %v", tool)
+	}
+	st := tool["state"].(map[string]any)
+	if st["status"] != "completed" || st["output"] != "hi\n" {
+		t.Errorf("tool state = %v", st)
+	}
+	if md := st["metadata"].(map[string]any); md["exit"] != float64(0) {
+		t.Errorf("tool metadata = %v", md)
+	}
+}
+
+// The recorded failed turn: the newest non-idle message is the assistant, and it
+// carries the runtime's own error — which is what state.go's turnVerdict reads.
+func TestWire2Fixture_FailedTurnCarriesTheError(t *testing.T) {
+	msgs := wire2List(t, "/session/ses_1/message?limit=1", v2MessageData(t, "failed-turn"))
+	if len(msgs) != 1 {
+		t.Fatalf("limit=1 gave %d messages", len(msgs))
+	}
+	info := msgs[0].Info
+	if info.Role != "assistant" || info.Error == nil {
+		t.Fatalf("the newest message is not the failed assistant: %+v", info)
+	}
+	if info.Error.Name != "provider.invalid-request" || info.Error.Data.Message != "stub provider refused" {
+		t.Errorf("error = %+v", info.Error)
+	}
+}
+
+// The recorded abort: the newest non-idle message is the assistant, and it carries
+// the runtime's `{message, type}` error with no `response` — mapped without a guess.
+func TestWire2Fixture_AbortCarriesTheError(t *testing.T) {
+	msgs := wire2List(t, "/session/ses_1/message?limit=1", v2MessageData(t, "abort"))
+	if len(msgs) != 1 {
+		t.Fatalf("limit=1 gave %d messages", len(msgs))
+	}
+	info := msgs[0].Info
+	if info.Role != "assistant" || info.Error == nil {
+		t.Fatalf("the newest message is not the interrupted assistant: %+v", info)
+	}
+	if info.Error.Name != "aborted" || info.Error.Data.Message != "Step interrupted" {
+		t.Errorf("error = %+v", info.Error)
+	}
+	if info.Error.Data.IsRetryable {
+		t.Errorf("an abort was claimed retryable: %+v", info.Error)
+	}
+}
+
+// The recorded messages, run through the record's own allow-list: an assistant
+// message with a model is admitted, its tool part classified, the child empty (a
+// shell call starts no session).
+func TestWire2Fixture_RecordAllowListAdmitsTheToolCall(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", v2MessageData(t, "tool-call"))
+	var sawTool bool
+	for _, r := range raws {
+		rec := classifyRecordMessage(r, recordScope{session: "ses_1", created: 1})
+		if !rec.admitted {
+			continue
+		}
+		for i := range rec.parts {
+			p := rec.parts[i]
+			if p.kind != partTool {
+				continue
+			}
+			sawTool = true
+			if p.status != "completed" || p.tool.Tool.Name != "shell" || p.result != "hi\n" {
+				t.Errorf("classified tool = status %q, name %q, result %q", p.status, p.tool.Tool.Name, p.result)
+			}
+			if p.child != "" {
+				t.Errorf("a shell call claimed a child session: %q", p.child)
+			}
+		}
+	}
+	if !sawTool {
+		t.Fatal("the record's allow-list did not classify the tool call")
+	}
+}
+
+// The synthetic subagent fixture (testdata/v2/subagent.json — NOT a recording:
+// the 2.x subagent wire was never measured, so it pins the assumed shape and
+// nothing more). The `task` call is completed by its child's result message, the
+// result message is dropped (not a spurious user turn), and the record's
+// allow-list names the child the call delegated to.
+func TestWire2Fixture_SubagentCompletesFromTheResult(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", v2MessageData(t, "subagent"))
+	// The user and the assistant: the idle marker and the sub-task's result
+	// message are both dropped.
+	if len(raws) != 2 {
+		t.Fatalf("the subagent fixture gave %d messages, want the user and the assistant", len(raws))
+	}
+	var tool map[string]any
+	var toolRaw json.RawMessage
+	for _, r := range raws {
+		for _, p := range wire2Parts(t, r) {
+			if p["type"] == "tool" {
+				tool, toolRaw = p, r
+			}
+		}
+	}
+	if tool == nil {
+		t.Fatal("the task call was not translated")
+	}
+	if tool["tool"] != "task" || tool["callID"] != "call_task" {
+		t.Errorf("tool = %v", tool)
+	}
+	st := tool["state"].(map[string]any)
+	if st["status"] != "completed" || st["output"] != "the child summed it up" {
+		t.Errorf("sub-task state = %v, want completed with the child's result", st)
+	}
+	if md := st["metadata"].(map[string]any); md["sessionId"] != "ses_child" {
+		t.Errorf("the child session id was not passed through: %v", md)
+	}
+	// The record's allow-list names the child from the call's metadata, which is
+	// what recordchild.go walks.
+	rec := classifyRecordMessage(toolRaw, recordScope{session: "ses_parent", created: 1})
+	if !rec.admitted {
+		t.Fatal("the record's allow-list refused the assistant carrying the task call")
+	}
+	var child string
+	for i := range rec.parts {
+		if rec.parts[i].kind == partTool && rec.parts[i].tool.Tool.Name == "task" {
+			child = rec.parts[i].child
+		}
+	}
+	if child != "ses_child" {
+		t.Errorf("the record's allow-list named child %q, want ses_child from the call's metadata", child)
+	}
+}

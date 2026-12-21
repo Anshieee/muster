@@ -1,0 +1,93 @@
+{
+  "case": "subagent",
+  "binary": "2.6.6",
+  "note": "SYNTHETIC — this is not a recording. The 2.x subagent wire was never measured (docs/adr/575, the subtask row: the stub does not start a subagent), so this fixture pins the ASSUMED shape the translator reads and nothing more: a `task` tool call whose state.metadata.sessionId names a child session, and a <background-result kind=\"subagent\" sessionID=\"...\"> message the child reports back as. Ids are literal so the unit test can match them; a real recording would use the probe's <ses#N> placeholders. It is deliberately NOT in v2Cases: the probe would replay it against a real server and fail, because no real run produced it.",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "status": 200,
+      "body": {"model": {"id": "m", "providerID": "stub"}, "title": "subagent probe"},
+      "response": {
+        "data": {
+          "id": "ses_parent",
+          "model": {"id": "m", "providerID": "stub", "variant": "default"},
+          "projectID": "prj",
+          "time": {"created": 0, "updated": 0},
+          "title": "subagent probe",
+          "tokens": {"cache": {"read": 0, "write": 0}, "input": 0, "output": 0, "reasoning": 0}
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_parent/prompt",
+      "status": 200,
+      "body": {"text": "delegate to a subagent"},
+      "response": {
+        "data": {
+          "delivery": "steer",
+          "id": "msg_u1",
+          "payload": {"text": "delegate to a subagent"},
+          "sessionID": "ses_parent",
+          "time": {"created": 0},
+          "type": "user"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/ses_parent/message",
+      "status": 200,
+      "body": null,
+      "response": {
+        "cursor": "<volatile>",
+        "data": [
+          {
+            "id": "msg_idle",
+            "outcome": "succeeded",
+            "time": {"created": 0},
+            "type": "idle"
+          },
+          {
+            "id": "msg_result",
+            "text": "<background-result kind=\"subagent\" sessionID=\"ses_child\">the child summed it up</background-result>",
+            "time": {"created": 0},
+            "type": "user"
+          },
+          {
+            "agent": "build",
+            "content": [
+              {
+                "executed": false,
+                "id": "call_task",
+                "name": "task",
+                "state": {
+                  "status": "completed",
+                  "input": {"description": "sub", "prompt": "go", "subagent_type": "general"},
+                  "metadata": {"sessionId": "ses_child"}
+                },
+                "time": {"completed": 0, "created": 0, "ran": 0},
+                "type": "tool"
+              }
+            ],
+            "cost": 0,
+            "finish": "tool-calls",
+            "id": "msg_a1",
+            "model": {"id": "m", "providerID": "stub", "variant": "default"},
+            "rawFinish": "tool_calls",
+            "time": {"completed": 0, "created": 0, "firstToken": 0, "streamed": 0},
+            "tokens": {"cache": {"read": 0, "write": 0}, "input": 10, "output": 5, "reasoning": 0},
+            "type": "assistant"
+          },
+          {
+            "id": "msg_u1",
+            "text": "delegate to a subagent",
+            "time": {"created": 0},
+            "type": "user"
+          }
+        ]
+      }
+    }
+  ]
+}
