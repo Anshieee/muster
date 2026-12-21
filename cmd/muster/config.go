@@ -349,6 +349,20 @@ type fileConfig struct {
 	// identify its callers.
 	RefuseRecordReads bool `json:"refuseRecordReads,omitempty"`
 
+	// SessionCredentials mints a credential for each session this machine
+	// creates and hands its own process the path of the owner-only file holding
+	// it, in MUSTER_SESSION_TOKEN_FILE (muster #637). The credential is limited
+	// to listing sessions and sending input, and is audited as the session
+	// itself, locally and on a peer. It sits BESIDE the per-agent token and
+	// never replaces it (binding ruling of 2026-12-21).
+	//
+	// Config-file-only and per machine, read at start, like the settings above:
+	// the store is opened once and handed to the drivers, so changing this needs
+	// a restart. A machine that names it MUST also configure a state directory
+	// (FLEET_STATE_DIR): the tokens are kept there, owner-only, and
+	// validateConfigExtras refuses the pair if there is nowhere to keep them.
+	SessionCredentials bool `json:"sessionCredentials,omitempty"`
+
 	// HumanProof names the key lists whose signed human proofs this machine
 	// believes (muster #565, ADR 565). A valid proof on an input makes it the
 	// user's own turn. Absent means no proof verifies here and inputs are judged by

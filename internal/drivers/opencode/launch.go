@@ -10,6 +10,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // The launch path: starting the one server a session lives on. It is kept apart
@@ -221,6 +222,27 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	}
 	// muster #281: the sandbox request is resolved and validated here, before a
 	// process exists, so a refusal costs nothing but the directory removed below.
+	//
+	// muster #637: a confined session must be able to read the token file its
+	// environment points at. The path is added to a COPY of the sandbox, so the
+	// record — which keeps the caller's own spec.Sandbox — never gains it.
+	if spec.Sandbox != nil {
+		if path := spec.Env[sessioncred.EnvName]; path != "" {
+			held := *spec.Sandbox
+			held.ReadPaths = append([]fleet.AbsolutePath(nil), spec.Sandbox.ReadPaths...)
+			found := false
+			for _, p := range held.ReadPaths {
+				if p == fleet.AbsolutePath(path) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				held.ReadPaths = append(held.ReadPaths, fleet.AbsolutePath(path))
+			}
+			spec.Sandbox = &held
+		}
+	}
 	var plan *sandboxPlan
 	var launch launchFunc
 	if spec.Sandbox != nil {

@@ -363,6 +363,7 @@ import (
 	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/service"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 	"github.com/futurelastic/muster/internal/state"
 	"github.com/futurelastic/muster/internal/trustseed"
@@ -535,6 +536,21 @@ func main() {
 	if store != nil {
 		log.Printf("muster: state directory %s", store.Dir())
 	}
+	// Per-session credentials (muster #637). Opened once, beside everything else
+	// that is durable: the drivers are handed it so a create mints a credential,
+	// and the service so it accepts one. Nil when the operator did not switch the
+	// feature on, which is the default and changes nothing. validateConfigExtras
+	// refused a config that names it with no state directory, so a nil store
+	// here means exactly "not configured".
+	var sessionCreds *sessioncred.Store
+	if cfgFile != nil && cfgFile.SessionCredentials {
+		st, err := sessioncred.Open(store)
+		if err != nil {
+			log.Fatalf("muster: %v", err)
+		}
+		sessionCreds = st
+		log.Print("muster: per-session credentials ON (#637) — each create mints a token scoped to listing and sending input, kept in the state directory; restart to turn it off")
+	}
 	// muster #554: say how the run before this one ended, then record how this one
 	// began; a clean stop completes the record below, with the signal that ended it.
 	var thisRun *runMarker
@@ -553,6 +569,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("muster: %v", err)
 	}
+	// The credentials a session presents as itself (#637). Nil unless the
+	// operator switched the feature on; the service then accepts no session
+	// bearer, exactly as before.
+	svc.SetSessionCredentials(sessionCreds)
 	// The service's own authority for long-lived peer reads (event
 	// subscriptions, §14 D9). Never used for a proxied unary call — those
 	// authenticate as this machine and assert the caller (§6, §13).
@@ -602,6 +622,8 @@ func main() {
 		// here fails only under remote invocation, which is precisely how
 		// this service gets deployed.
 		opts := []tmux.Option{tmux.WithState(store)}
+		// #637: the credential a session acts as itself with, minted at create.
+		opts = append(opts, tmux.WithSessionCredentials(sessionCreds))
 		// #272/#275: the remote-control (or human-relay) grant for /rc and
 		// /remote-control typed through `input`; see remoteControlInputGateOptions.
 		opts = append(opts, remoteControlInputGateOptions(cfgFile)...)
@@ -939,6 +961,9 @@ func main() {
 			Build: func(ctx context.Context, attempt int) (driver.Driver, error) {
 				opts := []opencode.Option{
 					opencode.WithBinary(bin),
+					// #637: the credential a session acts as itself with, minted at
+					// create and handed over in MUSTER_SESSION_TOKEN_FILE.
+					opencode.WithSessionCredentials(sessionCreds),
 					// muster #280: opencode sessions run in a process of their own with a
 					// BUILT environment. The machine's sessionEnv reaches them too, and
 					// FLEET_OPENCODE_PATH (comma-separated, absolute, none under the

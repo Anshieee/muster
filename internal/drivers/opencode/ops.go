@@ -11,6 +11,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // Create starts a session (§3), honouring the caller's idempotency key
@@ -91,6 +92,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	if spec.Cwd == "" {
 		return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: cwd is required", Machine: d.machine}
+	}
+	// muster #637: the session-credential variable is reserved, whether or not
+	// the feature is on — a caller may never name it and have the session read
+	// a file the caller chose.
+	if err := sessioncred.CheckCallerEnv(spec.Env); err != nil {
+		return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: " + err.Error(), Machine: d.machine}
 	}
 	// muster #509: a portable agent definition is checked before any side effect, and
 	// its name is then the agent this session is pinned to — every message names it,
@@ -226,6 +233,28 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// Names only, taken before anything can touch the map (muster #282).
 	callerEnvNames := envNames(spec.Env)
 
+	// muster #637: mint this session's own credential and hand it the PATH of
+	// its token file through a clone of the caller's environment — cloned, and
+	// taken after callerEnvNames above, so the reserved variable never appears
+	// among the names the record keeps. Shared mode is skipped: one server
+	// serves every session and has no way to give one a variable another does
+	// not see (the create refuses caller env there for the same reason).
+	var credential *sessioncred.Pending
+	if d.sessionCreds != nil && d.shared == nil {
+		p, err := d.sessionCreds.Mint(d.runtime)
+		if err != nil {
+			return fleet.Session{}, fmt.Errorf("create: minting a session credential: %w", err)
+		}
+		credential = p
+		defer p.Drop()
+		clone := make(map[string]string, len(spec.Env)+1)
+		for k, v := range spec.Env {
+			clone[k] = v
+		}
+		clone[sessioncred.EnvName] = p.Path()
+		spec.Env = clone
+	}
+
 	srv := d.shared
 	if srv == nil {
 		started, err := d.startSessionServer(ctx, spec)
@@ -278,6 +307,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		d.discardServer(srv)
 		return fleet.Session{}, fmt.Errorf("create: the runtime returned session id %q, which another session already holds", sess.ID)
 	}
+	// muster #637: the runtime named the session's id; the credential is bound
+	// to it now, before the record that names this session is written.
+	if credential != nil {
+		if err := credential.Bind(sess.ID); err != nil {
+			d.discardServer(srv)
+			return fleet.Session{}, fmt.Errorf("create: binding a session credential: %w", err)
+		}
+	}
 	startedAt := time.UnixMilli(sess.Time.Created)
 	ref := fleet.SessionRef{Machine: d.machine, ID: sess.ID, Name: sess.Title}
 	cwd := fleet.AbsolutePath(sess.Directory)
@@ -318,6 +355,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		created.dir = srv.dir
 	}
 	d.markSeen(sess.ID, created)
+	// muster #637: the session is started; settle its credential and end any
+	// earlier holder of the id.
+	if credential != nil {
+		credential.Keep()
+	}
 	// Before the opening prompt: a subscription connects to this session's bus
 	// now, so the prompt's first change is on the stream (muster #284).
 	d.announceCreated(srv, created, ref)

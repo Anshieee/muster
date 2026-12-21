@@ -56,4 +56,12 @@ type GrantReport struct {
 	// The id is asserted by the caller. That is acceptable because this is a
 	// report, never authority: nothing is granted or refused on it.
 	ListsYou *bool `json:"listsYou"`
+
+	// Session is set when the presented credential is a session's own
+	// credential (muster #637): the id the credential was minted for, and the
+	// machine that minted it. It says two things a client cannot otherwise
+	// learn — that Grants is narrowed to listing and sending whatever they
+	// list, and where the session that holds this credential is. Absent for
+	// every other kind of credential.
+	Session *SessionRef `json:"session,omitempty"`
 }

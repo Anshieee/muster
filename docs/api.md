@@ -339,11 +339,16 @@ memory, and how `p50`/`p95` are read — are defined in
 
 ### `GET /v1/whoami`
 
-`{principal, machine, grants, source, scope, listsYou}` — what the credential you
+`{principal, machine, grants, source, scope, listsYou, session}` — what the credential you
 presented may do. It needs authentication but **no grant**, not even `read`:
 a credential holding nothing can still learn that it holds nothing, instead of
 finding out one `403` at a time. It reports only your own credential, never
 another principal.
+
+`session` (`{machine, id}`) is present only when the credential is a session's
+own (#637, [ADR 637](adr/637-a-session-holds-its-own-credential.md)): the
+principal is `session:<machine>/<id>`, the credential may list and send only,
+and `session` names the session it belongs to, with no `name`.
 
 `?machine=` defaults to this machine, answered `source: "observed"` from its own
 table. Naming a peer does **not** relay: it answers `source: "assumed"` with

@@ -83,6 +83,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/state"
 	"github.com/futurelastic/muster/internal/trustseed"
 )
@@ -456,6 +457,11 @@ type Driver struct {
 
 	store   *state.Store
 	idemErr error
+
+	// sessionCreds, when non-nil, mints a per-session credential at create and
+	// tracks it for the session's life (muster #637, WithSessionCredentials).
+	// Nil is a no-op: the driver behaves exactly as it did before the feature.
+	sessionCreds *sessioncred.Store
 
 	// reconciling is true from BeginReconcile until the reconcile has saved its
 	// result; reconcileBase is the record set BeginReconcile read (reconcile.go,
@@ -1075,6 +1081,14 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 // WithState makes this driver remember idempotency keys across a restart
 // (§10, defect D5).
 func WithState(st *state.Store) Option { return func(d *Driver) { d.store = st } }
+
+// WithSessionCredentials makes this driver mint each created session a
+// credential of its own (muster #637) and hand the session the owner-only path
+// of its token file through the staged environment. Nil leaves the feature off,
+// and this driver then behaves exactly as it did before it existed.
+func WithSessionCredentials(st *sessioncred.Store) Option {
+	return func(d *Driver) { d.sessionCreds = st }
+}
 
 // StateError reports a failure to load durable state, if any. A caller that
 // ignores it gets a working driver with an empty key table, which is the
@@ -5656,6 +5670,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if err := delivery.CheckReservedEnvPrefixes(spec.Env, d.ReservedEnvPrefixes()); err != nil {
 		return fleet.Session{}, fmt.Errorf("create: %w", err)
 	}
+	// muster #637: the session-credential variable is reserved too, whether or
+	// not the feature is on — a caller may never name it and have the session
+	// read a file the caller chose.
+	if err := sessioncred.CheckCallerEnv(spec.Env); err != nil {
+		return fleet.Session{}, fmt.Errorf("create: %w", err)
+	}
 	mergedEnv, err := d.provisionSessionEnv(spec, name)
 	if err != nil {
 		return fleet.Session{}, err
@@ -5807,6 +5827,28 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		return fleet.Session{}, fmt.Errorf("create: recording intent: %w", err)
 	}
 
+	// muster #637: mint the session's own credential, now that the name is
+	// fixed and the intent is recorded. The pending record is bound to the
+	// name here and dropped by the defer unless the session demonstrably
+	// starts (Keep below); a create that fails leaves no token behind. A
+	// bare-exec session has no environment channel to deliver the path, so it
+	// is not minted here at all.
+	var credential *sessioncred.Pending
+	if d.sessionCreds != nil && !d.bareExec {
+		p, err := d.sessionCreds.Mint(d.runtime)
+		if err != nil {
+			_ = d.idem.release(key)
+			return fleet.Session{}, fmt.Errorf("create: minting a session credential: %w", err)
+		}
+		if err := p.Bind(name); err != nil {
+			p.Drop()
+			_ = d.idem.release(key)
+			return fleet.Session{}, fmt.Errorf("create: binding a session credential: %w", err)
+		}
+		credential = p
+		defer p.Drop()
+	}
+
 	// The builder sees the RESOLVED name, not the requested one — see above.
 	built := spec
 	built.Name = name
@@ -5867,6 +5909,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// The plugin directory, and the knowledge home, are readable inside it.
 			sandboxed.Sandbox = withKnowledgeGrant(sandboxed.Sandbox, *spec.AgentSpec, agentPlugin.dir)
 		}
+		if credential != nil {
+			// muster #637: the confined agent must be able to read its own
+			// token file, so the file is added to a copy of the read paths.
+			sandboxed.Sandbox = withCredentialGrant(sandboxed.Sandbox, credential.Path())
+		}
 		wrapped, drop, err := d.prepareSandbox(sandboxed, name, sandboxProg, sandboxMech, argv)
 		if err != nil {
 			_ = d.idem.release(key)
@@ -5895,6 +5942,18 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// the ONLY way a name it reserves gets set. It can only add a lane, never
 	// stop a create: on any refusal the session simply launches without one.
 	launchEnv, _ := d.mods.offerLane(ctx, name, string(spec.Cwd), spec.Env, !d.bareExec)
+	if credential != nil {
+		// muster #637: hand the session the PATH of its token file through the
+		// staged environment. A clone, so spec.Env — and credentialIdentity over
+		// it — is untouched: this variable names a file, never a credential, and
+		// must not make the session look like it runs on a different one.
+		clone := make(map[string]string, len(launchEnv)+1)
+		for k, v := range launchEnv {
+			clone[k] = v
+		}
+		clone[sessioncred.EnvName] = credential.Path()
+		launchEnv = clone
+	}
 	envPath, err := d.stageEnv(launchEnv)
 	if err != nil {
 		d.mods.abandon(name)
@@ -5944,7 +6003,21 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		if envPath != "" {
 			_ = os.Remove(envPath)
 		}
+		// muster #637: when the multiplexer's own answer never arrived (the
+		// call ran out of time or the caller went away), the session may still
+		// have started — the honest move is to settle the record without
+		// removing it, so a later listing or a retrying create decides, rather
+		// than to delete a token a live session may be holding. A clear
+		// failure leaves the deferred Drop to remove it.
+		if credential != nil && (errors.Is(newSessionErr, context.DeadlineExceeded) || errors.Is(newSessionErr, context.Canceled)) {
+			credential.Leave()
+		}
 		return fleet.Session{}, fmt.Errorf("create: %w", newSessionErr)
+	}
+	// The session started: settle its credential, and end any earlier holder of
+	// the same name (muster #637).
+	if credential != nil {
+		credential.Keep()
 	}
 	sandboxOK = true
 	agentSpecKept = true

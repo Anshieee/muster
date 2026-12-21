@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 func writeValue(t *testing.T, content string) string {
@@ -38,6 +39,13 @@ func TestValidate(t *testing.T) {
 		"no file":   {[]Entry{{Name: "A"}}, true},
 		"relative":  {[]Entry{{Name: "A", FromFile: "x"}}, true},
 		"duplicate": {[]Entry{good, good}, true},
+		// muster #637: the session-credential variable carries the path of a
+		// session's own token file, and an operator may never name it — whether or
+		// not the feature is on. The check is case-insensitive: environment names
+		// are not case-preserving everywhere a session may read them.
+		"reserved":         {[]Entry{{Name: sessioncred.EnvName, FromFile: good.FromFile}}, true},
+		"reserved, cased":  {[]Entry{{Name: strings.ToLower(sessioncred.EnvName), FromFile: good.FromFile}}, true},
+		"not the reserved": {[]Entry{{Name: sessioncred.EnvName + "_X", FromFile: good.FromFile}}, false},
 	} {
 		if err := Validate(c.in, nil); (err != nil) != c.wantErr {
 			t.Errorf("%s: err = %v, wantErr %v", name, err, c.wantErr)
