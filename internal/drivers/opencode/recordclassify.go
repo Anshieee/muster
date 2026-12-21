@@ -161,12 +161,29 @@ type recordScope struct {
 	noMedia bool
 }
 
+// wireSummary is the runtime's `summary` flag, decoded leniently. The runtime
+// writes a bool on the compaction summary it made itself (`true`) but an OBJECT
+// on an ordinary message — `{"diffs":[…]}` — added after the message exists. A
+// plain bool field makes the whole message fail to decode when that object is
+// present, and classifyRecordMessage's lenient fallback then marks the message
+// errored and drops it, so a person's prompt disappears from the record a
+// moment after it was shown (muster #635). This type never fails a decode: any
+// shape other than the literal `true` is false, which is what a message that is
+// not a compaction summary is. wireRecordInfo and turnWireInfo share it so the
+// two decoders of the field agree.
+type wireSummary bool
+
+func (s *wireSummary) UnmarshalJSON(b []byte) error {
+	*s = wireSummary(bytes.Equal(bytes.TrimSpace(b), []byte("true")))
+	return nil
+}
+
 // wireRecordInfo is the part of a message's "info" the allow-list reads.
 type wireRecordInfo struct {
 	ID      string          `json:"id"`
 	Role    string          `json:"role"`
 	ModelID string          `json:"modelID"`
-	Summary bool            `json:"summary"`
+	Summary wireSummary     `json:"summary"`
 	Error   json.RawMessage `json:"error"`
 	Time    struct {
 		Created   int64 `json:"created"`

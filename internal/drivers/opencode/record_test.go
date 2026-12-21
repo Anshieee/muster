@@ -356,6 +356,53 @@ func TestRecord_AFreshReadOfARemnantClosesItsUnfinishedCalls(t *testing.T) {
 	}
 }
 
+// A user message carries `summary` as an object, not a bool: the runtime adds
+// `{"diffs":[…]}` to an ordinary message after it exists. Decoding that object as a
+// bool used to fail the whole message, so the lenient fallback marked it errored and
+// dropped it — a client showed the agent's answers with no questions above them
+// (muster #635). The message must read on a full read, a since read and a before read,
+// and the object's own content must never leave.
+func TestRecord_AUserMessagesObjectSummaryDoesNotDropIt(t *testing.T) {
+	f, d, ref := newRecordSession(t)
+	f.addMessage(ref.ID, withInfo(tUser("msg_u1", 1000, "what does this do"), "summary", map[string]any{"diffs": []any{}}))
+	f.addMessage(ref.ID, tAsst("msg_a1", 1001, 1900, tText("it does the thing")))
+
+	// A full read: the prompt is there, and the object contributes nothing.
+	whole := getRecord(t, d, ref, "", 0)
+	want := []string{"text/user:what does this do", "text/assistant:it does the thing"}
+	if got := shapes(whole); !eqStrings(got, want) {
+		t.Fatalf("full read = %q, want %q", got, want)
+	}
+
+	// A since read from after the first exchange: a later object-summary prompt
+	// reads, and the object's own content is nowhere in what the page carries.
+	f.addMessage(ref.ID, withInfo(tUser("msg_u2", 2000, "and this"), "summary",
+		map[string]any{"diffs": []any{map[string]any{"path": "LEAK-diff"}}}))
+	f.addMessage(ref.ID, tAsst("msg_a2", 2001, 2900, tText("and that")))
+	since := getRecord(t, d, ref, whole.Next, 0)
+	if got, want := shapes(since), []string{"text/user:and this", "text/assistant:and that"}; !eqStrings(got, want) {
+		t.Fatalf("since read = %q, want %q", got, want)
+	}
+	if strings.Contains(mustJSON(t, since), "LEAK") {
+		t.Errorf("a summary object's content went out on a since read: %s", mustJSON(t, since))
+	}
+
+	// A before read reaches back over the object-summary prompts, and carries
+	// neither object's content.
+	newest := getRecord(t, d, ref, "", 1)
+	if newest.Prev == "" {
+		t.Fatalf("a one-entry read gave no prev: %+v", newest)
+	}
+	before := getBefore(t, d, ref, newest.Prev, 100)
+	if got, want := shapes(before),
+		[]string{"text/user:what does this do", "text/assistant:it does the thing", "text/user:and this"}; !eqStrings(got, want) {
+		t.Fatalf("before read = %q, want %q", got, want)
+	}
+	if strings.Contains(mustJSON(t, before), "LEAK") {
+		t.Errorf("a summary object's content went out on a before read: %s", mustJSON(t, before))
+	}
+}
+
 // A compaction summary is its own kind, and nothing else of that message is read.
 func TestRecord_ACompactionSummaryIsASummary(t *testing.T) {
 	f, d, ref := newRecordSession(t)
