@@ -64,6 +64,10 @@ type auditWriter struct {
 	// §3.3 requires a refused send to be 200, so the status cannot carry the
 	// distinction: without this a refusal audits as `performed`.
 	outcome string
+	// bytes counts what the handler wrote to the caller, so a content read's
+	// line can say how many bytes left (muster #653). Only logContentRead reads
+	// it; no other line uses it.
+	bytes int
 }
 
 // noteOutcome is how a handler that answers 200 with a refusal receipt tells
@@ -106,6 +110,7 @@ func (w *auditWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
+	w.bytes += len(b)
 	return w.ResponseWriter.Write(b)
 }
 
@@ -357,6 +362,21 @@ func logDenied(p Principal, g Grant, target fleet.MachineId, r *http.Request, wh
 		actorOf(p, r), g, routeOf(r), target, r.PathValue("id"), noteOf(why).fields())
 }
 
+// contentRead is what a content-read audit line says about the read itself,
+// beyond the entries it served (muster #653): which kind of read it was and the
+// page bound it was read under.
+//
+// kind is empty, and limit 0, for the record media route, which is neither: it
+// serves one image by reference and is not a page. The bytes that left are the
+// response's own, counted by the auditWriter, so they are not carried here.
+type contentRead struct {
+	// kind is newest, since or before — the read kind of the record route.
+	kind string
+	// limit is the effective page bound the read was answered under: the
+	// caller's limit, or the default when it named none.
+	limit int
+}
+
 // logContentRead writes the audit line of a read of session content (muster #441:
 // the record route).
 //
@@ -369,6 +389,18 @@ func logDenied(p Principal, g Grant, target fleet.MachineId, r *http.Request, wh
 // how many entries left, how it ended and how long it took — never what the
 // entries said, the cursor, or the model.
 //
+// # Which read, and what it cost (muster #653)
+//
+// The entry count alone could not split live traffic into tail pages, `since`
+// reads and `before` reads, and so the read's cost had to be guessed from it. The
+// line now carries `from=` (the read kind: newest, since or before), `limit=`
+// (the effective page bound) and `bytes=` (how many bytes the caller was served,
+// from the auditWriter). `from=` is deliberately not `kind=`: on a refused line
+// `kind=` is already the ERROR kind (errorNote.fields), and one token keeps one
+// meaning. `bytes=` is printed only for a served read: a refusal or an error is
+// answered with an error envelope, which is not content. None of the three is the
+// cursor.
+//
 // A read relayed to a peer writes one line on each machine: the entry machine
 // names the caller, the owning machine names the caller it was told about
 // ("X via <entry machine>"), the same shape every relayed verb has.
@@ -378,7 +410,7 @@ func logDenied(p Principal, g Grant, target fleet.MachineId, r *http.Request, wh
 // with ` kind=<kind> reason="<message>"` the way a mutation's line does (muster
 // #416). A refusal for a missing grant is logDenied's line, from recordGate, which
 // runs before this handler could write one.
-func logContentRead(r *http.Request, target fleet.MachineId, id string, entries int, aw *auditWriter, reason string) {
+func logContentRead(r *http.Request, target fleet.MachineId, id string, entries int, aw *auditWriter, read contentRead, reason string) {
 	status := aw.status
 	actor := callerFrom(r).Principal
 	if p, ok := principalOf(r); ok {
@@ -394,6 +426,17 @@ func logContentRead(r *http.Request, target fleet.MachineId, id string, entries 
 		actor, routeOf(r), target, id, entries, outcome, status)
 	if t, ok := timingOf(r); ok {
 		line += " took=" + strconv.FormatInt(driver.Millis(time.Since(t.start)), 10)
+	}
+	// The read kind and the page bound, appended after took= so the prefix up to
+	// status= still reads as it did (muster #653). The media route sets neither.
+	if read.kind != "" {
+		line += " from=" + read.kind + " limit=" + strconv.Itoa(read.limit)
+	}
+	// The bytes that left, so a read's cost is not inferred from its entry count
+	// (muster #653). Only a served read has any: a refusal or an error is
+	// answered with an error envelope, which is not content.
+	if status >= 200 && status < 300 {
+		line += " bytes=" + strconv.Itoa(aw.bytes)
 	}
 	if reason != "" {
 		line += " reason=" + reason
