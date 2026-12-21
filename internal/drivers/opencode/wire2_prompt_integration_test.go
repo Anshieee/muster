@@ -184,7 +184,7 @@ func (m *v2RecModel) handle(w http.ResponseWriter, req *http.Request) {
 		}
 		chunk(map[string]any{}, "tool_calls")
 		done()
-	case strings.Contains(last, "SLOW"):
+	case !hasToolResult && strings.Contains(last, "SLOW"):
 		chunk(map[string]any{"role": "assistant", "content": ""}, nil)
 		for i := 0; i < 60; i++ {
 			if !chunk(map[string]any{"content": fmt.Sprintf("w%d ", i)}, nil) {
