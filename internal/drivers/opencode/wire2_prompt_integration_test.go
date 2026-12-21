@@ -317,7 +317,7 @@ func TestV2Wire_AgentAndContextReachTheModel(t *testing.T) {
 	id := v2Create2x(t, srv, cwd)
 
 	const contextMarker = "CONTEXT-REACHES-THE-MODEL"
-	if err := d.sendPrompt(ctx, srv, id, "hello", "persona", contextMarker); err != nil {
+	if err := d.sendPrompt(ctx, srv, id, "hello", "persona", contextMarker, ""); err != nil {
 		t.Fatalf("sendPrompt through the seam: %v", err)
 	}
 
@@ -445,7 +445,7 @@ func TestV2Wire_ContextIsClearedWhenAPromptHasNone(t *testing.T) {
 	id := v2Create2x(t, srv, cwd)
 
 	const contextText = "you are a coder"
-	if err := d.sendPrompt(ctx, srv, id, "with context", "", contextText); err != nil {
+	if err := d.sendPrompt(ctx, srv, id, "with context", "", contextText, ""); err != nil {
 		t.Fatalf("sendPrompt with a context: %v", err)
 	}
 	v2WaitIdle2x(t, srv, id, 90*time.Second)
@@ -462,7 +462,7 @@ func TestV2Wire_ContextIsClearedWhenAPromptHasNone(t *testing.T) {
 
 	// A prompt that carries no context clears the entry, so it does not last onto
 	// later prompts, and the model is told to disregard it (docs/adr/575 §3).
-	if err := d.sendPrompt(ctx, srv, id, "without context", "", ""); err != nil {
+	if err := d.sendPrompt(ctx, srv, id, "without context", "", "", ""); err != nil {
 		t.Fatalf("sendPrompt with no context: %v", err)
 	}
 	v2WaitIdle2x(t, srv, id, 90*time.Second)
@@ -531,7 +531,7 @@ func TestV2Wire_InterruptEndsTheTurn(t *testing.T) {
 	id := v2Create2x(t, srv, r.work)
 	// SLOW holds the stub open for half a minute, so the turn is still running when
 	// the abort arrives.
-	if err := d.sendPrompt(ctx, d.shared, id, "SLOW", "", ""); err != nil {
+	if err := d.sendPrompt(ctx, d.shared, id, "SLOW", "", "", ""); err != nil {
 		t.Fatalf("sendPrompt: %v", err)
 	}
 	v2Poll(t, srv, "/api/session/active", 30*time.Second, func(raw []byte) bool {

@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
@@ -20,20 +21,49 @@ import (
 // the vendor sell".
 type wireProviders struct {
 	Providers []struct {
-		ID     string              `json:"id"`
-		Models map[string]struct{} `json:"models"`
+		ID     string                    `json:"id"`
+		Models map[string]wireModelEntry `json:"models"`
 	} `json:"providers"`
 	// Default is the runtime's own pick per provider: provider id to model id.
 	// The runtime sends it as an empty object when it has none to name.
 	Default map[string]string `json:"default"`
 }
 
+// wireModelEntry is the one field of a listed model this driver reads: its
+// reasoning-effort variants, whose keys are the effort values the model accepts
+// (muster #657). The variant configs themselves are not read — the create
+// carries the effort as the model's `variant` and the runtime decides. A model
+// with no variants takes none.
+type wireModelEntry struct {
+	Variants map[string]json.RawMessage `json:"variants"`
+}
+
+// effortValues returns the effort values a model's variants name, sorted, or an
+// empty (non-nil) slice for one that names none.
+func effortValues(variants map[string]json.RawMessage) []string {
+	out := make([]string, 0, len(variants))
+	for name := range variants {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // catalogAnswer is what one usable read of the runtime's catalog carried: every
-// "provider/model" id it listed, before any policy, and the runtime's own
-// default model per provider.
+// "provider/model" id it listed, before any policy, the runtime's own default
+// model per provider, and the reasoning-effort values each listed model takes.
 type catalogAnswer struct {
 	ids      modelCatalog
 	defaults map[string]string
+	// efforts maps a "provider/model" id to the effort values that model
+	// accepts (muster #657). A key present with an empty slice means the model
+	// was listed and names no effort, so it takes none. A key absent means this
+	// read carried no effort names for that model — a 2.x read (the variant
+	// shape was not measured; docs/adr/575), or a 1.x read whose body this
+	// driver could not parse down to it. A create treats absence as "could not
+	// tell" and carries the effort rather than refuse it (§5.7); a list absent
+	// in whole is nil, which is what a 2.x read always is.
+	efforts map[string][]string
 }
 
 // catalogSnapshot is the last usable answer this driver read, and when
@@ -206,9 +236,14 @@ func (d *Driver) fetchCatalog(ctx context.Context, srv *server) (ans catalogAnsw
 	if wire.Providers == nil {
 		return catalogAnswer{}, catalogUnknown, nil
 	}
+	ans.efforts = map[string][]string{}
 	for _, p := range wire.Providers {
-		for id := range p.Models {
-			ans.ids = append(ans.ids, p.ID+"/"+id)
+		for id, entry := range p.Models {
+			full := p.ID + "/" + id
+			ans.ids = append(ans.ids, full)
+			// Present even when empty: the runtime listed this model and named
+			// these effort values (none), which is a positive answer.
+			ans.efforts[full] = effortValues(entry.Variants)
 		}
 	}
 	sort.Strings(ans.ids)
@@ -228,6 +263,12 @@ func (d *Driver) noteCatalog(ans catalogAnswer) {
 	}, readAt: d.now().UTC()}
 	for p, m := range ans.defaults {
 		snap.answer.defaults[p] = m
+	}
+	if ans.efforts != nil {
+		snap.answer.efforts = make(map[string][]string, len(ans.efforts))
+		for id, vals := range ans.efforts {
+			snap.answer.efforts[id] = append([]string(nil), vals...)
+		}
 	}
 	d.catMu.Lock()
 	defer d.catMu.Unlock()
@@ -265,6 +306,19 @@ func (d *Driver) Models() fleet.RuntimeModels {
 		ReadAt: &readAt,
 		Stored: snap.stored,
 		IDs:    []string(ids),
+	}
+	// The effort values ride the same policy filter as the ids, so the two
+	// cannot disagree: a model the policy drops contributes no effort either.
+	if snap.answer.efforts != nil {
+		efforts := map[string][]string{}
+		for _, id := range ids {
+			if vals, ok := snap.answer.efforts[id]; ok {
+				efforts[id] = append([]string(nil), vals...)
+			}
+		}
+		if len(efforts) > 0 {
+			m.Efforts = efforts
+		}
 	}
 	if def := snap.answer.soleDefault(ids); def != "" {
 		m.Default = &def
@@ -332,10 +386,13 @@ func (c modelCatalog) within(p providerPolicy) modelCatalog {
 // if any answer lists it. Only an id that no answer in the window listed is
 // refused, with the nearest ids from every answer it saw — each of which this
 // check would accept.
-func (d *Driver) checkProviders(ctx context.Context, srv *server, model string, cwd fleet.AbsolutePath) error {
+//
+// It also reports whether the effort was checked against the model's listed
+// values, which the session keeps to resolve the effort pin (muster #657).
+func (d *Driver) checkProviders(ctx context.Context, srv *server, model, effort string, cwd fleet.AbsolutePath) (bool, error) {
 	answer, read, err := d.readCatalog(ctx, srv)
 	if err != nil {
-		return err
+		return false, err
 	}
 	cat := answer.ids
 	switch read {
@@ -344,28 +401,30 @@ func (d *Driver) checkProviders(ctx context.Context, srv *server, model string, 
 		// judges single models and no model was pinned: then the runtime's
 		// default must be known to be allowed, and it was not learned.
 		if model == "" {
-			return d.checkUnpinnedDefault(ctx, srv, cwd, answer, read)
+			return false, d.checkUnpinnedDefault(ctx, srv, cwd, answer, read)
 		}
-		return nil
+		// Nothing was learned of the catalog, so nothing is known of the effort
+		// either: the create carries it and the pin is reported unresolved.
+		return false, nil
 	case catalogEmpty:
-		return d.noUsableProvider(nil)
+		return false, d.noUsableProvider(nil)
 	}
 	usable := cat.within(d.providers)
 	if len(usable) == 0 {
-		return d.noUsableProvider(cat)
+		return false, d.noUsableProvider(cat)
 	}
 	if model == "" {
-		return d.checkUnpinnedDefault(ctx, srv, cwd, answer, read)
+		return false, d.checkUnpinnedDefault(ctx, srv, cwd, answer, read)
 	}
 	if usable.has(model) {
-		return nil
+		return d.checkEffort(model, effort, answer.efforts)
 	}
-	seen, err := d.settleModel(ctx, srv, model, usable)
+	seen, efforts, err := d.settleModel(ctx, srv, model, usable)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if seen.has(model) {
-		return nil
+		return d.checkEffort(model, effort, efforts)
 	}
 	msg := fmt.Sprintf("create: model %q is not in the runtime's own catalog", model)
 	if near := seen.closest(model, 3); len(near) > 0 {
@@ -374,7 +433,53 @@ func (d *Driver) checkProviders(ctx context.Context, srv *server, model string, 
 	// muster #451: a model on the provider the machine's sign-in serves is missing
 	// because of the sign-in when it is not working, and nothing else says so.
 	msg += d.grantHint(model)
-	return &fleet.Error{Kind: fleet.ErrorInvalid, Message: msg, Machine: d.machine}
+	return false, &fleet.Error{Kind: fleet.ErrorInvalid, Message: msg, Machine: d.machine}
+}
+
+// checkEffort refuses a create that pins a reasoning effort the model does not
+// take (muster #657). efforts is the accepted values the runtime's own catalog
+// named, keyed by "provider/model".
+//
+// An empty effort is no pin. A model absent from efforts is one the read
+// carried no effort names for — a 2.x read, or one this driver could not parse
+// down to the variants — so nothing is refused: absence of evidence is not
+// evidence of absence (§5.7), and the create carries the effort and reports the
+// pin unresolved, exactly as it does for a model it could not judge. A model
+// present with an empty list is one the runtime listed and named no effort for,
+// so it takes none, and a pinned effort is refused `unsupported` — never
+// silently dropped, which is the whole point of §2.1.
+//
+// It also reports whether the effort was CHECKED against the model's listed
+// values (true when the catalog named them), which the session keeps: the
+// runtime's record of a turn names a variant it cannot run, so only a checked
+// effort resolves the pin from that record (muster #657).
+func (d *Driver) checkEffort(model, effort string, efforts map[string][]string) (bool, error) {
+	if effort == "" {
+		return false, nil
+	}
+	vals, known := efforts[model]
+	if !known {
+		return false, nil
+	}
+	if len(vals) == 0 {
+		return true, &fleet.Error{
+			Kind: fleet.ErrorUnsupported,
+			Message: fmt.Sprintf("create: model %q takes no reasoning effort (the runtime names none for it); "+
+				"drop effort or pick a model that takes one", model),
+			Machine: d.machine,
+		}
+	}
+	for _, v := range vals {
+		if v == effort {
+			return true, nil
+		}
+	}
+	return true, &fleet.Error{
+		Kind: fleet.ErrorUnsupported,
+		Message: fmt.Sprintf("create: model %q does not take reasoning effort %q; it takes: %s",
+			model, effort, strings.Join(quoteAll(vals), ", ")),
+		Machine: d.machine,
+	}
 }
 
 // wireConfig is the subset of the runtime's GET /config this driver reads: the
@@ -507,14 +612,17 @@ func (d *Driver) checkUnpinnedDefault(ctx context.Context, srv *server, cwd flee
 // to catalogSettle, until an answer lists model. first is what the answer that
 // did not list it contained (already within the provider policy). It returns
 // every id any answer listed, so the caller can both accept a model one of them
-// listed and suggest from all of them.
+// listed and suggest from all of them, and the effort values those answers named
+// per id (the union), so a model accepted from a later answer is judged against
+// what that answer said of its efforts.
 //
 // An answer that is not a listing (the endpoint failed, or listed nothing) adds
 // nothing and is waited out like any other; the one error it returns is a server
 // that stopped answering, which the create would fail on anyway, or the
 // caller's own context ending, which must not read as a model refusal.
-func (d *Driver) settleModel(ctx context.Context, srv *server, model string, first modelCatalog) (modelCatalog, error) {
+func (d *Driver) settleModel(ctx context.Context, srv *server, model string, first modelCatalog) (modelCatalog, map[string][]string, error) {
 	seen := first
+	efforts := map[string][]string{}
 	window := time.NewTimer(d.catalogSettle)
 	defer window.Stop()
 	tick := time.NewTicker(d.catalogPoll)
@@ -522,26 +630,52 @@ func (d *Driver) settleModel(ctx context.Context, srv *server, model string, fir
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, &driver.StepTimeout{Step: stepCatalog, Err: ctx.Err()}
+			return nil, nil, &driver.StepTimeout{Step: stepCatalog, Err: ctx.Err()}
 		case <-window.C:
-			return seen, nil
+			return seen, efforts, nil
 		case <-tick.C:
 		}
 		answer, read, err := d.readCatalog(ctx, srv)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, &driver.StepTimeout{Step: stepCatalog, Err: ctx.Err()}
+				return nil, nil, &driver.StepTimeout{Step: stepCatalog, Err: ctx.Err()}
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		if read != catalogListed {
 			continue
 		}
 		seen = seen.union(answer.ids.within(d.providers))
+		mergeEfforts(efforts, answer.efforts)
 		if seen.has(model) {
-			return seen, nil
+			return seen, efforts, nil
 		}
 	}
+}
+
+// mergeEfforts adds each id's effort values from src into dst, unioning the
+// values per id so a later answer cannot erase one an earlier answer named.
+func mergeEfforts(dst, src map[string][]string) {
+	for id, vals := range src {
+		have := dst[id]
+		for _, v := range vals {
+			if !effortListHas(have, v) {
+				have = append(have, v)
+			}
+		}
+		sort.Strings(have)
+		dst[id] = have
+	}
+}
+
+// effortListHas reports whether want is one of the values in in.
+func effortListHas(in []string, want string) bool {
+	for _, s := range in {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 // noUsableProvider is the refusal for a runtime that offers nothing the policy

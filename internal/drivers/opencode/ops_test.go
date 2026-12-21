@@ -44,25 +44,9 @@ func TestCreate_RequiresIdempotencyKey(t *testing.T) {
 	}
 }
 
-// Effort is declared unsupported (SupportsPin.Effort: false) and must be
-// refused rather than silently dropped (§2.1).
-func TestCreate_RefusesEffortRatherThanDroppingIt(t *testing.T) {
-	f := newFakeServer(t)
-	d := newTestDriver(t, f)
-	_, err := d.Create(context.Background(), fleet.RequestFrom(fleet.Caller{}), "key",
-		fleet.SessionSpec{Cwd: "/work/x", Effort: "high"})
-	if err == nil {
-		t.Fatal("Create with Effort set succeeded, want a refusal — this driver has no honest way to honour it")
-	}
-	var fe *fleet.Error
-	if errors.As(err, &fe) && fe.Kind != fleet.ErrorUnsupported {
-		t.Errorf("error kind = %q, want unsupported", fe.Kind)
-	}
-}
-
 // muster #224: this substrate assigns its own conversation id and has no
 // equivalent of Claude Code's --session-id, so a caller-chosen one must be
-// refused rather than silently ignored — the same rule Effort follows above.
+// refused rather than silently ignored.
 func TestCreate_RefusesConversationIdRatherThanDroppingIt(t *testing.T) {
 	f := newFakeServer(t)
 	d := newTestDriver(t, f)
