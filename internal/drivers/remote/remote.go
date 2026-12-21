@@ -1525,6 +1525,14 @@ func (d *Driver) ListClosed(ctx context.Context, req fleet.Request, cq driver.Cl
 	if cq.Limit > 0 {
 		q.Set("limit", strconv.Itoa(cq.Limit))
 	}
+	labelKeys := make([]string, 0, len(cq.Labels))
+	for k := range cq.Labels {
+		labelKeys = append(labelKeys, k)
+	}
+	sort.Strings(labelKeys)
+	for _, k := range labelKeys {
+		q.Add("label", k+fleet.LabelSeparator+cq.Labels[k])
+	}
 	var out fleet.Collection[fleet.ClosedSession]
 	if err := d.do(ctx, req, http.MethodGet, "/v1/sessions/closed?"+q.Encode(), nil, &out); err != nil {
 		src := fleet.SourceStatus{
@@ -1538,6 +1546,24 @@ func (d *Driver) ListClosed(ctx context.Context, req fleet.Request, cq driver.Cl
 			src.Error = "peer does not keep closed-session records (older build)"
 		}
 		return fleet.NewCollection([]fleet.ClosedSession{}, []fleet.SourceStatus{src})
+	}
+	// A peer that predates closed-session labels ignores `label=` and answers
+	// with every record it has, none carrying the key (muster #613). Those are
+	// not matches, and an empty list would claim the peer has none: say instead
+	// that this source could not answer the question. A new build always writes
+	// `labels`, so a nil map can only come from an old one — the same rule the
+	// live List applies above.
+	if len(cq.Labels) > 0 {
+		for _, c := range out.Items() {
+			if c.Labels == nil {
+				return fleet.NewCollection([]fleet.ClosedSession{}, []fleet.SourceStatus{{
+					Machine:    d.machine,
+					Status:     fleet.SourceDegraded,
+					Error:      "peer does not carry closed-session labels (older build), so a label filter cannot be answered there",
+					ObservedAt: d.now(),
+				}})
+			}
+		}
 	}
 	return out, nil
 }

@@ -144,7 +144,7 @@ func TestIsolation_ServiceEnvDoesNotReachSession(t *testing.T) {
 	allowed := map[string]bool{
 		"PATH": true, "LANG": true, "HOME": true, "TMPDIR": true,
 		"XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true, "XDG_STATE_HOME": true, "XDG_CACHE_HOME": true,
-		"OPENCODE_DISABLE_CLAUDE_CODE": true, "OPENCODE_SERVER_USERNAME": true, "OPENCODE_SERVER_PASSWORD": true,
+		"OPENCODE_DISABLE_CLAUDE_CODE": true, "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": true, "OPENCODE_SERVER_USERNAME": true, "OPENCODE_SERVER_PASSWORD": true,
 		"LANE_KEY": true,
 	}
 	for _, name := range platformSessionEnv {
@@ -157,6 +157,9 @@ func TestIsolation_ServiceEnvDoesNotReachSession(t *testing.T) {
 	}
 	if vars["OPENCODE_DISABLE_CLAUDE_CODE"] != "1" {
 		t.Errorf("OPENCODE_DISABLE_CLAUDE_CODE = %q, want 1", vars["OPENCODE_DISABLE_CLAUDE_CODE"])
+	}
+	if vars["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] != "1" {
+		t.Errorf("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER = %q, want 1", vars["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"])
 	}
 	if vars["LANG"] != "C.UTF-8" {
 		t.Errorf("LANG = %q, want the service's value", vars["LANG"])
@@ -628,5 +631,29 @@ func TestIsolateConfigurationIsRefusedAndNeverDeclared(t *testing.T) {
 		if kindOfErr(err) != fleet.ErrorUnsupported {
 			t.Errorf("%s: Create = %v, want ErrorUnsupported", name, err)
 		}
+	}
+}
+
+// muster #682: the runtime's file watcher hangs first turns, so a started
+// runtime has it off; the create's own value replaces the default.
+func TestBuildEnv_FileWatcherIsOffUnlessTheCallerSaysOtherwise(t *testing.T) {
+	const name = "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"
+	if ownedName(name) {
+		t.Fatalf("%s is an owned name, so a caller could not replace it", name)
+	}
+	d, _ := newIsolatedDriver(t)
+	value := func(extra map[string]string) string {
+		for _, kv := range d.buildEnv(t.TempDir(), extra) {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == envKey(name) {
+				return v
+			}
+		}
+		return "<unset>"
+	}
+	if got := value(nil); got != "1" {
+		t.Errorf("default %s = %q, want 1", name, got)
+	}
+	if got := value(map[string]string{name: "0"}); got != "0" {
+		t.Errorf("%s with the caller's 0 = %q, want 0", name, got)
 	}
 }

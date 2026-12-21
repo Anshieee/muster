@@ -1229,7 +1229,7 @@ since start, so a deployment can read its own hit rate.
 #### Closed sessions
 
 ```
-GET /v1/sessions/closed?scope=fleet|local&since=<RFC3339>&before=<RFC3339>&limit=<n>
+GET /v1/sessions/closed?scope=fleet|local&since=<RFC3339>&before=<RFC3339>&limit=<n>&label=key:value
 → 200 Collection<ClosedSession>
 ```
 
@@ -1237,7 +1237,8 @@ A service keeps **one record per local session that ended**, for a configured
 retention period, across restarts (muster #179). It is deliberately not a
 persisted event window: the record carries only the metadata the live record
 already carried as last seen (`machine`, `id`, `name`, `runtime`, `cwd`,
-`startedAt`, `agent` when a sighting reported one, and `conversation` when it
+`startedAt`, `agent` when a sighting reported one, `labels` as of the last
+sighting, and `conversation` when it
 was known), never content, plus
 `lastSeenAt`, `closedAt`, `closedBy`, `evidence`, `usage` when the runtime reported
 any (#485, below), and — only for `closedBy: "exit"` — `exit` (#235, below).
@@ -1293,6 +1294,28 @@ keeps records with `closedAt` at or after it; a malformed value is
 (§13.1). A peer whose router has no such route answers a bare `404`; the
 proxying service **must** report that source `degraded` with no items, never as
 an `ok` peer with nothing closed.
+
+**`label=key:value` keeps only records carrying that pair** (muster #613), with
+the live list's semantics exactly: repeatable, every pair must match, exact on
+key and value, split on the first `:` which a key may not contain, and a pair
+with no `:`, an invalid key, or one key named twice with different values is
+`400 invalid`. The record carries `labels` as of its last sighting, written
+always as an object — `{}` when the session carried none — so an absent key
+stays reserved for a service built before the field. A proxying service forwards
+the filter so each peer narrows its own answer, **and applies it again** to what
+comes back. A peer on a build that predates closed-session labels ignores the
+parameter and returns every record it has, none carrying `labels`: the proxying
+service **must** report that source `degraded` with no items, never count its
+records as matches and never report it as an empty `ok` (§5.7). The fleet answer
+is therefore `complete: false` whenever any machine could not apply the filter.
+
+**A record's `labels` are what the session carried at its last sighting**, not a
+live value. A session that ended while the service was down is recorded with the
+labels from the last listing that saw it; a `POST …/labels` accepted after that
+sighting reaches the record the next time the service reads the session, or — for
+a session that then ends without another listing — is folded into the record as
+it is written. A record for a session this service never sighted has no labels
+and reads `{}`, which is the truth: nothing was ever known.
 
 **A bounded read: `limit` and `before`** (muster #482). The list is newest first,
 and a first read that needs only the latest records asks for them:

@@ -817,6 +817,19 @@ machine whose provider allowlist excludes the test's own provider, on 1.18.3 and
 runtime's bootstrap, not a session's failure, and the capped log keeps it by
 design (#288).
 
+### The runtime's file watcher is off
+
+The driver starts every opencode runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`
+(muster #682). On runtime 1.19.6 the runtime's own file watcher hung about half of first
+turns: the message was accepted, an empty assistant message was opened, and the runtime
+stopped answering until the driver stopped it as wedged. The driver itself uses no watcher
+event, so a session loses nothing by it. It was measured on Linux only; macOS and the 2.x
+line are not measured yet.
+
+To turn the watcher back on for this machine, add a `sessionEnv` entry that sets
+`OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER` to `0`; a create's own `env` can do the same for
+one session. The variable is not one the driver owns, so either replaces the default.
+
 ### Agents every opencode session on this machine receives
 
 An `opencode` session runs with a home and configuration directories of its own,

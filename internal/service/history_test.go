@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -729,7 +731,104 @@ func TestClosed_FleetReadMergesPagesAndCutsOnce(t *testing.T) {
 	// Local scope never reaches the peer, bounded or not.
 	peer.got = driver.ClosedQuery{}
 	col, _ = svc.ListClosedSessions(context.Background(), fleet.SystemRequest(), ScopeLocal, driver.ClosedQuery{Limit: 1}, 0)
-	if got := recIDs(col.Items()); got != "l50" || peer.got != (driver.ClosedQuery{}) {
+	if got := recIDs(col.Items()); got != "l50" || !reflect.DeepEqual(peer.got, driver.ClosedQuery{}) {
 		t.Errorf("local read = %q, peer asked %+v", got, peer.got)
+	}
+}
+
+// Tests for muster #613: a closed session keeps the labels it carried, and the
+// closed read honours the live list's `label=key:value` filter.
+
+// The issue's oracle: create with labels, close, and the closed read still
+// returns the session — with those labels — while the label filter keeps
+// exactly the records that match.
+func TestClosed_KeepsItsLabelsAndFiltersOnThem(t *testing.T) {
+	srv := labelServer(t, New("test-machine"), newLabelDriver(), tokenCfg())
+	want := map[string]string{"kind": "discussion", "issues": "12"}
+
+	code, raw := create(t, srv, testToken, want)
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, raw)
+	}
+	sess := decodeSession(t, raw)
+	closeSession(t, srv, sess.ID)
+
+	// Unfiltered: the record is there, complete, and carries the labels.
+	col, body := listClosed(t, srv, "")
+	if len(col.Items()) != 1 || !col.Complete() {
+		t.Fatalf("want one closed session, complete; got %s", body)
+	}
+	if got := col.Items()[0].Labels; !sameLabels(got, want) {
+		t.Errorf("closed labels = %v, want %v", got, want)
+	}
+
+	// One pair that matches keeps the record...
+	if col, body := listClosed(t, srv, "&label=issues:12"); len(col.Items()) != 1 || col.Items()[0].ID != sess.ID {
+		t.Errorf("label=issues:12 = %s, want the one record", body)
+	}
+	// ...every named pair must match (AND)...
+	if col, body := listClosed(t, srv, "&label=issues:12&label=kind:discussion"); len(col.Items()) != 1 {
+		t.Errorf("both pairs = %s, want the one record", body)
+	}
+	// ...and a pair that does not match returns nothing.
+	for _, q := range []string{"&label=issues:99", "&label=kind:review", "&label=issues:12&label=kind:review"} {
+		if col, body := listClosed(t, srv, q); len(col.Items()) != 0 {
+			t.Errorf("%s = %s, want no records", q, body)
+		}
+	}
+}
+
+// The labels a record keeps are those of the last sighting: a label write
+// between create and close is what the closed read reports.
+func TestClosed_KeepsTheLabelsOfTheLastSighting(t *testing.T) {
+	srv := labelServer(t, New("test-machine"), newLabelDriver(), tokenCfg())
+	code, raw := create(t, srv, testToken, map[string]string{"issue": "153"})
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, raw)
+	}
+	sess := decodeSession(t, raw)
+
+	if code, raw := postLabels(t, srv, testToken, sess.ID, "", map[string]any{"issue": "613", "type": "code"}); code != http.StatusOK {
+		t.Fatalf("label write: %d %s", code, raw)
+	}
+	closeSession(t, srv, sess.ID)
+
+	col, body := listClosed(t, srv, "")
+	if len(col.Items()) != 1 {
+		t.Fatalf("want the record; got %s", body)
+	}
+	if got, want := col.Items()[0].Labels, map[string]string{"issue": "613", "type": "code"}; !sameLabels(got, want) {
+		t.Errorf("closed labels = %v, want the last sighting's %v", got, want)
+	}
+}
+
+// A session closed with no labels still reads `labels: {}` — never null, never
+// an absent key, which stays reserved for a service that predates the field.
+func TestClosed_NoLabelsReadAsAnEmptyObject(t *testing.T) {
+	srv := labelServer(t, New("test-machine"), newLabelDriver(), tokenCfg())
+	_, raw := create(t, srv, testToken, nil)
+	closeSession(t, srv, decodeSession(t, raw).ID)
+
+	col, body := listClosed(t, srv, "")
+	if len(col.Items()) != 1 {
+		t.Fatalf("want the record; got %s", body)
+	}
+	if bytes.Contains(body, []byte(`"labels":null`)) || !bytes.Contains(body, []byte(`"labels":{}`)) {
+		t.Errorf("closed body %s: want \"labels\":{} and no null", body)
+	}
+
+	// A label filter over a record that carries no labels matches nothing.
+	if col, body := listClosed(t, srv, "&label=issue:1"); len(col.Items()) != 0 {
+		t.Errorf("a label filter over an unlabelled record = %s, want none", body)
+	}
+}
+
+func TestClosed_LabelFilterIsValidated(t *testing.T) {
+	srv := labelServer(t, New("test-machine"), newLabelDriver(), tokenCfg())
+	for _, q := range []string{"label=nocolon", "label=:v", "label=a:b&label=a:c"} {
+		code, raw := labelCall(t, http.MethodGet, srv.URL+"/v1/sessions/closed?scope=local&"+q, testToken, nil, nil)
+		if code != http.StatusBadRequest {
+			t.Errorf("%s: want 400, got %d %s", q, code, raw)
+		}
 	}
 }
