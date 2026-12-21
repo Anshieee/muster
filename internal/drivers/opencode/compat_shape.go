@@ -295,11 +295,13 @@ var (
 		field("patterns", arrayShape(strShape)),
 	))
 
-	// shapeAgentList is the wireAgent array (agents.go): GET /agent. An agent
-	// that pins no model is listed without the key. permissions is absent on 1.x
-	// and carries the agent's resolved rule list on 2.x (muster #697), each entry
-	// an object the driver carries through without naming its members.
+	// shapeAgentList is the wireAgent array (agents.go): GET /agent. id is absent
+	// on a 1.x listing, which names only name; an agent that pins no model is
+	// listed without the key. permissions is absent on 1.x and carries the agent's
+	// resolved rule list on 2.x (muster #697), each entry an object the driver
+	// carries through without naming its members.
 	shapeAgentList = arrayShape(objectShape(
+		optField("id", strShape),
 		field("name", strShape),
 		optField("model", objectShape(
 			field("providerID", strShape),

@@ -202,10 +202,11 @@ func wire2SessionListReply(body []byte) ([]byte, error) {
 
 // wire2SessionToWire1 is one session object as wireSession decodes it. It reads
 // only the fields the driver uses and takes the directory from where 2.x puts
-// it, under `location`. `permissions` is carried through for #697: the create
-// answer echoes the rules the body sent, and the caller compares the two. A
-// field not named here — including a 2.x field this driver has never seen — is
-// left unknown: it is not copied, and nothing is put in its place.
+// it, under `location`. `permissions` is carried through for #697: a create
+// answer that holds any stored rules is refused, and a relaunch reads it back to
+// confirm an empty update cleared it. A field not named here — including a 2.x
+// field this driver has never seen — is left unknown: it is not copied, and
+// nothing is put in its place.
 func wire2SessionToWire1(s map[string]any) map[string]any {
 	out := map[string]any{}
 	for _, k := range []string{"id", "title", "agent", "parentID", "time", "permissions"} {

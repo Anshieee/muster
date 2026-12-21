@@ -242,22 +242,20 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// start it; whatever was read of the server before is no longer the truth.
 	defer d.invalidateStatus(srv)
 
-	// muster #697: on the 2.x line the rules the session runs under ride on the
-	// create body, so they are in force before the first prompt (docs/adr/575
-	// section 2). They are the ones the server resolved for this session's agent,
-	// never this driver's own allows: an allow in the create body beats an agent's
-	// deny, so a copy of the driver's posture would turn an operator's deny into
-	// an allow. A 1.x create carries no such field.
-	var sentRules wire2PermissionRules
+	// muster #697: on the 2.x line the rules the session runs under are the ones
+	// its own configuration resolves, so the create sends NO rule list — the #575
+	// ruling's option A. A list in the create body is what makes a SUBAGENT run
+	// under its PARENT's rules, measured 4 of 4 against a create with none that
+	// left the child its own deny (0 of 4); a copy of this driver's own posture is
+	// worse, since an allow sent there beats an agent's own deny. What must be
+	// proved instead, before a session exists, is that the configuration this
+	// start wrote is the one the runtime is running with — so every agent it lists
+	// already resolves this start's readiness marker (wire2ProveRulesInForce,
+	// ruling condition 1). Nothing rides the 1.x path.
 	if srv.wire == wire2 {
-		rules, err := d.wire2RulesFor(ctx, srv, spec.Cwd, string(spec.Agent))
-		if err != nil {
+		if err := d.wire2ProveRulesInForce(ctx, srv, spec.Cwd, string(spec.Agent)); err != nil {
 			d.discardServer(srv)
 			return fleet.Session{}, err
-		}
-		if len(rules) > 0 {
-			body["permissions"] = rules
-			sentRules = rules
 		}
 	}
 
@@ -267,15 +265,16 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		d.discardServer(srv)
 		return fleet.Session{}, err
 	}
-	// muster #697: the rules the create sent must be the ones the runtime kept —
-	// the answer echoes them (docs/adr/575 section 2). A session running under
-	// rules other than the ones it was created with is the silent downgrade this
-	// part exists to prevent, so a create whose answer differs is refused and the
-	// server torn down, before any session is announced.
+	// muster #697: the create sent no rule list, so the runtime must have stored
+	// none on the session either (the #575 ruling's condition 3). A session whose
+	// answer holds ANY stored rules is one that would run under a rule set the
+	// configuration did not resolve — the silent downgrade this part exists to
+	// prevent — so it is refused and its server torn down, before any session is
+	// announced. A 1.x answer carries no such field.
 	if srv.wire == wire2 {
-		if err := wire2RulesHeld(sentRules, sess.Permissions); err != nil {
+		if n := len(sess.Permissions); n > 0 {
 			d.discardServer(srv)
-			return fleet.Session{}, err
+			return fleet.Session{}, &wire2RulesStoredError{where: "the create", n: n}
 		}
 	}
 	if _, dup := d.wasSeen(sess.ID); dup && d.shared == nil {

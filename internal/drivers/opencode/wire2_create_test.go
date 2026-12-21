@@ -3,8 +3,8 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -12,19 +12,54 @@ import (
 )
 
 // These exercise #697's part of the 2.x seam against the stand-in 2.x server
-// (wire2_exchange_test.go): the create route carries the permission rules the
-// server resolved for the session's agent, the answer is compared with what was
-// sent, and a relaunch re-applies the rules through the session update. No real
-// binary is needed.
+// (wire2_exchange_test.go), under the design ruling on #575 (option A): a create
+// sends NO permission rule list, and what the driver proves before a session
+// exists is that the configuration this start wrote is the one the runtime is
+// running with — every agent it lists carries this start's readiness marker. A
+// create answer that holds any stored rule list is refused, and a relaunch clears
+// any stored list with an empty update and reads the session back. No real binary
+// is needed.
+
+// wire2TestToken is the readiness marker token a proven stand-in server holds, as
+// #696's start would have written it into the session's configuration and onto
+// srv.wireToken.
+const wire2TestToken = "muster-readiness-deadbeef"
+
+// markerRule is the start-unique inert rule #696 writes (wire2_readiness.go): an
+// `external_directory` deny whose resource carries the token, so a listing that
+// carries it proves the configuration this start wrote is in force.
+func markerRule(token string) string {
+	return `{"action":"external_directory","effect":"deny","resource":"` + token + `/*"}`
+}
+
+// agentListAnswer is one agent the runtime lists, carrying the given rules (each
+// an already-marshalled object). The agent is listed under an id and a display
+// name that differ, as 2.6.6 lists `id:"build"`, `name:"Build"`, so a lookup that
+// matched on the display name would fail.
+func agentListAnswer(id, name string, rules ...string) string {
+	return `{"data":[{"id":"` + id + `","name":"` + name + `","permissions":[` + strings.Join(rules, ",") + `]}]}`
+}
+
+// newProvenWire2Driver is the stand-in 2.x server set up the way the proof needs:
+// this start wrote a readiness marker (its token held on the server), and the
+// caller's reply gives every agent it lists the marker in its rules.
+func newProvenWire2Driver(t *testing.T, s *wire2StandIn) (*Driver, *server) {
+	t.Helper()
+	d, srv := newWire2Driver(t, s)
+	srv.wireToken = wire2TestToken
+	return d, srv
+}
 
 // TestWire2Create_AgentRouteMovesTheDirectoryToLocation pins the agent-list
-// translation the rules are read from: 2.x names the directory `location`.
+// translation the proof is read through: 2.x takes the directory as
+// `location[directory]` (a bare `location` is answered 400, muster #697 landing
+// review), and the list is looked up by the agent's ID.
 func TestWire2Create_AgentRouteMovesTheDirectoryToLocation(t *testing.T) {
 	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
 		if path != "/api/agent" {
 			t.Errorf("the 2.x server was asked %q, want /api/agent", path)
 		}
-		w.Write([]byte(`{"data":[{"name":"build","permissions":[{"action":"shell","effect":"deny","resource":"*"}]}]}`))
+		w.Write([]byte(agentListAnswer("build", "Build", markerRule(wire2TestToken))))
 	}}
 	d, srv := newWire2Driver(t, s)
 
@@ -35,250 +70,135 @@ func TestWire2Create_AgentRouteMovesTheDirectoryToLocation(t *testing.T) {
 	if s.lastPath != "/api/agent" {
 		t.Errorf("the request path reached the server as %q", s.lastPath)
 	}
-	if len(got) != 1 || got[0].Name != "build" || len(got[0].Permissions) != 1 {
+	if s.lastQuery != "location%5Bdirectory%5D=%2Fw" {
+		t.Errorf("the directory reached the server as %q, want location[directory]=/w (a bare location is answered 400)", s.lastQuery)
+	}
+	if len(got) != 1 || got[0].ID != "build" || got[0].Name != "Build" || len(got[0].Permissions) != 1 {
 		t.Fatalf("the unwrapped list decoded as %+v", got)
 	}
 }
 
-// TestWire2Create_RulesAreReadForTheSessionsAgentInOrder pins the resolver: the
-// rules are the ones the runtime holds for the named agent, in the order it wrote
-// them (the last match wins), and an unnamed agent resolves to the runtime's
-// default (`build`).
-func TestWire2Create_RulesAreReadForTheSessionsAgentInOrder(t *testing.T) {
+// TestWire2Create_ProofRefusesAServerWithNoMarker pins the first refusal: a
+// server that holds no readiness marker for this start (a shared one) has no way
+// to prove the configuration is in force, so the proof refuses before any read.
+func TestWire2Create_ProofRefusesAServerWithNoMarker(t *testing.T) {
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(agentListAnswer("build", "Build", markerRule(wire2TestToken))))
+	}}
+	d, srv := newWire2Driver(t, s) // a shared server: no wireToken
+
+	err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), "build")
+	var noMarker *wire2NoMarkerError
+	if !errors.As(err, &noMarker) {
+		t.Fatalf("proof = %v (%T), want *wire2NoMarkerError", err, err)
+	}
+}
+
+// TestWire2Create_ProofRefusesAnAgentThatIsNotListed pins condition 2's listing
+// check: the agent a create named must be one the runtime lists, matched on its
+// ID — the spelling a create names by, never the display name.
+func TestWire2Create_ProofRefusesAnAgentThatIsNotListed(t *testing.T) {
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(agentListAnswer("build", "Build", markerRule(wire2TestToken))))
+	}}
+	d, srv := newProvenWire2Driver(t, s)
+
+	err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), "coder")
+	var notListed *wire2AgentNotListedError
+	if !errors.As(err, &notListed) {
+		t.Fatalf("proof = %v (%T), want *wire2AgentNotListedError", err, err)
+	}
+	if notListed.agent != "coder" {
+		t.Errorf("the refusal names %q, want coder", notListed.agent)
+	}
+	// The agent that IS listed passes when named by its ID...
+	if err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), "build"); err != nil {
+		t.Errorf("the listed agent's ID was refused: %v", err)
+	}
+	// ...and its display name is NOT a spelling a create can use: matching on the
+	// display name would accept this, hiding that 2.6.6 would have echoed it and
+	// then run the default agent (muster #362).
+	if err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), "Build"); err == nil {
+		t.Errorf("an agent was accepted by its display name, want matched on ID")
+	}
+}
+
+// TestWire2Create_ProofRefusesAnAgentWithoutTheMarker pins condition 1: every
+// listed agent must carry this start's marker, because any of them can become a
+// subagent. One that does not is stopped and reported, never skipped silently.
+func TestWire2Create_ProofRefusesAnAgentWithoutTheMarker(t *testing.T) {
 	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
 		w.Write([]byte(`{"data":[
-			{"name":"build","permissions":[{"action":"shell","effect":"deny","resource":"nope"},{"action":"shell","effect":"allow","resource":"*"}]},
-			{"name":"coder","permissions":[{"action":"edit","effect":"ask","resource":"*"}]}
+			{"id":"build","name":"Build","permissions":[` + markerRule(wire2TestToken) + `]},
+			{"id":"coder","name":"Coder","permissions":[{"action":"shell","effect":"deny","resource":"nope"}]}
 		]}`))
 	}}
-	d, srv := newWire2Driver(t, s)
+	d, srv := newProvenWire2Driver(t, s)
 
-	keys := func(rules wire2PermissionRules) []string {
-		var out []string
-		for _, r := range rules {
-			var m map[string]string
-			if err := json.Unmarshal(r, &m); err != nil {
-				t.Fatalf("rule %s is not an object: %v", r, err)
-			}
-			out = append(out, m["action"]+"/"+m["effect"])
-		}
-		return out
+	err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), "build")
+	var missing *wire2MarkerMissingError
+	if !errors.As(err, &missing) {
+		t.Fatalf("proof = %v (%T), want *wire2MarkerMissingError", err, err)
 	}
-
-	named, err := d.wire2RulesFor(context.Background(), srv, fleet.AbsolutePath("/w"), "coder")
-	if err != nil {
-		t.Fatalf("wire2RulesFor(coder): %v", err)
-	}
-	if got, want := keys(named), []string{"edit/ask"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("the named agent's rules = %v, want %v", got, want)
-	}
-
-	// An empty agent is the runtime's default, whose rules the ADR reads from
-	// `build`; the order the runtime wrote them in is kept.
-	def, err := d.wire2RulesFor(context.Background(), srv, fleet.AbsolutePath("/w"), "")
-	if err != nil {
-		t.Fatalf("wire2RulesFor(default): %v", err)
-	}
-	if got, want := keys(def), []string{"shell/deny", "shell/allow"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("the default agent's rules = %v, want %v", got, want)
-	}
-
-	// An agent the runtime does not list resolves to no rules, which is sent as
-	// nothing, never a guess.
-	none, err := d.wire2RulesFor(context.Background(), srv, fleet.AbsolutePath("/w"), "absent")
-	if err != nil {
-		t.Fatalf("wire2RulesFor(absent): %v", err)
-	}
-	if len(none) != 0 {
-		t.Errorf("an unlisted agent resolved to %d rules, want none", len(none))
+	if len(missing.agents) != 1 || missing.agents[0] != "coder" {
+		t.Errorf("the refused agents are %v, want [coder]", missing.agents)
 	}
 }
 
-// TestWire2Create_RulesRideOnTheCreateBodyInOrder pins that the rules the driver
-// put on the create map survive the seam's translation into the 2.x body, in the
-// order they were built.
-func TestWire2Create_RulesRideOnTheCreateBodyInOrder(t *testing.T) {
-	rules := wire2PermissionRules{
-		json.RawMessage(`{"action":"shell","effect":"deny","resource":"*"}`),
-		json.RawMessage(`{"action":"shell","effect":"allow","resource":"echo *"}`),
-	}
-	body := map[string]any{"title": "t", "permissions": rules}
-
-	p, b := wire2CreateRequest("POST", "/session?directory=%2Fw", body)
-	if p != "/api/session" {
-		t.Fatalf("the create request went to %q", p)
-	}
-	raw, err := json.Marshal(b)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	var sent struct {
-		Location    map[string]any `json:"location"`
-		Permissions []map[string]string
-	}
-	if err := json.Unmarshal(raw, &sent); err != nil {
-		t.Fatalf("the translated body %s is not JSON: %v", raw, err)
-	}
-	if sent.Location["directory"] != "/w" {
-		t.Errorf("the directory did not move into location: %s", raw)
-	}
-	want := []string{"shell/deny", "shell/allow"}
-	var got []string
-	for _, r := range sent.Permissions {
-		got = append(got, r["action"]+"/"+r["effect"])
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("the rules reached the body as %v, want %v (body %s)", got, want, raw)
-	}
-}
-
-// TestWire2Create_AnAnswerThatDiffersIsRefused pins the comparison: what the
-// runtime echoed must be the rules that were sent, in order, and anything else is
-// refused rather than accepted silently.
-func TestWire2Create_AnAnswerThatDiffersIsRefused(t *testing.T) {
-	rule := func(s string) json.RawMessage { return json.RawMessage(s) }
-	sent := wire2PermissionRules{rule(`{"action":"shell","effect":"deny","resource":"*"}`)}
-
-	cases := []struct {
-		name string
-		kept wire2PermissionRules
-		ok   bool
-	}{
-		{"verbatim", wire2PermissionRules{rule(`{"action":"shell","effect":"deny","resource":"*"}`)}, true},
-		// A rule object is compared by its members, so the key order 2.x happens
-		// to answer with does not matter.
-		{"reordered keys in a rule", wire2PermissionRules{rule(`{"resource":"*","effect":"deny","action":"shell"}`)}, true},
-		{"a different effect", wire2PermissionRules{rule(`{"action":"shell","effect":"allow","resource":"*"}`)}, false},
-		{"an extra rule", wire2PermissionRules{
-			rule(`{"action":"shell","effect":"deny","resource":"*"}`),
-			rule(`{"action":"shell","effect":"allow","resource":"*"}`),
-		}, false},
-		{"nothing kept", wire2PermissionRules{}, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := wire2RulesHeld(sent, tc.kept)
-			if tc.ok && err != nil {
-				t.Fatalf("a kept answer was refused: %v", err)
-			}
-			if !tc.ok {
-				var mm *wire2RulesMismatchError
-				if err == nil {
-					t.Fatalf("a differing answer was accepted")
-				}
-				if !asMismatch(err, &mm) {
-					t.Fatalf("the refusal is %T, want *wire2RulesMismatchError", err)
-				}
-				if strings.Contains(err.Error(), "*") || strings.Contains(err.Error(), "shell") {
-					t.Errorf("the refusal leaked a rule: %v", err)
-				}
-			}
-		})
-	}
-
-	// A reorder is a different set of rules: the last match wins.
-	reordered := wire2PermissionRules{
-		rule(`{"action":"shell","effect":"allow","resource":"*"}`),
-		rule(`{"action":"shell","effect":"deny","resource":"*"}`),
-	}
-	twoSent := wire2PermissionRules{
-		rule(`{"action":"shell","effect":"deny","resource":"*"}`),
-		rule(`{"action":"shell","effect":"allow","resource":"*"}`),
-	}
-	if err := wire2RulesHeld(twoSent, reordered); err == nil {
-		t.Errorf("a reordered rule list was accepted")
-	}
-
-	// Absent and empty are the same fact.
-	if err := wire2RulesHeld(nil, nil); err != nil {
-		t.Errorf("nothing sent and nothing kept was refused: %v", err)
-	}
-}
-
-// TestWire2Create_ReapplyRulesUpdatesTheSession pins the relaunch hook: the rules
-// the server now resolves for the session's agent are PATCHed into the session,
-// through the 2.x session update.
-func TestWire2Create_ReapplyRulesUpdatesTheSession(t *testing.T) {
-	var patched, patchedBody string
+// TestWire2Create_ProofRefusesAnUnreadableList pins condition 2's other half: a
+// runtime that lists no agents this driver can read gives no proof, so the
+// create is refused rather than run under rules nobody checked.
+func TestWire2Create_ProofRefusesAnUnreadableList(t *testing.T) {
 	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[]}`))
+	}}
+	d, srv := newProvenWire2Driver(t, s)
+
+	err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), "")
+	var unreadable *wire2AgentListUnreadableError
+	if !errors.As(err, &unreadable) {
+		t.Fatalf("proof = %v (%T), want *wire2AgentListUnreadableError", err, err)
+	}
+}
+
+// TestWire2Create_ProofPassesWhenEveryAgentCarriesTheMarker pins the positive
+// case, for a create that named an agent and for a relaunch that named none.
+func TestWire2Create_ProofPassesWhenEveryAgentCarriesTheMarker(t *testing.T) {
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[
+			{"id":"build","name":"Build","permissions":[` + markerRule(wire2TestToken) + `]},
+			{"id":"coder","name":"Coder","permissions":[{"action":"edit","effect":"allow","resource":"*"},` + markerRule(wire2TestToken) + `]}
+		]}`))
+	}}
+	d, srv := newProvenWire2Driver(t, s)
+
+	if err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), "coder"); err != nil {
+		t.Fatalf("a proven server was refused for a named agent: %v", err)
+	}
+	if err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), ""); err != nil {
+		t.Fatalf("a proven server was refused for a relaunch (no required agent): %v", err)
+	}
+}
+
+// TestWire2Create_SendsNoRuleListOnTheCreateBody pins option A at the seam: the
+// create carries no rule list at all, and the directory still moves into
+// location. The proof (the agent read) runs first, with the session's own
+// directory.
+func TestWire2Create_SendsNoRuleListOnTheCreateBody(t *testing.T) {
+	var agentQuery string
+	s := &wire2StandIn{}
+	s.reply = func(w http.ResponseWriter, path string) {
 		switch path {
 		case "/api/agent":
-			w.Write([]byte(`{"data":[{"name":"coder","permissions":[{"action":"edit","effect":"allow","resource":"*"}]}]}`))
-		case "/api/session/ses_1":
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			t.Errorf("the 2.x server was asked %q", path)
-		}
-	}}
-	d, srv := newWire2Driver(t, s)
-
-	rec := &sessionRecord{ID: "ses_1", Cwd: "/w", Agent: "coder"}
-	if err := wire2ReapplyRules(context.Background(), d, srv, rec); err != nil {
-		t.Fatalf("wire2ReapplyRules: %v", err)
-	}
-	// The last request the server saw is the session update.
-	patched, patchedBody = s.lastPath, s.lastBody
-	if patched != "/api/session/ses_1" {
-		t.Fatalf("the rules were re-applied to %q, want /api/session/ses_1", patched)
-	}
-	var body struct {
-		Permissions []map[string]string
-	}
-	if err := json.Unmarshal([]byte(patchedBody), &body); err != nil {
-		t.Fatalf("the PATCH body %q is not JSON: %v", patchedBody, err)
-	}
-	if len(body.Permissions) != 1 || body.Permissions[0]["action"] != "edit" {
-		t.Errorf("the PATCH carried %s, want the resolved rules", patchedBody)
-	}
-}
-
-// TestWire2Create_ReapplyWithNoRulesSendsNothing pins that a session whose agent
-// resolves to no rules is left alone on a relaunch, not PATCHed with a guess.
-func TestWire2Create_ReapplyWithNoRulesSendsNothing(t *testing.T) {
-	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
-		if path != "/api/agent" {
-			t.Errorf("an unexpected request reached the server: %q", path)
-		}
-		w.Write([]byte(`{"data":[{"name":"build"}]}`))
-	}}
-	d, srv := newWire2Driver(t, s)
-
-	rec := &sessionRecord{ID: "ses_1", Cwd: "/w"}
-	if err := wire2ReapplyRules(context.Background(), d, srv, rec); err != nil {
-		t.Fatalf("wire2ReapplyRules: %v", err)
-	}
-	// The only request a ruleless session may make is the agent lookup; had a
-	// PATCH gone out, it would be the last one the server saw.
-	if s.lastPath != "/api/agent" {
-		t.Errorf("a session with no rules was sent %q, want only /api/agent", s.lastPath)
-	}
-}
-
-// agentRule is the agent list one create's rules are read from: the named agent
-// holds exactly the rules given, in order.
-func agentListAnswer(name string, rules ...string) string {
-	var quoted []string
-	quoted = append(quoted, rules...)
-	return `{"data":[{"name":"` + name + `","permissions":[` + strings.Join(quoted, ",") + `]}]}`
-}
-
-// TestWire2Create_CreateSendsTheResolvedRulesAndKeepsTheAnswer pins the whole
-// create path over the stand-in: the driver reads the rules the server resolved
-// for the session's agent, sends them on the create body, and accepts a session
-// only if the answer echoes the same rules.
-func TestWire2Create_CreateSendsTheResolvedRulesAndKeepsTheAnswer(t *testing.T) {
-	rule := `{"action":"shell","effect":"deny","resource":"*"}`
-	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
-		switch path {
-		case "/api/agent":
-			w.Write([]byte(agentListAnswer("coder", rule)))
+			agentQuery = s.lastQuery
+			w.Write([]byte(agentListAnswer("coder", "Coder", markerRule(wire2TestToken))))
 		case "/api/session":
-			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"coder","location":{"directory":"/w"},"permissions":[` + rule + `]}}`))
+			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"coder","location":{"directory":"/w"}}}`))
 		default:
 			t.Errorf("the 2.x server was asked %q", path)
 		}
-	}}
-	d, _ := newWire2Driver(t, s)
+	}
+	d, _ := newProvenWire2Driver(t, s)
 
 	sess, err := d.Create(context.Background(), fleet.Request{}, "key-1", fleet.SessionSpec{
 		Cwd: fleet.AbsolutePath("/w"), Name: "t", Agent: "coder",
@@ -289,54 +209,187 @@ func TestWire2Create_CreateSendsTheResolvedRulesAndKeepsTheAnswer(t *testing.T) 
 	if sess.ID != "ses_new" {
 		t.Errorf("Create returned %+v", sess)
 	}
-	// The last request the server saw is the create; the caller's own map is
-	// never touched.
-	createBody := s.lastBody
-	var sent struct {
-		Permissions []map[string]string
+	// The proof read the agent list with the session's own directory.
+	if agentQuery != "location%5Bdirectory%5D=%2Fw" {
+		t.Errorf("the agent list was read with %q, want location[directory]=/w", agentQuery)
 	}
-	if err := json.Unmarshal([]byte(createBody), &sent); err != nil {
-		t.Fatalf("the create body %q is not JSON: %v", createBody, err)
+	// The create body carries no rule list: a list there is what makes a subagent
+	// run under its parent's rules (the #575 ruling), so none may ride.
+	var sent map[string]any
+	if err := json.Unmarshal([]byte(s.lastBody), &sent); err != nil {
+		t.Fatalf("the create body %q is not JSON: %v", s.lastBody, err)
 	}
-	if len(sent.Permissions) != 1 || sent.Permissions[0]["effect"] != "deny" || sent.Permissions[0]["action"] != "shell" {
-		t.Errorf("the create body carried %s, want the agent's own deny rule", createBody)
+	if _, has := sent["permissions"]; has {
+		t.Errorf("the create body carried a rule list: %s", s.lastBody)
+	}
+	loc, _ := sent["location"].(map[string]any)
+	if loc["directory"] != "/w" {
+		t.Errorf("the directory did not move into location: %s", s.lastBody)
 	}
 }
 
-// TestWire2Create_CreateRefusesAnAnswerThatDiffers pins the guard on the create:
-// a session the runtime hands back holding rules other than the ones it was
-// created with is refused, so it is never announced to run under the wrong rules.
-func TestWire2Create_CreateRefusesAnAnswerThatDiffers(t *testing.T) {
-	rule := `{"action":"shell","effect":"deny","resource":"*"}`
+// TestWire2Create_CreateRefusesAnAnswerThatHoldsStoredRules pins condition 3: a
+// create sent no rule list, so a session the runtime hands back holding ANY
+// stored rules is refused — it would run under a rule set the configuration did
+// not resolve.
+func TestWire2Create_CreateRefusesAnAnswerThatHoldsStoredRules(t *testing.T) {
 	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
 		switch path {
 		case "/api/agent":
-			w.Write([]byte(agentListAnswer("coder", rule)))
+			w.Write([]byte(agentListAnswer("coder", "Coder", markerRule(wire2TestToken))))
 		case "/api/session":
-			// The runtime silently dropped the deny: an allow came back instead.
-			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"coder","location":{"directory":"/w"},"permissions":[{"action":"shell","effect":"allow","resource":"*"}]}}`))
+			// The runtime stored rules on the session even though the create sent
+			// none (an answer that would be a silent downgrade).
+			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"coder","location":{"directory":"/w"},` +
+				`"permissions":[{"action":"shell","effect":"allow","resource":"*"}]}}`))
 		default:
 			t.Errorf("the 2.x server was asked %q", path)
 		}
 	}}
-	d, _ := newWire2Driver(t, s)
+	d, _ := newProvenWire2Driver(t, s)
 
 	_, err := d.Create(context.Background(), fleet.Request{}, "key-1", fleet.SessionSpec{
 		Cwd: fleet.AbsolutePath("/w"), Name: "t", Agent: "coder",
 	})
-	if err == nil {
-		t.Fatalf("a create whose answer differed was accepted")
+	var stored *wire2RulesStoredError
+	if !errors.As(err, &stored) {
+		t.Fatalf("create = %v (%T), want *wire2RulesStoredError", err, err)
 	}
-	var mm *wire2RulesMismatchError
-	if !asMismatch(err, &mm) {
-		t.Fatalf("the refusal is %v (%T), want *wire2RulesMismatchError", err, err)
+	if stored.n != 1 {
+		t.Errorf("the refusal counted %d stored rules, want 1", stored.n)
 	}
 }
 
-func asMismatch(err error, target **wire2RulesMismatchError) bool {
-	mm, ok := err.(*wire2RulesMismatchError)
-	if ok {
-		*target = mm
+// TestWire2Create_CreateRefusesWhenTheProofFails pins that the create itself is
+// stopped by a failed proof, before any session exists: here one listed agent
+// never carries the marker, so a subagent could run under rules nobody resolved.
+func TestWire2Create_CreateRefusesWhenTheProofFails(t *testing.T) {
+	var created bool
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/agent":
+			w.Write([]byte(`{"data":[
+				{"id":"coder","name":"Coder","permissions":[` + markerRule(wire2TestToken) + `]},
+				{"id":"build","name":"Build","permissions":[{"action":"shell","effect":"deny","resource":"nope"}]}
+			]}`))
+		case "/api/session":
+			created = true
+			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"coder","location":{"directory":"/w"}}}`))
+		default:
+			t.Errorf("the 2.x server was asked %q", path)
+		}
+	}}
+	d, _ := newProvenWire2Driver(t, s)
+
+	_, err := d.Create(context.Background(), fleet.Request{}, "key-1", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath("/w"), Name: "t", Agent: "coder",
+	})
+	var missing *wire2MarkerMissingError
+	if !errors.As(err, &missing) {
+		t.Fatalf("create = %v (%T), want *wire2MarkerMissingError", err, err)
 	}
-	return ok
+	if created {
+		t.Errorf("a session was created despite a failed proof")
+	}
+}
+
+// TestWire2Create_RelaunchClearsTheStoredRulesAndReadsBack pins condition 4: the
+// relaunch makes the proof, clears any stored rule list with an empty update, and
+// reads the session back — accepting it only when no rule is left.
+func TestWire2Create_RelaunchClearsTheStoredRulesAndReadsBack(t *testing.T) {
+	var patchedBody string
+	reads := 0
+	s := &wire2StandIn{}
+	s.reply = func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/agent":
+			w.Write([]byte(agentListAnswer("coder", "Coder", markerRule(wire2TestToken))))
+		case "/api/session/ses_1":
+			reads++
+			if reads == 1 { // the update: clear the stored list
+				patchedBody = s.lastBody
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			// the read-back: the stored list is gone
+			w.Write([]byte(`{"data":{"id":"ses_1","title":"t","agent":"coder","location":{"directory":"/w"}}}`))
+		default:
+			t.Errorf("the 2.x server was asked %q", path)
+		}
+	}
+	d, srv := newProvenWire2Driver(t, s)
+
+	rec := &sessionRecord{ID: "ses_1", Cwd: "/w", Agent: "coder"}
+	if err := wire2ReapplyRules(context.Background(), d, srv, rec); err != nil {
+		t.Fatalf("wire2ReapplyRules: %v", err)
+	}
+	// The stored list is cleared with an EMPTY list, not a guess.
+	if patchedBody != `{"permissions":[]}` {
+		t.Errorf("the update body was %s, want an empty permissions list", patchedBody)
+	}
+	if reads != 2 {
+		t.Errorf("the session was read %d times, want an update then a read-back", reads)
+	}
+}
+
+// TestWire2Create_RelaunchStopsWhenRulesRemainAfterTheClear pins condition 4's
+// other half: if the read-back still names any rule, the relaunch stops rather
+// than let the session run under a list the empty update did not clear.
+func TestWire2Create_RelaunchStopsWhenRulesRemainAfterTheClear(t *testing.T) {
+	reads := 0
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/agent":
+			w.Write([]byte(agentListAnswer("coder", "Coder", markerRule(wire2TestToken))))
+		case "/api/session/ses_1":
+			reads++
+			if reads == 1 {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Write([]byte(`{"data":{"id":"ses_1","title":"t","agent":"coder","location":{"directory":"/w"},` +
+				`"permissions":[{"action":"shell","effect":"deny","resource":"*"}]}}`))
+		default:
+			t.Errorf("the 2.x server was asked %q", path)
+		}
+	}}
+	d, srv := newProvenWire2Driver(t, s)
+
+	rec := &sessionRecord{ID: "ses_1", Cwd: "/w", Agent: "coder"}
+	err := wire2ReapplyRules(context.Background(), d, srv, rec)
+	var stored *wire2RulesStoredError
+	if !errors.As(err, &stored) {
+		t.Fatalf("relaunch = %v (%T), want *wire2RulesStoredError", err, err)
+	}
+	if stored.n != 1 {
+		t.Errorf("the refusal counted %d rules left, want 1", stored.n)
+	}
+}
+
+// TestWire2Create_RelaunchRefusesWhenTheProofFails pins that a relaunch makes the
+// same proof a create does, before it clears anything.
+func TestWire2Create_RelaunchRefusesWhenTheProofFails(t *testing.T) {
+	var touched bool
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/agent":
+			w.Write([]byte(agentListAnswer("coder", "Coder", `{"action":"shell","effect":"deny","resource":"nope"}`)))
+		case "/api/session/ses_1":
+			touched = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("the 2.x server was asked %q", path)
+		}
+	}}
+	d, srv := newProvenWire2Driver(t, s)
+
+	rec := &sessionRecord{ID: "ses_1", Cwd: "/w", Agent: "coder"}
+	err := wire2ReapplyRules(context.Background(), d, srv, rec)
+	var missing *wire2MarkerMissingError
+	if !errors.As(err, &missing) {
+		t.Fatalf("relaunch = %v (%T), want *wire2MarkerMissingError", err, err)
+	}
+	if touched {
+		t.Errorf("the session was updated despite a failed proof")
+	}
 }

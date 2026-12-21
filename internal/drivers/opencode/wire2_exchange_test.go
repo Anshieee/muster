@@ -22,18 +22,20 @@ import (
 
 // wire2StandIn is a server that speaks only 2.x and records what it was asked.
 type wire2StandIn struct {
-	mu       sync.Mutex
-	lastPath string
-	lastBody string
-	lastUser string
-	lastPass string
-	reply    func(w http.ResponseWriter, path string)
+	mu        sync.Mutex
+	lastPath  string
+	lastQuery string
+	lastBody  string
+	lastUser  string
+	lastPass  string
+	reply     func(w http.ResponseWriter, path string)
 }
 
 func (s *wire2StandIn) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	s.mu.Lock()
 	s.lastPath = r.URL.Path
+	s.lastQuery = r.URL.RawQuery
 	s.lastBody = string(body)
 	s.lastUser, s.lastPass, _ = r.BasicAuth()
 	reply := s.reply

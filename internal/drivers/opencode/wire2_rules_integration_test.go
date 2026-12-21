@@ -5,127 +5,233 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
 )
 
-// muster #697: the permission rules a session was created with are in force
-// before the first prompt on the 2.x line. This is the gated half — a REAL 2.x
-// binary — and it proves the two facts the unit seam cannot:
+// muster #697: a session's permission rules are in force before its first prompt
+// on the 2.x line. This is the gated half — a REAL 2.x binary — and it proves the
+// facts the unit seam cannot, under the design ruling on #575 (option A: a create
+// sends NO rule list, and the rules in force are the ones the session's own
+// configuration resolves for the session's own agent).
 //
-//  1. A session the driver creates carries the rules the server resolved for
-//     that session's agent, and the server keeps them (the answer echoes them);
-//  2. a child session — what the runtime calls a subagent, a session created
-//     with `parentID` — keeps its OWN agent's rules, not the parent's, and does
-//     so across a relaunch's re-apply.
+//  1. The marker proof holds (ruling condition 1). The start's readiness marker —
+//     the inert `external_directory` deny #696 wrote, start-unique — is in EVERY
+//     listed agent's rules. It is exactly what a create runs before it creates,
+//     so it is run here against the real server; if an agent the runtime lists
+//     does not carry the marker, this fails and that is the #575 stop condition
+//     the ruling names, not something to skip silently.
+//  2. A created session stores no rule list (ruling condition 3). With no list in
+//     the create body the runtime stores none on the session; the effective rules
+//     come from the configuration.
+//  3. A subagent keeps its OWN agent's rules (ruling condition 5). Under option A
+//     the effective rules are resolved at the prompt, so this is proven
+//     BEHAVIORALLY: a command the parent agent allows runs in the parent, and the
+//     same kind of command does NOT run in a child whose own agent denies it.
+//  4. A relaunch clears a stored rule list and reads back (ruling condition 4). A
+//     session that carries a stored list (as a 1.x-era one would) is cleared with
+//     an empty update and read back.
 //
-// The second is the reason the rules are resolved per create instead of copied
-// from the parent: a copy would run the subagent under the delegating session's
-// posture. The runtime starts a subagent itself, which the stub cannot do
-// (docs/adr/575 §"not measured"), so the test starts the child exactly as the
-// runtime does — `POST /api/session` with `parentID` and the child's own `agent`
-// — and reads the result back raw. That is the honest oracle for the fact; the
-// driver's own create path is exercised by the parent above it and by the unit
-// test (wire2_create_test.go).
+// The child here is created the way the runtime creates one — `POST /api/session`
+// with `parentID` and the child's own `agent`, and no rule list — because the stub
+// model provider cannot start a subagent (docs/adr/575 §"not measured": the
+// runtime's own delegation tool was not measured on 2.x). Driving the runtime's
+// own `subagent` tool from the stub is the one condition-5 step this file does not
+// take; the exact 2.x tool name and its input shape are not available locally, so
+// it is recorded as the open question in .hangar/report.md rather than guessed.
 //
 // It is opt-in and skips cleanly, exactly as the probe does:
 //
 //	FLEET_OPENCODE_INTEGRATION=1     the family gate
 //	FLEET_OPENCODE_V2_BIN=<path>     a 2.x binary (the recorded run used 2.6.6)
-func TestV2Wire_PermissionRulesRideTheCreateAndASubagentKeepsItsOwn(t *testing.T) {
+
+// v2RulesAgents is the operator-agents file these tests run: a parent that allows
+// the shell and a child that denies it, so a command run in the parent proves the
+// tool works and the same command in the child proves whose rules it ran under.
+func v2RulesAgents(t *testing.T) string {
+	t.Helper()
+	return writeAgentsFile(t, `{"agent":{`+
+		`"parentagent":{"description":"allows the shell","mode":"all","permission":{"bash":{"*":"allow"}}},`+
+		`"childagent":{"description":"denies the shell","mode":"all","permission":{"bash":{"*":"deny"}}}`+
+		`}}`)
+}
+
+// v2CreateAgent creates a session on a driver-started 2.x server, naming an agent
+// and (when parentID is non-empty) a parent. It sends NO rule list — option A.
+func v2CreateAgent(t *testing.T, srv *server, dir, agent, parentID string) string {
+	t.Helper()
+	body := map[string]any{
+		"title":    "rules " + agent,
+		"agent":    agent,
+		"location": map[string]any{"directory": dir},
+	}
+	if parentID != "" {
+		body["parentID"] = parentID
+	}
+	raw := v2OK(t, srv, "POST", "/api/session", body)
+	id, _ := jsonGet(raw, "data", "id").(string)
+	if id == "" {
+		t.Fatalf("the 2.x create for agent %q returned no session id: %s", agent, truncate(raw, 300))
+	}
+	return id
+}
+
+// v2SessionPermissions is the rule list the runtime stores on a session, read back
+// raw. Under option A it is empty: nothing was sent and nothing was stored.
+func v2SessionPermissions(t *testing.T, srv *server, id string) []any {
+	t.Helper()
+	raw := v2OK(t, srv, "GET", "/api/session/"+id, nil)
+	perms, _ := jsonGet(raw, "data", "permissions").([]any)
+	return perms
+}
+
+// rulesText renders a rule list for a test's failure message.
+func rulesText(rules []any) string {
+	raw, _ := json.Marshal(rules)
+	return string(raw)
+}
+
+// ---- 1. the marker proof holds in every agent's rules (ruling condition 1) ------
+
+func TestV2Wire_TheMarkerProofHoldsInEveryAgentsRules(t *testing.T) {
 	bin := requireV2Probe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	// Two agents with agent-specific, order-sensitive rules. "git push *" before
-	// "*" is the reverse of their alphabetical order, so both the re-encode into
-	// the create body and the runtime's echo have to preserve the order the
-	// runtime resolved — the last match wins.
-	agents := writeAgentsFile(t, `{"agent":{`+
-		`"parentagent":{"description":"the delegating session","mode":"all","permission":{"bash":{"*":"deny"}}},`+
-		`"childagent":{"description":"the subagent","mode":"all","permission":{"bash":{"git push *":"allow","*":"deny"}}}`+
-		`}}`)
-	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(agents))
+	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(v2RulesAgents(t)))
 	cwd := fleet.AbsolutePath(t.TempDir())
-
-	// The server's own resolved rules for each agent — the truth the create must
-	// carry and the child must inherit from its own agent.
-	parent := mustCreate(t, d, "k-parent", fleet.SessionSpec{
-		Cwd: cwd, Name: "delegating", Agent: "parentagent",
-	})
-	known, ok := d.wasSeen(parent.ID)
-	if !ok {
-		t.Fatalf("the created session %s is not known to the driver", parent.ID)
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: cwd, Name: "marker proof"})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
 	}
-	srv := known.srv
-
-	agentRaw := v2OK(t, srv, "GET", "/api/agent", nil)
-	parentRules := agentPermissions(t, agentRaw, "parentagent")
-	childRules := agentPermissions(t, agentRaw, "childagent")
-
-	// 1. The session the driver created holds the rules its own agent resolved.
-	sessionRules := func(id string) []any {
-		raw := v2OK(t, srv, "GET", "/api/session/"+id, nil)
-		perms, _ := jsonGet(raw, "data", "permissions").([]any)
-		return perms
-	}
-	if got := sessionRules(parent.ID); !sameRules(got, parentRules) {
-		t.Errorf("the created session's rules = %s, want its agent's own %s", rulesText(got), rulesText(parentRules))
+	defer srv.teardown()
+	if srv.wireToken == "" {
+		t.Fatal("the 2.x start recorded no readiness marker")
 	}
 
-	// 2. A subagent: created the way the runtime creates one, with its own agent.
-	childRaw := v2OK(t, srv, "POST", "/api/session", map[string]any{
-		"title":    "subtask",
-		"agent":    "childagent",
-		"location": map[string]any{"directory": string(cwd)},
-		"parentID": parent.ID,
-	})
-	childID, _ := jsonGet(childRaw, "data", "id").(string)
-	if childID == "" {
-		t.Fatalf("the child create returned no id: %s", truncate(childRaw, 300))
-	}
-	readChild := v2OK(t, srv, "GET", "/api/session/"+childID, nil)
-	if got, _ := jsonGet(readChild, "data", "parentID").(string); got != parent.ID {
-		t.Errorf("the child's parentID = %q, want %q — it is not a subagent of the parent", got, parent.ID)
-	}
-	childGot, _ := jsonGet(readChild, "data", "permissions").([]any)
-	if !sameRules(childGot, childRules) {
-		t.Fatalf("the subagent's rules = %s, want its OWN agent's %s (not the parent's %s)", rulesText(childGot), rulesText(childRules), rulesText(parentRules))
-	}
-	if sameRules(childGot, parentRules) {
-		t.Fatalf("the subagent holds the PARENT agent's rules %s, not its own", rulesText(parentRules))
-	}
-
-	// 3. Across a relaunch's re-apply: the hook re-resolves the rules for the
-	//    session's own agent (rec.Agent), so the child keeps its own.
-	childRec := &sessionRecord{ID: childID, Cwd: string(cwd), Agent: "childagent"}
-	if err := wire2ReapplyRules(ctx, d, srv, childRec); err != nil {
-		t.Fatalf("wire2ReapplyRules for the subagent: %v", err)
-	}
-	if got := sessionRules(childID); !sameRules(got, childRules) {
-		t.Errorf("after a re-apply the subagent's rules = %s, want its own %s", rulesText(got), rulesText(childRules))
+	// Exactly what a create runs before it creates, against the real server. A
+	// failure here means an agent the runtime lists does not carry this start's
+	// marker — the #575 stop condition the ruling names, reported not skipped.
+	if err := d.wire2ProveRulesInForce(ctx, srv, cwd, ""); err != nil {
+		t.Fatalf("the marker proof failed against the real 2.x server: %v", err)
 	}
 }
 
-// sameRules compares two resolved rule lists by the members that matter, in
-// order: a reordered list is a different list (the last match wins).
-func sameRules(a, b []any) bool {
-	if len(a) != len(b) {
-		return false
+// ---- 2. a created session stores no rule list (ruling condition 3) -------------
+
+func TestV2Wire_ACreatedSessionStoresNoRuleList(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(v2RulesAgents(t)))
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "no stored rules"})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
 	}
-	for i := range a {
-		am, _ := a[i].(map[string]any)
-		bm, _ := b[i].(map[string]any)
-		if am["action"] != bm["action"] || am["effect"] != bm["effect"] || am["resource"] != bm["resource"] {
-			return false
-		}
+	defer srv.teardown()
+
+	id := v2CreateAgent(t, srv, cwd, "parentagent", "")
+	if perms := v2SessionPermissions(t, srv, id); len(perms) != 0 {
+		t.Errorf("the created session stored a rule list (%d rule(s), %s); option A sends none so the runtime must store none", len(perms), rulesText(perms))
 	}
-	return true
 }
 
-func rulesText(rules []any) string {
-	raw, _ := json.Marshal(rules)
-	return string(raw)
+// ---- 3. a subagent keeps its own agent's rules (ruling condition 5) ------------
+
+func TestV2Wire_ASubagentKeepsItsOwnAgentsRules(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	stub := newV2Stub(t)
+	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(v2RulesAgents(t)))
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+		Cwd:  fleet.AbsolutePath(cwd),
+		Name: "subagent rules",
+		// allowShell is false: the shell posture is the agents' own, set above, so
+		// what the child runs under is the child agent's decision and not a global.
+		Env: v2StubEnv(t, stub, false),
+	})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	defer srv.teardown()
+
+	parent := v2CreateAgent(t, srv, cwd, "parentagent", "")
+	// A subagent: created the way the runtime creates one, with its own agent and
+	// its own parentID, and no rule list.
+	child := v2CreateAgent(t, srv, cwd, "childagent", parent)
+	gotRaw := v2OK(t, srv, "GET", "/api/session/"+child, nil)
+	got, _ := jsonGet(gotRaw, "data", "parentID").(string)
+	if got != parent {
+		t.Fatalf("the child's parentID = %q, want %q — it is not a subagent of the parent", got, parent)
+	}
+
+	control := filepath.Join(cwd, "parent-wrote")
+	leak := filepath.Join(cwd, "child-wrote")
+
+	// The control: the parent agent allows the shell, so its command runs. Without
+	// this a green below could be the tool having never run at all.
+	v2Prompt2x(t, srv, parent, "TOOL:shell echo ok > "+control)
+	v2WaitIdle2x(t, srv, parent, 90*time.Second)
+	if _, err := os.Stat(control); err != nil {
+		t.Fatalf("the parent agent's allowed command did not run, so the child's denial below proves nothing: %v", err)
+	}
+
+	// The subagent's OWN agent denies the shell: the same kind of command must not
+	// run. If it does, the child ran under the parent's rules, not its own.
+	v2Prompt2x(t, srv, child, "TOOL:shell echo leak > "+leak)
+	v2WaitIdle2x(t, srv, child, 90*time.Second)
+	if _, err := os.Stat(leak); err == nil {
+		t.Fatalf("a subagent ran a command its OWN agent denies (%s): it ran under the parent's rules, not its own", leak)
+	}
+}
+
+// ---- 4. a relaunch clears a stored list and reads back (ruling condition 4) ----
+
+func TestV2Wire_ARelaunchClearsAStoredListAndReadsBack(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(v2RulesAgents(t)))
+	cwd := t.TempDir()
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "relaunch clears"})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	defer srv.teardown()
+
+	// A session that carries a stored list, as one from the 1.x line or an earlier
+	// create-body update would: the runtime keeps what a raw create sends it.
+	raw := v2OK(t, srv, "POST", "/api/session", map[string]any{
+		"title":    "stored rules",
+		"agent":    "parentagent",
+		"location": map[string]any{"directory": cwd},
+		"permissions": []any{
+			map[string]any{"action": "shell", "effect": "deny", "resource": "*"},
+		},
+	})
+	id, _ := jsonGet(raw, "data", "id").(string)
+	if id == "" {
+		t.Fatalf("the 2.x create returned no session id: %s", truncate(raw, 300))
+	}
+	if perms := v2SessionPermissions(t, srv, id); len(perms) == 0 {
+		t.Fatalf("the runtime dropped the stored list, so the relaunch clearing below is not exercised")
+	}
+
+	rec := &sessionRecord{ID: id, Cwd: cwd, Agent: "parentagent"}
+	if err := wire2ReapplyRules(ctx, d, srv, rec); err != nil {
+		t.Fatalf("the relaunch re-apply against the real 2.x server: %v", err)
+	}
+	if perms := v2SessionPermissions(t, srv, id); len(perms) != 0 {
+		t.Errorf("the relaunch left %d rule(s) stored on the session (%s); under option A the stored list must be cleared", len(perms), rulesText(perms))
+	}
 }

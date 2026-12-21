@@ -73,27 +73,54 @@ for rules the configuration denies.
   was seen twice in a small number of starts, so a hold that fails under heavier load is
   not excluded, which is the reason to send the rules on the create body.
 
-**Answer.** Send the rules in the create body *and* keep them in the configuration. The
-create body is the one that does not depend on the server's load order, and a
-`session.created` event echoes them back (`permissions`). The readiness signal for the
-configuration is the `agent.updated` event; reading `GET /api/agent/<id>` and finding
-the rule is the same fact asked by hand. `GET /api/info` answering says only that the
-HTTP server listens.
+**Answer (ruling on #697, option A).** Send **no** rule list in the session-create body.
+The measured stop condition below is decisive: a create-body list of the parent agent's
+rules made a subagent run under the *parent's* rules (the denied command ran in 4 of 4),
+while with **no** `permissions` in the body the child ran under its own agent's deny (0 of
+4). So the body carries no rules. The rules a session runs under are the ones the server
+resolves from its configuration for *that session's agent*; #696's start already waits for
+the configuration to load (the readiness-marker poll), so the load-order window the
+create-body list once guarded against is closed by that wait, not by the body.
+
+Before it creates, the driver *proves the rules are in force* rather than trusting the
+window it cannot see: it reads `GET /agent?location[directory]=<dir>` for the session's own
+directory and requires the start's own marker rule — the inert `permission.external_directory`
+deny #696 wrote — to appear in the rules of the session's own agent **and every other listed
+agent**, because any listed agent can become a subagent. If a listed agent never carries the
+marker by design, that is the stop condition on this issue: the driver refuses and reports,
+it does not skip the agent silently.
 
 Rule names are 2.x's own: `bash` is `shell`, `edit`, `read`, `webfetch`, `question`
 are as before, and a `deny` on a tool removes it from the model's tool list (the
 model is then told `No tool named "shell"`).
 
-**In the driver (part `rules`, #697).** The rules a session runs under are the ones the
-server resolved for *that session's agent*, read from `GET /api/agent` and sent as the
-create body's `permissions`; the answer echoes them, and a create whose answer holds
-different rules is refused rather than accepted. The reason is the measured one above: an
-allow in the create body beats an agent's deny, so copying the driver's own posture into
-the body (or accepting a body that silently dropped a rule) would run the session under a
-posture the operator did not choose. On a relaunch the same rules are re-resolved for the
-session's own agent and re-applied with `PATCH /api/session/{id}` `{permissions}` — that
-route is this part's assumption, not a row measured above; the report on #697 states it as
-the one question the measurement does not settle.
+**In the driver (part `rules`, #697).** A create sends no `permissions` at all. Before it,
+the driver runs the marker proof above and refuses the create when the agent list is
+unreadable or empty, when a *named* agent is not listed (matched by `id`, the runtime's own
+key — 2.6.6 lists the default as `id:"build"`, `name:"Build"`), or when the server wrote no
+marker. The default agent is the configuration's own default, and `build` only when the
+configuration names none. A create whose answer holds *any* stored rule list is refused: the
+runtime stores no rules the driver did not send, so a non-empty list means the server applied
+a posture the operator did not choose. On a relaunch the same proof runs, the session's
+stored list is cleared with `PATCH /api/session/{id}` `{"permissions":[]}` (measured: answers
+`204`), and the session is read back — the hook stops if any rule remains. That clearing of
+an old stored list and the read-back are the facts the probe did not measure; the gated test
+on #697 covers them, and the report states what remains unverified without the binary.
+
+**Landing review, 2026-12-21 — the create-body answer, and the ruling on it.** Measured on
+2.6.6 with a stub model provider and a parent agent that allows the shell against a child
+agent that denies it (the child started by the runtime's own `subagent` tool, 4 fresh servers
+per arm): a create-body list of the parent agent's rules let the denied command run in the
+child in **4 of 4**, and the child's stored list became the parent's; with **no**
+`permissions` in the create body the denied command ran in **0 of 4** and the child ran
+under its own agent's deny. A rule list in the create body therefore makes a subagent run
+under its parent's rules, not its own — the stop condition on this issue. The route and
+correctness facts below are settled regardless: the agent list takes the directory as
+`location[directory]`, a create names an agent by its `id` (2.6.6 lists the default as
+`id:"build"`, `name:"Build"`), and `PATCH /api/session/{id}` answers `204` and reads back.
+**The ruling is option A** — send no rule list in the create body, prove the marker is in
+force before the create, refuse a create whose answer holds a stored list, and clear the
+stored list on a relaunch — recorded on #697.
 
 ## 3. The mapping
 
@@ -313,8 +340,9 @@ The tests skip without the gate and a binary. They are Unix-only (`//go:build un
 
 - The probe adds no code to the service and no dependency; CI never runs it.
 - The `launch` part starts from this table: the flags, the readiness route, the file
-  watcher variable, the credential route, and the rule that permissions ride on the create
-  body.
+  watcher variable, the credential route, and the rule that a create sends **no** rule list
+  (the marker proof stands in for the load-order window the create body once carried).
 - Building 2.x support is not scheduled by this page; speed does not decide it (the owner
-  on #666). What would stop it: unsafe permission rules (not seen with the rules on the
-  create body) or lost session data (not seen on the session tried).
+  on #666). What would stop it: unsafe permission rules (a rule list on the create body did
+  let a subagent run under its parent's rules — the stop condition the ruling on #697 fixes
+  by sending none) or lost session data (not seen on the session tried).
