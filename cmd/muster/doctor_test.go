@@ -78,11 +78,23 @@ func testGetenv(vars map[string]string) func(string) string {
 func testDoctorEnv(vars map[string]string) doctorEnv {
 	return doctorEnv{
 		Getenv:   testGetenv(vars),
+		Environ:  func() []string { return envList(vars) },
 		Skip:     map[string]bool{},
 		Timeout:  2 * time.Second,
 		HTTP:     &http.Client{Timeout: 2 * time.Second},
 		LookPath: func(string) (string, error) { return "tmux", nil },
 	}
+}
+
+// envList renders vars as NAME=value for env.overrides, so a test's environment
+// is exactly what the test named rather than whatever the machine the suite runs
+// on happens to hold.
+func envList(vars map[string]string) []string {
+	out := make([]string, 0, len(vars))
+	for k, v := range vars {
+		out = append(out, k+"="+v)
+	}
+	return out
 }
 
 func rowByID(t *testing.T, rows []doctorRow, id string) doctorRow {
@@ -824,6 +836,41 @@ func TestDoctorOpencodeServersRow(t *testing.T) {
 	rows := runChecks(context.Background(), env)
 	if row := rowByID(t, rows, "runtime.opencode.servers"); row.Status != statusWarn || !strings.Contains(row.Detail, "4242") {
 		t.Errorf("through runChecks: %+v", row)
+	}
+}
+
+// muster #678: a doctor run by a user who cannot read the service's state
+// directory must not pass without having looked. The state directory is mode
+// 0700, so from another user the stat of it is "permission denied", not "does
+// not exist"; an unenterable parent stands in, and the row must say it could not
+// tell. Before the fix ownerUIDOfRoot fell back to the caller's own uid, the
+// scan skipped every server of the real owner, and the row passed.
+func TestDoctorOpencodeServersRowUnreadableOwner(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("the process scan reads the environment of another process, which only macOS and Linux offer")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root traverses a directory whatever its mode")
+	}
+	parent := t.TempDir()
+	state := filepath.Join(parent, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+	row := checkOpencodeServers(true, state, opencode.OrphanServers)
+	if row.Status == statusPass {
+		t.Fatalf("row = %+v, want not a pass: the owner could not be read", row)
+	}
+	if row.Status != statusUnknown {
+		t.Errorf("row = %+v, want unknown", row)
+	}
+	if strings.Contains(row.Summary+row.Detail, state) {
+		t.Errorf("row names a directory: %+v", row)
 	}
 }
 

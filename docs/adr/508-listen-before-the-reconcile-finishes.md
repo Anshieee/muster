@@ -3,6 +3,11 @@
 **Issue:** #508
 **Status:** decided
 
+> **Amended by #679:** the trust-seed startup pass is no longer one of the fixed
+> steps before the listeners open. A pass a wedged filesystem made slow held the
+> port closed, so it now runs in its own background goroutine, launched as soon
+> as the listeners bind, beside the reconcile below.
+
 ## Context
 
 On a machine with about a hundred terminal sessions, start-up opened its listeners
@@ -19,10 +24,11 @@ step used the time.
 
 ## Decision
 
-1. **Listen first.** The fixed steps (trust-seed pass, opencode first attempt, peers,
-   the mux) run as before, then the listeners open, then one background goroutine
-   runs the reconcile, the delivery-lane pass it decides, the modules and the sweep,
-   in the order they always ran. Time to listening is the fixed steps only.
+1. **Listen first.** The fixed steps (the opencode first attempt, peers, the mux)
+   run as before, then the listeners open, then background goroutines run the
+   reconcile — the delivery-lane pass it decides, the modules and the sweep, in
+   the order they always ran — and, since #679, the trust-seed startup pass that
+   used to be one of those fixed steps. Time to listening is the fixed steps only.
 
 2. **F30 is kept by ordering, on purpose.** An ordinary read records the live set, so
    a client's read served before the reconcile finishes would make the reconcile
@@ -73,5 +79,8 @@ step used the time.
 - A name drift seen in the window is repaired on the first read after it.
 - `StartDeliveryModules` starts nothing once the host is stopped, and shutdown waits
   up to 5 s for the startup goroutine, since start-up can now still be running at stop.
+- The trust-seed startup pass runs in its own goroutine that shutdown does not wait
+  for (#679), the same as its interval loop: process exit releases it, and its state
+  write is atomic, so a pass cut off mid-write leaves only a temp file.
 - Not done: the start-time read is still a full capture of every pane; attributing the
   time inside a cold listing waits on the `phase.list.*` fields from a real restart.

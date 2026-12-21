@@ -161,10 +161,12 @@ func (d *Driver) sweepOrphans() {
 // names has none. The one false positive is a create in flight — its server is
 // up a moment before its record is written.
 //
-// uninspected counts servers that look like ours but could not be inspected
-// (another user's, or unreadable): a count of zero from a doctor run as someone
-// else is not an answer. err is ErrScanUnsupported where the platform cannot
-// list processes.
+// uninspected counts servers of the state directory's owner that could not be
+// inspected (their environment could not be read): a count of zero from a doctor
+// run as someone else is not an answer. A process of another user is not counted
+// (muster #678), and a directory whose owner cannot be read at all returns an
+// error rather than an empty list, so such a run never passes silently. err is
+// ErrScanUnsupported where the platform cannot list processes.
 func OrphanServers(stateDir string) (pids []int, uninspected int, err error) {
 	storeDir, root := stateLayout(stateDir)
 	found, uninspected, err := scanServers(root)
