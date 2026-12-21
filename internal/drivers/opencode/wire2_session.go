@@ -34,6 +34,11 @@ import (
 // because the rules that ride on its body are that part's. The catalog, the
 // transcript, the permission and question routes move on 2.x too, but they are
 // separate parts and are not this table's job.
+//
+// The sessions part (#698) also owns childrenRunning here: 2.x's status map is
+// read by parking and by every state read, and the parent of a running sub-task
+// is absent from it, so the correction has to live beside the translation that
+// produces the map rather than in one caller.
 
 // wire2Route is one 1.x route's translation: how the request goes out (toRequest)
 // and how the answer comes back (fromResponse). fromResponse is nil for a route
@@ -271,6 +276,43 @@ func wire2ActiveToStatus(body []byte) ([]byte, error) {
 		out[id] = map[string]any{"type": typ}
 	}
 	return json.Marshal(out)
+}
+
+// childrenRunning reports whether session id owns a sub-task's session that is
+// running right now (muster #698, docs/adr/575).
+//
+// In this runtime a delegated sub-task is a session of its own whose parentID is
+// the session that delegated it (muster #531). 2.x's active map lists only the
+// RUNNING sessions, and it names the child and not the parent: a parent whose own
+// turn has ended but whose subagent still runs is therefore ABSENT from the map,
+// where absence means idle. Left at that, the parent reads idle and is parked
+// while the subagent it owns is still working.
+//
+// The record's kid map (recordchild.go) says which session a sub-task's is, but
+// it is filled LAZILY — only once a record read has reached the call — so it
+// cannot be the only thing a parking decision rests on. When it does not know a
+// running session, isolated mode still settles it: there a server serves ONE
+// session's tree, so any other running session on it is a child of id. In shared
+// mode, where one server serves every session, only the kid map can tell a child
+// from an unrelated session, and a running session it does not know is not read
+// as one. m is the status map read for the server id lives on, which the caller
+// has in hand (idleNow in park.go, readState in ops.go).
+func (d *Driver) childrenRunning(m statusMap, id string) bool {
+	for rid, ws := range m {
+		if rid == id || ws.Type == "idle" {
+			continue
+		}
+		if root, moved := d.kids.root(rid); moved {
+			if root == id {
+				return true
+			}
+			continue
+		}
+		if d.shared == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // splitPath splits a request path into its path and its parsed query.
