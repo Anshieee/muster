@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -119,6 +120,132 @@ func TestWire2ReadinessMarker_RefusesAMissingConfig(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := writeWire2ReadinessMarker(dir); err == nil {
 		t.Fatal("writeWire2ReadinessMarker accepted a missing config")
+	}
+}
+
+// The marker step must add one rule without re-serializing the file: in a
+// permission map the order is the meaning (the runtime lets the last match win),
+// so a decode-into-map round trip would sort an operator's rules and turn a
+// written deny into an allow. muster #696 round 3.
+
+// memberValue is the raw value of key in the JSON object raw.
+func memberValue(t *testing.T, raw []byte, key string) json.RawMessage {
+	t.Helper()
+	ms, err := decodeObject(raw)
+	if err != nil {
+		t.Fatalf("reading %q: %v", key, err)
+	}
+	for _, m := range ms {
+		if m.key == key {
+			return m.value
+		}
+	}
+	t.Fatalf("%q not found in %s", key, raw)
+	return nil
+}
+
+// memberKeys are the keys of the JSON object raw, in the order written.
+func memberKeys(t *testing.T, raw []byte) []string {
+	t.Helper()
+	ms, err := decodeObject(raw)
+	if err != nil {
+		t.Fatalf("reading object: %v", err)
+	}
+	keys := make([]string, len(ms))
+	for i, m := range ms {
+		keys[i] = m.key
+	}
+	return keys
+}
+
+// markerTestConfig is a session config whose agent rules and external_directory
+// list are both written in an order a map round trip would reverse: "git push *"
+// before "*" (alphabetically "*" comes first).
+const markerTestConfig = `{"agent":{"build":{"permission":{"bash":{"git push *":"allow","*":"deny"}}}},"permission":{"external_directory":{"/kept/*":"allow","*":"deny"}}}`
+
+func TestWire2ReadinessMarker_KeepsTheOrderOfEveryRule(t *testing.T) {
+	dir := t.TempDir()
+	writeBaseConfig(t, dir, markerTestConfig)
+
+	token, err := writeWire2ReadinessMarker(dir)
+	if err != nil {
+		t.Fatalf("writeWire2ReadinessMarker: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		t.Fatalf("reading the config: %v", err)
+	}
+
+	// The agent's own rules keep the order and the text the operator wrote: this
+	// is the deny the defect flipped into an allow.
+	bash := memberValue(t, memberValue(t, memberValue(t, memberValue(t, raw, "agent"), "build"), "permission"), "bash")
+	if got, want := memberKeys(t, bash), []string{"git push *", "*"}; !slices.Equal(got, want) {
+		t.Errorf("the agent's bash rules are %v, want %v — a re-encode would sort them", got, want)
+	}
+	// The external_directory list keeps its order too, with the marker appended.
+	ext := memberValue(t, memberValue(t, raw, "permission"), "external_directory")
+	if got, want := memberKeys(t, ext), []string{"/kept/*", "*", wire2MarkerPattern(token)}; !slices.Equal(got, want) {
+		t.Errorf("external_directory = %v, want %v", got, want)
+	}
+	if v := string(memberValue(t, ext, wire2MarkerPattern(token))); v != `"deny"` {
+		t.Errorf("marker value = %s, want \"deny\"", v)
+	}
+}
+
+func TestWire2ReadinessMarker_NoExternalDirectoryKeepsTheRulesBeforeIt(t *testing.T) {
+	dir := t.TempDir()
+	writeBaseConfig(t, dir, `{"permission":{"bash":{"git push *":"allow","*":"deny"}}}`)
+
+	token, err := writeWire2ReadinessMarker(dir)
+	if err != nil {
+		t.Fatalf("writeWire2ReadinessMarker: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		t.Fatalf("reading the config: %v", err)
+	}
+
+	perm := memberValue(t, raw, "permission")
+	// The block is created after the members already there, and its rules are the
+	// marker alone.
+	if got, want := memberKeys(t, perm), []string{"bash", "external_directory"}; !slices.Equal(got, want) {
+		t.Fatalf("permission members = %v, want %v", got, want)
+	}
+	if got, want := memberKeys(t, memberValue(t, perm, "bash")), []string{"git push *", "*"}; !slices.Equal(got, want) {
+		t.Errorf("bash rules = %v, want %v", got, want)
+	}
+	if got, want := memberKeys(t, memberValue(t, perm, "external_directory")), []string{wire2MarkerPattern(token)}; !slices.Equal(got, want) {
+		t.Errorf("external_directory = %v, want only the marker", got)
+	}
+}
+
+func TestWire2ReadinessMarker_NoPermissionBlockKeepsTheAgentRules(t *testing.T) {
+	dir := t.TempDir()
+	writeBaseConfig(t, dir, `{"agent":{"build":{"permission":{"bash":{"git push *":"allow","*":"deny"}}}}}`)
+
+	token, err := writeWire2ReadinessMarker(dir)
+	if err != nil {
+		t.Fatalf("writeWire2ReadinessMarker: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		t.Fatalf("reading the config: %v", err)
+	}
+
+	// The permission block is created, and the agent's rules are untouched.
+	perm := memberValue(t, raw, "permission")
+	if got, want := memberKeys(t, perm), []string{"external_directory"}; !slices.Equal(got, want) {
+		t.Errorf("permission members = %v, want %v", got, want)
+	}
+	if got, want := memberKeys(t, memberValue(t, perm, "external_directory")), []string{wire2MarkerPattern(token)}; !slices.Equal(got, want) {
+		t.Errorf("external_directory = %v, want only the marker", got)
+	}
+	bash := memberValue(t, memberValue(t, memberValue(t, raw, "agent"), "build"), "permission")
+	if got, want := memberKeys(t, bash), []string{"bash"}; !slices.Equal(got, want) {
+		t.Errorf("the agent's permission members = %v, want %v", got, want)
+	}
+	if got, want := memberKeys(t, memberValue(t, bash, "bash")), []string{"git push *", "*"}; !slices.Equal(got, want) {
+		t.Errorf("the agent's bash rules = %v, want %v", got, want)
 	}
 }
 

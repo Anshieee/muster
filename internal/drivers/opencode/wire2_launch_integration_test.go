@@ -311,6 +311,37 @@ func v2Array(raw []byte) []any {
 	return nil
 }
 
+// agentPermissions is the `permissions` list of the agent named name in a GET
+// /api/agent answer, in the order the runtime holds it.
+func agentPermissions(t *testing.T, raw []byte, name string) []any {
+	t.Helper()
+	for _, e := range v2Array(raw) {
+		m, ok := e.(map[string]any)
+		if !ok || m["name"] != name {
+			continue
+		}
+		perms, _ := m["permissions"].([]any)
+		return perms
+	}
+	t.Fatalf("agent %q is not in the runtime's list; the marker step may have lost it", name)
+	return nil
+}
+
+// permissionIndex is the position of the rule with this action, effect and
+// resource in a `permissions` list, or -1.
+func permissionIndex(perms []any, action, effect, resource string) int {
+	for i, e := range perms {
+		m, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["action"] == action && m["effect"] == effect && m["resource"] == resource {
+			return i
+		}
+	}
+	return -1
+}
+
 // v2WriteAdoptableRecord stores the record a restart would read: the session's id
 // and directory, and the process serving it now. A start that made the directory
 // fresh leaves persisted false, so the test sets it as a create does once it has
@@ -892,5 +923,44 @@ func TestV2Wire_NoToolProcessSurvivesAStop(t *testing.T) {
 		if v2Alive(marker) {
 			t.Errorf("the %s process outlived the server (%s)", name, marker)
 		}
+	}
+}
+
+// ---- 14. an operator's permission order survives the readiness marker --------
+
+// Adding the readiness marker must not reorder the session's own configuration.
+// In a permission map the order is the meaning — the runtime lets the last match
+// win — so a sorted round trip would read an operator's
+// `{"git push *":"allow","*":"deny"}` back with the deny first and the allow
+// last, turning a forbidden push into an allowed one. The runtime reports the
+// resolved rules under `permissions`, as `{action,effect,resource}` triples;
+// this checks the `git push *` allow is still before the `*` deny. muster #696
+// round 3.
+func TestV2Wire_OperatorAgentPermissionOrderSurvivesTheMarker(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// "git push *" before "*": the reverse of their alphabetical order, so a
+	// re-encode through a Go map would swap them.
+	agents := writeAgentsFile(t, `{"agent":{"painter":{"description":"paints","mode":"primary","permission":{"bash":{"git push *":"allow","*":"deny"}}}}}`)
+	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(agents))
+	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "permission order"})
+	if err != nil {
+		t.Fatalf("startSessionServer: %v", err)
+	}
+	defer srv.teardown()
+
+	perms := agentPermissions(t, v2OK(t, srv, "GET", "/api/agent", nil), "painter")
+	allow := permissionIndex(perms, "shell", "allow", "git push *")
+	deny := permissionIndex(perms, "shell", "deny", "*")
+	if allow < 0 {
+		t.Fatalf("the agent's `git push *` allow rule is not in the runtime's list: %v", perms)
+	}
+	if deny < 0 {
+		t.Fatalf("the agent's `*` deny rule is not in the runtime's list: %v", perms)
+	}
+	if allow > deny {
+		t.Errorf("the `shell *` deny rule (at %d) comes before the `shell git push *` allow rule (at %d): the readiness marker reordered the agent's permission map, and the last match wins, so this grants the push the operator refused", deny, allow)
 	}
 }

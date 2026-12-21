@@ -75,29 +75,113 @@ func writeWire2ReadinessMarker(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("opencode: reading the session's config for the readiness marker: %w", err)
 	}
-	var cfg map[string]any
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return "", fmt.Errorf("opencode: the session's config is not the one this driver wrote: %w", err)
-	}
-	perm, _ := cfg["permission"].(map[string]any)
-	if perm == nil {
-		perm = map[string]any{}
-		cfg["permission"] = perm
-	}
-	ext, _ := perm["external_directory"].(map[string]any)
-	if ext == nil {
-		ext = map[string]any{}
-		perm["external_directory"] = ext
-	}
-	ext[wire2MarkerPattern(token)] = "deny"
-	out, err := json.MarshalIndent(cfg, "", "  ")
+	out, err := wire2ConfigWithMarker(raw, token)
 	if err != nil {
-		return "", fmt.Errorf("opencode: encoding the session's config with the readiness marker: %w", err)
+		return "", fmt.Errorf("opencode: the session's config is not the one this driver wrote: %w", err)
 	}
 	if err := privfs.WriteFile(path, append(out, '\n')); err != nil {
 		return "", fmt.Errorf("opencode: writing the session's config with the readiness marker: %w", err)
 	}
 	return token, nil
+}
+
+// wire2ConfigWithMarker returns the session's configuration with the marker rule
+// added to `permission.external_directory`, keeping the order and the text of
+// every member already in it.
+//
+// It edits level by level with decodeObject (top, permission,
+// external_directory) and carries every other member as the raw bytes it was
+// read with. It must not decode into a map[string]any and encode again: that
+// sorts every object's keys, and in a permission map the order is the meaning —
+// the runtime lets the last match win, so an operator's
+// `{"git push *":"allow","*":"deny"}` would come back reordered and inverted
+// (muster #696 round 3). The marker is appended as the last `external_directory`
+// entry, after every rule already there.
+func wire2ConfigWithMarker(raw []byte, token string) ([]byte, error) {
+	top, err := decodeObject(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	permAt := memberIndex(top, "permission")
+	var perm []member
+	if permAt >= 0 {
+		if perm, err = decodeObject(top[permAt].value); err != nil {
+			return nil, err
+		}
+	}
+
+	extAt := memberIndex(perm, "external_directory")
+	var ext []member
+	if extAt >= 0 {
+		if ext, err = decodeObject(perm[extAt].value); err != nil {
+			return nil, err
+		}
+	}
+	ext = append(ext, member{key: wire2MarkerPattern(token), value: json.RawMessage(`"deny"`)})
+	extRaw, err := encodeOrderedObject(ext)
+	if err != nil {
+		return nil, err
+	}
+	perm = setMember(perm, extAt, "external_directory", extRaw)
+
+	permRaw, err := encodeOrderedObject(perm)
+	if err != nil {
+		return nil, err
+	}
+	top = setMember(top, permAt, "permission", permRaw)
+
+	return encodeOrderedObject(top)
+}
+
+// memberIndex is the position of key in members, or -1 when it is absent.
+func memberIndex(members []member, key string) int {
+	for i, m := range members {
+		if m.key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// setMember replaces the value of members[at] when at is a real position, and
+// otherwise appends a new member with that key and value.
+func setMember(members []member, at int, key string, value json.RawMessage) []member {
+	if at >= 0 {
+		members[at].value = value
+		return members
+	}
+	return append(members, member{key: key, value: value})
+}
+
+// encodeOrderedObject writes members as one JSON object in the order given, each
+// value as the bytes it already carries. json.Marshal* would sort an object's
+// keys, which is exactly what must not happen to a permission map.
+func encodeOrderedObject(members []member) ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, m := range members {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		k, err := json.Marshal(m.key)
+		if err != nil {
+			return nil, err
+		}
+		b.Write(k)
+		b.WriteByte(':')
+		if len(m.value) == 0 {
+			b.WriteString("null")
+			continue
+		}
+		b.Write(m.value)
+	}
+	b.WriteByte('}')
+	var out bytes.Buffer
+	if err := json.Indent(&out, b.Bytes(), "", "  "); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // wire2AgentRoute is where the runtime says what its agents hold (docs/adr/575:
