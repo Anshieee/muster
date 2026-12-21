@@ -485,40 +485,54 @@ func (f *busFeed) gap(cause error) {
 	}
 }
 
-// dispatch parses one event of the connection and hands it to every follower.
-// What it does for the SERVER is done once, here: what the driver has read of the
-// server is the server's, not any subscription's.
+// dispatch decodes one event of the connection, translates it into the 1.x
+// events the rest of the driver reads when the server speaks 2.x (wire2_event.go,
+// muster #700) and hands each to every follower. What it does for the SERVER is
+// done once, here: what the driver has read of the server is the server's, not any
+// subscription's.
 func (f *busFeed) dispatch(data []byte) {
-	ev, ok := parseBusEvent(data)
+	evs, ok := busEvents(f.srv.wire, data)
 	if !ok {
 		return
 	}
 	srv, d := f.srv, f.d
 	d.noteLive(srv) // muster #583: a runtime that writes events is not one that answers nothing
-	// muster #626, corrected by #680: what the bus said about an assistant message the
-	// runtime announced, kept with the server so a replacement can name what was
-	// measured. An open message is not proof a model request is out, so it no longer
-	// tells a long model request from a hang.
-	srv.upstream.observe(ev.Type, ev.Properties, d.now())
-	// muster #419: first, so reads a follower makes at once see the change.
-	if busEventMovesRecord(ev.Type) {
-		srv.status.recordMoved() // muster #558
-	}
-	if busEventDrops(ev.Type) {
-		srv.status.invalidate()
+	now := d.now()
+	moved, dropped := false, false
+	for _, ev := range evs {
+		// muster #626, corrected by #680: what the bus said about an assistant message the
+		// runtime announced, kept with the server so a replacement can name what was
+		// measured. An open message is not proof a model request is out, so it no longer
+		// tells a long model request from a hang.
+		srv.upstream.observe(ev.Type, ev.Properties, now)
+		// muster #419: first, so reads a follower makes at once see the change.
+		moved = moved || busEventMovesRecord(ev.Type)
 		// muster #421: the same events mean the session is doing something. Heartbeats
 		// and the connection notice are not among them: a stream the service keeps
 		// open would otherwise keep every server awake for ever.
-		srv.touch(d.now())
+		dropped = dropped || busEventDrops(ev.Type)
+	}
+	if moved {
+		srv.status.recordMoved() // muster #558
+	}
+	if dropped {
+		srv.status.invalidate()
+		srv.touch(now)
 	}
 
 	f.mu.Lock()
 	var slow []*busTap
+	// One 1.x event is one item; a 2.x event that translates into none is dropped
+	// whole, and one that translates into several is the several it named.
+tap:
 	for _, t := range f.taps {
-		select {
-		case t.q <- tapItem{ev: ev}:
-		default:
-			slow = append(slow, t)
+		for _, ev := range evs {
+			select {
+			case t.q <- tapItem{ev: ev}:
+			default:
+				slow = append(slow, t)
+				continue tap
+			}
 		}
 	}
 	f.mu.Unlock()
