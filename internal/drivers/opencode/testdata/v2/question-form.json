@@ -1,0 +1,638 @@
+{
+  "case": "question-form",
+  "binary": "2.6.6",
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "body": {
+        "model": {
+          "id": "m",
+          "providerID": "stub"
+        },
+        "title": "probe"
+      },
+      "status": 200,
+      "response": {
+        "data": {
+          "cost": 0,
+          "id": "\u003cses#1\u003e",
+          "location": "\u003cvolatile\u003e",
+          "model": {
+            "id": "m",
+            "providerID": "stub",
+            "variant": "default"
+          },
+          "projectID": "\u003cvolatile\u003e",
+          "time": {
+            "created": 0,
+            "updated": 0
+          },
+          "title": "probe",
+          "tokens": {
+            "cache": {
+              "read": 0,
+              "write": 0
+            },
+            "input": 0,
+            "output": 0,
+            "reasoning": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/\u003cses#1\u003e/prompt",
+      "body": {
+        "text": "TOOL:question {\"questions\":[{\"question\":\"Pick one\",\"header\":\"H\",\"options\":[{\"label\":\"A\",\"description\":\"a\"},{\"label\":\"B\",\"description\":\"b\"}]}]}"
+      },
+      "status": 200,
+      "response": {
+        "data": {
+          "delivery": "steer",
+          "id": "\u003cmsg#1\u003e",
+          "payload": {
+            "text": "TOOL:question {\"questions\":[{\"question\":\"Pick one\",\"header\":\"H\",\"options\":[{\"label\":\"A\",\"description\":\"a\"},{\"label\":\"B\",\"description\":\"b\"}]}]}"
+          },
+          "sessionID": "\u003cses#1\u003e",
+          "time": {
+            "created": 0
+          },
+          "type": "user"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/\u003cses#1\u003e/form",
+      "status": 200,
+      "response": {
+        "data": [
+          {
+            "fields": [
+              {
+                "custom": true,
+                "description": "Pick one",
+                "key": "q0",
+                "options": [
+                  {
+                    "description": "a",
+                    "label": "A",
+                    "value": "A"
+                  },
+                  {
+                    "description": "b",
+                    "label": "B",
+                    "value": "B"
+                  }
+                ],
+                "title": "H",
+                "type": "string"
+              }
+            ],
+            "id": "\u003cfrm#1\u003e",
+            "metadata": {
+              "kind": "question",
+              "tool": {
+                "id": "\u003ccall#1\u003e",
+                "messageID": "\u003cmsg#2\u003e"
+              }
+            },
+            "sessionID": "\u003cses#1\u003e",
+            "title": "Questions"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/form",
+      "status": 200,
+      "response": {
+        "data": [
+          {
+            "fields": [
+              {
+                "custom": true,
+                "description": "Pick one",
+                "key": "q0",
+                "options": [
+                  {
+                    "description": "a",
+                    "label": "A",
+                    "value": "A"
+                  },
+                  {
+                    "description": "b",
+                    "label": "B",
+                    "value": "B"
+                  }
+                ],
+                "title": "H",
+                "type": "string"
+              }
+            ],
+            "id": "\u003cfrm#1\u003e",
+            "metadata": {
+              "kind": "question",
+              "tool": {
+                "id": "\u003ccall#1\u003e",
+                "messageID": "\u003cmsg#2\u003e"
+              }
+            },
+            "sessionID": "\u003cses#1\u003e",
+            "title": "Questions"
+          }
+        ],
+        "location": "\u003cvolatile\u003e"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/active",
+      "status": 200,
+      "response": {
+        "data": {
+          "\u003cses#1\u003e": {
+            "type": "running"
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/\u003cses#1\u003e/form/\u003cfrm#1\u003e/reply",
+      "body": {
+        "answer": {
+          "q0": "A"
+        }
+      },
+      "status": 204
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/\u003cses#1\u003e/message",
+      "status": 200,
+      "response": {
+        "cursor": "\u003cvolatile\u003e",
+        "data": [
+          {
+            "id": "\u003cmsg#3\u003e",
+            "outcome": "succeeded",
+            "time": {
+              "created": 0
+            },
+            "type": "idle"
+          },
+          {
+            "agent": "build",
+            "content": [
+              {
+                "text": "done ok",
+                "type": "text"
+              }
+            ],
+            "cost": 0,
+            "finish": "stop",
+            "id": "\u003cmsg#4\u003e",
+            "model": {
+              "id": "m",
+              "providerID": "stub",
+              "variant": "default"
+            },
+            "rawFinish": "stop",
+            "time": {
+              "completed": 0,
+              "created": 0,
+              "firstToken": 0,
+              "streamed": 0
+            },
+            "tokens": {
+              "cache": {
+                "read": 0,
+                "write": 0
+              },
+              "input": 10,
+              "output": 5,
+              "reasoning": 0
+            },
+            "type": "assistant"
+          },
+          {
+            "agent": "build",
+            "content": [
+              {
+                "executed": false,
+                "id": "\u003ccall#1\u003e",
+                "name": "question",
+                "state": {
+                  "content": [
+                    {
+                      "text": "User has answered your questions: \"Pick one\"=\"A\". You can now continue with the user's answers in mind.",
+                      "type": "text"
+                    }
+                  ],
+                  "input": {
+                    "questions": [
+                      {
+                        "header": "H",
+                        "options": [
+                          {
+                            "description": "a",
+                            "label": "A"
+                          },
+                          {
+                            "description": "b",
+                            "label": "B"
+                          }
+                        ],
+                        "question": "Pick one"
+                      }
+                    ]
+                  },
+                  "metadata": {
+                    "answers": [
+                      [
+                        "A"
+                      ]
+                    ],
+                    "truncated": false
+                  },
+                  "status": "completed"
+                },
+                "time": {
+                  "completed": 0,
+                  "created": 0,
+                  "ran": 0
+                },
+                "type": "tool"
+              }
+            ],
+            "cost": 0,
+            "finish": "tool-calls",
+            "id": "\u003cmsg#2\u003e",
+            "model": {
+              "id": "m",
+              "providerID": "stub",
+              "variant": "default"
+            },
+            "rawFinish": "tool_calls",
+            "time": {
+              "completed": 0,
+              "created": 0,
+              "firstToken": 0,
+              "streamed": 0
+            },
+            "tokens": {
+              "cache": {
+                "read": 0,
+                "write": 0
+              },
+              "input": 10,
+              "output": 5,
+              "reasoning": 0
+            },
+            "type": "assistant"
+          },
+          {
+            "id": "\u003cmsg#1\u003e",
+            "text": "TOOL:question {\"questions\":[{\"question\":\"Pick one\",\"header\":\"H\",\"options\":[{\"label\":\"A\",\"description\":\"a\"},{\"label\":\"B\",\"description\":\"b\"}]}]}",
+            "time": {
+              "created": 0
+            },
+            "type": "user"
+          }
+        ]
+      }
+    }
+  ],
+  "events": [
+    {
+      "data": {
+        "location": "\u003cvolatile\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub"
+        },
+        "projectID": "\u003cvolatile\u003e",
+        "sessionID": "\u003cses#1\u003e",
+        "slug": "\u003cvolatile\u003e",
+        "subpath": "",
+        "title": "probe",
+        "version": "\u003cversion\u003e"
+      },
+      "type": "session.created"
+    },
+    {
+      "data": {
+        "inboxID": "\u003cmsg#1\u003e",
+        "item": {
+          "delivery": "steer",
+          "payload": {
+            "text": "TOOL:question {\"questions\":[{\"question\":\"Pick one\",\"header\":\"H\",\"options\":[{\"label\":\"A\",\"description\":\"a\"},{\"label\":\"B\",\"description\":\"b\"}]}]}"
+          },
+          "type": "user"
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.inbox.enqueued"
+    },
+    {
+      "data": {
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.execution.started"
+    },
+    {
+      "data": {
+        "inboxID": "\u003cmsg#1\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.inbox.delivered"
+    },
+    {
+      "data": {
+        "agent": "build",
+        "assistantMessageID": "\u003cmsg#2\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub",
+          "variant": "default"
+        },
+        "sessionID": "\u003cses#1\u003e",
+        "started": 0
+      },
+      "type": "session.step.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#2\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.first-token"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#2\u003e",
+        "id": "\u003ccall#1\u003e",
+        "name": "question",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.tool.input.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#2\u003e",
+        "id": "\u003ccall#1\u003e",
+        "sessionID": "\u003cses#1\u003e",
+        "text": "{\"questions\":[{\"header\":\"H\",\"options\":[{\"description\":\"a\",\"label\":\"A\"},{\"description\":\"b\",\"label\":\"B\"}],\"question\":\"Pick one\"}]}"
+      },
+      "type": "session.tool.input.ended"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#2\u003e",
+        "executed": false,
+        "id": "\u003ccall#1\u003e",
+        "input": {
+          "questions": [
+            {
+              "header": "H",
+              "options": [
+                {
+                  "description": "a",
+                  "label": "A"
+                },
+                {
+                  "description": "b",
+                  "label": "B"
+                }
+              ],
+              "question": "Pick one"
+            }
+          ]
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.tool.called"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#2\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.streamed"
+    },
+    {
+      "data": {
+        "form": {
+          "fields": [
+            {
+              "custom": true,
+              "description": "Pick one",
+              "key": "q0",
+              "options": [
+                {
+                  "description": "a",
+                  "label": "A",
+                  "value": "A"
+                },
+                {
+                  "description": "b",
+                  "label": "B",
+                  "value": "B"
+                }
+              ],
+              "title": "H",
+              "type": "string"
+            }
+          ],
+          "id": "\u003cfrm#1\u003e",
+          "metadata": {
+            "kind": "question",
+            "tool": {
+              "id": "\u003ccall#1\u003e",
+              "messageID": "\u003cmsg#2\u003e"
+            }
+          },
+          "sessionID": "\u003cses#1\u003e",
+          "title": "Questions"
+        }
+      },
+      "type": "form.created"
+    },
+    {
+      "data": {
+        "answer": {
+          "q0": "A"
+        },
+        "id": "\u003cfrm#1\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "form.replied"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#2\u003e",
+        "content": [
+          {
+            "text": "User has answered your questions: \"Pick one\"=\"A\". You can now continue with the user's answers in mind.",
+            "type": "text"
+          }
+        ],
+        "executed": false,
+        "id": "\u003ccall#1\u003e",
+        "metadata": {
+          "answers": [
+            [
+              "A"
+            ]
+          ],
+          "truncated": false
+        },
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.tool.success"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#2\u003e",
+        "cost": 0,
+        "finish": "tool-calls",
+        "rawFinish": "tool_calls",
+        "sessionID": "\u003cses#1\u003e",
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 10,
+          "output": 5,
+          "reasoning": 0
+        }
+      },
+      "type": "session.step.ended"
+    },
+    {
+      "data": {
+        "cost": 0,
+        "sessionID": "\u003cses#1\u003e",
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 10,
+          "output": 5,
+          "reasoning": 0
+        }
+      },
+      "type": "session.usage.updated"
+    },
+    {
+      "data": {
+        "agent": "build",
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "model": {
+          "id": "m",
+          "providerID": "stub",
+          "variant": "default"
+        },
+        "sessionID": "\u003cses#1\u003e",
+        "started": 0
+      },
+      "type": "session.step.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.first-token"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.text.started"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "delta": "done",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.text.delta"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "delta": " ok",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.text.delta"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "ordinal": 0,
+        "sessionID": "\u003cses#1\u003e",
+        "text": "done ok"
+      },
+      "type": "session.text.ended"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.step.streamed"
+    },
+    {
+      "data": {
+        "assistantMessageID": "\u003cmsg#4\u003e",
+        "cost": 0,
+        "finish": "stop",
+        "rawFinish": "stop",
+        "sessionID": "\u003cses#1\u003e",
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 10,
+          "output": 5,
+          "reasoning": 0
+        }
+      },
+      "type": "session.step.ended"
+    },
+    {
+      "data": {
+        "cost": 0,
+        "sessionID": "\u003cses#1\u003e",
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 20,
+          "output": 10,
+          "reasoning": 0
+        }
+      },
+      "type": "session.usage.updated"
+    },
+    {
+      "data": {
+        "sessionID": "\u003cses#1\u003e"
+      },
+      "type": "session.execution.succeeded"
+    }
+  ]
+}
