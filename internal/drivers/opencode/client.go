@@ -110,6 +110,14 @@ type wireMessageInfo struct {
 	// Empty is a runtime that does not name it, which is "no evidence", not "none".
 	Agent string `json:"agent"`
 
+	// Variant is the reasoning effort (the model's `variant`) a message ran with,
+	// as the runtime resolved it (muster #657). On an assistant message it is the
+	// effort the turn RAN at — the record that lets an effort pin resolve, since
+	// the create response only echoes whatever variant it was given, including one
+	// it cannot run. Empty is a runtime that does not name it, which is "no
+	// evidence", not "none".
+	Variant string `json:"variant"`
+
 	// Cost and Tokens are the runtime's own account of what the message spent
 	// (muster #285). Pointers: absent on the wire is "the runtime said nothing",
 	// which usage.go keeps apart from a reported zero. For a message that took

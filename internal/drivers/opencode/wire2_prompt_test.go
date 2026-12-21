@@ -139,7 +139,7 @@ func TestWire2SendPrompt_SetsAgentAndContextThenPrompts(t *testing.T) {
 	rec := &ocRecorder{}
 	d, srv := newWire2RecDriver(t, rec)
 
-	if err := d.sendPrompt(context.Background(), srv, "ses_1", "hello", "build", "you are a coder"); err != nil {
+	if err := d.sendPrompt(context.Background(), srv, "ses_1", "hello", "build", "you are a coder", ""); err != nil {
 		t.Fatalf("sendPrompt: %v", err)
 	}
 	assertCalls(t, rec.recorded(), []ocCall{
@@ -162,7 +162,7 @@ func TestWire2SendPrompt_ClearsContextWhenThePromptCarriesNone(t *testing.T) {
 	}}
 	d, srv := newWire2RecDriver(t, rec)
 
-	if err := d.sendPrompt(context.Background(), srv, "ses_1", "hello", "build", ""); err != nil {
+	if err := d.sendPrompt(context.Background(), srv, "ses_1", "hello", "build", "", ""); err != nil {
 		t.Fatalf("sendPrompt over a 404 clear: %v", err)
 	}
 	assertCalls(t, rec.recorded(), []ocCall{
@@ -179,7 +179,7 @@ func TestWire2SendPrompt_EmptyAgentSendsNoAgentCall(t *testing.T) {
 	rec := &ocRecorder{}
 	d, srv := newWire2RecDriver(t, rec)
 
-	if err := d.sendPrompt(context.Background(), srv, "ses_1", "hello", "", ""); err != nil {
+	if err := d.sendPrompt(context.Background(), srv, "ses_1", "hello", "", "", ""); err != nil {
 		t.Fatalf("sendPrompt: %v", err)
 	}
 	assertCalls(t, rec.recorded(), []ocCall{
@@ -207,7 +207,7 @@ func TestSendPrompt_OneXStillCarriesPartsAgentAndSystem(t *testing.T) {
 		t.Fatalf("the shared server is not on the 1.x wire: %v", d.shared.wire)
 	}
 
-	if err := d.sendPrompt(context.Background(), d.shared, "ses_1", "hi", "build", "ctx"); err != nil {
+	if err := d.sendPrompt(context.Background(), d.shared, "ses_1", "hi", "build", "ctx", ""); err != nil {
 		t.Fatalf("sendPrompt: %v", err)
 	}
 	calls := rec.recorded()

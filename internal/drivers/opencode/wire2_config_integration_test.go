@@ -169,7 +169,7 @@ func TestV2Wire_ADisallowedProviderIsRefused(t *testing.T) {
 	stub := newV2Stub(t)
 	d, srv, cwd := v2ConfigSession(t, ctx, bin, stub, WithProviders([]string{"some-other-provider"}))
 
-	err := d.checkProviders(ctx, srv, "stub/m", fleet.AbsolutePath(cwd))
+	_, err := d.checkProviders(ctx, srv, "stub/m", "", fleet.AbsolutePath(cwd))
 	var fe *fleet.Error
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
 		t.Fatalf("a model on a provider the policy does not allow was not refused: %v", err)
@@ -222,11 +222,11 @@ func TestV2Wire_UnpinnedDefaultIsJudged(t *testing.T) {
 		d, srv, cwd := start(t, ctx, stub, "stub/m")
 		// The catalog must list something the policy allows, or this is the "no
 		// usable provider" refusal and not the unpinned judgement.
-		if err := d.checkProviders(ctx, srv, "stub/m", fleet.AbsolutePath(cwd)); err != nil {
+		if _, err := d.checkProviders(ctx, srv, "stub/m", "", fleet.AbsolutePath(cwd)); err != nil {
 			t.Fatalf("the allowed model was refused, so the unpinned case proves nothing: %v", err)
 		}
 		// The configured default is stub/m, which the policy allows: accepted.
-		if err := d.checkProviders(ctx, srv, "", fleet.AbsolutePath(cwd)); err != nil {
+		if _, err := d.checkProviders(ctx, srv, "", "", fleet.AbsolutePath(cwd)); err != nil {
 			t.Fatalf("an unpinned create on a default the policy allows was refused: %v", err)
 		}
 	})
@@ -237,10 +237,10 @@ func TestV2Wire_UnpinnedDefaultIsJudged(t *testing.T) {
 
 		stub := newV2Stub(t)
 		d, srv, cwd := start(t, ctx, stub, "stub/m2")
-		if err := d.checkProviders(ctx, srv, "stub/m", fleet.AbsolutePath(cwd)); err != nil {
+		if _, err := d.checkProviders(ctx, srv, "stub/m", "", fleet.AbsolutePath(cwd)); err != nil {
 			t.Fatalf("the allowed model was refused, so the unpinned case proves nothing: %v", err)
 		}
-		err := d.checkProviders(ctx, srv, "", fleet.AbsolutePath(cwd))
+		_, err := d.checkProviders(ctx, srv, "", "", fleet.AbsolutePath(cwd))
 		var fe *fleet.Error
 		if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
 			t.Fatalf("an unpinned create on a default the policy does not allow was not refused: %v", err)
@@ -521,7 +521,7 @@ func TestV2Wire_ProviderPolicyPermitsAnAllowedModel(t *testing.T) {
 	stub := newV2Stub(t)
 	d, srv, cwd := v2ConfigSession(t, ctx, bin, stub, WithProviders([]string{"stub"}))
 
-	if err := d.checkProviders(ctx, srv, "stub/m", fleet.AbsolutePath(cwd)); err != nil {
+	if _, err := d.checkProviders(ctx, srv, "stub/m", "", fleet.AbsolutePath(cwd)); err != nil {
 		t.Fatalf("a model the runtime lists and the policy allows was refused: %v", err)
 	}
 }
@@ -540,7 +540,7 @@ func TestV2Wire_ProviderPolicyRefusesAModelOutsideTheCatalog(t *testing.T) {
 	d, srv, cwd := v2ConfigSession(t, ctx, bin, stub,
 		WithProviders([]string{"stub"}), withCatalogTiming(500*time.Millisecond, 100*time.Millisecond))
 
-	err := d.checkProviders(ctx, srv, "stub/not-in-the-catalog", fleet.AbsolutePath(cwd))
+	_, err := d.checkProviders(ctx, srv, "stub/not-in-the-catalog", "", fleet.AbsolutePath(cwd))
 	var fe *fleet.Error
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorInvalid {
 		t.Fatalf("a model the runtime does not list was not refused as invalid: %v", err)

@@ -473,6 +473,16 @@ type RuntimeModels struct {
 	// Default is the id the runtime uses when a create names none, when this
 	// machine can say so with certainty; null otherwise.
 	Default *string `json:"default"`
+	// Efforts maps each model id to the reasoning-effort values that model
+	// accepts, in the runtime's own spelling (muster #657), so a client can
+	// offer a level per model instead of a free-text box — the create stays the
+	// authority, as it does for IDs. A key present with an empty list means the
+	// runtime listed the model and named no effort for it, so it takes none; a
+	// key absent means the read did not carry effort names for that model,
+	// which a client must treat as "not known", never "takes none". Nil, and
+	// absent from the wire, when Source is not ModelsFromRuntime or the read
+	// carried no effort names at all (a 2.x read; see catalog.go).
+	Efforts map[string][]string `json:"efforts,omitempty"`
 }
 
 // NoModels is the answer for a runtime that cannot say which models it takes.

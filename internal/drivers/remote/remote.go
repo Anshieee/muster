@@ -489,6 +489,13 @@ func cloneModels(m fleet.RuntimeModels) fleet.RuntimeModels {
 		def := *m.Default
 		out.Default = &def
 	}
+	if m.Efforts != nil {
+		efforts := make(map[string][]string, len(m.Efforts))
+		for id, vals := range m.Efforts {
+			efforts[id] = append([]string(nil), vals...)
+		}
+		out.Efforts = efforts
+	}
 	return out.Normalized()
 }
 
