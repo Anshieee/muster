@@ -138,6 +138,7 @@ func (d *Driver) resumeOne(ctx context.Context, it loaded) bool {
 	rec := it.rec
 	base := knownSession{
 		cwd: fleet.AbsolutePath(rec.Cwd), name: rec.Name, agent: rec.Agent, specAgent: rec.SpecAgent, specModel: rec.SpecModel,
+		specEffort: rec.SpecEffort, specEffortChecked: rec.SpecEffortChecked,
 		startedAt: time.UnixMilli(rec.StartedAtMs),
 	}
 	if d.ownsDir(rec.Dir) {
@@ -349,7 +350,8 @@ func (d *Driver) noteRelaunch(rec *sessionRecord, failed bool) {
 func (r *sessionRecord) spec() fleet.SessionSpec {
 	s := fleet.SessionSpec{
 		Cwd: fleet.AbsolutePath(r.Cwd), Agent: fleet.AgentId(r.SpecAgent), Marker: r.SpecMarker,
-		Model:   r.SpecModel, // muster #458: a relaunch judges "is this session bound for the provider" as the create did
+		Model:   r.SpecModel,  // muster #458: a relaunch judges "is this session bound for the provider" as the create did
+		Effort:  r.SpecEffort, // muster #657: and carries the effort the create asked for
 		Sandbox: r.Sandbox, PermissionMode: r.PermissionMode,
 	}
 	if r.AgentSpec != nil {

@@ -318,12 +318,14 @@ type SessionPrompt struct {
 	QuestionLines []string `json:"questionLines,omitempty"`
 
 	// QuestionPartial reports that Question is only the tail of the dialog's
-	// question: its top was above the capture, so earlier rows are missing
-	// (muster#581). It is set only on a shape the driver can still anchor — a
-	// tool-permission dialog whose footer identifies it even with its opening
-	// rule off-screen — so a reader can say the question is partial and offer
-	// the raw screen. Absent means the driver did not report the question as
-	// cut off at the top; it does not promise the driver saw every row.
+	// question and earlier rows are missing: because its top was above the
+	// capture (muster#581), or because a shape with no rule to anchor read only
+	// as far back as its own row bound (muster#661). It is set only on shapes the
+	// driver can still read — a tool-permission dialog whose footer identifies it
+	// even with its opening rule off-screen, or an unnumbered menu bounded above
+	// by its own question-row limit — so a reader can say the question is partial
+	// and offer the raw screen. Absent means the driver did not report the
+	// question as cut off at the top; it does not promise the driver saw every row.
 	QuestionPartial bool `json:"questionPartial,omitempty"`
 
 	// Options in the order shown, 1-based when referenced by Response.Choice.

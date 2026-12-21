@@ -210,3 +210,33 @@ func TestModels_AnEmptyAnswerIsAnEmptyRuntimeList(t *testing.T) {
 		t.Errorf("after an empty answer: %+v, want a runtime list that is empty", got)
 	}
 }
+
+// muster #657: the list carries each model's reasoning-effort values, so a client
+// can offer a level per model. A model the runtime listed with no variants is
+// present with an empty list (it takes none); a model absent from the map is "not
+// known" and is never confused with "takes none".
+func TestModels_EffortsAreTheValuesEachModelTakes(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"deepseek-v4-pro", "deepseek-flash"}}
+	f.catalogVariants = map[string]map[string][]string{"deepseek": {"deepseek-v4-pro": {"high", "low", "max"}}}
+	d := newTestDriver(t, f)
+	if _, err := createWithModel(t, d, "deepseek/deepseek-flash"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := d.Models()
+	if got.Source != fleet.ModelsFromRuntime {
+		t.Fatalf("source = %v, want runtime", got.Source)
+	}
+	pro, ok := got.Efforts["deepseek/deepseek-v4-pro"]
+	if !ok {
+		t.Fatalf("efforts = %v, want an entry for deepseek/deepseek-v4-pro", got.Efforts)
+	}
+	if len(pro) != 3 || pro[0] != "high" || pro[1] != "low" || pro[2] != "max" {
+		t.Errorf("deepseek/deepseek-v4-pro efforts = %v, want [high low max] sorted", pro)
+	}
+	flash, ok := got.Efforts["deepseek/deepseek-flash"]
+	if !ok || len(flash) != 0 {
+		t.Errorf("deepseek/deepseek-flash efforts = %v (present %v), want present and empty — it takes none", flash, ok)
+	}
+}

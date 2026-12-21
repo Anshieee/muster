@@ -50,10 +50,11 @@ const catalogFileMax = 4 << 20
 
 // catalogRecord is the stored catalog. It is catalogAnswer plus when it was read.
 type catalogRecord struct {
-	Version  int               `json:"version"`
-	ReadAtMs int64             `json:"readAtMs"`
-	IDs      []string          `json:"ids"`
-	Defaults map[string]string `json:"defaults,omitempty"`
+	Version  int                 `json:"version"`
+	ReadAtMs int64               `json:"readAtMs"`
+	IDs      []string            `json:"ids"`
+	Defaults map[string]string   `json:"defaults,omitempty"`
+	Efforts  map[string][]string `json:"efforts,omitempty"`
 }
 
 // stateBase is the directory a state directory keeps everything of this driver's in.
@@ -114,8 +115,21 @@ func readCatalogFile(path string) (*catalogSnapshot, error) {
 	for p, m := range rec.Defaults {
 		defaults[p] = m
 	}
+	// Efforts are kept only for ids the file actually lists, so a stray key
+	// cannot name an effort for a model a create would refuse anyway. A key
+	// present with an empty slice stays present: it is the model that takes none.
+	var efforts map[string][]string
+	if len(rec.Efforts) > 0 {
+		efforts = make(map[string][]string, len(rec.Efforts))
+		for id, vals := range rec.Efforts {
+			if !seen[id] {
+				continue
+			}
+			efforts[id] = append([]string(nil), vals...)
+		}
+	}
 	return &catalogSnapshot{
-		answer: catalogAnswer{ids: ids, defaults: defaults},
+		answer: catalogAnswer{ids: ids, defaults: defaults, efforts: efforts},
 		readAt: time.UnixMilli(rec.ReadAtMs).UTC(),
 		stored: true,
 	}, nil
@@ -128,6 +142,7 @@ func writeCatalogFile(path string, snap *catalogSnapshot) error {
 		ReadAtMs: snap.readAt.UnixMilli(),
 		IDs:      append([]string{}, snap.answer.ids...),
 		Defaults: snap.answer.defaults,
+		Efforts:  snap.answer.efforts,
 	}
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -206,9 +221,10 @@ func (d *Driver) holdsCatalogModels() bool {
 	return d.lastCatalog != nil && len(d.lastCatalog.answer.ids) > 0
 }
 
-// sameAnswer reports whether two answers list the same ids and defaults.
+// sameAnswer reports whether two answers list the same ids, defaults and effort
+// values.
 func sameAnswer(a, b catalogAnswer) bool {
-	if len(a.ids) != len(b.ids) || len(a.defaults) != len(b.defaults) {
+	if len(a.ids) != len(b.ids) || len(a.defaults) != len(b.defaults) || len(a.efforts) != len(b.efforts) {
 		return false
 	}
 	for i := range a.ids {
@@ -219,6 +235,17 @@ func sameAnswer(a, b catalogAnswer) bool {
 	for p, m := range a.defaults {
 		if b.defaults[p] != m {
 			return false
+		}
+	}
+	for id, vals := range a.efforts {
+		other, ok := b.efforts[id]
+		if !ok || len(vals) != len(other) {
+			return false
+		}
+		for i := range vals {
+			if vals[i] != other[i] {
+				return false
+			}
 		}
 	}
 	return true

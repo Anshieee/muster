@@ -32,8 +32,13 @@ import (
 // message, so the create body alone pins nothing — muster #362) and refuses one
 // the runtime does not list; it carries Model in the create body and reports it
 // unresolved until a turn's own record names the model it ran on (muster #373);
-// and it REFUSES rather than silently drops Effort, McpConfig,
-// Settings (muster #247), Resume and ConversationId (muster #224) — none of which
+// it carries Effort as the model's `variant` on every prompt it sends (the
+// runtime chooses the effort per message, so the create body alone pins nothing
+// — muster #657), refusing one the model's own catalog does not take and
+// requiring a model for it, and reports the effort pin unresolved until a turn's
+// own record names the variant it ran on (muster #657). It REFUSES rather than
+// silently drops McpConfig, Settings (muster #247), Resume and ConversationId
+// (muster #224) — none of which
 // this substrate has an honest mechanism for. ContextRef is honoured (muster
 // #371): the file is read here, before anything starts, and its text rides on
 // every prompt as the runtime's system field (context.go). PermissionMode
@@ -69,7 +74,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				SessionRef: ref, Cwd: spec.Cwd, Agent: fleet.AgentId(info.agent),
 				// By now a turn may have run; its record is the one thing that can
 				// resolve the agent pin (muster #362).
-				Pins:         pinOutcomeForAgent(spec, d.turnEvidenceFor(ctx, info, ref.ID, spec)),
+				Pins:         pinOutcomeForAgent(spec, d.turnEvidenceFor(ctx, info, ref.ID, spec), info.specEffortChecked),
 				Conversation: info.conversationRef(),
 			}, nil
 		}
@@ -98,7 +103,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		spec.Agent = fleet.AgentId(spec.AgentSpec.Name)
 	}
 	refused := map[string]bool{
-		"effort":    spec.Effort != "",
 		"mcpConfig": len(spec.McpConfig) > 0,
 		// muster #247: launch-time CLI settings have no meaning for a runtime
 		// with no CLI to hand them to.
@@ -166,6 +170,18 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			}
 		}
 	}
+	// muster #657: this runtime takes a reasoning effort as the model's own
+	// `variant`, so an effort with no model has nothing to apply to. Refused
+	// `invalid` here, before a process exists, rather than sent to a runtime that
+	// would ignore it.
+	if spec.Effort != "" && spec.Model == "" {
+		return fleet.Session{}, &fleet.Error{
+			Kind: fleet.ErrorInvalid,
+			Message: "create: effort needs a model to apply to — this runtime takes the effort as the model's variant; " +
+				"name the model the effort belongs to",
+			Machine: d.machine,
+		}
+	}
 
 	// muster #371: the brief is read and validated before a process exists, so an
 	// unreadable one costs nothing.
@@ -190,7 +206,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				Machine: d.machine,
 			}
 		}
-		body["model"] = map[string]string{"providerID": providerID, "id": modelID}
+		model := map[string]string{"providerID": providerID, "id": modelID}
+		// muster #657: the reasoning effort rides as the model's variant. The
+		// runtime stores a variant it was given without validating it at create,
+		// so the effort is checked against the model's own catalog below.
+		if spec.Effort != "" {
+			model["variant"] = spec.Effort
+		}
+		body["model"] = model
 		// muster #293: before a process exists, so a refusal costs nothing.
 		if err := d.checkModelProvider(spec.Model); err != nil {
 			return fleet.Session{}, err
@@ -217,7 +240,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// read for every create, with or without a model. Refused before any session
 	// exists, and the process started for it is torn down again.
 	cataloging := time.Now()
-	err = d.checkProviders(ctx, srv, spec.Model, spec.Cwd)
+	effortChecked, err := d.checkProviders(ctx, srv, spec.Model, spec.Effort, spec.Cwd)
 	driver.NotePhase(ctx, phaseCatalog, cataloging)
 	if err != nil {
 		d.discardServer(srv)
@@ -291,7 +314,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		cwd = spec.Cwd
 	}
 	created := knownSession{
-		srv: srv, cwd: cwd, name: sess.Title, agent: sess.Agent, specAgent: string(spec.Agent), specModel: spec.Model, startedAt: startedAt,
+		srv: srv, cwd: cwd, name: sess.Title, agent: sess.Agent, specAgent: string(spec.Agent), specModel: spec.Model,
+		specEffort: spec.Effort, specEffortChecked: effortChecked, startedAt: startedAt,
 		contextRef: spec.ContextRef, context: contextText,
 		// muster #378: the runtime named this session's id in its create response.
 		conversation: capturedAtCreate(sess.ID),
@@ -301,8 +325,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// can see but a restart cannot find would make SupportsResume a lie.
 		rec := &sessionRecord{
 			ID: sess.ID, Cwd: string(cwd), Name: sess.Title, Agent: sess.Agent,
-			SpecAgent: string(spec.Agent), SpecMarker: spec.Marker, SpecModel: spec.Model,
-			StartedAtMs: sess.Time.Created, Dir: srv.dir, EnvNames: callerEnvNames,
+			SpecAgent: string(spec.Agent), SpecMarker: spec.Marker, SpecModel: spec.Model, SpecEffort: spec.Effort,
+			SpecEffortChecked: effortChecked,
+			StartedAtMs:       sess.Time.Created, Dir: srv.dir, EnvNames: callerEnvNames,
 			Sandbox: spec.Sandbox, PermissionMode: recordedPermissionMode(spec.PermissionMode),
 			// The path, never the text: a restart reads the file again (muster #371).
 			ContextRef: string(spec.ContextRef),
@@ -327,7 +352,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	d.announceCreated(srv, created, ref)
 
 	if spec.Prompt != "" {
-		if err := d.sendPrompt(ctx, srv, sess.ID, spec.Prompt, string(spec.Agent), contextText); err != nil {
+		if err := d.sendPrompt(ctx, srv, sess.ID, spec.Prompt, string(spec.Agent), contextText, spec.Effort); err != nil {
 			// The session exists but could not be started. Reported as a
 			// failure of THIS create — a caller retrying with the same
 			// idempotency key gets the session back (see below) and may
@@ -341,7 +366,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// No turn has run yet, so there is nothing to resolve the agent pin from.
 	return fleet.Session{
 		SessionRef: ref, Cwd: spec.Cwd, Agent: fleet.AgentId(sess.Agent),
-		Pins:         pinOutcomeForAgent(spec, turnEvidence{}),
+		Pins:         pinOutcomeForAgent(spec, turnEvidence{}, effortChecked),
 		Conversation: created.conversationRef(),
 	}, nil
 }
@@ -390,20 +415,23 @@ func (d *Driver) idemEnd(key string) {
 // asked for (or on the model that was), and applied names the one it did run as —
 // the model as "provider/model", the spelling a create asks for.
 //
-// The two resolve apart: an assistant message that names the model and not the
+// The three resolve apart: an assistant message that names the model and not the
 // agent resolves the model pin and leaves the agent pin unresolved, and the other
-// way round. Effort refuses at Create rather than reaching here at all (§2.1), so
-// it never appears.
-func pinOutcomeForAgent(spec fleet.SessionSpec, ev turnEvidence) *fleet.PinOutcome {
-	return pinOutcomeFrom(string(spec.Agent), spec.Model, ev, "")
+// way round. An effort pin (muster #657) is carried as the model's variant on
+// every prompt and resolves from the turn's own record of the variant it ran
+// with — but only when the effort was checked against the model's listed values
+// (effortChecked), because the runtime also records a variant it cannot run; when
+// it was not checked the pin stays unresolved with that reason.
+func pinOutcomeForAgent(spec fleet.SessionSpec, ev turnEvidence, effortChecked bool) *fleet.PinOutcome {
+	return pinOutcomeFrom(string(spec.Agent), spec.Model, spec.Effort, ev, "", effortChecked)
 }
 
-// pinOutcomeFrom is pinOutcomeForAgent for the requested agent and model as plain
-// strings, which is all a session read has (muster #437: the spec itself is not
-// kept). unread, when set, is why no turn record was consulted by this report: it
-// replaces the standing "no turn has run yet" reason of an unresolved pin, which
-// would be false for a read that simply did not look.
-func pinOutcomeFrom(agent, model string, ev turnEvidence, unread string) *fleet.PinOutcome {
+// pinOutcomeFrom is pinOutcomeForAgent for the requested agent, model and effort
+// as plain strings, which is all a session read has (muster #437: the spec itself
+// is not kept). unread, when set, is why no turn record was consulted by this
+// report: it replaces the standing "no turn has run yet" reason of an unresolved
+// pin, which would be false for a read that simply did not look.
+func pinOutcomeFrom(agent, model, effort string, ev turnEvidence, unread string, effortChecked bool) *fleet.PinOutcome {
 	out := &fleet.PinOutcome{}
 	why := func(standing string) string {
 		if unread != "" {
@@ -427,7 +455,24 @@ func pinOutcomeFrom(agent, model string, ev turnEvidence, unread string) *fleet.
 			out.Model = fleet.PinUnresolved(model, why(pinModelUnresolvedEvidence))
 		}
 	}
-	if out.Agent == nil && out.Model == nil {
+	if effort != "" {
+		switch {
+		case ev.effortRan && effortChecked:
+			// The turn's own record names the variant it ran with, and the effort
+			// was checked against the model's listed values, so the record is
+			// evidence (§2.12): resolve, like the model pin.
+			out.Effort = fleet.PinResolved(effort, ev.effortUsed, effort == ev.effortUsed, fleet.PinObserved,
+				"the runtime's own record of the session's newest assistant message names the variant that turn ran with")
+		case ev.effortRan:
+			// The record names a variant, but this create could not check it
+			// against the model's listed values and the runtime records a variant
+			// it cannot run, so a name is not an answer (§2.12).
+			out.Effort = fleet.PinUnresolved(effort, why(pinEffortUncheckedEvidence))
+		default:
+			out.Effort = fleet.PinUnresolved(effort, why(pinEffortUnresolvedEvidence))
+		}
+	}
+	if out.Agent == nil && out.Model == nil && out.Effort == nil {
 		return nil
 	}
 	return out
@@ -447,14 +492,23 @@ func pinOutcomeFrom(agent, model string, ev turnEvidence, unread string) *fleet.
 // the user part: the field applies to the one prompt that carries it, so a prompt
 // sent without it runs without the context (context.go has the measurement).
 //
-// On 2.x neither is a per-prompt field: both are session state (docs/adr/575 §3,
-// muster #698). This is the one place that difference lives — on the 2.x line the
-// agent and the context are set as state before the prompt and the context is
-// cleared when none is carried, so the meaning the 1.x field had (it applies to
-// this prompt alone) survives the move. The state is set under the same session
-// lock the caller already holds, so nothing writes between it and the prompt.
-// See wire2_prompt.go's applyPromptState.
-func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, system string) error {
+// effort is the session's reasoning effort, or empty for one that pinned none. On
+// 1.x it rides on EVERY prompt as the top-level `variant` (muster #657): the
+// effort is chosen per message, like the agent (#362), so a prompt sent without it
+// runs at the model's default however the session was created — the create body's
+// `model.variant` is stored and echoed but not applied to a turn. Measured on
+// 1.19.6: the prompt's `variant` is what reaches the provider as `reasoning_effort`
+// and what the assistant message records back. On 2.x the variant is session state
+// set at create (docs/adr/575), so it is not carried here.
+//
+// On 2.x neither agent nor system is a per-prompt field: both are session state
+// (docs/adr/575 §3, muster #698). This is the one place that difference lives — on
+// the 2.x line the agent and the context are set as state before the prompt and the
+// context is cleared when none is carried, so the meaning the 1.x field had (it
+// applies to this prompt alone) survives the move. The state is set under the same
+// session lock the caller already holds, so nothing writes between it and the
+// prompt. See wire2_prompt.go's applyPromptState.
+func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, system, effort string) error {
 	path := "/session/" + url.PathEscape(id) + "/prompt_async"
 	if srv.wire == wire2 {
 		if err := d.applyPromptState(ctx, srv, id, agent, system); err != nil {
@@ -470,6 +524,9 @@ func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, s
 	}
 	if system != "" {
 		body["system"] = system
+	}
+	if effort != "" {
+		body["variant"] = effort
 	}
 	return d.do(ctx, srv, "POST", path, body, nil)
 }
@@ -512,7 +569,7 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// working; a status read made in between must not be kept.
 	defer d.invalidateStatus(known.srv)
 
-	if err := d.sendPrompt(ctx, known.srv, ref.ID, text, known.specAgent, known.context); err != nil {
+	if err := d.sendPrompt(ctx, known.srv, ref.ID, text, known.specAgent, known.context, known.specEffort); err != nil {
 		if isNotFound(err) {
 			return fleet.DeliveryReceipt{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
 		}
