@@ -217,7 +217,7 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 		spec := strings.TrimSpace(last[strings.Index(last, "TOOL:")+len("TOOL:"):])
 		name, arg, _ := strings.Cut(spec, " ")
 		var args any = map[string]any{"command": arg, "description": "probe"}
-		if name == "question" {
+		if name == "question" || name == "subagent" {
 			var q map[string]any
 			_ = json.Unmarshal([]byte(arg), &q)
 			args = q

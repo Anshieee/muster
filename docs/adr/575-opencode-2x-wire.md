@@ -80,9 +80,9 @@ configuration is the `agent.updated` event; reading `GET /api/agent/<id>` and fi
 the rule is the same fact asked by hand. `GET /api/info` answering says only that the
 HTTP server listens.
 
-Rule names are 2.x's own: `bash` is `shell`, `edit`, `read`, `webfetch`, `question`
-are as before, and a `deny` on a tool removes it from the model's tool list (the
-model is then told `No tool named "shell"`).
+Rule names are 2.x's own: `bash` is `shell`, a subagent is `subagent` (the driver's
+`task`), `edit`, `read`, `webfetch`, `question` are as before, and a `deny` on a tool
+removes it from the model's tool list (the model is then told `No tool named "shell"`).
 
 ## 3. The mapping
 
@@ -101,7 +101,7 @@ unwrapped.
 | `GET /session/status` | `GET /api/session/active` → `{data:{<id>:{type:"running"}}}` | only running sessions are listed; a session parked on an ask or a form is still `running` |
 | `POST /session/{id}/prompt_async` `{parts, agent, system}` | `POST /api/session/{id}/prompt` `{text, files, agents, skills, metadata, delivery, id, resume}` | **No `agent` and no `system` per prompt.** The agent is a session setting (`POST /api/session/{id}/agent`); the system text is a session instruction entry (`PUT /api/experimental/session/{id}/instructions/entries/{key}`), which lasts, where the 1.x field applied to the one prompt that carried it |
 | `POST /session/{id}/abort` | `POST /api/session/{id}/interrupt` → `{interrupted:true|false}` | `false` means nothing was running |
-| `GET /session/{id}/message[?limit=]` | `GET /api/session/{id}/message` (`limit`, `order`, `cursor`, `type`) | a different shape: newest first, a list of `idle`, `assistant {content:[text|tool|…], finish, tokens, time}` and `user {text}` messages, not `{info, parts}` |
+| `GET /session/{id}/message[?limit=]` | `GET /api/session/{id}/message` (`limit`, `order`, `cursor`, `type`) | a different shape: newest first, a list of `idle`, `assistant {content:[text\|tool\|…], finish, tokens, time}` and `user {text}` messages, not `{info, parts}`. Paged: no `limit` gives 50 a page, `limit` accepts at most `200` (`limit=1000` is `InvalidRequestError: at most 200`), and the answer carries `cursor.next` even on the last page, whose following page is empty. A whole record is read by asking again with each `cursor.next`; a `limit` bounds how much is read, so it is kept on every page. Reading `cursor.next` alongside `limit` was not measured |
 | `GET /session/{id}/message/{mid}` | `GET /api/session/{id}/message/{messageID}` | |
 | `GET /permission` | `GET /api/permission/request` and `GET /api/session/{id}/permission` | `{id, sessionID, action, resources, save, source:{type:"tool",messageID,id}}` |
 | `POST /permission/{id}/reply {reply}` | `POST /api/session/{sid}/permission/{rid}/reply {decision, message}` → `204` | `once|always|reject`; the session id moves into the path. `save` carries the pattern an `always` would store (such as `echo *`); `GET /api/permission/saved` lists them (storing was not tried) |
@@ -133,7 +133,7 @@ lines name the session in the payload.
 | `session.created` / `.updated` / `.deleted` | `session.created {slug, version, title, permissions, model, …}` / `session.renamed` / `session.deleted` | |
 | `message.removed`, `message.part.removed` | none seen | 2.x has `session.revert.staged|committed|cleared` |
 | `session.diff` | `GET /api/session/{id}/diff` | no event |
-| part `subtask`, `patch`, `snapshot`, `file`, `compaction` | `session.compaction.*`; a subtask is a child session created with `parentID` that reports to its parent as a `<background-result kind="subagent">` message | **not measured**: the stub does not start a subagent |
+| part `subtask`, `patch`, `snapshot`, `file`, `compaction` | `session.compaction.*`; a subtask is a child session created with `parentID` that reports to its parent as a `<background-result kind="subagent">` message | measured: the parent's call is a `subagent` tool that ends at once as `state.status` `completed` while its `state.metadata.status` stays `running` and `state.metadata.sessionID` names the child — so the call's own content text ("working in the background") is never its output; the child reports back as a `type:"synthetic"` message carrying `metadata.source:"subagent"`, `metadata.childID` and `metadata.state`, its text a `<background-result kind="subagent" sessionID=… state=… description=…>` body. The stub starts a subagent from a `subagent` tool call |
 
 Skipped on purpose, because the stub cannot produce them or they are timing noise:
 `session.inbox.*`, `session.instructions.updated`, `session.tool.progress` (present or

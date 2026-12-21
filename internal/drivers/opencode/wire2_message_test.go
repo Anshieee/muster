@@ -11,26 +11,34 @@ import (
 
 // ---- the request side ---------------------------------------------------------
 
-// A message list is read whole: the caller's `limit` is dropped so 2.x cannot page
-// the list from the tail, and the 1.x tail is taken in the translator instead
-// (wire2_message.go). Without this, a paged answer would look short and the
-// readers' `len(raw) < window` would stop widening over a list that was never
-// whole (muster #699, docs/adr/575).
-func TestWire2Request_MessageListDropsTheLimit(t *testing.T) {
+// A message list is asked of 2.x one page at a time: the caller's `limit` becomes
+// the size of one page (capped at 2.x's own cap, 200), and a read for the whole
+// record asks for a full page and follows the cursor for the rest
+// (wire2MessagePages). The 1.x tail itself is applied in the translator, after the
+// pages are merged (muster #699, docs/adr/575).
+func TestWire2Request_MessageListPagesFromTheTail(t *testing.T) {
 	got, _, err := wire2Request("GET", "/session/ses_1/message?limit=8", nil)
 	if err != nil {
 		t.Fatalf("wire2Request: %v", err)
 	}
-	if got != "/api/session/ses_1/message" {
-		t.Errorf("path = %q, want /api/session/ses_1/message", got)
+	if got != "/api/session/ses_1/message?limit=8" {
+		t.Errorf("path = %q, want /api/session/ses_1/message?limit=8", got)
 	}
-	// No limit asked for is the whole list too.
+	// No limit asked for is a full page; the rest of the list is followed.
 	got, _, err = wire2Request("GET", "/session/ses_1/message", nil)
 	if err != nil {
 		t.Fatalf("wire2Request: %v", err)
 	}
-	if got != "/api/session/ses_1/message" {
-		t.Errorf("path = %q, want /api/session/ses_1/message", got)
+	if got != "/api/session/ses_1/message?limit=200" {
+		t.Errorf("path = %q, want a full page, /api/session/ses_1/message?limit=200", got)
+	}
+	// A window above 2.x's own cap is asked for as full pages, never refused.
+	got, _, err = wire2Request("GET", "/session/ses_1/message?limit=1000", nil)
+	if err != nil {
+		t.Fatalf("wire2Request: %v", err)
+	}
+	if got != "/api/session/ses_1/message?limit=200" {
+		t.Errorf("path = %q, want the cap, /api/session/ses_1/message?limit=200", got)
 	}
 }
 
@@ -157,9 +165,10 @@ func TestWire2MessageList_NoLimitIsWhole(t *testing.T) {
 	}
 }
 
-// A long history is read whole: the request asks for all of it (no limit reaches
-// 2.x), and the reply keeps every non-idle message rather than a page. This is the
-// seam-level half of TestWire2Message_LongHistoryIsReadWhole (muster #699).
+// A long history is read whole: the request asks for a full page (2.x refuses
+// more), the cursor is followed for the rest, and the reply keeps every non-idle
+// message rather than one page. This is the seam-level half of
+// TestV2Wire_LongHistoryIsReadWhole (muster #699).
 func TestWire2Message_LongHistoryIsReadWhole(t *testing.T) {
 	const n = turnsWindowStart + 5 // longer than the window the readers start with
 	list := make([]any, 0, n+1)
@@ -167,9 +176,10 @@ func TestWire2Message_LongHistoryIsReadWhole(t *testing.T) {
 	for i := n; i > 0; i-- { // newest-first: msg_uN is the newest
 		list = append(list, wire2User("msg_u"+strconv.Itoa(i), "line "+strconv.Itoa(i)))
 	}
-	// The request carries no limit, so 2.x is asked for the whole list.
-	if got, _, _ := wire2Request("GET", "/session/ses_1/message", nil); strings.Contains(got, "limit") {
-		t.Errorf("the whole-list read still asked for a limit: %q", got)
+	// The request carries a full page; the rest of the list is followed by cursor
+	// (wire2MessagePages), so the tail is reached rather than hidden by one page.
+	if got, _, _ := wire2Request("GET", "/session/ses_1/message", nil); !strings.Contains(got, "limit=200") {
+		t.Errorf("the whole-list read did not ask for a page size: %q", got)
 	}
 	msgs := wire2List(t, "/session/ses_1/message", list)
 	if len(msgs) != n {
@@ -231,7 +241,8 @@ func TestWire2Message_AssistantInfoAndParts(t *testing.T) {
 		t.Errorf("reasoning part = %v", parts[1])
 	}
 	tool := parts[2]
-	if tool["type"] != "tool" || tool["callID"] != "call_1" || tool["tool"] != "shell" {
+	// 2.x calls a shell call `shell`; the 1.x record calls it `bash`.
+	if tool["type"] != "tool" || tool["callID"] != "call_1" || tool["tool"] != "bash" {
 		t.Errorf("tool part = %v", tool)
 	}
 	st := tool["state"].(map[string]any)
@@ -317,26 +328,53 @@ func TestWire2Message_SingleRouteDropsIdleToNull(t *testing.T) {
 
 // ---- the subagent record ------------------------------------------------------
 
-func wire2TaskCall(id, child, status string) map[string]any {
+// wire2TaskCall is a 2.x sub-task call: 2.x renamed 1.x's `task` to `subagent`,
+// keeps the child under `metadata.sessionID`, and stamps its OWN content status
+// (`completed` here) and its own content text ("working in the background") before
+// the child has answered — neither says anything about the sub-task (muster #699).
+func wire2TaskCall(id, child, metadataStatus string) map[string]any {
 	st := map[string]any{
-		"status":   status,
+		"status":   "completed",
 		"input":    map[string]any{"description": "sub", "prompt": "go", "subagent_type": "general"},
-		"metadata": map[string]any{"sessionId": child},
+		"metadata": map[string]any{"sessionID": child, "status": metadataStatus, "truncated": false},
+		"content":  []any{map[string]any{"type": "text", "text": "working in the background"}},
 	}
-	return map[string]any{"type": "tool", "id": id, "name": "task", "state": st,
+	return map[string]any{"type": "tool", "id": id, "name": "subagent", "state": st,
 		"time": map[string]any{"created": 3, "completed": 4}}
 }
 
-func wire2Result(child, body string) map[string]any {
-	return wire2User("msg_r", `<background-result kind="subagent" sessionID="`+child+`">`+body+`</background-result>`)
+// wire2Result is a 2.x sub-task result message: `type:"synthetic"` carrying the
+// child and its outcome under metadata and the child's words as a
+// `<background-result>` element in its text (measured, muster #699).
+func wire2Result(child, state, body string) map[string]any {
+	return map[string]any{
+		"type": "synthetic", "id": "msg_r",
+		"metadata": map[string]any{"source": "subagent", "childID": child, "agent": "General", "state": state},
+		"text":     `<background-result kind="subagent" sessionID="` + child + `" state="` + state + `">` + body + `</background-result>`,
+	}
 }
 
-// A `task` call names its child session, which the record walks. While the child
-// has not reported, the call is held running — never completed on a 2.x status
-// that arrived before the child answered (muster #699).
+// wire2ToolIn finds the one translated tool part across a list, for a test that
+// does not care which message carried it.
+func wire2ToolIn(t *testing.T, raws []json.RawMessage) map[string]any {
+	t.Helper()
+	for _, r := range raws {
+		for _, p := range wire2Parts(t, r) {
+			if p["type"] == "tool" {
+				return p
+			}
+		}
+	}
+	t.Fatal("no tool call was translated")
+	return nil
+}
+
+// A sub-task call names its child session, which the record walks. While the child
+// has not reported, the call is held running — never completed on 2.x's own
+// completed-looking status, which arrived before the child answered (muster #699).
 func TestWire2Message_SubagentHeldRunningUntilResult(t *testing.T) {
 	raws := wire2RawList(t, "/session/ses_1/message", []any{
-		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "completed")}),
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "running")}),
 		wire2User("msg_u", "delegate"),
 	})
 	tool := wire2Parts(t, raws[1])[0] // assistant, after the reversal
@@ -347,8 +385,23 @@ func TestWire2Message_SubagentHeldRunningUntilResult(t *testing.T) {
 	if _, guessed := st["output"]; guessed {
 		t.Errorf("an output was invented for a sub-task that has not answered: %v", st)
 	}
-	if md := st["metadata"].(map[string]any); md["sessionId"] != "ses_child" {
+	if md := st["metadata"].(map[string]any); md["sessionID"] != "ses_child" {
 		t.Errorf("the child session id was not passed through: %v", md)
+	}
+}
+
+// A sub-task call's own content text — the runtime's "working in the background"
+// note — is NEVER the output: even a 2.x `completed` call is held running until
+// the child's result message arrives (muster #699).
+func TestWire2Message_SubagentOwnTextIsNeverTheOutput(t *testing.T) {
+	call := wire2TaskCall("call_task", "ses_child", "running")
+	raws := wire2RawList(t, "/session/ses_1/message", []any{wire2Assistant("msg_a", []any{call})})
+	st := wire2ToolIn(t, raws)["state"].(map[string]any)
+	if st["status"] != "running" {
+		t.Errorf("a sub-task with no result is %v, want running", st["status"])
+	}
+	if out, guessed := st["output"]; guessed {
+		t.Errorf("the call's own text was taken as the result: %v", out)
 	}
 }
 
@@ -359,51 +412,90 @@ func TestWire2Message_SubagentCompletedWithResult(t *testing.T) {
 	// The result message is the newest (the child reports back after the call), so
 	// it is last after the reversal; the call sits just before it.
 	raws := wire2RawList(t, "/session/ses_1/message", []any{
-		wire2Result("ses_child", "the child's final words"),
-		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "completed")}),
+		wire2Result("ses_child", "completed", "the child's final words"),
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "running")}),
 		wire2User("msg_u", "delegate"),
 	})
 	if len(raws) != 2 {
 		t.Fatalf("the list gave %d messages, want the user and the assistant; the sub-task result message must be dropped", len(raws))
 	}
-	var tool map[string]any
-	for _, r := range raws {
-		for _, p := range wire2Parts(t, r) {
-			if p["type"] == "tool" {
-				tool = p
-			}
-		}
-	}
-	if tool == nil {
-		t.Fatal("the task call was not translated")
-	}
+	tool := wire2ToolIn(t, raws)
 	st := tool["state"].(map[string]any)
 	if st["status"] != "completed" || st["output"] != "the child's final words" {
 		t.Errorf("sub-task state = %v, want completed with the child's result", st)
 	}
 }
 
-// A foreground sub-task — 2.x completed it WITH its own output — is taken as
-// completed, no result message needed.
-func TestWire2Message_SubagentWithItsOwnOutputIsComplete(t *testing.T) {
-	call := wire2TaskCall("call_task", "ses_child", "completed")
-	call["state"].(map[string]any)["content"] = []any{map[string]any{"type": "text", "text": "done in the foreground"}}
-	raws := wire2RawList(t, "/session/ses_1/message", []any{wire2Assistant("msg_a", []any{call})})
-	st := wire2Parts(t, raws[0])[0]["state"].(map[string]any)
-	if st["status"] != "completed" || st["output"] != "done in the foreground" {
-		t.Errorf("sub-task state = %v", st)
+// A result message is recognised by its TYPE and metadata, not by its text: a
+// `synthetic` message with no subagent metadata is not one (and has no 1.x
+// counterpart), so it neither completes the call nor becomes a message.
+func TestWire2Message_SubagentResultIsMatchedByType(t *testing.T) {
+	impostor := map[string]any{
+		"type": "synthetic", "id": "msg_x",
+		"metadata": map[string]any{"source": "other"},
+		"text":     `<background-result kind="subagent" sessionID="ses_child">not a result</background-result>`,
+	}
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		impostor,
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "running")}),
+		wire2User("msg_u", "delegate"),
+	})
+	if len(raws) != 2 {
+		t.Fatalf("messages = %d, want the user and the assistant", len(raws))
+	}
+	st := wire2ToolIn(t, raws)["state"].(map[string]any)
+	if st["status"] != "running" {
+		t.Errorf("a synthetic of another source completed the sub-task: %v", st["status"])
 	}
 }
 
-// A running sub-task whose result has not come is not completed on a partial
-// output: only a `completed` status may complete a call.
-func TestWire2Message_SubagentPartialOutputStaysRunning(t *testing.T) {
-	call := wire2TaskCall("call_task", "ses_child", "running")
-	call["state"].(map[string]any)["content"] = []any{map[string]any{"type": "text", "text": "half a thought"}}
-	raws := wire2RawList(t, "/session/ses_1/message", []any{wire2Assistant("msg_a", []any{call})})
-	st := wire2Parts(t, raws[0])[0]["state"].(map[string]any)
+// A plain message that merely CONTAINS the result tag is not a sub-task result:
+// recognising one by its text would drop this user message and complete the call.
+// Recognition is by type and metadata (muster #699).
+func TestWire2Message_TagInATextIsNotAResult(t *testing.T) {
+	tag := `<background-result kind="subagent" sessionID="ses_child">quoted</background-result>`
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2User("msg_u2", tag),
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "running")}),
+		wire2User("msg_u", "delegate"),
+	})
+	if len(raws) != 3 {
+		t.Fatalf("messages = %d, want the tag-carrying user kept", len(raws))
+	}
+	st := wire2ToolIn(t, raws)["state"].(map[string]any)
 	if st["status"] != "running" {
-		t.Errorf("a running sub-task with partial output is %v, want running", st["status"])
+		t.Errorf("a tag in a plain message completed the sub-task: %v", st["status"])
+	}
+}
+
+// A result whose metadata state is not `completed` fails the call, carrying the
+// child's own words as the error (muster #699).
+func TestWire2Message_SubagentErrorState(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Result("ses_child", "error", "the child blew up"),
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "running")}),
+		wire2User("msg_u", "delegate"),
+	})
+	st := wire2ToolIn(t, raws)["state"].(map[string]any)
+	if st["status"] != "error" || st["error"] != "the child blew up" {
+		t.Errorf("sub-task state = %v, want error with the child's words", st)
+	}
+}
+
+// When a child reports more than once, the call is answered by the FIRST result
+// after it in time. 2.x is newest-first, so that is the result with the largest
+// index below the call's own — not a later correction, and not an older result
+// (muster #699).
+func TestWire2Message_SubagentFirstResultAfterTheCall(t *testing.T) {
+	raws := wire2RawList(t, "/session/ses_1/message", []any{
+		wire2Result("ses_child", "completed", "a later correction"), // index 0, newest
+		wire2Result("ses_child", "completed", "the first answer"),   // index 1
+		wire2Assistant("msg_a", []any{wire2TaskCall("call_task", "ses_child", "running")}),
+		wire2User("msg_u", "delegate"),
+	})
+	st := wire2ToolIn(t, raws)["state"].(map[string]any)
+	if st["status"] != "completed" || st["output"] != "the first answer" {
+		t.Errorf("sub-task state = %v, want the first result after the call", st)
 	}
 }
 
@@ -464,7 +556,7 @@ func TestWire2Fixture_TextTurnReadsAsOneAssistantTurn(t *testing.T) {
 	}
 }
 
-// The recorded tool call reads as a completed `shell` call carrying its result.
+// The recorded tool call reads as a completed `bash` call carrying its result.
 func TestWire2Fixture_ToolCallIsClassified(t *testing.T) {
 	raws := wire2RawList(t, "/session/ses_1/message", v2MessageData(t, "tool-call"))
 	var tool map[string]any
@@ -478,7 +570,8 @@ func TestWire2Fixture_ToolCallIsClassified(t *testing.T) {
 	if tool == nil {
 		t.Fatal("the tool call was not translated")
 	}
-	if tool["tool"] != "shell" || tool["callID"] == "" {
+	// 2.x names the call `shell`; the 1.x record names it `bash`.
+	if tool["tool"] != "bash" || tool["callID"] == "" {
 		t.Errorf("tool = %v", tool)
 	}
 	st := tool["state"].(map[string]any)
@@ -542,7 +635,8 @@ func TestWire2Fixture_RecordAllowListAdmitsTheToolCall(t *testing.T) {
 				continue
 			}
 			sawTool = true
-			if p.status != "completed" || p.tool.Tool.Name != "shell" || p.result != "hi\n" {
+			// 2.x names the call `shell`; the 1.x record names it `bash`.
+			if p.status != "completed" || p.tool.Tool.Name != "bash" || p.result != "hi\n" {
 				t.Errorf("classified tool = status %q, name %q, result %q", p.status, p.tool.Tool.Name, p.result)
 			}
 			if p.child != "" {
@@ -555,11 +649,12 @@ func TestWire2Fixture_RecordAllowListAdmitsTheToolCall(t *testing.T) {
 	}
 }
 
-// The synthetic subagent fixture (testdata/v2/subagent.json — NOT a recording:
-// the 2.x subagent wire was never measured, so it pins the assumed shape and
-// nothing more). The `task` call is completed by its child's result message, the
-// result message is dropped (not a spurious user turn), and the record's
-// allow-list names the child the call delegated to.
+// The subagent fixture (testdata/v2/subagent.json — a hand-built case in the
+// measured shape: the 2.x probe's stub does not start a subagent, so this is not a
+// recording, and it pins the measured shape and nothing more). The `subagent` call
+// is completed by its child's result message, the result message is dropped (not a
+// spurious user turn), and the record's allow-list names the child the call
+// delegated to.
 func TestWire2Fixture_SubagentCompletesFromTheResult(t *testing.T) {
 	raws := wire2RawList(t, "/session/ses_1/message", v2MessageData(t, "subagent"))
 	// The user and the assistant: the idle marker and the sub-task's result
@@ -586,7 +681,7 @@ func TestWire2Fixture_SubagentCompletesFromTheResult(t *testing.T) {
 	if st["status"] != "completed" || st["output"] != "the child summed it up" {
 		t.Errorf("sub-task state = %v, want completed with the child's result", st)
 	}
-	if md := st["metadata"].(map[string]any); md["sessionId"] != "ses_child" {
+	if md := st["metadata"].(map[string]any); md["sessionID"] != "ses_child" {
 		t.Errorf("the child session id was not passed through: %v", md)
 	}
 	// The record's allow-list names the child from the call's metadata, which is

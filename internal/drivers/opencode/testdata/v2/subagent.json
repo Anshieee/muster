@@ -1,7 +1,7 @@
 {
   "case": "subagent",
   "binary": "2.6.6",
-  "note": "SYNTHETIC — this is not a recording. The 2.x subagent wire was never measured (docs/adr/575, the subtask row: the stub does not start a subagent), so this fixture pins the ASSUMED shape the translator reads and nothing more: a `task` tool call whose state.metadata.sessionId names a child session, and a <background-result kind=\"subagent\" sessionID=\"...\"> message the child reports back as. Ids are literal so the unit test can match them; a real recording would use the probe's <ses#N> placeholders. It is deliberately NOT in v2Cases: the probe would replay it against a real server and fail, because no real run produced it.",
+  "note": "HAND-BUILT, in the MEASURED shape — not a recording, only because no 2.6.6 binary could be had where this was written. The stub DOES start a subagent (a `subagent` tool call; docs/adr/575, the subtask row), so this case is in the shape a recording would hold, and re-recording it is the one thing left: it is deliberately NOT in v2Cases, because the probe would replay it against a real server and fail until a real run produced it. The shapes it pins were measured live against 2.6.6: a `subagent` tool call whose state.metadata.sessionID names a child session and whose state.metadata.status stays `running` while its own state.status already reads `completed`, its content text being \"working in the background\"; and the `type:\"synthetic\"` result message the parent carries, with metadata.source \"subagent\", metadata.childID and metadata.state, its text a <background-result kind=\"subagent\"> element. Ids are literal so the unit test can match them; a real recording would use the probe's <ses#N> placeholders.",
   "steps": [
     {
       "method": "POST",
@@ -51,9 +51,10 @@
           },
           {
             "id": "msg_result",
-            "text": "<background-result kind=\"subagent\" sessionID=\"ses_child\">the child summed it up</background-result>",
+            "metadata": {"agent": "General", "childID": "ses_child", "source": "subagent", "state": "completed"},
+            "text": "<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"completed\" description=\"probe\">the child summed it up</background-result>",
             "time": {"created": 0},
-            "type": "user"
+            "type": "synthetic"
           },
           {
             "agent": "build",
@@ -61,11 +62,12 @@
               {
                 "executed": false,
                 "id": "call_task",
-                "name": "task",
+                "name": "subagent",
                 "state": {
                   "status": "completed",
                   "input": {"description": "sub", "prompt": "go", "subagent_type": "general"},
-                  "metadata": {"sessionId": "ses_child"}
+                  "metadata": {"sessionID": "ses_child", "status": "running", "truncated": false},
+                  "content": [{"type": "text", "text": "working in the background"}]
                 },
                 "time": {"completed": 0, "created": 0, "ran": 0},
                 "type": "tool"

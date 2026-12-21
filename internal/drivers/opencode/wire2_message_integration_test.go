@@ -52,6 +52,13 @@ type seamMessage struct {
 				Message string `json:"message"`
 			} `json:"data"`
 		} `json:"error"`
+		// Tokens and Cost are the runtime's account of what the message spent, read
+		// by the usage test (wire2_record_integration_test.go).
+		Tokens struct {
+			Input  int64 `json:"input"`
+			Output int64 `json:"output"`
+		} `json:"tokens"`
+		Cost *float64 `json:"cost"`
 	} `json:"info"`
 	Parts []struct {
 		Type string `json:"type"`
