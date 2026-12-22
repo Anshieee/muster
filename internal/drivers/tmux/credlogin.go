@@ -69,6 +69,11 @@ const (
 	maxSignInCode = 1024
 )
 
+// paneDeadFormat is the one query this file makes about a scratch session's
+// liveness: whether its program has exited, and with what status. A target the
+// multiplexer cannot resolve answers with EMPTY fields, not an error.
+const paneDeadFormat = "#{pane_dead}\t#{pane_dead_status}"
+
 // signInURLRe is the one dependency on the CLI's own wording: the address it
 // prints for the person to open.
 var signInURLRe = regexp.MustCompile(`https://claude\.(ai|com)/\S*oauth/authorize\?\S+`)
@@ -125,6 +130,12 @@ type signInManager struct {
 	currentAt  time.Time
 	hasCurrent bool
 	refreshing bool
+	// attemptGen counts every change of the attempt: one starting and one
+	// ending each bump it. A refresh records the generation it began at, and
+	// its answer is dropped if the attempt moved while it ran — otherwise a
+	// refresh that started before an attempt would cache its older answer for
+	// five minutes over the newer one (muster #617 rework 1, item 4).
+	attemptGen uint64
 	// swept is set once the leftover sessions of a previous instance have been
 	// cleared.
 	swept bool
@@ -236,7 +247,14 @@ func (d *Driver) StartLogin(provider string) (fleet.CredentialLogin, error) {
 	// §4b: ask the runtime itself. A login that is not the subscription is a
 	// conflict, whether it came from the environment, a startup file, a key
 	// helper or a cloud provider.
-	status, _, _ := d.readAuthStatus(ctx, env)
+	status, _, err := d.readAuthStatus(ctx, env)
+	if err != nil {
+		// The answer decides whether a sign-in would be shadowed, so an
+		// unreadable one cannot be treated as "signed out": the caller
+		// retries rather than being told a sign-in it cannot get.
+		return fleet.CredentialLogin{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine, Retryable: true,
+			Message: "the runtime did not answer a status read, so the sign-in was not started"}
+	}
 	if status.LoggedIn && !status.isSubscription() {
 		return fleet.CredentialLogin{}, &fleet.Error{Kind: fleet.ErrorConflict, Machine: d.machine,
 			Message: "the runtime is already signed in with " + status.method() +
@@ -258,6 +276,7 @@ func (d *Driver) StartLogin(provider string) (fleet.CredentialLogin, error) {
 		ExpiresAt: timestampPtr(att.deadline)}
 	m.attempt = att
 	m.hasCurrent = false
+	m.attemptGen++
 	m.mu.Unlock()
 
 	if err := d.startSignInSession(ctx, att, env); err != nil {
@@ -265,6 +284,7 @@ func (d *Driver) StartLogin(provider string) (fleet.CredentialLogin, error) {
 		if m.attempt == att {
 			m.attempt = nil
 		}
+		m.attemptGen++
 		m.mu.Unlock()
 		return fleet.CredentialLogin{}, err
 	}
@@ -279,12 +299,21 @@ func (d *Driver) StartLogin(provider string) (fleet.CredentialLogin, error) {
 		m.mu.Unlock()
 		return out, nil
 	}
+	// The watcher may have settled the attempt while we waited — a CLI that
+	// exits before printing an address resolves it itself. Report what it
+	// reached instead of writing a timeout over it.
 	m.mu.Lock()
+	if att.settled || att.login.State != fleet.LoginPending {
+		out := att.login
+		m.mu.Unlock()
+		return out, nil
+	}
 	att.settled = true
 	att.login.State = fleet.LoginFailed
 	att.login.Reason = "the CLI did not print a sign-in address in time"
 	att.login.NeedsCode = false
 	out := att.login
+	m.attemptGen++
 	m.mu.Unlock()
 	d.killSignInSession(context.Background(), att.name)
 	return out, nil
@@ -381,24 +410,29 @@ func (d *Driver) CurrentLogin(provider string) (fleet.CredentialLogin, error) {
 		return fleet.CredentialLogin{State: fleet.LoginProving}, nil
 	}
 	m.refreshing = true
+	gen := m.attemptGen
 	m.mu.Unlock()
 
-	go d.refreshCurrent()
+	go d.refreshCurrent(gen)
 	return fleet.CredentialLogin{State: fleet.LoginProving}, nil
 }
 
 // refreshCurrent runs one id-less status-then-proof pass and caches the result.
-func (d *Driver) refreshCurrent() {
+// gen is the attempt generation the pass was started against: if the attempt
+// started or ended while the pass ran, its answer is older than the attempt's,
+// so it is dropped rather than cached (muster #617 rework 1, item 4). The
+// refresh flag is cleared either way.
+func (d *Driver) refreshCurrent(gen uint64) {
 	ctx := context.Background()
 	out := d.probeCurrent(ctx)
 	m := d.signIn()
 	m.mu.Lock()
-	m.current = out
-	m.currentAt = d.now()
-	m.hasCurrent = true
+	if m.attemptGen == gen {
+		m.current = out
+		m.currentAt = d.now()
+		m.hasCurrent = true
+	}
 	m.refreshing = false
-	// A refresh that coincided with a live attempt keeps the attempt's answer
-	// until it settles; the cache is only for between attempts.
 	m.mu.Unlock()
 }
 
@@ -535,12 +569,22 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 }
 
 // waitForURL polls the attempt's pane until the sign-in address appears or
-// signInURLTimeout passes.
+// signInURLTimeout passes. It also stops as soon as the attempt has left
+// pending: the watcher resolves an attempt whose CLI exits before printing an
+// address, and waiting the full timeout to write "no address in time" over that
+// outcome would be wrong (muster #617 rework 1, item 3).
 func (d *Driver) waitForURL(ctx context.Context, att *signInAttempt) string {
 	deadline := d.now().Add(signInURLTimeout)
 	for {
 		if url := signInURLRe.FindString(d.capturePane(ctx, att.name)); url != "" {
 			return url
+		}
+		m := d.signIn()
+		m.mu.Lock()
+		left := att.settled || att.login.State != fleet.LoginPending
+		m.mu.Unlock()
+		if left {
+			return ""
 		}
 		if !d.now().Before(deadline) {
 			return ""
@@ -628,6 +672,7 @@ func (d *Driver) resolveApproved(ctx context.Context, att *signInAttempt) {
 	// then polls learns `approved` this way. A new StartLogin replaces it (its
 	// own reuse check requires a live attempt).
 	m.hasCurrent = false
+	m.attemptGen++
 	m.mu.Unlock()
 }
 
@@ -645,6 +690,7 @@ func (d *Driver) resolveFailed(ctx context.Context, att *signInAttempt, reason s
 		att.login.URL = ""
 		// The attempt stays as m.attempt so a poll by id learns `failed`.
 		m.hasCurrent = false
+		m.attemptGen++
 	}
 	m.mu.Unlock()
 }
@@ -662,6 +708,7 @@ func (d *Driver) resolveExpired(ctx context.Context, att *signInAttempt) {
 		att.login.URL = ""
 		// The attempt stays as m.attempt so a poll by id learns `expired`.
 		m.hasCurrent = false
+		m.attemptGen++
 	}
 	m.mu.Unlock()
 }
@@ -712,8 +759,20 @@ func (d *Driver) runInContext(ctx context.Context, argv []string, env map[string
 			out, _ := os.ReadFile(outPath)
 			return out, rc, nil
 		}
-		if dead, _, ok := d.paneDead(ctx, "", name); ok && dead {
-			// The pane died without writing an rc (the wrapper itself failed).
+		if dead, _, live := d.paneDead(ctx, "", name); !live || dead {
+			// The program can finish between the read above and this liveness
+			// check — it writes the exit code and then exits, and the pane is
+			// only marked dead after that — so read the exit code once more
+			// before calling the run a failure. Without this, a run that
+			// plainly succeeded is reported as "ended without a result"
+			// (muster #617 rework 1, item 1).
+			if rc, ok := readRC(rcPath); ok {
+				out, _ := os.ReadFile(outPath)
+				return out, rc, nil
+			}
+			// A pane the multiplexer cannot resolve at all is a session that
+			// is already gone: stop now rather than wait out the timeout for a
+			// result nothing can write any more (rework 1, item 2).
 			return nil, 0, errors.New("tmux: the context session ended without a result")
 		}
 		if !d.now().Before(deadline) {
@@ -744,9 +803,14 @@ func readRC(path string) (int, bool) {
 }
 
 // paneDead reports whether the pane is dead and, if so, the process's exit
-// status. ok is false when neither the pane id nor the session name resolves:
-// the session is gone. status is only meaningful when dead is true and ok is
-// true; a multiplexer too old to report an exit status yields status 0.
+// status. ok is false when the target does not resolve: the session is gone.
+// status is only meaningful when dead is true and ok is true; a multiplexer too
+// old to report an exit status yields status 0.
+//
+// A target that is not there is answered with EMPTY fields and exit 0 — not an
+// error — so the emptiness is what says the session is gone. Reading only the
+// "1" would call a vanished session alive for as long as any other session
+// exists on the server (muster #617 rework 1, item 2). A live pane prints 0.
 func (d *Driver) paneDead(ctx context.Context, pane, name string) (dead bool, status int, ok bool) {
 	target := pane
 	if target == "" {
@@ -755,12 +819,15 @@ func (d *Driver) paneDead(ctx context.Context, pane, name string) (dead bool, st
 	if target == "" {
 		return false, 0, false
 	}
-	out, err := d.run(ctx, d.bin, "display-message", "-p", "-t", target, "#{pane_dead}\t#{pane_dead_status}")
+	out, err := d.run(ctx, d.bin, "display-message", "-p", "-t", target, paneDeadFormat)
 	if err != nil {
 		return false, 0, false
 	}
 	fields := strings.SplitN(strings.TrimSpace(string(out)), "\t", 2)
-	if len(fields) == 0 || fields[0] != "1" {
+	if len(fields) == 0 || strings.TrimSpace(fields[0]) == "" {
+		return false, 0, false
+	}
+	if fields[0] != "1" {
 		return false, 0, true
 	}
 	status = 0

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -500,6 +501,230 @@ func TestEveryRefusedCredentialWriteRunsNothingAndKeepsItsKind(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("a refused write reached the multiplexer: %d call(s)", calls)
 	}
+}
+
+// --- U7: rework round 1 — the four points the reviewer measured --------------
+
+// steppedDriver is a driver whose clock moves one step per read, so a poll loop
+// a bug leaves running reaches its deadline instead of hanging the test — the
+// failure is a wrong answer, not a stuck run.
+func steppedDriver(run execFunc, step time.Duration, extra ...Option) *Driver {
+	sc := &stepClock{t: time.Unix(1785760000, 0)}
+	opts := []Option{
+		withExec(run),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sc.tickNow(step) }),
+	}
+	return New("testbox", append(opts, extra...)...)
+}
+
+// Item 2, the core: a target the multiplexer cannot resolve answers with EMPTY
+// fields and exit 0, not an error, so emptiness — not the "1" — is what says
+// the session is gone. Reading only the "1" called a vanished session alive for
+// as long as any other session existed on the server.
+func TestPaneDeadReadsAnEmptyAnswerAsASessionThatIsGone(t *testing.T) {
+	f := twoSessions()
+	f.sessions[1].dead = true
+	f.sessions[1].deadStatus = 3
+	d := newTestDriver(f)
+	ctx := context.Background()
+
+	if dead, _, ok := d.paneDead(ctx, "%1", ""); !ok || dead {
+		t.Errorf("a live pane = (dead=%v ok=%v), want live", dead, ok)
+	}
+	if dead, status, ok := d.paneDead(ctx, "%2", ""); !ok || !dead || status != 3 {
+		t.Errorf("a dead pane = (dead=%v status=%d ok=%v), want dead with status 3", dead, status, ok)
+	}
+	// The lane asks by session name, so a name has to resolve the same way.
+	if dead, status, ok := d.paneDead(ctx, "", "beta"); !ok || !dead || status != 3 {
+		t.Errorf("a dead session by name = (dead=%v status=%d ok=%v), want dead with status 3", dead, status, ok)
+	}
+	if dead, _, ok := d.paneDead(ctx, "", "no-such-session"); ok || dead {
+		t.Errorf("a session that is not there = (dead=%v ok=%v), want ok=false", dead, ok)
+	}
+}
+
+// Item 1: the program writes its exit code and THEN exits, and the pane is only
+// marked dead after that — so the driver can read the exit-code file, find it
+// not there yet, and see the pane dead on the very next query, reporting a run
+// that plainly succeeded as "ended without a result" (measured at 8/200). The
+// exit code is read once more when the pane is dead.
+func TestRunInContextReadsTheExitCodeThatLandsJustBeforeThePaneGoes(t *testing.T) {
+	f := &fakeMux{}
+	var outPath, rcPath string
+	wrapped := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "new-session" {
+			outPath, rcPath = signInRunPaths(args)
+		}
+		// The finish lands exactly here: after the driver's first read of the
+		// exit code and before it asks whether the pane is dead.
+		if len(args) == 5 && args[0] == "display-message" && args[4] == paneDeadFormat && rcPath != "" {
+			if err := os.WriteFile(outPath, []byte("ok\n"), 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(rcPath, []byte("0"), 0o600); err != nil {
+				return nil, err
+			}
+			return []byte("1\t0\n"), nil
+		}
+		return f.exec(ctx, name, args...)
+	}
+	d := New("testbox", withExec(wrapped),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }))
+
+	out, rc, err := d.runInContext(context.Background(), []string{"true"}, nil, time.Minute)
+	if err != nil {
+		t.Fatalf("runInContext = %v; an exit code written just before the pane went dead must be read", err)
+	}
+	if rc != 0 || string(out) != "ok\n" {
+		t.Errorf("runInContext = (%q, %d), want (\"ok\\n\", 0)", out, rc)
+	}
+}
+
+// Item 2, the other half: a session the multiplexer cannot resolve at all is
+// gone, so the run stops there instead of waiting out its timeout for a result
+// nothing can write any more. The clock is stepped so a regression that waits
+// fails on the timeout's own wording instead of hanging.
+func TestRunInContextStopsAtOnceWhenTheSessionIsGone(t *testing.T) {
+	f := &fakeMux{}
+	d := steppedDriver(f.exec, time.Minute)
+
+	_, _, err := d.runInContext(context.Background(), []string{"true"}, nil, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "ended without a result") {
+		t.Fatalf("runInContext = %v, want the gone-session answer, not the timeout's", err)
+	}
+	if n := f.countCall("display-message"); n != 1 {
+		t.Errorf("the liveness query ran %d times; a gone session is answered on the first", n)
+	}
+}
+
+// Item 1b: an unreadable status cannot be treated as "signed out" — the caller
+// would be told to sign in for a sign-in it cannot get. The POST answers a
+// retryable error instead of starting one.
+func TestStartLoginAnswersARetryableErrorWhenTheStatusReadCannotBeMade(t *testing.T) {
+	// An empty server: every run in context finds its session gone, so the
+	// status read fails.
+	d := steppedDriver((&fakeMux{}).exec, time.Minute, withGOOS("linux"))
+
+	_, err := d.StartLogin("anthropic")
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
+		t.Fatalf("StartLogin = %v, want a retryable unreachable", err)
+	}
+	if !strings.Contains(fe.Message, "status read") {
+		t.Errorf("the refusal must say what could not be read: %q", fe.Message)
+	}
+}
+
+// Item 3: the watcher can settle an attempt while StartLogin is still waiting
+// for an address — a CLI that exits before printing one resolves itself — and
+// StartLogin must report that outcome rather than writing its own timeout over
+// it.
+func TestStartLoginDoesNotWriteATimeoutOverAnAttemptTheWatcherSettled(t *testing.T) {
+	f := &fakeMux{}
+	wrapped := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "new-session" {
+			if joined := strings.Join(args, " "); strings.Contains(joined, "auth status") {
+				// The status read answers, and answers "signed out": the
+				// watcher's own pass then settles the attempt as failed. The
+				// run in context returns as soon as the exit code is there, so
+				// writing it with the session is enough.
+				out, rc := signInRunPaths(args)
+				if out != "" {
+					_ = os.WriteFile(out, []byte(`{"loggedIn":false}`), 0o600)
+					_ = os.WriteFile(rc, []byte("0"), 0o600)
+				}
+			}
+		}
+		// The sign-in CLI exits at once, before printing an address: its pane
+		// is dead with status 0, which is what the watcher polls for.
+		if len(args) == 5 && args[0] == "display-message" && args[4] == paneDeadFormat {
+			return []byte("1\t0\n"), nil
+		}
+		return f.exec(ctx, name, args...)
+	}
+	d := steppedDriver(wrapped, time.Second)
+
+	out, err := d.StartLogin("anthropic")
+	if err != nil {
+		t.Fatalf("StartLogin = %v", err)
+	}
+	if strings.Contains(out.Reason, "did not print a sign-in address") {
+		t.Fatalf("StartLogin wrote its own timeout over the watcher's outcome: %+v", out)
+	}
+	if out.State != fleet.LoginFailed || !strings.Contains(out.Reason, "did not store a credential") {
+		t.Fatalf("StartLogin = %+v; want the watcher's own failure", out)
+	}
+}
+
+// Item 4: a refresh that began before the attempt moved is older than the
+// attempt's own answer, so it is dropped rather than cached for five minutes
+// over the newer one. The refresh flag is cleared either way.
+func TestRefreshCurrentDropsAnAnswerThatPredatesTheLatestAttempt(t *testing.T) {
+	t.Run("the attempt moved while it ran", func(t *testing.T) {
+		d := steppedDriver((&fakeMux{}).exec, time.Minute)
+		m := d.signIn()
+		m.mu.Lock()
+		m.refreshing = true
+		gen := m.attemptGen
+		m.attemptGen++
+		m.mu.Unlock()
+
+		d.refreshCurrent(gen)
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.hasCurrent {
+			t.Error("a refresh older than the attempt was cached over it")
+		}
+		if m.refreshing {
+			t.Error("the refresh flag must be cleared even when the answer is dropped")
+		}
+	})
+	t.Run("nothing moved", func(t *testing.T) {
+		d := steppedDriver((&fakeMux{}).exec, time.Minute)
+		m := d.signIn()
+		m.mu.Lock()
+		m.refreshing = true
+		gen := m.attemptGen
+		m.mu.Unlock()
+
+		d.refreshCurrent(gen)
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if !m.hasCurrent {
+			t.Error("a refresh against an unmoved attempt must be cached")
+		}
+		if m.refreshing {
+			t.Error("the refresh flag must be cleared")
+		}
+	})
+}
+
+// signInRunPaths pulls the output and exit-code paths out of a runInContext
+// new-session argv: the capture script's own name is followed by them.
+func signInRunPaths(args []string) (out, rc string) {
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "muster-signin" {
+			return args[i+1], args[i+2]
+		}
+	}
+	return "", ""
+}
+
+// countCall counts the multiplexer calls whose verb is verb.
+func (f *fakeMux) countCall(verb string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if len(c) > 0 && c[0] == verb {
+			n++
+		}
+	}
+	return n
 }
 
 func equalStrings(a, b []string) bool {

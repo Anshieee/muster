@@ -467,3 +467,45 @@ func TestCredentialLoginLiveAFailingProofIsNeverApproved(t *testing.T) {
 
 	assertNothingLeft(t, g)
 }
+
+// TestCredentialLoginLiveAGoneSignInSessionFailsTheAttempt: the scratch session
+// the sign-in runs in is destroyed — a person kills it, the server is restarted,
+// anything — and the attempt must fail rather than stay pending for its whole
+// lifetime. That is exactly what a liveness read that only looks at the "1" does
+// while any other session exists on the server: the multiplexer answers a target
+// it cannot resolve with empty fields, not an error, so a vanished session read
+// as a live one (muster #617 rework 1, item 2). A bystander session is on the
+// server throughout, so the read has to answer about the sign-in session itself.
+func TestCredentialLoginLiveAGoneSignInSessionFailsTheAttempt(t *testing.T) {
+	g := newSignInRig(t)
+	d := g.driver
+
+	// Another session on the server, so "some session exists" stays true even
+	// after the sign-in's own is gone.
+	if out, err := g.r.mux("-L", g.r.name, "new-session", "-d", "-s", "bystander", "-c", t.TempDir()); err != nil {
+		t.Fatalf("starting a bystander session: %v %s", err, out)
+	}
+	defer func() { _, _ = g.r.mux("-L", g.r.name, "kill-session", "-t", "=bystander") }()
+
+	started, err := d.StartLogin(signInProvider)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if started.State != fleet.LoginPending || started.URL == "" {
+		t.Fatalf("the start did not return a pending attempt with an address: %+v", started)
+	}
+
+	names := g.reservedSessions()
+	if len(names) != 1 {
+		t.Fatalf("want exactly one sign-in session, got %v", names)
+	}
+	if out, err := g.r.mux("-L", g.r.name, "kill-session", "-t", "="+names[0]); err != nil {
+		t.Fatalf("killing the sign-in session: %v %s", err, out)
+	}
+
+	got := pollLogin(t, d, started.ID, fleet.LoginFailed, 60*time.Second)
+	if !strings.Contains(got.Reason, "ended") {
+		t.Errorf("reason = %q; want the session's own end", got.Reason)
+	}
+	assertNothingLeft(t, g)
+}

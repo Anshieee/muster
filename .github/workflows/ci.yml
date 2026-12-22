@@ -422,6 +422,7 @@ jobs:
           grep -F -- '--- PASS: TestCredentialLoginLiveApprovesAndAnOutsideClientReadsTheSame' "$RUNNER_TEMP/signin.log"
           grep -F -- '--- PASS: TestCredentialLoginLiveAWrongOrIncompleteCodeNeverApproves' "$RUNNER_TEMP/signin.log"
           grep -F -- '--- PASS: TestCredentialLoginLiveATokenInTheServerEnvironmentIsNotASignIn' "$RUNNER_TEMP/signin.log"
+          grep -F -- '--- PASS: TestCredentialLoginLiveAGoneSignInSessionFailsTheAttempt' "$RUNNER_TEMP/signin.log"
       - name: muster compat --only M-SEND-RO
         run: |
           go build -o "$RUNNER_TEMP/muster" ./cmd/muster
