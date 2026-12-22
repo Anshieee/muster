@@ -286,7 +286,7 @@ func TestLaneRelease_EveryDoubtKeepsTheHold(t *testing.T) {
 	r.first("continue where you stopped")
 	r.advance(laneReleaseSettle + time.Second)
 	ref := fleet.SessionRef{Machine: "testbox", ID: r.id}
-	key := deliveryKey("continue where you stopped", agentFrom)
+	key := deliveryKey("continue where you stopped", agentFrom, "")
 	e, ok := r.d.unconfirmedFor(r.id, key)
 	if !ok {
 		t.Fatal("setup: no ledger entry")

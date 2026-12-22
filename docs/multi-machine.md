@@ -101,6 +101,11 @@ signed human proof for exactly that input verifies (#565, `docs/api.md`,
   only a proof makes the input human. The modes need not match across a fleet; the
   owning machine's policy decides, and an input it labels is delivered, not
   refused.
+- naming the person (`[person: …]`, #604) is likewise the **owning machine's**
+  decision: it reads its own `humanProof.people` and its own `count`, and the
+  machine that owns the session decides what the delivered text carries. The name
+  is a per-machine fact, so two machines need not agree on it, and a proof that
+  verifies on the owner is named there even if the entering machine names nobody.
 
 ## Many machines: an owner-signed list
 

@@ -1154,13 +1154,10 @@ func main() {
 	}
 	svc.SetCloser(closerCfg)
 
-	// #565: the key lists whose signed human proofs make an input the user's own
-	// turn. Each file is re-read when it changes, so only the list of files is
-	// fixed here.
-	if cfgFile != nil && cfgFile.HumanProof != nil {
-		svc.SetHumanProof(humanproof.NewVerifier(cfgFile.HumanProof.Trust))
-		log.Printf("muster: signed human proofs trusted from %d key list(s) (#565)", len(cfgFile.HumanProof.Trust))
-	}
+	// #565, #604: the key lists whose signed human proofs make an input the
+	// user's own turn, and the host's people file that names each proof person
+	// id. Split into a helper so a test can drive it without a whole start.
+	configureHumanProof(svc, cfgFile)
 	// #566: proof-only retires the grant, humanRelayFor and peer assertions, so
 	// only a valid proof above makes an input the user's own turn.
 	if cfgFile.humanRelayProofOnly() {
@@ -1669,4 +1666,26 @@ func runUsage(args []string, stdout, stderr io.Writer) (handled bool, code int) 
 	}
 	fmt.Fprintf(stderr, "muster: unknown argument %q — nothing was started\n%s\n", args[0], usageTop())
 	return true, 2
+}
+
+// configureHumanProof wires the signed human proofs (muster #565) and the host's
+// people file (muster #604) into a service. Split out of the start path so a test
+// can drive exactly what a config file would, without a whole start. cfgFile may
+// be nil (no config file at all).
+//
+// Each file is re-read when it changes, so only the paths are fixed here. A
+// people file with no trusted key list would be dead config — no proof could
+// ever verify, so no person line could ever be added — but config validation
+// already refuses a humanProof block without trust, so that combination does
+// not reach here.
+func configureHumanProof(svc *service.Service, cfgFile *fileConfig) {
+	if cfgFile == nil || cfgFile.HumanProof == nil {
+		return
+	}
+	svc.SetHumanProof(humanproof.NewVerifier(cfgFile.HumanProof.Trust))
+	log.Printf("muster: signed human proofs trusted from %d key list(s) (#565)", len(cfgFile.HumanProof.Trust))
+	if cfgFile.HumanProof.People != "" {
+		svc.SetPeople(humanproof.NewPeople(cfgFile.HumanProof.People))
+		log.Printf("muster: people named for signed turns from %s (#604)", cfgFile.HumanProof.People)
+	}
 }

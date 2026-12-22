@@ -537,3 +537,32 @@ func TestInputAudit_TerminatedCorruptLinesStillRefuse(t *testing.T) {
 		t.Errorf("the log was modified: %q", got)
 	}
 }
+
+// muster #604: a service that owns a state directory holds the audit log open
+// for its whole life, so Close must release it — a caller that then removes the
+// state directory (t.TempDir, a reinstall) is otherwise left with a handle it
+// cannot remove, which Windows refuses. A second Close must be harmless, since
+// some callers close a service twice.
+func TestService_CloseReleasesTheInputAuditLog(t *testing.T) {
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewWithState("owner", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.inputAudit.f == nil {
+		t.Fatal("the store is not holding its log open, so the test proves nothing")
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if svc.inputAudit.f != nil {
+		t.Error("Close left the input-audit log open")
+	}
+	if err := svc.Close(); err != nil {
+		t.Errorf("a second Close must be safe: %v", err)
+	}
+}

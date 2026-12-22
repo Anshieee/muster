@@ -21,6 +21,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/createpolicy"
 	"github.com/futurelastic/muster/internal/credrule"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/opencode"
 	tmuxdriver "github.com/futurelastic/muster/internal/drivers/tmux"
 	"github.com/futurelastic/muster/internal/grant"
@@ -576,6 +577,12 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 	if !cfgFailed && cfg != nil && cfg.HumanProof != nil {
 		for _, row := range checkHumanProof(cfg.HumanProof.Trust) {
 			c.add(row)
+		}
+		// --- the host's people file (#604) ------------------------------------
+		if cfg.HumanProof.People != "" {
+			for _, row := range checkHumanProofPeople(cfg.HumanProof.People) {
+				c.add(row)
+			}
 		}
 	}
 	// --- the human-relay setting (#566) ---------------------------------------
@@ -2672,6 +2679,72 @@ func checkHumanProof(paths []string) []doctorRow {
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// checkHumanProofPeople is one row for the host's people file (muster #604). The
+// file says how many people share this machine and what each proof person id is
+// called. On a machine whose count is above one a proven turn is named; a file
+// that cannot be read, or that says more than one person yet names none, leaves a
+// proven turn reading `[person: unidentified]` rather than unlabelled — the safe
+// direction, but not what the operator wrote down, and the reason two people's
+// turns read alike. A file that names people but sets count to one labels nothing
+// either: the count, not the list, decides.
+//
+// The doctor is its own reader. It reports the file's state now; it cannot know
+// whether a running service has ever read the file well, so it never claims what
+// a live service would print — only whether this read was good.
+func checkHumanProofPeople(path string) []doctorRow {
+	st := humanproof.NewPeople(path).Status()
+	row := doctorRow{ID: "humanProof.people", Refs: []int{604}}
+	switch {
+	case st.Err != nil:
+		row.Status = statusWarn
+		row.Summary = "people file " + st.Path + " cannot be read"
+		row.Detail = redactPathErr(st.Err) + "; a service keeps the last good content it read and still names turns from it, so a turn loses its line only if the file never read well since the service started"
+	case st.Count > 1 && len(st.People) == 0:
+		row.Status = statusWarn
+		row.Summary = fmt.Sprintf("people file %s says %d people but names none — a proven turn reads [person: unidentified]", st.Path, st.Count)
+		row.Detail = `list each person as {"id": "<proof person id>", "name": "Display Name"}`
+	case len(st.People) > 1 && st.Count == 1:
+		row.Status = statusWarn
+		row.Summary = fmt.Sprintf("people file %s names %d people but count is 1 — no [person: …] line is added", st.Path, len(st.People))
+		row.Detail = "set count to the number of people who hold sessions on this machine"
+	default:
+		if issues := peopleNameIssues(st.People); len(issues) > 0 {
+			row.Status = statusWarn
+			row.Summary = "people file " + st.Path + " has names that will not tell two turns apart"
+			row.Detail = strings.Join(issues, "; ")
+		} else {
+			row.Status = statusPass
+			row.Summary = fmt.Sprintf("people file %s: %d person(s), %d named", st.Path, st.Count, len(st.People))
+		}
+	}
+	return []doctorRow{row}
+}
+
+// peopleNameIssues reports the entries in the people file whose names render to
+// nothing or to the same line as another's, in the driver's normalised form — the
+// form a `[person: …]` line is actually built in. Entries are named by their
+// position in the file (`people[0]`, `people[1]`, …), never by the id or name the
+// file holds: those are the operator's content and a doctor row is not the place
+// to echo it. The reader keeps the file's order (see `humanproof.PeopleStatus`),
+// so the position points at the entry the operator wrote.
+func peopleNameIssues(people []humanproof.Person) []string {
+	var issues []string
+	seen := map[string]int{}
+	for i, p := range people {
+		name := driver.PersonName(p.Name)
+		if name == "" {
+			issues = append(issues, fmt.Sprintf("people[%d] renders to nothing and will read as unidentified", i))
+			continue
+		}
+		if prev, ok := seen[name]; ok {
+			issues = append(issues, fmt.Sprintf("people[%d] and people[%d] render alike and will read as the same person", prev, i))
+			continue
+		}
+		seen[name] = i
+	}
+	return issues
 }
 
 func redactPathErr(err error) string {

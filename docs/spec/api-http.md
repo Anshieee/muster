@@ -1981,14 +1981,17 @@ narrow or keep the ordinary posture and need only `create`. The line is escalati
 reach `acceptEdits` or `auto` (reaching them on a live session takes the `keys` grant, ADR 188),
 and the grant must not be quietly wider at create than it is afterwards.
 
-**A driver may honour `bypass` only inside a boundary of its own** (muster #283). The local
-opencode driver pre-approves every tool *only when the same create asks for a `sandbox` it
-enforces*; with none, or in a mode that cannot confine one session, the create is refused
-`unsupported` and the reason says so — approving everything is safe exactly when something other
-than the approval is the boundary, and a weaker posture is never started under the same name. The
-posture is applied through that session's own runtime configuration and never a file another
-session would read, and `state.permissionMode` reads `bypass` for it, including after a service
-restart. A session that nevertheless stops on an ask the configuration did not cover reads
+**A driver may honour `bypass` for any caller that holds `send`, sandbox or not** (muster #283,
+#655). On the terminal runtime the `send` grant is the boundary: a caller that holds it may start a
+prompt-free session with no `sandbox`, and the local opencode driver follows the same rule — it
+pre-approves every tool for a create that already required `send`, with or without a `sandbox`. A
+create that names a `sandbox` this host cannot enforce is still refused `unsupported`, with the
+capability's own reason, before any session exists; so is a create in a mode that cannot confine
+one session (the opencode driver's shared mode). An operator who wants a stricter rule says so with
+the machine's `createPolicy` (`access`, `sandbox`), which the service applies to both runtimes
+alike. The posture is applied through that session's own runtime configuration and never a file
+another session would read, and `state.permissionMode` reads `bypass` for it, including after a
+service restart. A session that nevertheless stops on an ask the configuration did not cover reads
 `waiting_input` with a `tool-permission` prompt, never `working`; the prompt's options are the three
 answers `respond` takes (allow once, allow always, reject) and its nonce is the ask's own id, so
 `respond` answers it through the runtime's permission-reply endpoint and refuses an answer meant
@@ -2001,7 +2004,10 @@ for an ask that has since been resolved (muster #296; a runtime "question" is no
 does not open is denied with an error the model can read, and a path the sandbox does open is
 allowed, so an unattended session never parks on an ask that protects nothing: the sandbox already
 refuses the same access through a shell. The rules are the sandbox plan's own paths, so a create's
-`readPaths` and `writePaths` are covered, and they are written again at relaunch. Without `bypass` the driver writes no such rule and an
+`readPaths` and `writePaths` are covered, and they are written again at relaunch. A `bypass`
+session with no sandbox is configured to allow a path outside its working directory too, so it is
+not asked either: with no sandbox the `send`-gated grant is the boundary, exactly as for the
+terminal runtime (muster #655). Without `bypass` the driver writes no such rule and an
 ask still reads as `waiting_input`.
 
 **A driver whose runtime ships a hosted provider of its own may not let a session fall back to
@@ -2543,6 +2549,17 @@ the receiving session as follows:
   `[from: …]`, added after the runtime-syntax guard has judged the caller's own
   text. The name in it is normalised to a single printable line; a name that
   normalises to nothing adds no line at all.
+- **A proven turn may name its person (muster #604).** When the input is a
+  valid `Fleet-Human-Proof` (§3.3), it is delivered with no `[from: …]` line; on
+  a machine whose host has said more than one person holds sessions there
+  (`humanProof.people`, `count > 1`), the terminal path puts a first line
+  `[person: <name>]` in the same normalised form as `[from: …]` (round brackets
+  kept). The name is looked up in the host's file by the proof's person id; an
+  unlisted id, or a name that normalises to nothing, reads `[person:
+  unidentified]`. `[from: …]` wins — a labelled send is never also given a person
+  line — and the line is added after the guard, so a slash command is never
+  prefixed. The proof's id stays in the audit (`person`, `via: "proof"`); no
+  caller field decides any of this.
 
 The three caller fields are **unverified statements**, and the label must not
 be read otherwise:

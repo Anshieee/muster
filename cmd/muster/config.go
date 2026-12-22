@@ -393,6 +393,15 @@ type humanProofConfig struct {
 	// them. Absolute paths: a relative one would mean whatever the service's
 	// working directory happens to be.
 	Trust []string `json:"trust"`
+
+	// People names the host's people file (muster #604), `{"v": 1, "count": N,
+	// "people": [{"id": "...", "name": "..."}]}`: how many people hold sessions
+	// on this machine and what each proof person id is called. Absolute path. A
+	// proven input gets a `[person: …]` first line only when count is more than
+	// one; an id the file does not list, or a name that renders to nothing, reads
+	// `[person: unidentified]`. Absent means one person, which reads exactly as
+	// it did before the field existed. Re-read whenever it changes, like Trust.
+	People string `json:"people,omitempty"`
 }
 
 func (h *humanProofConfig) validate() error {
@@ -406,6 +415,9 @@ func (h *humanProofConfig) validate() error {
 		if !filepath.IsAbs(p) {
 			return fmt.Errorf("humanProof.trust[%d] %q is not an absolute path", i, p)
 		}
+	}
+	if h.People != "" && !filepath.IsAbs(h.People) {
+		return fmt.Errorf("humanProof.people %q is not an absolute path", h.People)
 	}
 	return nil
 }

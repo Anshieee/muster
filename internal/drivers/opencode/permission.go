@@ -58,8 +58,10 @@ import (
 // not an ask, so the turn never parks. An unconfined bypass session has no plan
 // to derive from, so its configuration allows the outside directory too: the
 // `send`-gated grant is the boundary, exactly as it is for the terminal
-// runtime's bypass (muster #655). Without bypass nothing is written and the ask
-// is still a blocked session, as below.
+// runtime's bypass (muster #655). Without bypass, the tool posture and the plan's
+// rules are not written; a 2.x session that is not pre-approved carries only its
+// outside-directory rule (muster #709), and a parked ask is still a blocked
+// session, as below.
 //
 // Two properties of the runtime's matching are load-bearing, and the entry is
 // built around them rather than left to map ordering:
@@ -248,6 +250,12 @@ type configExtras struct {
 	// readRoots are directories a session that is not pre-approved may read without
 	// asking (muster #509: a definition's knowledge home).
 	readRoots []string
+	// outsideAskDefault writes a catch-all `external_directory` ask ahead of the read
+	// roots (muster #709). The 2.x line, unlike 1.x, ships no default ask for a write
+	// outside the working directory, so a session that is not pre-approved has to
+	// carry one to keep asking. Only the 2.x wire asks for it; the 1.x file is
+	// unchanged, which a test pins.
+	outsideAskDefault bool
 	// toolServers are the operator's tool servers for this session, rendered, keyed
 	// by name (muster #466). They go under `mcp`, a key nothing else here writes.
 	toolServers map[string]any
@@ -264,6 +272,15 @@ func withReadRoots(roots ...string) configOption {
 	return func(c *configExtras) { c.readRoots = append(c.readRoots, roots...) }
 }
 
+// withOutsideAskDefault makes a session that is not pre-approved carry its own ask
+// for a path outside the working directory (muster #709). The 2.x line has no such
+// default, so without this an unapproved session would write outside its directory
+// without asking. The rule is written ahead of the read roots so the last-match-wins
+// order lets a named read root still be allowed.
+func withOutsideAskDefault() configOption {
+	return func(c *configExtras) { c.outsideAskDefault = true }
+}
+
 // writeSessionConfig writes the session's own opencode.json under dir. Called
 // for a fresh session and again for a relaunch, so the file always matches the
 // record and the operator's current settings.
@@ -271,14 +288,19 @@ func withReadRoots(roots ...string) configOption {
 // Every session this driver starts gets one: it carries the provider policy
 // (provider.go, muster #293) and, for a bypass session only, the tool posture
 // (muster #283) and the outside-directory rules derived from plan (muster #298).
-// The decisions never share a path — a session with no bypass has no
-// `permission` entry at all. The operator's agents (operatoragents.go, muster
-// #396) go under `agent`, a key nothing else here writes; none configured means
-// no such key, so the file is what it was before they existed. The same holds for
-// the operator's instruction files (operatorinstructions.go, muster #504): their
-// copies' paths go under `instructions`, a key nothing else here writes. And for the
-// operator's tool servers (operatortoolservers.go, muster #466): they go under `mcp`,
-// the only key they may write, and never reach the permission block above.
+// A session that is not pre-approved writes no tool posture, but it DOES carry an
+// `external_directory` entry: the 2.x line has no default ask for a write outside
+// the working directory (muster #709), so the caller asks for a catch-all ask with
+// withOutsideAskDefault, ahead of any read root it names (muster #509). The 1.x
+// line has its own default ask, so nothing is written for it and the file is what
+// it always was, which a test pins. The operator's agents (operatoragents.go,
+// muster #396) go under `agent`, a key nothing else here writes; none configured
+// means no such key, so the file is what it was before they existed. The same holds
+// for the operator's instruction files (operatorinstructions.go, muster #504):
+// their copies' paths go under `instructions`, a key nothing else here writes. And
+// for the operator's tool servers (operatortoolservers.go, muster #466): they go
+// under `mcp`, the only key they may write, and never reach the permission block
+// above.
 func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers providerPolicy, agents operatorAgents, instructions []string, opts ...configOption) error {
 	var extras configExtras
 	for _, o := range opts {
@@ -315,13 +337,20 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 			perm["external_directory"] = externalDirectoryRules{{pattern: "*", action: "allow"}}
 		}
 		cfg["permission"] = perm
-	} else if len(extras.readRoots) > 0 {
-		// A session that is not pre-approved still asks before it touches a path
-		// outside its working directory, and parks on the ask. A definition's
-		// knowledge home is named by the caller as somewhere the agent reads, so it is
-		// allowed in advance; every other outside path keeps asking (no catch-all rule
-		// is written, so the runtime's own default stays in force).
+	} else if extras.outsideAskDefault || len(extras.readRoots) > 0 {
+		// A session that is not pre-approved asks before it touches a path outside
+		// its working directory, and parks on the ask. On the 2.x line that ask is
+		// not the runtime's own default — there is none (muster #709) — so the
+		// catch-all ask is written first and the runtime's last-match-wins order lets
+		// the rules after it narrow it. A definition's knowledge home is one such
+		// narrowing: it is named by the caller as somewhere the agent reads, so it is
+		// allowed in advance. On the 1.x line with no outsideAskDefault the catch-all
+		// is not written and the runtime's own default ask stays in force; only a
+		// read root, if any, narrows it.
 		rules := externalDirectoryRules{}
+		if extras.outsideAskDefault {
+			rules = append(rules, externalDirectoryRule{pattern: "*", action: "ask"})
+		}
 		for _, root := range extras.readRoots {
 			if root == "" || root == string(filepath.Separator) || strings.ContainsAny(root, "*?") {
 				continue

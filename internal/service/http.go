@@ -2094,6 +2094,19 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			from = svc.labelledSender(r, from)
 		}
 
+		// #604: a proven person's line, on a machine whose people file says more
+		// than one person holds sessions here. A labelled send keeps only its
+		// `from` line — the person is the one fact a `from` already implies — so
+		// this is computed only when the settled `from` renders no label. The id
+		// travels with it so a held send is matched to the person, not to the
+		// display name.
+		person, personID := "", ""
+		if driver.SenderName(driver.SenderLabel(from)) == "" {
+			if line := svc.personLine(proof); line != "" {
+				person, personID = line, proof.Claims.Person
+			}
+		}
+
 		req := requestFrom(r)
 		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
 		if resErr != nil {
@@ -2127,7 +2140,7 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		if deferrable {
 			// A repeat while its hold is open is the same send: it gets that hold's
 			// receipt and nothing is queued twice.
-			if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey); ok {
+			if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, person, personID); ok {
 				clearDone()
 				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
 				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID})
@@ -2157,7 +2170,8 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			h := svc.holds.add(holdRecord{
 				Runtime: resolvedRuntime, Session: id, Principal: holdPrincipal, Key: holdKey,
 				Text: body.Text, SHA256: auditRec.SHA256, Bytes: auditRec.Bytes,
-				From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
+				From: from, Person: person,
+				Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
 				RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
 			})
 			svc.inputAudit.finishHeld(auditID, string(fleet.OutcomeDeferred), h.ID)
@@ -2173,7 +2187,7 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			// behind it even if the session could take it now.
 			receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
 		} else {
-			receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+			receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
 			switch {
 			case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
 				receipt = hold(receipt.Reason)

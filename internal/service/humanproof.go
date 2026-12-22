@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/humanproof"
 )
 
@@ -55,6 +56,61 @@ func (s *Service) relayProofOnly() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.humanRelayProofOnly
+}
+
+// SetPeople gives the service this machine's people file (muster #604). Set at
+// start, before the service takes requests. A nil file means one person, and
+// every input then reads exactly as it did before the field existed.
+func (s *Service) SetPeople(p *humanproof.People) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.people = p
+}
+
+func (s *Service) peopleReader() *humanproof.People {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.people
+}
+
+// PeopleStatus reports the host's people file as this service's reader last read
+// it (muster #604) — the reader SetPeople was handed, not a fresh read of any
+// path. The zero value means no file was wired. Nothing else reads it: it exists
+// so the start-up wiring can be asserted as an effect (the service's own view of
+// the file) rather than as a log line.
+func (s *Service) PeopleStatus() humanproof.PeopleStatus {
+	people := s.peopleReader()
+	if people == nil {
+		return humanproof.PeopleStatus{}
+	}
+	return people.Status()
+}
+
+// personLine is the display name for a proven input's person line (muster #604),
+// or "" when the delivered text gets no person line. It is the "who" half of the
+// rule in ADR 604: a machine with more than one person labels the turn with
+// whoever proved it, and a machine with one person does not label at all.
+//
+// Empty everywhere the host's file cannot answer: no proof, no file, one person.
+// A proof whose person id is not in the file, or whose name reduces to nothing,
+// gets "unidentified" rather than being dropped — the count says more than one
+// person holds sessions here, so an unlisted id is a fact the reader may need.
+func (s *Service) personLine(p proofDecision) string {
+	if !p.Valid {
+		return ""
+	}
+	people := s.peopleReader()
+	if people == nil {
+		return ""
+	}
+	count, name, found := people.Lookup(p.Claims.Person)
+	if count <= 1 {
+		return ""
+	}
+	if !found || driver.PersonName(name) == "" {
+		return "unidentified"
+	}
+	return driver.PersonName(name)
 }
 
 // proofDecision is what this machine concluded about an /input call's proof.

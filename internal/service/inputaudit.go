@@ -380,6 +380,24 @@ func (a *inputAuditStore) openLocked() error {
 	return nil
 }
 
+// close releases the log's open file, so the process holds no handle to it
+// after the service has stopped. A second call is harmless: there is then
+// nothing open. The error is returned, not logged here, so the service can log
+// it while keeping its own return value for the caller.
+func (a *inputAuditStore) close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.f == nil {
+		return nil
+	}
+	err := a.f.Close()
+	a.f = nil
+	if err != nil {
+		return fmt.Errorf("input audit: %w", err)
+	}
+	return nil
+}
+
 func (a *inputAuditStore) setRetention(d time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -7,6 +7,29 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **An opencode prompt-free (`permissionMode: "bypass"`) session no longer needs a `sandbox`**
+  (muster #655): a caller whose keys hold `send` may start one unconfined, with no `createPolicy`
+  rule required — the grant is the boundary, exactly as on the terminal runtime. Its tools are
+  pre-approved and a path outside its working directory is not asked about. To keep it stricter,
+  name a `sandbox` on the create or add a `createPolicy` (`access`, `sandbox`) rule for the machine;
+  a `sandbox` the host cannot enforce is still refused, with that capability's own reason. See
+  `docs/spec/api-http.md` and `docs/install.md`.
+
+- **A proven turn can name the person in the delivered text** (muster #604). Where
+  the host says more than one person holds sessions on a machine — a new optional
+  `humanProof.people` file with `count` and a list of `{id, name}` — an `input`
+  carrying a valid `Fleet-Human-Proof` arrives with a first line `[person: <name>]`
+  in the same form as `[from: …]`. With one person, no file, or `count` of one,
+  the delivered text is byte-for-byte as before; the feature is opt-in per machine
+  and re-read on the file's change, so no restart is needed to change a name or the
+  count. The name comes from the host's file, never the proof, and the proof's
+  person id stays in the input audit (`person`). `[from: …]` wins — a labelled send
+  is never also given a person line — and a proven slash command is delivered
+  exactly as typed, with no line above it. An unlisted id, or a name that
+  normalises to nothing, reads `[person: unidentified]`. A send held by the service
+  fixes the name when it arrives and replays it on release. See `docs/api.md` and
+  ADR 604.
+
 - **A session's `quota_blocked` status now means the runtime refused THAT session,
   and the account block is reported separately** (muster #622; a compatibility
   change, so a minor bump). A usage limit belongs to a credential, so the service

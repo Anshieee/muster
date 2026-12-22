@@ -719,6 +719,24 @@ own grant does — and on a machine in `humanRelay: "proof-only"` even that does
 not: only a signed proof makes the input human, and everything else is labelled
 (#566).
 
+**On a machine two people share, a proven turn says who (#604).** A valid proof
+already makes the input the user's own turn, so it arrives with no `[from: …]`
+line — and then one person's turn reads like another's. Where the host has said
+how many people hold sessions on the machine (`humanProof.people`, above one), the
+delivered text gets a first line naming the proof's person:
+
+```
+[person: Ada Lovelace]
+deploy the release
+```
+
+It is built in the same form as `[from: …]` and never both appear: a labelled send
+is never also given a person line, and a proven slash command reaches the runtime
+as typed. The name comes from the host's file, never from the proof, and the
+proof's person id stays in the input audit (`person`). Nothing changes on a
+machine with one person, no file, or a `count` of one: the text is exactly as
+before. Your client sends nothing extra for this; it is the host's configuration.
+
 **Two behaviours changed in #257 (breaking for some callers).** An absent
 `submit` used to mean `false`: a caller that relied on that to stage text
 without submitting must now send `"submit": false`. And a caller that asks for

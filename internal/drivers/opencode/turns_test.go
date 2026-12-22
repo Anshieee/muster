@@ -498,3 +498,61 @@ func TestTurns_IsAdvertisedByImplementingTurnReader(t *testing.T) {
 		t.Fatal("the opencode driver does not implement driver.TurnReader; /turns would answer unsupported")
 	}
 }
+
+// ---- the poll loop a reader waits with (muster #707) -----------------------
+
+// turnsPollOnce folds one poll of a conversation into what has been collected so
+// far and the cursor to poll from next. It is the body of waitForTurns
+// (integration_test.go) pulled out so the cursor rule can be pinned without a
+// runtime. A poll from a cursor appends its page; a poll from the START (an empty
+// since) REPLACES what was collected, because it returns the same turns again.
+// Either way the cursor moves on after the page, so the next poll cannot re-read
+// one already folded in.
+//
+// muster #707: the loop used to move its cursor only when the caller had passed a
+// non-empty since. A first poll could therefore carry a cursor but only the first
+// of two turns — the runtime was still writing the second — and the next poll,
+// still reading from the start, folded that first turn in a second time.
+func turnsPollOnce(got fleet.TurnsPage, p fleet.TurnsPage, since string) (fleet.TurnsPage, string) {
+	if since == "" {
+		got.Turns = p.Turns
+	} else {
+		got.Turns = append(got.Turns, p.Turns...)
+	}
+	got.Next = p.Next
+	return got, p.Next
+}
+
+// The shape of the #707 failure: a first poll sees the first turn and a cursor, a
+// second poll from that cursor sees the second turn, and no turn is read twice.
+func TestTurns_PollFromACursorDoesNotRefoldTheFirstPage(t *testing.T) {
+	got, since := turnsPollOnce(fleet.TurnsPage{}, fleet.TurnsPage{
+		Turns: []fleet.Turn{{Text: "FIRST-ROUND-TEXT"}}, Next: "c1",
+	}, "")
+	if since != "c1" {
+		t.Fatalf("the cursor after the first poll = %q, want c1", since)
+	}
+	got, since = turnsPollOnce(got, fleet.TurnsPage{
+		Turns: []fleet.Turn{{Text: "SECOND-ROUND-TEXT"}}, Next: "c2",
+	}, since)
+	if since != "c2" {
+		t.Fatalf("the cursor after the second poll = %q, want c2", since)
+	}
+	if want := []string{"FIRST-ROUND-TEXT", "SECOND-ROUND-TEXT"}; !eqStrings(texts(got), want) {
+		t.Fatalf("turns = %q, want %q (the first page is not folded in again)", texts(got), want)
+	}
+}
+
+// A poll from the start returns the page whole, so a second one replaces rather
+// than appends: reading from the same start twice must not double what it returns.
+func TestTurns_ASecondReadFromTheStartReplacesTheFirst(t *testing.T) {
+	got, _ := turnsPollOnce(fleet.TurnsPage{}, fleet.TurnsPage{
+		Turns: []fleet.Turn{{Text: "a"}}, Next: "c0",
+	}, "")
+	got, _ = turnsPollOnce(got, fleet.TurnsPage{
+		Turns: []fleet.Turn{{Text: "a"}, {Text: "b"}}, Next: "c1",
+	}, "")
+	if want := []string{"a", "b"}; !eqStrings(texts(got), want) {
+		t.Fatalf("turns = %q, want %q (replaced, not appended)", texts(got), want)
+	}
+}

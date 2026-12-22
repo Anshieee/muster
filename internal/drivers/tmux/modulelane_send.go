@@ -463,8 +463,11 @@ func (d *Driver) moduleSkipReason(route fleet.Route, opts driver.SendOptions) st
 
 // sendViaModule is Send's module step, run before the built-in path. handled=false means the built-in path carries this send:
 // nothing was written. text is the caller's sanitised text (the ledger's key is
-// computed from it); labelled is what the module receives.
-func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text, labelled string, opts driver.SendOptions, forced, pinned string, note *routeNote) (fleet.DeliveryReceipt, bool) {
+// computed from it); labelled is what the module receives; person is the proven
+// person's reduced display name (#604, already empty when the text gets no
+// person line), folded into the ledger key so two people's identical text is
+// not held as one.
+func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet.SessionRef, text, labelled, person string, opts driver.SendOptions, forced, pinned string, note *routeNote) (fleet.DeliveryReceipt, bool) {
 	h := d.mods
 	refuse := func(module, why string) fleet.DeliveryReceipt {
 		return fleet.DeliveryReceipt{
@@ -545,7 +548,7 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 	if res.Receipt.Outcome == fleet.OutcomeUnknown {
 		snap, _ := h.snapshot(ref.ID)
 		entry := unconfirmedEntry{
-			Key: deliveryKey(text, opts.From), Cwd: snap.Cwd,
+			Key: deliveryKey(text, opts.From, person), Cwd: snap.Cwd,
 			Module: name, LaneKey: tr.laneKey, SendID: tr.sendID, Partial: tr.lost,
 		}
 		if srcOK {
