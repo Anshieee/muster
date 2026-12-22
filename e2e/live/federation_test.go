@@ -36,6 +36,11 @@ const (
 	// down: a fleet listing must answer inside it even when one source is
 	// unreachable.
 	fedListBudget = 20 * time.Second
+	// fedDownBudget is how long F8 waits for a down peer's reason to carry a
+	// since-when. A peer that is unreachable because a call timed out has no
+	// since-when until the driver has marked it down, which its own background
+	// probes do after a few failures.
+	fedDownBudget = 15 * time.Second
 	// fedWarmup is the pause after the event stream is opened before the first
 	// mutation, so the stream is attached and subscribed before the event it
 	// must see is published. An event published first is gone.
@@ -660,50 +665,155 @@ func (st *fedState) f2(ctx context.Context) error {
 	return nil
 }
 
-// fedProbe is one verb F3 exercises through the entry. body is nil for a verb
-// that takes none; a non-nil body is JSON-marshalled.
+// fedProbe is one verb F3 exercises. suffix is appended to a session's path;
+// body is nil for a verb that takes none. mutating marks a verb that changes the
+// session, so its entry-side and target-side calls are made on two separate
+// throwaway sessions in the same state rather than twice on one.
 type fedProbe struct {
-	name   string
-	method string
-	path   string
-	body   any
+	name     string
+	method   string
+	suffix   string
+	body     any
+	mutating bool
 }
 
-// probe calls one verb through the cell's entry client and classifies the answer
-// the way a federation case must: a 2xx worked; a 501 means the verb is
-// unsupported here; a 401/403 is never a failure — the probed verbs are
-// optional and the entry principal may legitimately not hold their grant; any
-// other 4xx is a refusal the report notes; a 404 is a real failure (the session
-// crossed the hop but this route does not resolve); anything else is a relay
-// failure.
-func (st *fedState) probe(ctx context.Context, p fedProbe) error {
-	resp, err := st.entry.Do(ctx, p.method, p.path, p.body, nil)
-	if err != nil {
-		return fmt.Errorf("%s: %w", p.name, err)
-	}
+// fedStatusClass buckets a status the way a federation comparison needs: the
+// answer "as it does locally" is a class, not one exact code, so 200 and 202
+// agree and 501 differs from 400.
+func fedStatusClass(status int) string {
 	switch {
-	case resp.OK():
-		return nil
-	case resp.Status == 501:
-		st.note("%s unsupported here", p.name)
-		return nil
-	case resp.Status == 401 || resp.Status == 403:
-		st.note("%s refused: %s", p.name, kit.ErrorReason(resp.Body))
-		return nil
-	case resp.Status == 404:
-		return fmt.Errorf("%s: session did not resolve through the peer (%d: %s)", p.name, resp.Status, kit.ErrorReason(resp.Body))
-	case resp.Status >= 400 && resp.Status < 500:
-		st.note("%s answered %d: %s", p.name, resp.Status, kit.ErrorReason(resp.Body))
-		return nil
+	case status >= 200 && status < 300:
+		return "ok"
+	case status == 501:
+		return "unsupported"
+	case status == 400:
+		return "invalid"
+	case status == 401 || status == 403:
+		return "refused"
+	case status == 404:
+		return "missing"
+	case status >= 400 && status < 500:
+		return "other-4xx"
 	default:
-		return fmt.Errorf("%s: relay failure %d: %s", p.name, resp.Status, kit.ErrorReason(resp.Body))
+		return "server"
 	}
+}
+
+// fedAnswer is one verb's answer, classified.
+type fedAnswer struct {
+	name    string
+	status  int
+	class   string
+	kind    string
+	reason  string
+	refused bool
+}
+
+// call makes one probe against one client and classifies the answer.
+func (st *fedState) call(ctx context.Context, c *kit.Client, p fedProbe, id string) (fedAnswer, error) {
+	resp, err := c.Do(ctx, p.method, sessionPath(st.cell.Target, id)+p.suffix, p.body, nil)
+	if err != nil {
+		return fedAnswer{}, fmt.Errorf("%s: %w", p.name, err)
+	}
+	return fedAnswer{
+		name:    p.name,
+		status:  resp.Status,
+		class:   fedStatusClass(resp.Status),
+		kind:    kit.ErrorKind(resp.Body),
+		reason:  kit.ErrorReason(resp.Body),
+		refused: resp.Status == 401 || resp.Status == 403,
+	}, nil
+}
+
+// probe exercises one verb through the cell's entry and, when this run can read
+// the target's own service, the same verb directly on the target, and requires
+// the two to answer alike. The issue asks that the verbs through A "answer as
+// they do locally on B", so the comparison is the point: a 404 is a real
+// failure (the session crossed the hop but this route does not resolve), a 400
+// to a well-formed body is a real failure, and a class or error kind that
+// differs between the two sides is a real failure. The two principals may hold
+// different grants, so a difference explained by one side being refused (401 or
+// 403) is noted, never failed. Without a direct client the comparison is not
+// made, and the answer is judged on its own.
+func (st *fedState) probe(ctx context.Context, p fedProbe, id string) error {
+	entry, err := st.call(ctx, st.entry, p, id)
+	if err != nil {
+		return err
+	}
+	if st.direct == nil || st.direct == st.entry {
+		st.note("%s: the target is read only through the entry; its own answer is not compared", p.name)
+		return st.judge(p, entry, fedAnswer{}, false)
+	}
+	directID := id
+	if p.mutating {
+		// A state-changing verb on the same session would make the second call
+		// see a different session, so each side gets its own fresh throwaway.
+		other, err := st.open(ctx, kit.CreateOpts{
+			Case:           "F3-" + p.name,
+			Attempt:        st.attempt,
+			IdempotencyKey: st.api.IdempotencyKey("F3-"+p.name, st.attempt),
+		})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.closeOne(context.Background(), other.ID) }()
+		directID = other.ID
+	}
+	direct, err := st.call(ctx, st.direct, p, directID)
+	if err != nil {
+		return err
+	}
+	return st.judge(p, entry, direct, true)
+}
+
+// judge decides one probe: alone when there was no direct call to compare with,
+// or by comparison when there was.
+func (st *fedState) judge(p fedProbe, entry, direct fedAnswer, compared bool) error {
+	if entry.status == 404 || (compared && direct.status == 404) {
+		return fmt.Errorf("%s: the session did not resolve (%d through the entry, %d directly on %s)", p.name, entry.status, direct.status, st.cell.Target)
+	}
+	if entry.class == "server" || (compared && direct.class == "server") {
+		return fmt.Errorf("%s: relay failure (%d through the entry, %d directly on %s)", p.name, entry.status, direct.status, st.cell.Target)
+	}
+	// A 400 to a well-formed body is never legitimate for these verbs: the body
+	// is one the suite wrote, so a 400 means the relay or the target mangled it.
+	if entry.class == "invalid" {
+		return fmt.Errorf("%s: 400 to a well-formed body through the entry: %s", p.name, entry.reason)
+	}
+	if compared && direct.class == "invalid" {
+		return fmt.Errorf("%s: 400 to a well-formed body directly on %s: %s", p.name, st.cell.Target, direct.reason)
+	}
+	if !compared {
+		if entry.class != "ok" {
+			st.note("%s: %s through the entry (%d: %s)", p.name, entry.class, entry.status, entry.reason)
+		}
+		return nil
+	}
+	if entry.refused != direct.refused {
+		st.note("%s: the entry and target principals differ in grant (%d through the peer, %d directly); not compared", p.name, entry.status, direct.status)
+		return nil
+	}
+	if entry.refused && direct.refused {
+		st.note("%s: refused on both sides (%d, %d)", p.name, entry.status, direct.status)
+		return nil
+	}
+	if entry.class != direct.class || entry.kind != direct.kind {
+		return fmt.Errorf("%s: through the entry %d (%s, kind %q), directly on %s %d (%s, kind %q)",
+			p.name, entry.status, entry.class, entry.kind, st.cell.Target, direct.status, direct.class, direct.kind)
+	}
+	if entry.class == "unsupported" {
+		st.note("%s unsupported on both sides", p.name)
+	} else if entry.class == "other-4xx" {
+		st.note("%s: both sides answer %d: %s", p.name, entry.status, entry.reason)
+	}
+	return nil
 }
 
 // F3 exercises the session verbs through the peer on a throwaway session: send
 // and read the reply, read turns, record and composer, and inject keys, a
-// response and a discard. Each optional verb's availability is noted, never
-// failed. The session is closed here, so F3 does not depend on F1.
+// response and a discard. Each verb's answer through the entry is compared with
+// the same verb called directly on the target (see probe); the session is closed
+// here, so F3 does not depend on F1.
 func (st *fedState) f3(ctx context.Context) error {
 	if err := st.requireGrant(ctx, kit.GrantCreate); err != nil {
 		return err
@@ -747,14 +857,14 @@ func (st *fedState) f3(ctx context.Context) error {
 	}
 
 	for _, p := range []fedProbe{
-		{name: "turns", method: http.MethodGet, path: base + "/turns"},
-		{name: "record", method: http.MethodGet, path: base + "/record"},
-		{name: "composer", method: http.MethodGet, path: base + "/composer"},
-		{name: "keys", method: http.MethodPost, path: base + "/keys", body: map[string]any{"key": "Enter"}},
-		{name: "respond", method: http.MethodPost, path: base + "/respond", body: map[string]any{"cancel": true}},
-		{name: "discard", method: http.MethodPost, path: base + "/discard?force=true"},
+		{name: "turns", method: http.MethodGet, suffix: "/turns"},
+		{name: "record", method: http.MethodGet, suffix: "/record"},
+		{name: "composer", method: http.MethodGet, suffix: "/composer"},
+		{name: "keys", method: http.MethodPost, suffix: "/keys", body: map[string]any{"key": "Enter"}, mutating: true},
+		{name: "respond", method: http.MethodPost, suffix: "/respond", body: map[string]any{"cancel": true}, mutating: true},
+		{name: "discard", method: http.MethodPost, suffix: "/discard?force=true", mutating: true},
 	} {
-		if err := st.probe(ctx, p); err != nil {
+		if err := st.probe(ctx, p, id); err != nil {
 			return err
 		}
 	}
@@ -979,8 +1089,7 @@ func (st *fedState) f4(ctx context.Context) error {
 
 	// The closed frame carries the cursor the watch endpoint resumes from.
 	if closed.Cursor <= 0 || closed.Epoch == "" {
-		st.note("closed frame carried no cursor; the watch half is not attempted")
-		return nil
+		return fmt.Errorf("the %s frame for %s carried no cursor (%d) or epoch (%q); the watch carrier cannot be resumed", fedEventClosed, s4.ID, closed.Cursor, closed.Epoch)
 	}
 
 	// A second session gives the watch half frames to find.
@@ -1002,8 +1111,10 @@ func (st *fedState) f4(ctx context.Context) error {
 
 // f4Watch long-polls the entry's session watch endpoint from the cursor the
 // stream's closed frame carried, and requires the second session's created,
-// state and closed frames to arrive there. A resync is a pass with a note: the
-// stream and the watch may sit on different cursors and the service says so.
+// state and closed frames to arrive there. The cursor and epoch come from a
+// frame the same service sent moments earlier, and the watch route answers
+// control.resync only for an expired cursor or a changed epoch, so a resync here
+// is a result to report, not a pass.
 func (st *fedState) f4Watch(ctx context.Context, cursor int64, epoch, id string) error {
 	deadline := time.Now().Add(fedFrameBudget)
 	seen := map[string]bool{}
@@ -1033,8 +1144,7 @@ func (st *fedState) f4Watch(ctx context.Context, cursor int64, epoch, id string)
 		}
 		for _, ev := range wr.Events {
 			if ev.Kind == fedEventResync {
-				st.note("watch resynced (%s)", resyncReason(ev.Payload))
-				return nil
+				return fmt.Errorf("watch resynced (%s) instead of carrying %s's frames: the cursor the closed frame gave cannot be resumed", resyncReason(ev.Payload), id)
 			}
 			if fedEventMatches(ev, st.cell.Target, id) {
 				seen[ev.Kind] = true
@@ -1254,11 +1364,14 @@ func (st *fedState) f6(ctx context.Context) error {
 	if resp.OK() {
 		return fmt.Errorf("%s was accepted through the peer though the target does not grant %s", chosen.name, chosen.grant)
 	}
+	if resp.Status == 501 {
+		return kit.Skipf("%s unsupported here: %s", chosen.name, kit.ErrorReason(resp.Body))
+	}
 	if resp.Status != 401 && resp.Status != 403 {
-		return kit.Skipf("%s answered %d, not a refusal: %s", chosen.name, resp.Status, kit.ErrorReason(resp.Body))
+		return fmt.Errorf("%s answered %d through the peer, not a refusal: %s", chosen.name, resp.Status, kit.ErrorReason(resp.Body))
 	}
 	if kind := kit.ErrorKind(resp.Body); kind != kit.ErrorUnauthorized {
-		return kit.Skipf("%s refused with kind %q, not %q", chosen.name, kind, kit.ErrorUnauthorized)
+		return fmt.Errorf("%s refused with kind %q, not %q", chosen.name, kind, kit.ErrorUnauthorized)
 	}
 	for _, other := range st.h.targets {
 		if other == st.cell.Target || other == st.cell.Entry {
@@ -1295,43 +1408,19 @@ func (st *fedState) f7(ctx context.Context) error {
 }
 
 // F8 requires the entry's own fleet listing to name a peer it has marked down,
-// with a reason and (when the service gives one) a since-when, and to still
-// answer inside a budget with that peer's source non-ok. It is a skip when no
-// listed peer reports `unreachable`.
+// with a reason carrying a since-when, and to still answer inside a budget with
+// that peer's source non-ok and present among the sources. It is a skip when no
+// listed peer reports `unreachable`, because a healthy fleet has none.
 func (st *fedState) f8(ctx context.Context) error {
 	if err := st.requireEntryGrant(kit.GrantRead); err != nil {
 		return err
 	}
-	resp, err := st.entry.Get(ctx, "/v1/machines")
+	it, _, err := st.awaitDownPeer(ctx)
 	if err != nil {
 		return err
 	}
-	if resp.Status != 200 {
-		if gerr := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); gerr != nil {
-			return gerr
-		}
-		return fmt.Errorf("machines: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
-	}
-	var m kit.Machines
-	if err := resp.Decode(&m); err != nil {
-		return err
-	}
-	it, ok := downMachine(&m, st.cell.Entry)
-	if !ok {
-		return kit.Skipf("no listed peer reports status unreachable")
-	}
 	if _, err := parseStamp(it.ObservedAt); err != nil {
 		st.note("down peer %s carries no parseable observedAt", it.Machine)
-	}
-	if src, found := sourceFor(m.Sources, it.Machine); found {
-		if src.Error == "" {
-			return fmt.Errorf("down peer %s has no reason in its source", it.Machine)
-		}
-		if _, ok := sinceStamp(src.Error); !ok {
-			st.note("down peer %s reason carries no since-when: %s", it.Machine, src.Error)
-		}
-	} else {
-		st.note("down peer %s is not a source of /v1/machines", it.Machine)
 	}
 
 	lctx, cancel := context.WithTimeout(ctx, fedListBudget)
@@ -1365,9 +1454,67 @@ func (st *fedState) f8(ctx context.Context) error {
 			st.note("listing reports down peer %s as %q, not unreachable", it.Machine, gone.Status)
 		}
 	} else {
-		st.note("listing does not carry a source for down peer %s", it.Machine)
+		return fmt.Errorf("the fleet listing does not carry a source for down peer %s", it.Machine)
 	}
 	return nil
+}
+
+// awaitDownPeer reads the entry's own /v1/machines until a listed peer reports
+// `unreachable` with a reason carrying a parseable since-when. A peer that is
+// unreachable because a call timed out has no since-when until the driver has
+// marked it down, so the wait retries within fedDownBudget. A down peer that is
+// not one of the answer's sources is a failure at once: every peer the service
+// asked contributes a source. It is a skip when no listed peer reports
+// `unreachable` on the first read, because a healthy fleet has none.
+func (st *fedState) awaitDownPeer(ctx context.Context) (kit.MachineItem, kit.SourceStatus, error) {
+	deadline := time.Now().Add(fedDownBudget)
+	for first := true; ; first = false {
+		resp, err := st.entry.Get(ctx, "/v1/machines")
+		if err != nil {
+			return kit.MachineItem{}, kit.SourceStatus{}, err
+		}
+		if resp.Status != 200 {
+			if gerr := kit.GrantRefusal(resp.Status, resp.Body, st.relayed()); gerr != nil {
+				return kit.MachineItem{}, kit.SourceStatus{}, gerr
+			}
+			return kit.MachineItem{}, kit.SourceStatus{}, fmt.Errorf("machines: unexpected status %d: %s", resp.Status, kit.ErrorReason(resp.Body))
+		}
+		var m kit.Machines
+		if err := resp.Decode(&m); err != nil {
+			return kit.MachineItem{}, kit.SourceStatus{}, err
+		}
+		var item kit.MachineItem
+		var src kit.SourceStatus
+		down := false
+		for _, it := range m.Items {
+			if it.Self || it.Machine == st.cell.Entry || it.Status != "unreachable" {
+				continue
+			}
+			s, found := sourceFor(m.Sources, it.Machine)
+			if !found {
+				return kit.MachineItem{}, kit.SourceStatus{}, fmt.Errorf("down peer %s is not a source of /v1/machines", it.Machine)
+			}
+			if s.Error == "" {
+				return kit.MachineItem{}, kit.SourceStatus{}, fmt.Errorf("down peer %s has no reason in its source", it.Machine)
+			}
+			if _, ok := sinceStamp(s.Error); ok {
+				return it, s, nil
+			}
+			item, src, down = it, s, true
+		}
+		if !down {
+			if first {
+				return kit.MachineItem{}, kit.SourceStatus{}, kit.Skipf("no listed peer reports status unreachable")
+			}
+			return kit.MachineItem{}, kit.SourceStatus{}, fmt.Errorf("the down peer that carried no since-when is gone from /v1/machines")
+		}
+		if time.Now().After(deadline) {
+			return kit.MachineItem{}, kit.SourceStatus{}, fmt.Errorf("down peer %s still carries no parseable since-when after %s: %s", item.Machine, fedDownBudget, src.Error)
+		}
+		if !sleepCtx(ctx, fedPoll) {
+			return kit.MachineItem{}, kit.SourceStatus{}, ctx.Err()
+		}
+	}
 }
 
 // F9 closes F1's session through the peer and requires the peer to free it and
@@ -1384,7 +1531,7 @@ func (st *fedState) f9(ctx context.Context) error {
 		return err
 	}
 	if !st.awaitGone(ctx, base) {
-		st.note("session %s still resolves shortly after close; checking the closed listing anyway", st.f1ID)
+		return fmt.Errorf("the peer %s still resolves session %s after close, so it was not freed there", st.cell.Target, st.f1ID)
 	}
 	return st.assertClosed(ctx, st.f1ID)
 }
@@ -1492,20 +1639,6 @@ func sourceFor(sources []kit.SourceStatus, id kit.MachineID) (kit.SourceStatus, 
 		}
 	}
 	return kit.SourceStatus{}, false
-}
-
-// downMachine picks the first listed peer (not this machine) whose status is
-// `unreachable` — the fleet's own word for a peer it has marked down.
-func downMachine(m *kit.Machines, self kit.MachineID) (kit.MachineItem, bool) {
-	for _, it := range m.Items {
-		if it.Machine == self || it.Self {
-			continue
-		}
-		if it.Status == "unreachable" {
-			return it, true
-		}
-	}
-	return kit.MachineItem{}, false
 }
 
 // resyncReason reads the reason a control.resync frame carries.

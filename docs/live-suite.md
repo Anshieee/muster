@@ -45,13 +45,13 @@ reported once per direction.
 |---|---|
 | `F1` | A session created through the peer is listed both by the entry (machine-scoped) and by the peer's own local listing. It is left open for `F2`, `F5`, `F7`, `F9`. |
 | `F2` | Replaying `F1`'s create with the same `Idempotency-Key` returns the same session, listed once: the key survives the hop. |
-| `F3` | Send, reply, turns, record, composer and the optional verbs (keys, respond, discard) answer through the peer as they do locally. Each optional verb's availability is noted, never failed. |
-| `F4` | The entry's own `/v1/events` (SSE) and `/v1/sessions/watch` carry the peer's `session.created`, `session.state` and `session.closed` frames within ten seconds: the two carriers of the same feed. |
+| `F3` | Send, reply, turns, record, composer and the optional verbs (keys, respond, discard) answer through the peer as they do locally. Each verb's answer is compared with the same verb called directly on the target — same status class and error kind — so a 400, a 404 or a relay failure on either side is a failure; a grant difference between the two principals is noted, never failed. The comparison is noted as not made when the run holds no client for the target. |
+| `F4` | The entry's own `/v1/events` (SSE) and `/v1/sessions/watch` carry the peer's `session.created`, `session.state` and `session.closed` frames within ten seconds: the two carriers of the same feed. A watch that answers a resync instead of resuming the closed frame's cursor, or a closed frame with no cursor or epoch, fails. |
 | `F5` | An input sent through the peer is audited on the peer as `relayed-in`, naming the principal the entry forwarded; a claimed acting person is carried only when both sides grant `acting-person`. |
 | `F6` | A verb the peer does not grant the entry is refused through the peer, and the refusal names no other peer. |
 | `F7` | A machine-scoped fleet listing carries only that machine's sessions and reads no other peer. |
-| `F8` | A peer the entry has marked `unreachable` is named with a reason (and a since-when when the service gives one), and `/v1/sessions` still answers inside its budget with that source non-`ok`. It skips when no listed peer reports `unreachable`. |
-| `F9` | Closing `F1`'s session through the peer frees it on the peer and lists it among the closed. |
+| `F8` | A peer the entry has marked `unreachable` is named with a reason carrying a since-when, and `/v1/sessions` still answers inside its budget with that source non-`ok` and present among the sources. The suite waits for the driver to mark the peer down before reading, and a down peer missing from the sources of either listing fails. It skips when no listed peer reports `unreachable`. |
+| `F9` | Closing `F1`'s session through the peer frees it on the peer — the session route must answer `404` within the wait — and lists it among the closed. |
 | `F10` | `GET /v1/machine-list` answers byte-identically on the entry and the peer: it is one document, not a per-machine view. |
 
 `F2`, `F5`, `F7` and `F9` read the session `F1` leaves open, so `F1` runs first
