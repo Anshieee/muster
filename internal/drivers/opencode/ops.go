@@ -265,11 +265,40 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// start it; whatever was read of the server before is no longer the truth.
 	defer d.invalidateStatus(srv)
 
+	// muster #697: on the 2.x line the rules the session runs under are the ones
+	// its own configuration resolves, so the create sends NO rule list — the #575
+	// ruling's option A. A list in the create body is what makes a SUBAGENT run
+	// under its PARENT's rules, measured 4 of 4 against a create with none that
+	// left the child its own deny (0 of 4); a copy of this driver's own posture is
+	// worse, since an allow sent there beats an agent's own deny. What must be
+	// proved instead, before a session exists, is that the configuration this
+	// start wrote is the one the runtime is running with — so every agent it lists
+	// already resolves this start's readiness marker (wire2ProveRulesInForce,
+	// ruling condition 1). Nothing rides the 1.x path.
+	if srv.wire == wire2 {
+		if err := d.wire2ProveRulesInForce(ctx, srv, spec.Cwd, string(spec.Agent)); err != nil {
+			d.discardServer(srv)
+			return fleet.Session{}, err
+		}
+	}
+
 	var sess wireSession
 	path := "/session?directory=" + url.QueryEscape(string(spec.Cwd))
 	if err := d.do(ctx, srv, "POST", path, body, &sess); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err
+	}
+	// muster #697: the create sent no rule list, so the runtime must have stored
+	// none on the session either (the #575 ruling's condition 3). A session whose
+	// answer holds ANY stored rules is one that would run under a rule set the
+	// configuration did not resolve — the silent downgrade this part exists to
+	// prevent — so it is refused and its server torn down, before any session is
+	// announced. A 1.x answer carries no such field.
+	if srv.wire == wire2 {
+		if err := wire2RefuseStoredRules(&sess, "the create"); err != nil {
+			d.discardServer(srv)
+			return fleet.Session{}, err
+		}
 	}
 	if _, dup := d.wasSeen(sess.ID); dup && d.shared == nil {
 		// A fresh process was handed an id this driver already routes to

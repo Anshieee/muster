@@ -23,13 +23,14 @@ import (
 
 // wire2StandIn is a server that speaks only 2.x and records what it was asked.
 type wire2StandIn struct {
-	mu       sync.Mutex
-	lastPath string
-	lastURI  string
-	lastBody string
-	lastUser string
-	lastPass string
-	reply    func(w http.ResponseWriter, path string)
+	mu        sync.Mutex
+	lastPath  string
+	lastQuery string
+	lastURI   string
+	lastBody  string
+	lastUser  string
+	lastPass  string
+	reply     func(w http.ResponseWriter, path string)
 	// replyURI is preferred over reply when set: it answers by the whole request
 	// URI, so a test can drive a paged route whose pages differ only by query.
 	replyURI func(w http.ResponseWriter, uri string)
@@ -40,6 +41,7 @@ func (s *wire2StandIn) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	uri := r.URL.RequestURI()
 	s.mu.Lock()
 	s.lastPath = r.URL.Path
+	s.lastQuery = r.URL.RawQuery
 	s.lastURI = uri
 	s.lastBody = string(body)
 	s.lastUser, s.lastPass, _ = r.BasicAuth()
