@@ -357,10 +357,12 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// muster #283: a pre-approved (bypass) session must not run a plugin the
 	// project it works in names — a plugin loads with every tool already
 	// approved. Which line keeps that out, and how, is the wire's own decision
-	// (permission.go): the 1.x line adds --pure, the 2.x line (no such flag)
-	// disables the project's own configuration in the environment. The tool
-	// posture itself rides in the session's own configuration either way, and
-	// the session's own config is still read, so the pre-approval is untouched.
+	// (permission.go): the 2.x line (no --pure flag) disables the project's own
+	// configuration in the environment, which does keep a project's plugin out;
+	// the 1.x line adds --pure, which keeps the USER's plugins out but not the
+	// project's own (muster #692). The tool posture itself rides in the session's
+	// own configuration either way, and the session's own config is still read,
+	// so the pre-approval is untouched.
 	if bypass {
 		args = append(args, bypassSessionArgs(wire)...)
 		for k, v := range bypassSessionEnv(wire) {

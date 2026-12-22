@@ -37,8 +37,10 @@ import (
 // The posture reaches the runtime through the session's OWN configuration —
 // opencode.json under that session's XDG_CONFIG_HOME, which is inside the
 // per-session directory env.go builds — and `--pure` on its command line, which
-// keeps external plugins out. Neither is ever taken from a machine-wide file
-// another session would also read: the environment is built, so the user's
+// keeps the USER's plugins out but NOT a plugin the project it is started in
+// names (muster #692: measured on the supported 1.19.x line, a project's plugin
+// runs under --pure just the same). Neither is ever taken from a machine-wide
+// file another session would also read: the environment is built, so the user's
 // config is not in it.
 //
 // # A path outside the working directory (muster #298)
@@ -122,8 +124,11 @@ import (
 // relative to the session directory.
 var permissionConfigRel = filepath.Join("xdg", "config", "opencode", "opencode.json")
 
-// pureFlag keeps external plugins out of a pre-approved session: a plugin loaded
-// from a user's package list would run with every tool already approved.
+// pureFlag keeps the USER's plugins out of a pre-approved session: a plugin
+// loaded from the user's own package list would run with every tool already
+// approved. It does NOT keep a project's own plugins out on the 1.x line (muster
+// #692: measured on the supported 1.19.x runtime, a plugin the project the
+// session is started in names runs under --pure just the same).
 const pureFlag = "--pure"
 
 // bypassPermissions is the posture a bypass session is configured with: the three
@@ -156,8 +161,9 @@ const disableProjectConfigEnv = "OPENCODE_DISABLE_PROJECT_CONFIG"
 // bypassSessionArgs are the extra command-line arguments a pre-approved
 // (bypass) session's server is started with on this wire (muster #283): --pure on
 // the 1.x line, nothing on the 2.x line, which has no such flag and gets its
-// guarantee from bypassSessionEnv instead. Passed on every start — a create and a
-// relaunch alike.
+// project-config exclusion from bypassSessionEnv instead. Passed on every start —
+// a create and a relaunch alike. --pure keeps the user's plugins out but not a
+// project's own (muster #692).
 func bypassSessionArgs(wire wireProtocol) []string {
 	if wire == wire1 {
 		return bypassArgs()
@@ -169,7 +175,9 @@ func bypassSessionArgs(wire wireProtocol) []string {
 // with beyond every session's (muster #283): the 2.x line disables the project's
 // own configuration in place of 1.x's --pure, so a plugin the project names — or
 // an agent or instruction it names — cannot load into a session whose tools are
-// already approved. The 1.x line needs nothing here: --pure is the argument.
+// already approved. The 1.x line sets nothing here: it has --pure, which keeps
+// the USER's plugins out but, unlike the 2.x exclusion, does not keep the
+// project's own plugins out (muster #692).
 func bypassSessionEnv(wire wireProtocol) map[string]string {
 	if wire == wire2 {
 		return map[string]string{envKey(disableProjectConfigEnv): "1"}

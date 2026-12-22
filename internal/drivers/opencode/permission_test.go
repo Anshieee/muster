@@ -270,7 +270,7 @@ func TestBypassInASandboxConfiguresOnlyThatSessionsOwnRuntime(t *testing.T) {
 
 	v := inside(t, d, sess.ID)
 	if !contains(v.Args, "--pure") {
-		t.Errorf("serve was started with %v, want --pure (no external plugins in a pre-approved session)", v.Args)
+		t.Errorf("serve was started with %v, want --pure (keeps the user's plugins out of a pre-approved session)", v.Args)
 	}
 	// It is the session's own config the runtime reads, not a shared one.
 	if !strings.HasPrefix(v.vars()["XDG_CONFIG_HOME"], known.srv.dir) {
@@ -408,11 +408,14 @@ func TestBuildServeCmd_ExtraArgsFollowTheFixedOnes(t *testing.T) {
 	}
 }
 
-// A pre-approved session keeps project plugins out per wire (muster #283, #696):
-// the 1.x line adds --pure, the 2.x line — which has no such flag (docs/adr/575)
-// — disables the project's own configuration in the environment instead. Each
-// line gets exactly its own mechanism and not the other's.
-func TestBypass_KeepsProjectPluginsOutPerWire(t *testing.T) {
+// The plugin posture a pre-approved session is started with, per wire (muster
+// #283, #696): the 1.x line adds --pure, the 2.x line — which has no such flag
+// (docs/adr/575) — disables the project's own configuration in the environment
+// instead. Each line gets exactly its own mechanism and not the other's. This
+// pins the WIRE, not a guarantee: --pure keeps the user's plugins out but does
+// NOT keep a project's own plugins out on 1.x (muster #692; the gated
+// integration test measures that against the real runtime).
+func TestBypass_PluginPosturePerWire(t *testing.T) {
 	if got := bypassSessionArgs(wire1); !contains(got, pureFlag) {
 		t.Errorf("1.x bypass args = %v, want %s", got, pureFlag)
 	}
