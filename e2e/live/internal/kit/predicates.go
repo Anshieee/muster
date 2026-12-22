@@ -90,12 +90,23 @@ type (
 
 	// Capabilities is one runtime's declared abilities.
 	Capabilities struct {
-		ReadsTurns          bool       `json:"readsTurns"`
-		ReadsRecord         bool       `json:"readsRecord"`
-		RecordFormat        int        `json:"recordFormat"`
-		ReportsConversation bool       `json:"reportsConversation"`
-		Switch              SwitchCap  `json:"switch"`
-		Sandbox             SandboxCap `json:"sandbox"`
+		ReadsTurns          bool `json:"readsTurns"`
+		ReadsRecord         bool `json:"readsRecord"`
+		RecordFormat        int  `json:"recordFormat"`
+		ReportsConversation bool `json:"reportsConversation"`
+		// ReportsUsage says whether the runtime accounts a session's token
+		// use; X7 reads it to decide whether a zero usage reading is a
+		// failure or simply not reported here.
+		ReportsUsage bool `json:"reportsUsage"`
+		// ReportsAgent says whether the runtime can read the agent a session
+		// runs; X1's `session.agent` check needs it.
+		ReportsAgent bool `json:"reportsAgent"`
+		// SupportsAgentSpec is a pointer, not a bool: a runtime that cannot
+		// translate a portable agent answers `unsupported`, and an absent
+		// field must read as "unknown", not "false" (api-http.md).
+		SupportsAgentSpec *bool      `json:"supportsAgentSpec,omitempty"`
+		Switch            SwitchCap  `json:"switch"`
+		Sandbox           SandboxCap `json:"sandbox"`
 		// SandboxUnavailable is a sentence saying why the runtime cannot
 		// confine, empty when it can. It is a string on the wire, not an
 		// object: the service reports one human-readable reason, and a

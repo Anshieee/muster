@@ -42,6 +42,10 @@ type (
 		Prompt         *Prompt `json:"prompt"`
 		Usage          Usage   `json:"usage"`
 		PermissionMode string  `json:"permissionMode"`
+		// Sandbox is the profile in force, absent when the session is not
+		// sandboxed. X2 reads it to confirm a confined posture actually
+		// narrowed the session rather than only being accepted.
+		Sandbox *SandboxState `json:"sandbox"`
 	}
 
 	// Conversation is what the driver knows about the session's conversation.
@@ -62,6 +66,10 @@ type (
 		Labels       map[string]string `json:"labels"`
 		Conversation Conversation      `json:"conversation"`
 		State        State             `json:"state"`
+		// Agent is what the session reports as its agent — the applied value
+		// of an `agentSpec.name`, when the runtime can read it back. Empty
+		// until the driver observed it, which is what X1 checks.
+		Agent string `json:"agent"`
 		// Model and Effort are the applied values — what the runtime is
 		// actually using — not an echo of what create or a switch requested.
 		// They are empty until the driver observed them, which is what lets
@@ -86,6 +94,32 @@ type (
 	Turns struct {
 		Turns []Turn `json:"turns"`
 		Next  string `json:"next"`
+	}
+
+	// Environment is `GET …/environment`: what environment a session's process
+	// actually received. `names` carries variable names and never values —
+	// `path` is the one value present — so a reader can see that a variable
+	// was set without learning what it held. `known: false` is an ordinary
+	// 200 ("we never found out"), which is why Known is read first.
+	Environment struct {
+		Known bool   `json:"known"`
+		Shell string `json:"shell"`
+		// Login and Interactive say whether the session's shell is one.
+		Login       bool `json:"login"`
+		Interactive bool `json:"interactive"`
+		// Names is the session environment's variable NAMES, never values.
+		Names []string `json:"names"`
+		// Path is the session's search path, the one value the endpoint
+		// carries.
+		Path []string `json:"path"`
+		// ServiceNames and ServicePath are the same enumeration for the
+		// service's own process, so a reader can see what the startup
+		// contributed rather than only what the session ended up with.
+		ServiceNames []string `json:"serviceNames"`
+		ServicePath  []string `json:"servicePath"`
+		CapturedAt   string   `json:"capturedAt"`
+		// Reason is set with `known: false`.
+		Reason string `json:"reason"`
 	}
 
 	// Delivery names how an input was routed.
@@ -117,6 +151,19 @@ func PromptText(p *Prompt) string {
 		return ""
 	}
 	return p.Question
+}
+
+// HasName reports whether the session environment named a variable. It is the
+// only question a names-only record can answer, which is the point: the cross
+// cases check for the presence of the session-credential variable's name, not
+// its value.
+func (e Environment) HasName(name string) bool {
+	for _, n := range e.Names {
+		if n == name {
+			return true
+		}
+	}
+	return false
 }
 
 // SubUsage returns the usage a session spent between two readings, or nil when
@@ -151,6 +198,16 @@ type CreateOpts struct {
 	// (the `posture` object of the create body). Nil omits it: a lifecycle
 	// cell does not need a posture, FX1's unattended session does.
 	Posture map[string]any
+	// PermissionMode is the engine-neutral prompt policy, spelled the
+	// runtime's own way (the `permissionMode` field of the create body). X6's
+	// "no sandbox" sender sets it to "bypass" with no posture, which is
+	// prompt-free and unconfined. Empty omits it.
+	PermissionMode string
+	// Env is the caller-supplied environment the create carries (the `env`
+	// object). The cross cases use it to hand a sender session the entry
+	// service's own URL (`FLEET_URL`), which the session credential file
+	// beside it does not name. Nil omits the field.
+	Env map[string]string
 	// Resume names a conversation to continue; mutually exclusive with a new
 	// conversation id, which this harness never sends.
 	Resume string
@@ -276,6 +333,12 @@ func (s *Sessions) Create(ctx context.Context, opts CreateOpts) (*Session, error
 	}
 	if opts.Posture != nil {
 		body["posture"] = opts.Posture
+	}
+	if opts.PermissionMode != "" {
+		body["permissionMode"] = opts.PermissionMode
+	}
+	if len(opts.Env) > 0 {
+		body["env"] = opts.Env
 	}
 	labels := map[string]string{"e2e-run": s.RunID}
 	if opts.Case != "" {
@@ -420,6 +483,31 @@ func (s *Sessions) Record(ctx context.Context, machine MachineID, id string) ([]
 		return nil, err
 	}
 	return resp.Body, nil
+}
+
+// GetEnvironment reads what environment a session's process received. A 501 is
+// returned as a Skip: a runtime that cannot report one is not a failure, and the
+// cross cases that need the reading skip on it. A `known: false` body is a
+// normal answer and comes back as an Environment with Known false.
+func (s *Sessions) GetEnvironment(ctx context.Context, machine MachineID, id string) (*Environment, error) {
+	resp, err := s.Client.Get(ctx, sessionPath(machine, id)+"/environment")
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status == 501 {
+		return nil, Skipf("environment unsupported here: %s", ErrorReason(resp.Body))
+	}
+	if err := resp.Expect(200); err != nil {
+		if gerr := s.refusal(machine, resp); gerr != nil {
+			return nil, gerr
+		}
+		return nil, err
+	}
+	var env Environment
+	if err := resp.Decode(&env); err != nil {
+		return nil, err
+	}
+	return &env, nil
 }
 
 // Close deletes a session. A 404 is success: it is already gone. A confirmed

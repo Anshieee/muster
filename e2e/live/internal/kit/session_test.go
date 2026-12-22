@@ -357,6 +357,66 @@ func TestTurnsBuildsSinceQuery(t *testing.T) {
 	}
 }
 
+func TestEnvironmentDecodesNamesOnly(t *testing.T) {
+	body := `{"known":true,"shell":"/bin/zsh","login":true,"interactive":true,` +
+		`"names":["PATH","MUSTER_SESSION_TOKEN_FILE"],"path":["/usr/bin"],` +
+		`"serviceNames":["PATH"],"servicePath":["/bin"],"capturedAt":"2026-12-22T05:00:00Z"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "", time.Second), "run")
+	env, err := s.GetEnvironment(context.Background(), "machine-a", "s1")
+	if err != nil {
+		t.Fatalf("GetEnvironment: %v", err)
+	}
+	if !env.Known || env.Shell != "/bin/zsh" || !env.Login || !env.Interactive {
+		t.Fatalf("environment = %+v", env)
+	}
+	if !env.HasName("MUSTER_SESSION_TOKEN_FILE") {
+		t.Errorf("names = %v, want the credential variable named", env.Names)
+	}
+	if env.HasName("ABSENT") {
+		t.Errorf("HasName matched an absent variable")
+	}
+	if len(env.Path) != 1 || env.Path[0] != "/usr/bin" {
+		t.Errorf("path = %v", env.Path)
+	}
+}
+
+func TestGetEnvironmentUnknownIsANormalAnswer(t *testing.T) {
+	// `known: false` is an ordinary 200, not an error: the session had no
+	// environment and we-never-found-out are opposite answers.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"known":false,"reason":"no record of the launch"}`)
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "", time.Second), "run")
+	env, err := s.GetEnvironment(context.Background(), "machine-a", "s1")
+	if err != nil {
+		t.Fatalf("GetEnvironment(known:false): %v", err)
+	}
+	if env.Known {
+		t.Fatalf("known:false decoded as known")
+	}
+	if env.Reason == "" {
+		t.Errorf("reason was dropped")
+	}
+}
+
+func TestGetEnvironmentSkipsUnsupported(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotImplemented)
+		_, _ = io.WriteString(w, `{"error":{"kind":"unsupported","message":"no environment here"}}`)
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "", time.Second), "run")
+	_, err := s.GetEnvironment(context.Background(), "machine-a", "s1")
+	if _, ok := Skipped(err); !ok {
+		t.Fatalf("a 501 environment read should skip: %v", err)
+	}
+}
+
 func TestSendDecodesReceipt(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
