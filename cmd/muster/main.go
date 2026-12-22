@@ -623,6 +623,13 @@ func main() {
 	if err := checkRuntimeName(hostOS(), runtimeName); err != nil {
 		log.Fatalf("muster: %v", err)
 	}
+	// muster #677: a retired key that is still set warns once here, driven from
+	// the key table so every future retirement gets the warning for free. One
+	// line per key, naming the release that stopped reading it and the issue
+	// that retired it — never its value.
+	for _, line := range retiredKeyWarnings(os.Getenv) {
+		log.Print(line)
+	}
 	switch runtimeName {
 	case runtimeTmux:
 		// FLEET_TMUX_BIN exists because a non-interactive ssh session gets a
