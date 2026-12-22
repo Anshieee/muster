@@ -433,10 +433,11 @@ func applyQuotaFacts(st fleet.SessionState, credential string, block *fleet.Quot
 	} else {
 		b = fleet.QuotaBlock{Credential: credential, Since: cut.refusal}
 	}
-	// The cut-off's own reset words are prose about the LIMIT. Use them only
-	// when the block is a usage limit (or lifted): a credential-refused block
-	// is not a usage limit and has no reset to report.
-	if b.Cause != fleet.QuotaCauseCredentialRefused && cut.hint != "" {
+	// While a block is in force, since and resetHint are the account's: this
+	// session's own words may be days old. They stand in only once the block
+	// has lifted, or where a usage-limit block has none of its own. A
+	// credential-refused block is not a usage limit and has no reset to report.
+	if b.Cause != fleet.QuotaCauseCredentialRefused && (block == nil || b.ResetHint == "") {
 		b.ResetHint = cut.hint
 	}
 	b.Lifted = block == nil

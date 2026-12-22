@@ -956,3 +956,27 @@ func TestAQuietListingOpensNoRecord(t *testing.T) {
 		t.Errorf("alpha carried quota %+v on a quiet listing", st.Quota)
 	}
 }
+
+// While a block is in force its since and reset words are the account's; a
+// session's own older words must not appear beside them. They stand in only
+// where the block has none of its own, or once it has lifted (#622).
+func TestBlocksOwnResetHintWins(t *testing.T) {
+	at := sessionStart
+	cut := &quotaCutOff{credential: "c", refusal: at, observed: true, hint: "9pm Monday"}
+	for _, tc := range []struct {
+		name  string
+		block *fleet.QuotaBlock
+		want  string
+	}{
+		{"block with its own words", &fleet.QuotaBlock{Credential: "c", Since: at.Add(48 * time.Hour), ResetHint: "Friday 9am"}, "Friday 9am"},
+		{"block with none", &fleet.QuotaBlock{Credential: "c", Since: at.Add(48 * time.Hour)}, "9pm Monday"},
+		{"lifted", nil, "9pm Monday"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := applyQuotaFacts(fleet.SessionState{Status: fleet.StatusIdle}, "c", tc.block, true, cut)
+			if st.Quota == nil || st.Quota.ResetHint != tc.want {
+				t.Errorf("quota = %+v, want reset words %q", st.Quota, tc.want)
+			}
+		})
+	}
+}

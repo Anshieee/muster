@@ -8,6 +8,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // #489: the account block cleared only on a session SEEN working, or on the
@@ -1034,5 +1035,213 @@ func TestANoticeOverAnUnansweredRecordBlocks(t *testing.T) {
 	}
 	if q, _ := d.quotaBlockFor(credentialDefault); q == nil {
 		t.Error("a notice whose record holds no answer created no block")
+	}
+}
+
+// undatedAfterAnswer is the shared opening of the tests below: beta is refused
+// at +10m (recorded) with its notice on screen, gamma answers at +60m so the
+// block ends, and alpha — which has no record — shows a new notice at +2h. The
+// block that results is undated: nothing but alpha's screen says when.
+type undatedAfterAnswer struct {
+	f    *fakeMux
+	root string
+}
+
+func newUndatedAfterAnswer(t *testing.T) *undatedAfterAnswer {
+	t.Helper()
+	f := twoSessions()
+	f.sessions = append(f.sessions, fakeSession{name: "gamma", paneID: "%3", cwd: "/work/gamma", pid: 300, created: 1785600002, title: "2_1_220"})
+	f.captures["%1"] = idleFixtureFor("alpha")
+	f.captures["%2"] = refusalScreen
+	f.captures["%3"] = idleFixtureFor("gamma")
+	root := t.TempDir()
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		rateLimitEntry("conv-beta", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+	writeConversationWithAPIError(t, root, "/work/gamma", "conv-gamma", "gamma", sessionStart,
+		cleanTurnEntry("conv-gamma", sessionStart.Add(5*time.Minute)))
+	return &undatedAfterAnswer{f: f, root: root}
+}
+
+// driverAt builds a driver over the fixture whose clock reads clock.
+func (u *undatedAfterAnswer) driverAt(clock *atomic.Int64, opts ...Option) *Driver {
+	all := append([]Option{withExec(u.f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(time.Duration(clock.Load())) }),
+		WithRecordRoot(u.root)}, opts...)
+	return New("testbox", all...)
+}
+
+func listAt(t *testing.T, d *Driver, clock *atomic.Int64, at time.Duration) {
+	t.Helper()
+	clock.Store(int64(at))
+	if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// answerThenNewNotice runs the opening on d and checks each step held.
+func (u *undatedAfterAnswer) answerThenNewNotice(t *testing.T, d *Driver, clock *atomic.Int64) {
+	t.Helper()
+	listAt(t, d, clock, 20*time.Minute)
+	appendRecordLine(t, u.root, "/work/gamma", "conv-gamma", cleanTurnEntry("conv-gamma", sessionStart.Add(time.Hour)))
+	listAt(t, d, clock, 70*time.Minute)
+	if q, _ := d.quotaBlockFor(credentialDefault); q != nil {
+		t.Fatalf("setup: gamma's answer did not end the block: %+v", q)
+	}
+}
+
+// wantUndatedBlockSince fails when the block alpha's notice raised at +2h is
+// gone or has been moved back to a refusal an answer already outranked.
+func wantUndatedBlockSince(t *testing.T, d *Driver, at time.Time) {
+	t.Helper()
+	q, _ := d.quotaBlockFor(credentialDefault)
+	if q == nil {
+		t.Fatal("block cleared by an answer OLDER than the newest refusal")
+	}
+	if !q.Since.Equal(at) {
+		t.Errorf("since = %v, want %v: the block moved back to an old refusal", q.Since, at)
+	}
+}
+
+// An old notice that stays on another session's screen must not pull a new,
+// undated block back to the old refusal: the answer between them would then end
+// a block nothing has answered (#621).
+func TestUndatedBlockNotPulledBackByAnotherSessionsOldNotice(t *testing.T) {
+	u := newUndatedAfterAnswer(t)
+	var clock atomic.Int64
+	d := u.driverAt(&clock)
+	u.answerThenNewNotice(t, d, &clock)
+
+	u.f.setCapture("%1", refusalScreen)
+	listAt(t, d, &clock, 120*time.Minute)
+	listAt(t, d, &clock, 121*time.Minute)
+	u.f.setCapture("%1", idleFixtureFor("alpha"))
+	listAt(t, d, &clock, 122*time.Minute)
+
+	wantUndatedBlockSince(t, d, sessionStart.Add(2*time.Hour))
+}
+
+// The same after a restart, which forgets every answer this driver had seen:
+// only beta's remembered cut-off says its refusal is an old one.
+func TestARestartDoesNotPullAnUndatedBlockBackToARememberedCutOff(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := newUndatedAfterAnswer(t)
+	var clock atomic.Int64
+	d1 := u.driverAt(&clock, WithState(store))
+	u.answerThenNewNotice(t, d1, &clock)
+	u.f.setCapture("%1", refusalScreen)
+	listAt(t, d1, &clock, 120*time.Minute)
+	u.f.setCapture("%1", idleFixtureFor("alpha"))
+
+	d2 := u.driverAt(&clock, WithState(store))
+	listAt(t, d2, &clock, 125*time.Minute)
+
+	wantUndatedBlockSince(t, d2, sessionStart.Add(2*time.Hour))
+}
+
+// A session resumed after the answer repaints its old notice and holds no
+// cut-off yet. The answer this driver already saw outranks that refusal, so it
+// is not the one behind the new block either.
+func TestAResumedSessionsOldNoticeDoesNotPullAnUndatedBlockBack(t *testing.T) {
+	u := newUndatedAfterAnswer(t)
+	var clock atomic.Int64
+	d := u.driverAt(&clock)
+	u.answerThenNewNotice(t, d, &clock)
+
+	beta := u.f.sessions[1]
+	u.f.sessions = []fakeSession{u.f.sessions[0], u.f.sessions[2]}
+	u.f.setCapture("%1", refusalScreen)
+	listAt(t, d, &clock, 120*time.Minute)
+	if c := d.cutOffFor("beta"); c != nil {
+		t.Fatalf("setup: beta's cut-off survived its session: %+v", c)
+	}
+
+	beta.created++
+	u.f.sessions = append(u.f.sessions, beta)
+	u.f.setCapture("%1", idleFixtureFor("alpha"))
+	listAt(t, d, &clock, 121*time.Minute)
+
+	wantUndatedBlockSince(t, d, sessionStart.Add(2*time.Hour))
+	if c := d.cutOffFor("beta"); c == nil || !c.observed {
+		t.Fatalf("setup: the resumed beta did not read its own record: %+v", c)
+	}
+}
+
+// A record may move an undated time back, but never past a newer refusal this
+// driver still remembers from a session the listing no longer holds.
+func TestABackdatedBlockIsNeverOlderThanARememberedRefusal(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeRecord(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart)
+	newer := sessionStart.Add(2*time.Hour - 30*time.Second)
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		rateLimitEntry("conv-beta", newer, "9:50pm (Asia/Saigon)"))
+	var clock atomic.Int64
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(time.Duration(clock.Load())) }), WithRecordRoot(root))
+	listAt(t, d, &clock, 2*time.Hour)
+
+	f.sessions = f.sessions[:1]
+	appendRecordLine(t, root, "/work/alpha", "conv-alpha",
+		rateLimitEntry("conv-alpha", sessionStart.Add(2*time.Hour-time.Minute), "9:50pm (Asia/Saigon)"))
+	listAt(t, d, &clock, 121*time.Minute)
+
+	q, observed := d.quotaBlockFor(credentialDefault)
+	if q == nil || !q.Since.Equal(newer) || !observed {
+		t.Errorf("block %+v observed=%v, want since the newer refusal %v", q, observed, newer)
+	}
+}
+
+// A record-dated block carries the reset words of the refusal that dates it,
+// not those of whichever old notice was listed last.
+func TestRecordDatedBlockUsesTheRecordsResetWords(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = refusalScreen
+	root := t.TempDir()
+	writeConversationWithAPIError(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		rateLimitEntry("conv-alpha", sessionStart.Add(90*time.Minute), "Friday 9am"))
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		rateLimitEntry("conv-beta", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(2 * time.Hour) }), WithRecordRoot(root))
+	if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+		t.Fatal(err)
+	}
+	q, observed := d.quotaBlockFor(credentialDefault)
+	if q == nil || q.ResetHint != "friday 9am" {
+		t.Errorf("block %+v observed=%v, want the record's own reset words \"friday 9am\"", q, observed)
+	}
+}
+
+// The reset words are remembered with the refusal they belong to: an undated
+// block that is later corrected to a refusal from a session no longer listed
+// keeps that refusal's words.
+func TestARememberedRefusalKeepsItsResetWords(t *testing.T) {
+	f := twoSessions()
+	f.captures["%1"] = refusalScreen
+	f.captures["%2"] = idleFixtureFor("beta")
+	root := t.TempDir()
+	writeRecord(t, root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart)
+	newer := sessionStart.Add(2*time.Hour - 30*time.Second)
+	writeConversationWithAPIError(t, root, "/work/beta", "conv-beta", "beta", sessionStart,
+		rateLimitEntry("conv-beta", newer, "Friday 9am"))
+	var clock atomic.Int64
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return sessionStart.Add(time.Duration(clock.Load())) }), WithRecordRoot(root))
+	listAt(t, d, &clock, 2*time.Hour)
+
+	f.sessions = f.sessions[:1]
+	appendRecordLine(t, root, "/work/alpha", "conv-alpha",
+		rateLimitEntry("conv-alpha", sessionStart.Add(2*time.Hour-time.Minute), "9:50pm (Asia/Saigon)"))
+	listAt(t, d, &clock, 121*time.Minute)
+
+	q, _ := d.quotaBlockFor(credentialDefault)
+	if q == nil || q.ResetHint != "friday 9am" {
+		t.Errorf("block %+v, want the newer refusal's reset words \"friday 9am\"", q)
 	}
 }

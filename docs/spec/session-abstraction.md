@@ -970,7 +970,10 @@ Stall {
 > (`sources[].quotas`) instead — and must test `quota.lifted`, because a block is
 > in force only while `quota` is present and not lifted. **Do not send while a
 > block is in force; send to a `lifted` session, because that is how its cut-off
-> resumes.** A cut-off ends on the same evidence the account
+> resumes.** While a block is in force, a session's `quota.since` and
+> `quota.resetHint` are the account block's (a cut-off session's own reset words
+> stand in only where a usage-limit block has none); once lifted, both are the
+> session's own. A cut-off ends on the same evidence the account
 > block does (#621) applied to this session's own record, plus one thing a
 > session has that the account does not: a **send** the caller submits to it,
 > whose start is a deliberate attempt at the account — the entry stops counting

@@ -340,6 +340,11 @@ type QuotaBlock struct {
 	Since Timestamp `json:"since"`
 	// ResetHint is the runtime's own words about when it lifts, when it said
 	// anything. Display it; do not parse it.
+	//
+	// On a session's own `state.quota`, Since and ResetHint are the account
+	// block's while it is in force; a cut-off session's own words stand in only
+	// where a usage-limit block has none. Once Lifted, both are the session's
+	// own.
 	ResetHint string `json:"resetHint,omitempty"`
 	// Cause says why the credential is refusing work. Absent means a usage
 	// limit, which is every block there was before this field existed.

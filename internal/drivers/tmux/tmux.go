@@ -7519,6 +7519,9 @@ type quotaAccount struct {
 	// carried the refusal cannot read the account as unblocked; memory only, and
 	// a restarted driver reads it back from the records on its first listing.
 	refused time.Time
+	// refusedText is the record's own text for the refusal at refused, kept so
+	// a later listing without that session still reports its reset words.
+	refusedText string
 	// generation is the credential store's modification time when a refused
 	// block began (muster #614), zero when the store could not be read then or is
 	// not configured. A refused block needs a changed store AND a served turn to

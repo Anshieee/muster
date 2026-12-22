@@ -552,9 +552,9 @@ type quotaEvidenceResult struct {
 	// fact and verdict are the evidence. recordCleanTurn means the account is
 	// shown serving AFTER the newest refusal there is evidence of; recordAPIError
 	// means a refusal is the newest thing known and fact carries the newest
-	// RECORD-DATED refusal (category "rate_limit", for the record's own reset
-	// words); recordUnavailable means no usable record said anything and the
-	// caller keeps its screen-derived fallback.
+	// RECORD-DATED refusal (its time, category "rate_limit", and the record's
+	// own text, which holds the reset words); recordUnavailable means no usable
+	// record said anything and the caller keeps its screen-derived fallback.
 	fact    apiErrorFact
 	verdict recordVerdict
 	// sawLimit is true when this read still shows something that counts as a
@@ -626,7 +626,7 @@ type quotaEvidenceResult struct {
 func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quotaEvidenceResult {
 	now := d.now()
 	q, observed := d.quotaBlockFor(credential)
-	remembered := d.refusedAt(credential)
+	remembered, rememberedText := d.refusedAt(credential)
 	var flagged []int
 	for i := range sessions {
 		if noticeOnScreen(sessions[i].State) {
@@ -648,13 +648,22 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 	// keeps it undated, so an answer dated before the notice cannot end it
 	// (#621 ship-grade finding 1).
 	refusal := remembered
-	newestRefusal := remembered
+	newestRefusal, newestText := remembered, rememberedText
 	refusalObserved := !remembered.IsZero()
 	if q != nil && q.Since.After(refusal) {
 		refusal = q.Since
 		refusalObserved = observed
 		if observed {
-			newestRefusal = q.Since
+			// The remembered text belongs to the older refusal; a record read
+			// below supplies this one's.
+			newestRefusal, newestText = q.Since, ""
+		}
+	}
+	// seeRefusal keeps the newest record-dated refusal together with its own
+	// text, so the reset words reported are the ones that refusal carried.
+	seeRefusal := func(f apiErrorFact) {
+		if f.at.After(newestRefusal) || (f.at.Equal(newestRefusal) && newestText == "") {
+			newestRefusal, newestText = f.at, f.text
 		}
 	}
 
@@ -684,9 +693,7 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 		}
 		if v == recordAPIError && f.category == "rate_limit" {
 			sawLimit = true
-			if f.at.After(newestRefusal) {
-				newestRefusal = f.at
-			}
+			seeRefusal(f)
 			// This session shows the notice, and its own record dates the
 			// refusal behind it. An undated time is only an upper bound for
 			// its refusal — the first moment this driver saw the notice — so
@@ -694,8 +701,10 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 			// (#621 ship-grade finding 4): the record is normally written
 			// just before the notice is first listed, so the recorded time is
 			// normally the earlier one. A refusal already the record's own is
-			// never moved backwards here.
-			if f.at.After(refusal) || !refusalObserved {
+			// never moved backwards here, and neither is an undated time by
+			// an OLD refusal (mayBackdate): this may be another session's
+			// stale notice.
+			if f.at.After(refusal) || (!refusalObserved && d.mayBackdate(credential, sessions[i].ID, f.at)) {
 				refusal = f.at
 				refusalObserved = true
 			}
@@ -743,9 +752,7 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 		}
 		switch {
 		case v == recordAPIError && f.category == "rate_limit":
-			if f.at.After(newestRefusal) {
-				newestRefusal = f.at
-			}
+			seeRefusal(f)
 			if f.at.After(refusal) {
 				refusal = f.at
 				refusalObserved = true
@@ -758,7 +765,12 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 		}
 	}
 	if !newestRefusal.IsZero() {
-		d.noteRefused(credential, newestRefusal)
+		d.noteRefused(credential, newestRefusal, newestText)
+	}
+	// A backdated time is never older than a newer refusal a record dated, even
+	// one remembered from a session this listing no longer holds.
+	if refusalObserved && newestRefusal.After(refusal) {
+		refusal = newestRefusal
 	}
 	if proof.After(refusal) {
 		d.noteServed(credential, proof, now)
@@ -772,7 +784,7 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 	}
 	if !refusal.IsZero() {
 		return quotaEvidenceResult{
-			fact:            apiErrorFact{at: newestRefusal, category: "rate_limit"},
+			fact:            apiErrorFact{at: newestRefusal, category: "rate_limit", text: newestText},
 			verdict:         recordAPIError,
 			sawLimit:        sawLimit,
 			refusal:         refusal,
@@ -780,6 +792,20 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 		}
 	}
 	return quotaEvidenceResult{verdict: recordUnavailable, sawLimit: sawLimit}
+}
+
+// mayBackdate reports whether the refusal session id's record dates at at may
+// move an undated refusal time back to it (#621). Only a refusal that is new to
+// this driver may: not one an answer it has already seen outranked, and not one
+// the session's own remembered cut-off already recorded. The first guard covers
+// a session that holds no cut-off yet, the second a restart, which forgets the
+// answers but keeps the cut-offs.
+func (d *Driver) mayBackdate(credential, id string, at time.Time) bool {
+	if !at.After(d.servedAt(credential)) {
+		return false
+	}
+	c := d.cutOffFor(id)
+	return c == nil || !c.observed || c.refusal.Before(at)
 }
 
 // screenSince is when this driver first saw session id's screen showing what it
@@ -826,10 +852,11 @@ func (d *Driver) servedAt(credential string) time.Time {
 	return time.Time{}
 }
 
-// noteRefused remembers the newest refusal a RECORD dated on this credential
-// (#621): the counterpart to noteServed for the other kind of evidence. The
-// block's own Since is not enough, because a later listing may omit the session
-// whose record carried the refusal — without this mark the account would read as
+// noteRefused remembers the newest refusal a RECORD dated on this credential,
+// and that record's own text for its reset words (#621): the counterpart to
+// noteServed for the other kind of evidence. The block's own Since is not
+// enough, because a later listing may omit the session whose record carried
+// the refusal — without this mark the account would read as
 // unblocked the moment that session dropped out of the listing.
 //
 // A high-water mark only: an older refusal never overwrites a newer one. Unlike
@@ -837,22 +864,24 @@ func (d *Driver) servedAt(credential string) time.Time {
 // machine's clock disagrees with is still a refusal the account made, and
 // dropping it would let the block clear against a clock that disagrees with the
 // record.
-func (d *Driver) noteRefused(credential string, at time.Time) {
+func (d *Driver) noteRefused(credential string, at time.Time, text string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if a := d.accountLocked(credential); at.After(a.refused) {
-		a.refused = at
+	a := d.accountLocked(credential)
+	if at.After(a.refused) || (at.Equal(a.refused) && text != "") {
+		a.refused, a.refusedText = at, text
 	}
 }
 
-// refusedAt is the newest refusal any record has dated on credential's account.
-func (d *Driver) refusedAt(credential string) time.Time {
+// refusedAt is the newest refusal any record has dated on credential's account,
+// with that record's text.
+func (d *Driver) refusedAt(credential string) (time.Time, string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if a := d.quotas[credential]; a != nil {
-		return a.refused
+		return a.refused, a.refusedText
 	}
-	return time.Time{}
+	return time.Time{}, ""
 }
 
 // upgradeLastTurnFromRecord applies #56's LastTurn upgrade to a bare
