@@ -14,6 +14,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // Finding sessions again after a restart (muster #282).
@@ -262,6 +263,20 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 
 	spec := rec.spec()
 	spec.Env = env
+	// muster #637: a relaunched session keeps the credential it was created
+	// with; hand it the file the store still holds for it. A clone, so the
+	// caller's own map is left as it was. A session with no record on file
+	// (the feature off, or an id whose credential ended) gets no variable.
+	if d.sessionCreds != nil {
+		if path := d.sessionCreds.PathFor(d.runtime, rec.ID); path != "" {
+			clone := make(map[string]string, len(env)+1)
+			for k, v := range env {
+				clone[k] = v
+			}
+			clone[sessioncred.EnvName] = path
+			spec.Env = clone
+		}
+	}
 	srv, err := d.startServerIn(ctx, spec, rec.Dir, rec.CacheCopy)
 	if err != nil {
 		return nil, nil, err

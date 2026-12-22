@@ -44,6 +44,7 @@ import (
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // Scope narrows which sessions one Entry applies to.
@@ -268,6 +269,14 @@ func Validate(entries []Entry, knownRuntimes []fleet.RuntimeId) error {
 		if !ValidName(e.Name) {
 			return fmt.Errorf("sessionEnv: %q is not a usable variable name "+
 				"(letters, digits and underscore, not starting with a digit)", e.Name)
+		}
+		// muster #637: MUSTER_SESSION_TOKEN_FILE carries the PATH of a session's
+		// own credential file and is set by the driver that starts it. An
+		// operator entry for it would either overwrite that with a value no
+		// session holds the token for, or hand every session the same file.
+		// Refused at load, case-insensitively, whether or not the setting is on.
+		if strings.EqualFold(e.Name, sessioncred.EnvName) {
+			return fmt.Errorf("sessionEnv: %q is reserved by muster for the session's own credential", e.Name)
 		}
 		switch {
 		case e.FromFile != "" && e.FromSession != "":

@@ -362,6 +362,13 @@ type Principal struct {
 	// An entry on a principal that does not hold GrantActingPerson can never
 	// match; `muster doctor` says so. Empty is today's behaviour.
 	HumanRelayFor []string
+
+	// session is set on the copy a request carries when the presented bearer
+	// was a session's own credential (muster #637). It is never configured: it
+	// is filled by authenticated() from sessioncred.Lookup. Its presence is
+	// what sessionGate, callerFor and stampSender test, so a session principal
+	// is treated as one everywhere without any of them knowing the token.
+	session *sessionIdentity
 }
 
 // RelaysPerson reports whether input this principal sends for the given honoured
@@ -745,7 +752,11 @@ func callerFor(p Principal, r *http.Request) fleet.Caller {
 	// A relayed request names the original principal, with the relaying
 	// machine recorded alongside it — an audit line that says only "the
 	// peer did it" cannot answer who asked the peer.
-	if behalf := r.Header.Get(onBehalfOfHeader); behalf != "" {
+	//
+	// A session never receives this treatment (muster #637): it acts only as
+	// itself, so an inbound Fleet-On-Behalf-Of must not be allowed to put
+	// another name in its audit line. The session's own name is authoritative.
+	if behalf := r.Header.Get(onBehalfOfHeader); behalf != "" && !p.isSession() {
 		name = behalf + " via " + p.Name
 	}
 	return fleet.Caller{Principal: name, Credential: p.Token, Person: actingOf(r).Person}

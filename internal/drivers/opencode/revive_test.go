@@ -46,16 +46,20 @@ func (l *reviveLog) all() string {
 // leftUnknown creates a session with caller-supplied environment, gives it three
 // turns of history, stops the service and starts a new one on the same state
 // directory: the session is listed unknown there. It returns the new driver.
-func leftUnknown(t *testing.T, state string, spec fleet.SessionSpec, logs *reviveLog) (*Driver, fleet.Session) {
+//
+// extra are driver options applied to BOTH drivers — the one that creates and
+// the one that comes back — so a caller can hand the create and the restart the
+// same store (a session-credential store, say) and watch what the pair does.
+func leftUnknown(t *testing.T, state string, spec fleet.SessionSpec, logs *reviveLog, extra ...Option) (*Driver, fleet.Session) {
 	t.Helper()
-	d1 := newStateDriver(t, state)
+	d1 := newStateDriver(t, state, extra...)
 	sess := mustCreate(t, d1, "k-revive", spec)
 	known, _ := d1.wasSeen(sess.ID)
 	plantTurns(t, known.srv.dir, 3)
 	if err := d1.Shutdown(); err != nil {
 		t.Fatal(err)
 	}
-	opts := []Option{}
+	opts := append([]Option{}, extra...)
 	if logs != nil {
 		opts = append(opts, WithLogf(logs.logf))
 	}

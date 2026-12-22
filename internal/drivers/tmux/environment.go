@@ -152,7 +152,12 @@ func (d *Driver) loginShell() string {
 // something nobody asked it to touch, which is worse than a session that is
 // reported dead. This is deliberately the opposite trade from the record above:
 // the record is a diagnostic, the directory is the request.
-const envRecordScript = `if [ -n "$2" ]; then
+const envRecordScript = `# muster #637: this variable names a session's own credential file and is set
+# below from the caller's staged environment. A value inherited from the
+# service's own environment could name ANOTHER session's file, so it is dropped
+# first, before the staged file is applied — an inherited value can never win.
+unset MUSTER_SESSION_TOKEN_FILE
+if [ -n "$2" ]; then
   while IFS= read -r fleet_env_line; do
     [ -n "$fleet_env_line" ] && export "$fleet_env_line"
   done < "$2" 2>/dev/null
@@ -259,6 +264,26 @@ func validateEnv(env map[string]string) error {
 }
 
 func validEnvName(name string) bool { return sessionenv.ValidName(name) }
+
+// withCredentialGrant adds a session's token file to a copy of the sandbox's
+// read paths (muster #637), so a confined agent can read the one file that is
+// its own credential — and nothing else about the profile changes. An empty
+// path (no credential) returns the spec unchanged.
+func withCredentialGrant(sb *fleet.SandboxSpec, path string) *fleet.SandboxSpec {
+	if sb == nil || path == "" {
+		return sb
+	}
+	out := *sb
+	out.ReadPaths = append([]fleet.AbsolutePath(nil), sb.ReadPaths...)
+	abs := fleet.AbsolutePath(path)
+	for _, p := range out.ReadPaths {
+		if p == abs {
+			return &out
+		}
+	}
+	out.ReadPaths = append(out.ReadPaths, abs)
+	return &out
+}
 
 // envRecordPath picks somewhere to stage one session's record.
 func (d *Driver) envRecordPath() string {

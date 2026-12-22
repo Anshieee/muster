@@ -399,6 +399,19 @@ environment is already fixed — a `fromSession` entry that could reach it is
 refused at startup, with a message pointing at `appliesTo.runtimes`, rather than
 left to produce sessions that silently lack the variable.
 
+### One name this service reserves: `MUSTER_SESSION_TOKEN_FILE`
+
+When the machine is configured with per-session credentials (#637,
+[ADR 637](adr/637-a-session-holds-its-own-credential.md)), this service hands
+each session a credential of its own by putting the **path** of an owner-only
+token file in that variable. Because the name is load-bearing, it is **reserved**,
+whether or not the feature is on: a `sessionEnv` entry that names it is refused at
+start-up, and so is a create or revive whose `env` names it. The refusal is
+case-insensitive, matching how an environment is looked up on every platform this
+runs on. Nothing else about `sessionEnv` changes — this is one name this service
+will not let an operator or a caller shadow, so that a session's own credential is
+never silently replaced by a value from elsewhere.
+
 ## Two different refusals, and why they answer differently on the wire
 
 Two distinct things can go wrong inside `provisionSessionEnv`, and they must

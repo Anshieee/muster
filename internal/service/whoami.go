@@ -86,6 +86,7 @@ func handleWhoAmI(svc *Service, cfg Config) http.HandlerFunc {
 			Source:    fleet.CapabilitiesObserved,
 			Scope:     scopeReport(r),
 			ListsYou:  listsYou,
+			Session:   sessionRefOf(r, svc.Self()),
 		})
 	}
 }

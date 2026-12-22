@@ -210,6 +210,15 @@ const ReasonUnsafeServerContext = "unsafe_server_context"
 // grant would help, so a client does not go asking its operator for one.
 const ReasonLocalOnly = "local-only"
 
+// ReasonSessionCredential is the reason on the unauthorized (401) answer to a
+// session credential that presented a verb beyond the two it holds (muster
+// #637): listing sessions and sending input. The Kind alone would read as a
+// missing grant; the Reason says the caller is a session, whose authority is
+// narrow by construction, so a client does not go asking its operator for a
+// grant no session is ever given. The same reason is returned to a token that
+// carries the session prefix but is no longer a live session's.
+const ReasonSessionCredential = "session-credential"
+
 // ReasonRecordOff is the reason on the unsupported answer to a call on the
 // record route (`GET …/record`, muster #441) when this machine's operator has
 // set "refuseRecordReads" in its configuration file. No grant would help, and
