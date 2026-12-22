@@ -1,15 +1,20 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
 )
 
@@ -24,7 +29,7 @@ import (
 func watched(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("no file-change backend on " + runtime.GOOS)
+		skipOrFailWatch(t, "no file-change backend on "+runtime.GOOS)
 	}
 	// A busy machine can have no notification instance free (the per-user limit
 	// is small). That is the machine, not the code: skip here and let a runner
@@ -33,23 +38,34 @@ func watched(t *testing.T) {
 	b, err := newWatchBackend()
 	if err != nil {
 		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOSPC) {
-			t.Skipf("no free file-change instance on this machine: %v", err)
+			skipOrFailWatch(t, "no free file-change instance on this machine: "+err.Error())
 		}
 		t.Fatalf("newWatchBackend: %v", err)
 	}
 	_ = b.close()
 }
 
+// skipOrFailWatch skips a live watch test the platform or the machine cannot
+// run — unless MUSTER_TMUX_WATCH_REQUIRE=1, the macOS runner's lane, where a
+// skip would hide the very backend the step exists to exercise (#685).
+func skipOrFailWatch(t *testing.T, why string) {
+	t.Helper()
+	if os.Getenv("MUSTER_TMUX_WATCH_REQUIRE") == "1" {
+		t.Fatalf("%s, and MUSTER_TMUX_WATCH_REQUIRE=1 says this lane must run the watch", why)
+	}
+	t.Skip(why)
+}
+
 // fakeWatchBackend is a watchBackend a test drives by hand, so the stream's
 // watch bookkeeping can be asserted without the OS: it records what was added,
-// removed and closed, reports the paths a test hands to fire, and can fail its
-// next add.
+// removed and closed, reports the paths a test hands to fire, and can refuse
+// named paths.
 type fakeWatchBackend struct {
 	mu      sync.Mutex
 	added   []string
 	removed []string
 	closed  bool
-	failAdd error
+	failAdd func(path string) error
 	changed chan []string
 	stop    chan struct{}
 	wakeC   chan struct{}
@@ -63,11 +79,21 @@ func newFakeWatchBackend() *fakeWatchBackend {
 	}
 }
 
+// setFailAdd makes the backend refuse the paths fn names, and accept the rest.
+// A nil fn accepts every path.
+func (b *fakeWatchBackend) setFailAdd(fn func(path string) error) {
+	b.mu.Lock()
+	b.failAdd = fn
+	b.mu.Unlock()
+}
+
 func (b *fakeWatchBackend) add(path string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.failAdd != nil {
-		return b.failAdd
+		if err := b.failAdd(path); err != nil {
+			return err
+		}
 	}
 	b.added = append(b.added, path)
 	return nil
@@ -621,6 +647,141 @@ func TestSubscribeRetriesTheWatchAfterATransientFailure(t *testing.T) {
 	}
 }
 
+// A watch that keeps failing is logged once, not on every pass (#686). One
+// path is refused and another accepted, so the stream has a success each pass;
+// the old code cleared the one flag on that success and logged the same failure
+// again. The fix remembers the failure per path.
+func TestSubscribeLogsAFailedWatchOncePerPathAcrossPasses(t *testing.T) {
+	root := t.TempDir()
+	writeRecord(t, root, "/work/alpha", "conv-a", "alpha💬", sessionStart)
+	convPath := filepath.Join(root, recordDirFor("/work/alpha"), "conv-a.jsonl")
+	subDir := subTaskDir(convPath)
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fb := newFakeWatchBackend()
+	refuse := func(path string) error {
+		if path == convPath {
+			return syscall.EMFILE
+		}
+		return nil
+	}
+	fb.setFailAdd(refuse)
+	d := New("testbox",
+		WithRecordRoot(root),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
+		withWatchBackend(func() (watchBackend, error) { return fb, nil }),
+	)
+	s := &eventStream{
+		d:            d,
+		watchPaths:   map[string]map[string]bool{},
+		pathSessions: map[string]map[string]bool{},
+	}
+	t.Cleanup(func() {
+		if s.watcher != nil {
+			_ = s.watcher.close()
+		}
+	})
+	sess := fleet.Session{
+		SessionRef:   fleet.SessionRef{Machine: "testbox", ID: "alpha💬"},
+		Cwd:          "/work/alpha",
+		Conversation: &fleet.ConversationRef{Known: true, ID: "conv-a"},
+	}
+
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	logged := func() int { return strings.Count(buf.String(), "cannot watch") }
+
+	// Several passes, as the listing pass and a batch of file changes both run
+	// syncWatches. The accepted path succeeds every time; the refused one never
+	// does, and must be logged once.
+	for i := 0; i < 5; i++ {
+		s.syncWatches(sess)
+	}
+	if got := logged(); got != 1 {
+		t.Fatalf("a path that keeps failing was logged %d times over 5 passes, want once", got)
+	}
+	if !s.watchPaths["alpha💬"][subDir] {
+		t.Fatalf("the accepted path was not watched: %v", s.watchPaths)
+	}
+	if s.watchPaths["alpha💬"][convPath] {
+		t.Fatalf("the refused path was recorded as watched: %v", s.watchPaths)
+	}
+
+	// The refused path is added at last: the failure is over, so a later one is
+	// news again.
+	fb.setFailAdd(nil)
+	s.syncWatches(sess)
+	if !s.watchPaths["alpha💬"][convPath] {
+		t.Fatal("the path was not watched once the backend accepted it")
+	}
+	fb.setFailAdd(refuse)
+	s.syncWatches(sess)
+	if got := logged(); got != 2 {
+		t.Fatalf("a path that failed, was added, and failed again was logged %d times, want twice", got)
+	}
+}
+
+// A path that failed and is no longer wanted is forgotten, so a later
+// re-appearance of the same path is a new failure to report (#686). A failed
+// path is never in watchPaths, so forgetting it cannot ride on watchRemove.
+func TestSubscribeForgetsAFailedWatchOnceThePathIsNoLongerWanted(t *testing.T) {
+	root := t.TempDir()
+	writeRecord(t, root, "/work/alpha", "conv-a", "alpha💬", sessionStart)
+	convPath := filepath.Join(root, recordDirFor("/work/alpha"), "conv-a.jsonl")
+
+	fb := newFakeWatchBackend()
+	fb.setFailAdd(func(string) error { return syscall.EMFILE })
+	d := New("testbox",
+		WithRecordRoot(root),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
+		withWatchBackend(func() (watchBackend, error) { return fb, nil }),
+	)
+	s := &eventStream{
+		d:            d,
+		watchPaths:   map[string]map[string]bool{},
+		pathSessions: map[string]map[string]bool{},
+	}
+	t.Cleanup(func() {
+		if s.watcher != nil {
+			_ = s.watcher.close()
+		}
+	})
+	sess := fleet.Session{
+		SessionRef:   fleet.SessionRef{Machine: "testbox", ID: "alpha💬"},
+		Cwd:          "/work/alpha",
+		Conversation: &fleet.ConversationRef{Known: true, ID: "conv-a"},
+	}
+
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	logged := func() int { return strings.Count(buf.String(), "cannot watch") }
+
+	s.syncWatches(sess)
+	if got := logged(); got != 1 {
+		t.Fatalf("the first failure was logged %d times, want once", got)
+	}
+	// The record goes away: the path is no longer wanted, and its remembered
+	// failure must go with it.
+	if err := os.Remove(convPath); err != nil {
+		t.Fatal(err)
+	}
+	s.syncWatches(sess)
+	// The record comes back at the same path and fails again: a new line.
+	if err := os.WriteFile(convPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.syncWatches(sess)
+	if got := logged(); got != 2 {
+		t.Fatalf("a path that failed, went away, and failed again was logged %d times, want twice", got)
+	}
+}
+
 // A record renamed away and recreated at the same path is watched again. The
 // real inotify backend would lose it without IN_MOVE_SELF; this uses it live
 // where an instance is free, and the hub-level behaviour with the fake
@@ -654,7 +815,7 @@ func TestRecordWatcherSeesARecordRenamedAwayAndRecreated(t *testing.T) {
 	t.Cleanup(func() { _ = w.close() })
 	if err := w.add(path); err != nil {
 		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENOSPC) {
-			t.Skipf("no free notification instance here: %v", err)
+			skipOrFailWatch(t, "no free notification instance here: "+err.Error())
 		}
 		t.Fatalf("add: %v", err)
 	}

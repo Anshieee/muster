@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,6 +148,7 @@ func TestBus_ASlowConsumerLosesItsOwnStreamAndNotTheConnection(t *testing.T) {
 
 	// fast is read as the events arrive; slow is not read at all.
 	got := make(chan int, 1)
+	var read int64
 	go func() {
 		n := 0
 		for {
@@ -158,15 +160,26 @@ func TestBus_ASlowConsumerLosesItsOwnStreamAndNotTheConnection(t *testing.T) {
 				return
 			}
 			n++
+			atomic.StoreInt64(&read, int64(n))
 		}
 	}()
-	// A state event per attempt: each is news, none needs a read.
-	for i := 1; i <= 400; i++ {
+	// A state event per attempt: each is news, none needs a read. Emit in batches
+	// below the stream buffer (subBuffer = 256, subscribe.go) and let the fast
+	// reader catch up before the next batch, so it is never a whole buffer behind
+	// and its own stream cannot gap: an unpaced burst of 400 did exactly that on a
+	// loaded runner (muster #712). The slow consumer is not read at all, so it
+	// still fills its buffer and gaps; that is what the test proves.
+	const total, batch = 400, 100
+	for i := 1; i <= total; i++ {
 		f.emit("session.status", map[string]any{"sessionID": ref.ID, "status": map[string]any{"type": "retry", "attempt": i}})
+		if i%batch == 0 {
+			caught := int64(i)
+			waitFor(t, "the fast consumer to catch up", func() bool { return atomic.LoadInt64(&read) >= caught })
+		}
 	}
 	n := <-got // fast's reader ends when the events stop coming (its Next times out)
-	if n < 400 {
-		t.Errorf("the consumer that kept up saw %d of 400 events", n)
+	if n < total {
+		t.Errorf("the consumer that kept up saw %d of %d events", n, total)
 	}
 
 	// slow reads what it buffered and then the gap: its stream ended, with an error.

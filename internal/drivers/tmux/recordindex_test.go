@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -349,5 +350,190 @@ func TestRecordIndex_NewestAndBeforePagesAreFast(t *testing.T) {
 	}
 	if len(before.Messages) != limit {
 		t.Errorf("before page holds %d messages, want %d", len(before.Messages), limit)
+	}
+}
+
+// lastLineStart is the offset where the record's final complete line begins: the
+// size a read would hold if its Stat were one line older than the file.
+func lastLineStart(t *testing.T, f *os.File, size int64) int64 {
+	t.Helper()
+	const back = 1 << 16
+	from := size - back
+	if from < 0 {
+		from = 0
+	}
+	buf := make([]byte, size-from)
+	if _, err := f.ReadAt(buf, from); err != nil {
+		t.Fatalf("read the tail of the record: %v", err)
+	}
+	end := len(buf)
+	if end > 0 && buf[end-1] == '\n' {
+		end--
+	}
+	i := bytes.LastIndexByte(buf[:end], '\n')
+	if i < 0 {
+		t.Fatal("the record holds a single line")
+	}
+	return from + int64(i) + 1
+}
+
+// tailPageAt is the newest page of the main file as of `size`, read through the
+// index when ix is given and the plain way otherwise, exactly as
+// readRecordAtIdx's newest-page scan builds it (muster #690).
+func tailPageAt(t *testing.T, p string, f *os.File, sc recScope, session string, ix *recIndexStore, size int64, limit int) []fleet.RecordMessage {
+	t.Helper()
+	rd := &recRead{src: recSource{path: p}, f: f, size: size}
+	rd.sc = sc
+	scan, err := scanTail(rd, limit, session, ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := foldPage([]*recRead{rd}, []recScan{scan}, selectTail([]recScan{scan}, limit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msgs
+}
+
+// A read whose Stat saw a size one line older than the index must not rebuild
+// it: the file was not cut, and the page is the one the plain reader gives at
+// that size (muster #690).
+func TestRecordIndex_OlderSizeKeepsIndex(t *testing.T) {
+	p := writeTurnsRecord(t,
+		user(t, 1, "one", nil),
+		assistant(t, 2, textBlock("two")),
+		user(t, 3, "three", nil),
+		assistant(t, 4, textBlock("four")),
+		user(t, 5, "five", nil),
+		assistant(t, 6, textBlock("six")),
+	)
+	now := mustUTC("2026-10-04T10:59:00.000Z")
+	ix := newIndexStore(t)
+	const limit = 2
+
+	// Build the index over the whole record, as a read that saw the whole file
+	// would.
+	if _, err := readRecordAtIdx(p, "", limit, now, "conv-1", ix); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := info.Size()
+	older := lastLineStart(t, f, size)
+
+	// The caller holds the older size: the index must be kept, not thrown away.
+	if _, ok := ix.tailStart("conv-1", p, f, older, limit); !ok {
+		t.Fatal("the older-size lookup found no start")
+	}
+	if got := ix.get("conv-1").Size; got != size {
+		t.Fatalf("an older-size read rebuilt the index: Size %d, want %d", got, size)
+	}
+
+	// And it answers the plain reader's page at that size.
+	sc := recSource{path: p}.scope("conv-1")
+	idx := recs(fleet.RecordPage{Messages: tailPageAt(t, p, f, sc, "conv-1", ix, older, limit)})
+	plain := recs(fleet.RecordPage{Messages: tailPageAt(t, p, f, sc, "", nil, older, limit)})
+	if idx != plain {
+		t.Fatalf("the older-size page through the index is %s, the plain reader's is %s", idx, plain)
+	}
+}
+
+// An append to a record under the head window must not rebuild the index: the
+// fingerprint covers a fixed prefix, so growth past it leaves the head alone
+// (muster #690). A rebuild shows as a write-back, because a kept index is not
+// written again until 4 MB of growth.
+func TestRecordIndex_SmallAppendDoesNotRebuild(t *testing.T) {
+	p := writeTurnsRecord(t, user(t, 1, "one", nil), assistant(t, 2, textBlock("two")))
+	now := mustUTC("2026-10-04T10:59:00.000Z")
+	ix := newIndexStore(t)
+	if _, err := readRecordAtIdx(p, "", 10, now, "conv-1", ix); err != nil {
+		t.Fatal(err)
+	}
+	before, ok := ix.readDisk("conv-1")
+	if !ok {
+		t.Fatal("the first read did not write the index")
+	}
+
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(user(t, 3, "three", nil) + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := readRecordAtIdx(p, "", 10, now, "conv-1", ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(recs(page), "three") {
+		t.Fatalf("the appended line is not in the page: %s", recs(page))
+	}
+	after, ok := ix.readDisk("conv-1")
+	if !ok {
+		t.Fatal("the index disappeared from disk")
+	}
+	if after.Size != before.Size {
+		t.Fatalf("an append under the head window rewrote the index: disk size %d -> %d", before.Size, after.Size)
+	}
+}
+
+// A lookup holding a size one line older than the index, on a record that was
+// not cut, stays warm: it keeps the index instead of rebuilding it, and answers
+// the page the plain reader gives at that size (muster #690).
+func TestRecordIndex_OlderSizeLookupIsFast(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a 60 MB+ fixture")
+	}
+	p := writeIndexBigRecord(t, 55000) // ~66 MB
+	now := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
+	ix := newIndexStore(t)
+	const limit = 100
+
+	// Build the index over the whole record.
+	if _, err := readRecordAtIdx(p, "", limit, now, "conv-1", ix); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := info.Size()
+	older := lastLineStart(t, f, size)
+
+	start := time.Now()
+	if _, ok := ix.tailStart("conv-1", p, f, older, limit); !ok {
+		t.Fatal("the older-size lookup found no start")
+	}
+	took := time.Since(start)
+	if took > 50*time.Millisecond {
+		t.Errorf("the older-size lookup took %v, want under 50ms", took)
+	}
+	if got := ix.get("conv-1").Size; got != size {
+		t.Fatalf("the older-size read rebuilt the index: Size %d, want %d", got, size)
+	}
+
+	// The page at that size is the plain reader's page at that size.
+	sc := recSource{path: p}.scope("conv-1")
+	idx := recs(fleet.RecordPage{Messages: tailPageAt(t, p, f, sc, "conv-1", ix, older, limit)})
+	plain := recs(fleet.RecordPage{Messages: tailPageAt(t, p, f, sc, "", nil, older, limit)})
+	if idx != plain {
+		t.Fatalf("the older-size page through the index differs from the plain reader's at that size")
 	}
 }

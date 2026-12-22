@@ -113,12 +113,32 @@ func TestMain(m *testing.M) {
 			out, err := exec.Command(exe, "__stopfrom", os.Args[2]).CombinedOutput()
 			fmt.Printf("%s relay-alive err=%v\n", strings.TrimSpace(string(out)), err)
 			os.Exit(0)
+		case "__exit":
+			// muster #687: a tool server that is dead on arrival — it exits at
+			// once without speaking the protocol, so a runtime that tries to
+			// connect it settles quickly on a failure. A test that wants that
+			// uses this word; before it existed the test passed an argument
+			// TestMain did not recognise, which fell through to m.Run() and ran
+			// the whole suite inside the process the driver had started as a
+			// tool server.
+			os.Exit(1)
 		case "serve":
 			if serveFailLoggedStub(os.Args[2:]) {
 				os.Exit(3)
 			}
 			runFakeOpencode(os.Args[2:])
 			os.Exit(0)
+		default:
+			// muster #687: an argument beginning with `__` is one of this file's
+			// stand-in invocations (the sandbox launcher is one too, above), so
+			// one this switch does not recognise is a mistake, not a test run.
+			// Exiting non-zero keeps it from falling through to m.Run(), which
+			// would run the whole suite inside a process the driver started as a
+			// tool server — the dead server that was not dead.
+			if strings.HasPrefix(os.Args[1], "__") {
+				fmt.Fprintf(os.Stderr, "fake opencode: unknown argument %q\n", os.Args[1])
+				os.Exit(2)
+			}
 		}
 	}
 	// Every New probes this test binary as the stand-in runtime. A

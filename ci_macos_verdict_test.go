@@ -153,6 +153,12 @@ func TestMacOSVerdictWorkflowWiring(t *testing.T) {
 	if !strings.Contains(mac, "name: CI macOS\n") || !strings.Contains(mac, "runs-on: macos-latest") || !strings.Contains(mac, "e2e-service.sh lint") || !strings.Contains(mac, "CloneDirectory|CopyTree") {
 		t.Error("ci-macos.yml must hold the plist lint and the clonefileat tests")
 	}
+	// The record file-change backend is kqueue on macOS and runs nowhere else:
+	// the step must stay, with the race detector and with a skip for want of a
+	// free notification instance turned into a failure (#685).
+	if !strings.Contains(mac, "-race ./internal/drivers/tmux") || !strings.Contains(mac, "MUSTER_TMUX_WATCH_REQUIRE") {
+		t.Error("ci-macos.yml must run the record file-change watch tests with the race detector and a skip that fails (#685)")
+	}
 	if !strings.Contains(project, `ship-ignore-workflows: ["CI macOS"]`) {
 		t.Error(`project.yml must set "CI macOS" aside for the ship gate; its own run can be cancelled by a queue`)
 	}

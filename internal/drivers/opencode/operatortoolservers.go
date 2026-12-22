@@ -699,6 +699,20 @@ func (d *Driver) checkToolServers(ctx context.Context, srv *server, cwd fleet.Ab
 		status = nil
 		if err := d.do(ctx, srv, "GET", path, nil, &status); err != nil {
 			if isUnreachable(err) || isCtxErr(err) {
+				// muster #687, ask 3: a runtime that does not answer at all — a
+				// transport failure, or the request's own deadline — is returned as
+				// it is, retryable, and is NOT turned into a refusal naming a server.
+				// The driver cannot tell a tool server that started but never
+				// completed its handshake from a runtime that is itself unreachable
+				// or wedged: both arrive here as the same unreachable error, with the
+				// context error already flattened into its text. Naming a server
+				// would be a guess, and it would answer a request that ran out of
+				// time as a final refusal (#476), so a client would stop retrying a
+				// create a replaced runtime would satisfy. The runtime's own `/mcp`
+				// handler is the authority on a server it could not connect: it
+				// settles on a status word (`failed`, `pending`) that the loop below
+				// turns into a refusal naming the server. A timeout means it has not
+				// settled yet, and the answer is to ask again.
 				return err
 			}
 			return d.toolServerRefusal(srv.toolServers[0],
