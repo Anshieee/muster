@@ -1486,8 +1486,9 @@ and model the person picks:
   operating-system sandbox). `allow` and `sandboxed` need `send` on top of `create`. They are lowered
   onto fields this API already has (`permissionMode` and an unattended `posture`), so a host that cannot
   enforce one **refuses** it (`sandboxed` on a runtime that cannot confine is `501`
-  `posture-unenforceable`) and never weakens it. opencode runs `allow` unconfined only where the
-  operator's policy says so (below); ask for `sandboxed` there.
+  `posture-unenforceable`) and never weakens it. `allow` becomes the `send`-gated bypass on both
+  runtimes, unconfined where the create names no sandbox; ask for `sandboxed` to keep a runtime that can
+  confine inside its sandbox.
 - **A per-machine operator policy may set or raise `access`** for an agent by name
   (`createPolicy`, docs/install.md), for instance `allow` on a host with no enforceable sandbox. The
   operator's value wins over yours, `GET …/sessions/{id}` shows what was applied

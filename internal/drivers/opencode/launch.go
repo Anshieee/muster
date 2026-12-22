@@ -189,16 +189,6 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	if err != nil {
 		return nil, err
 	}
-	// A bypass session with no sandbox is started only where the operator's policy
-	// grants it, at a create and again at every relaunch (muster #509).
-	unconfined := spec.PermissionMode == fleet.PermissionModeBypass && spec.Sandbox == nil
-	if unconfined && !d.policyGrantsAllow(spec) {
-		return nil, &fleet.Error{
-			Kind: fleet.ErrorUnsupported, Machine: d.machine,
-			Message: "create: this driver starts a pre-approved session with no sandbox only where this machine's createPolicy " +
-				"grants that access to the agent, and it does not (now)",
-		}
-	}
 	d.mu.RLock()
 	closed := d.closed
 	d.mu.RUnlock()
@@ -303,9 +293,6 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		return nil, d.invalidStart(err)
 	}
 	var configOpts []configOption
-	if unconfined {
-		configOpts = append(configOpts, withUnconfinedBypass())
-	}
 	if len(toolServers.rendered) > 0 {
 		configOpts = append(configOpts, withToolServers(toolServers.rendered))
 	}

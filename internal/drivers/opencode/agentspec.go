@@ -281,22 +281,6 @@ func writeAgentSpecFiles(dir string, r *renderedAgentSpec) (json.RawMessage, []s
 	return raw, paths, nil
 }
 
-// policyGrantsAllow reports whether this machine's operator policy gives the
-// definition the unconfined `allow` access: the one posture this driver honours
-// outside a sandbox, because the operator, who knows what this host can enforce, said
-// so for this agent. The create's own `access: allow` is never enough: it is the
-// caller asking, and this driver pre-approves every tool only inside a boundary
-// something other than the approval enforces (permission.go). Checked at create and
-// again at every relaunch, so a policy that has since been withdrawn does not leave a
-// parked session coming back unconfined.
-func (d *Driver) policyGrantsAllow(spec fleet.SessionSpec) bool {
-	if spec.AgentSpec == nil || spec.AgentSpec.Access != fleet.AgentAccessAllow {
-		return false
-	}
-	got, ok := d.createPolicy.AccessFor(d.runtime, spec)
-	return ok && got == fleet.AgentAccessAllow
-}
-
 // recordedPermissionMode is the permission mode a record keeps: "bypass" or empty
 // (sessionRecord.PermissionMode says so). The ordinary mode is what an absent value
 // already is (#329), and the service now asks for it by name when a definition says
