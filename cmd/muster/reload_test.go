@@ -318,19 +318,27 @@ func TestRestartOnlyComparesTheGateByMeaning(t *testing.T) {
 		name          string
 		running, next *fileConfig
 		restart       bool
+		wantName      string
 	}{
-		{"absent to explicit true", &fileConfig{}, &fileConfig{GateRemoteControlInput: &on}, false},
-		{"explicit true to absent", &fileConfig{GateRemoteControlInput: &on}, &fileConfig{}, false},
-		{"absent to false", &fileConfig{}, &fileConfig{GateRemoteControlInput: &off}, true},
-		{"false to absent", &fileConfig{GateRemoteControlInput: &off}, &fileConfig{}, true},
-		{"false to false", &fileConfig{GateRemoteControlInput: &off}, &fileConfig{GateRemoteControlInput: &off}, false},
+		{"absent to explicit true", &fileConfig{}, &fileConfig{GateRemoteControlInput: &on}, false, ""},
+		{"explicit true to absent", &fileConfig{GateRemoteControlInput: &on}, &fileConfig{}, false, ""},
+		{"absent to false", &fileConfig{}, &fileConfig{GateRemoteControlInput: &off}, true, ""},
+		{"false to absent", &fileConfig{GateRemoteControlInput: &off}, &fileConfig{}, true, ""},
+		{"false to false", &fileConfig{GateRemoteControlInput: &off}, &fileConfig{GateRemoteControlInput: &off}, false, ""},
+		{"session credentials off to on", &fileConfig{}, &fileConfig{SessionCredentials: true}, true, "sessionCredentials"},
 	} {
 		names := restartOnly(tc.running, tc.next)
 		if got := len(names) > 0; got != tc.restart {
 			t.Errorf("%s: restartOnly = %v, want restart=%v", tc.name, names, tc.restart)
 		}
-		if tc.restart && names[0] != "gateRemoteControlInput" {
-			t.Errorf("%s: named %v, want gateRemoteControlInput", tc.name, names)
+		if tc.restart {
+			want := tc.wantName
+			if want == "" {
+				want = "gateRemoteControlInput"
+			}
+			if names[0] != want {
+				t.Errorf("%s: named %v, want %s", tc.name, names, want)
+			}
 		}
 	}
 }

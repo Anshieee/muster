@@ -181,10 +181,24 @@ func TestExternalDirectoryRules_OmitARootThatWouldMatchMoreThanItNames(t *testin
 	}
 }
 
-func TestWriteSessionConfig_BypassWithoutAPlanIsRefused(t *testing.T) {
-	err := writeSessionConfig(t.TempDir(), true, nil, providerPolicy{}, nil, nil)
-	if err == nil {
-		t.Fatal("a bypass config was written with no sandbox plan, so with no boundary behind its approvals")
+// muster #655: a pre-approved session with no sandbox has no plan to derive
+// outside-directory rules from, so its configuration allows the outside directory
+// too. Nothing but the `send`-granted bypass itself is the boundary.
+func TestWriteSessionConfig_BypassWithoutAPlanAllowsTheOutsideDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeSessionConfig(dir, true, nil, providerPolicy{}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := ruleOrder(t, raw)
+	if len(rules) != 1 || rules[0].pattern != "*" || rules[0].action != "allow" {
+		t.Fatalf("external_directory = %+v, want a single catch-all allow", rules)
+	}
+	if got := evaluate(rules, "/etc/hosts/*"); got != "allow" {
+		t.Errorf("a path outside the working directory was %s, want allow for an unconfined session", got)
 	}
 }
 

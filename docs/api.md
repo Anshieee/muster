@@ -339,11 +339,16 @@ memory, and how `p50`/`p95` are read — are defined in
 
 ### `GET /v1/whoami`
 
-`{principal, machine, grants, source, scope, listsYou}` — what the credential you
+`{principal, machine, grants, source, scope, listsYou, session}` — what the credential you
 presented may do. It needs authentication but **no grant**, not even `read`:
 a credential holding nothing can still learn that it holds nothing, instead of
 finding out one `403` at a time. It reports only your own credential, never
 another principal.
+
+`session` (`{machine, id}`) is present only when the credential is a session's
+own (#637, [ADR 637](adr/637-a-session-holds-its-own-credential.md)): the
+principal is `session:<machine>/<id>`, the credential may list and send only,
+and `session` names the session it belongs to, with no `name`.
 
 `?machine=` defaults to this machine, answered `source: "observed"` from its own
 table. Naming a peer does **not** relay: it answers `source: "assumed"` with
@@ -1481,8 +1486,9 @@ and model the person picks:
   operating-system sandbox). `allow` and `sandboxed` need `send` on top of `create`. They are lowered
   onto fields this API already has (`permissionMode` and an unattended `posture`), so a host that cannot
   enforce one **refuses** it (`sandboxed` on a runtime that cannot confine is `501`
-  `posture-unenforceable`) and never weakens it. opencode runs `allow` unconfined only where the
-  operator's policy says so (below); ask for `sandboxed` there.
+  `posture-unenforceable`) and never weakens it. `allow` becomes the `send`-gated bypass on both
+  runtimes, unconfined where the create names no sandbox; ask for `sandboxed` to keep a runtime that can
+  confine inside its sandbox.
 - **A per-machine operator policy may set or raise `access`** for an agent by name
   (`createPolicy`, docs/install.md), for instance `allow` on a host with no enforceable sandbox. The
   operator's value wins over yours, `GET …/sessions/{id}` shows what was applied
@@ -2569,6 +2575,31 @@ record; do not branch on its shape. A re-enable replaces it and fires
 **`status`** — `starting`, `working`, `waiting_input`, `idle`, `quota_blocked`,
 `dead`, `unknown`. A closed set with a strict decoder: an unrecognised value is
 a decode error, never a silent default.
+
+**`quota_blocked` is a session's OWN cut-off, not merely "on a blocked
+credential"** (muster #622). A usage limit belongs to the account, so the service
+remembers the block once for the credential and lists it in `sources[].quotas`
+(and fires `machine.quota`); that is what a scheduler stops dispatching to. But
+the runtime refuses session by session, so a session reports `quota_blocked` only
+while its own record shows the newest entry is the refusal. Every other session
+on the same blocked credential keeps the status its own screen shows — `idle`,
+`working`, `waiting_input` — and carries the account block as `state.quota`
+instead, with `state.quota.lifted` false. **A client that used to read a
+session's `quota_blocked` to mean "the account is blocked" must now read
+`state.quota`** (equivalently the credential in `sources[].quotas`) **and check
+`state.quota.lifted`**; the per-session status answers a narrower question — *was
+this session refused?* — and the two disagree the moment one account covers many
+sessions. `state.quota` is present on a cut-off session too (with
+`state.quota.cutOffAt` set), so the single test for "there is a block in force on
+this session's credential" is `state.quota != null && !state.quota.lifted`. **Do
+not send while `state.quota` is present and not `lifted`**: a `lifted` block means
+the account has recovered, and sending to the session is how its cut-off resumes.
+A cut-off ends on evidence, never on a clock: a turn the
+account served after the refusal, recorded in this session, or a send the caller
+submits to it — a session merely seen working does not end it, because a spinner
+is a turn that only just started and a retry a still-refusing account will fail
+looks the same. When the account block ends first, a cut-off session reads
+`quota_blocked` with `state.quota.lifted` true until its own refusal is answered.
 
 **`confidence`** — `observed` (read from a structured API) or `inferred`
 (deduced from a screen). It survives a relay rather than being flattened, so a

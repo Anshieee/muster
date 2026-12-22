@@ -201,11 +201,11 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
-	"github.com/futurelastic/muster/internal/createpolicy"
 	"github.com/futurelastic/muster/internal/credrule"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/procgroup"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
@@ -369,6 +369,13 @@ type Driver struct {
 	linked *sessionenv.Linked
 	logins LoginManager
 
+	// sessionCreds, when non-nil, mints each created session a credential of
+	// its own (muster #637, WithSessionCredentials) and hands it the path of
+	// its token file. Nil leaves the feature off, and this driver then behaves
+	// exactly as it did before it existed. Skipped in shared mode, where one
+	// server serves every session.
+	sessionCreds *sessioncred.Store
+
 	// providerIDs is the operator's allow-list (WithProviders), providers the
 	// policy built from it in New (muster #293). Empty means the default: the
 	// runtime's built-in hosted provider is off and everything else is usable.
@@ -405,11 +412,6 @@ type Driver struct {
 	// #466): the definitions are fixed here, each is judged again against a session on
 	// every create and relaunch. Empty means the machine defines none.
 	toolServers OperatorToolServers
-
-	// createPolicy is the operator's policy over what a create may be given
-	// (WithCreatePolicy, muster #509). Here it decides one thing: whether a definition
-	// whose access is `allow` may run with no sandbox. Empty grants nothing.
-	createPolicy createpolicy.Policy
 
 	// sandbox is what this driver can enforce on this host (nil: nothing) and
 	// sandboxWhy says why not, in words a refused create can quote (muster
@@ -657,6 +659,14 @@ func WithLinkedEnv(l *sessionenv.Linked) Option { return func(d *Driver) { d.lin
 // start-and-poll pair (muster #498). Nil leaves the sign-in routes unsupported.
 func WithLogins(m LoginManager) Option { return func(d *Driver) { d.logins = m } }
 
+// WithSessionCredentials makes this driver mint each created session a
+// credential of its own (muster #637) and hand the session the owner-only path
+// of its token file through its environment. Nil leaves the feature off, and
+// this driver then behaves exactly as it did before it existed.
+func WithSessionCredentials(st *sessioncred.Store) Option {
+	return func(d *Driver) { d.sessionCreds = st }
+}
+
 // WithSessionRoot sets the directory session-scoped directories are made in.
 // Empty (the default) uses the OS temp directory.
 func WithSessionRoot(dir string) Option { return func(d *Driver) { d.sessionRoot = dir } }
@@ -720,15 +730,6 @@ func WithOperatorAgents(path string) Option { return func(d *Driver) { d.agentsF
 // into. operatorinstructions.go has the rest.
 func WithOperatorInstructions(paths []string) Option {
 	return func(d *Driver) { d.instructionFiles = append([]string(nil), paths...) }
-}
-
-// WithCreatePolicy gives the driver the operator's create policy (muster #509): the
-// per-machine rules the service also applies to a definition's `access`. The driver
-// reads it for the one decision that is its own — an `access: allow` definition runs
-// with no sandbox only where a rule says so for that agent, at create and at every
-// relaunch (agentspec.go). Empty, the default, grants nothing. Ignored in shared mode.
-func WithCreatePolicy(p createpolicy.Policy) Option {
-	return func(d *Driver) { d.createPolicy = p }
 }
 
 // WithOperatorToolServers gives every isolated session on this machine the tool

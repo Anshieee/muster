@@ -274,7 +274,7 @@ func TestOperatorToolServers_TheyNeverChangeAnythingButTheirOwnKey(t *testing.T)
 		{"a plain session with read roots", false, nil, agents, []configOption{withReadRoots("/knowledge")}},
 		{"a bypass session", true, plan, nil, nil},
 		{"a bypass session with agents", true, plan, agents, nil},
-		{"a bypass session with no sandbox the operator allowed", true, nil, agents, []configOption{withUnconfinedBypass()}},
+		{"a bypass session with no sandbox and agents", true, nil, agents, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			without, with := t.TempDir(), t.TempDir()

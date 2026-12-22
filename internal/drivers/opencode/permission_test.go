@@ -163,19 +163,26 @@ func TestList_ParkedAskReadsAsBlockedAndIdleDoesNotCostARead(t *testing.T) {
 	}
 }
 
-// ---- bypass: refused without a sandbox -------------------------------------
+// ---- bypass with no sandbox: allowed (muster #655) --------------------------
 
-func TestBypassWithoutASandboxIsRefusedUnsupported(t *testing.T) {
-	d, root := newIsolatedDriver(t)
-	_, err := d.Create(context.Background(), testReq, "k-nosbx", fleet.SessionSpec{
+// A pre-approved session that asked for no sandbox starts. The boundary its
+// approvals need is the `send` grant the service requires before it admits such a
+// create — the same requirement on both runtimes — and not a sandbox this driver
+// can report from the host, so the driver no longer invents a second rule of its own.
+func TestBypassWithoutASandboxStarts(t *testing.T) {
+	d, _ := newIsolatedDriver(t)
+	sess := mustCreate(t, d, "k-nosbx", fleet.SessionSpec{
 		Cwd: fleet.AbsolutePath(t.TempDir()), PermissionMode: fleet.PermissionModeBypass,
 	})
-	assertRefusedUnsupported(t, err, "sandbox")
-	if len(d.live) != 0 {
-		t.Fatal("a refused create started a server")
+	if !contains(inside(t, d, sess.ID).Args, "--pure") {
+		t.Error("the unconfined pre-approved session was not started with --pure")
 	}
-	if entries, _ := os.ReadDir(root); len(entries) != 0 {
-		t.Fatalf("a refused create left %v behind", entries)
+	st := stateOf(t, d, sess.ID)
+	if st.PermissionMode != fleet.PermissionModeBypass {
+		t.Errorf("PermissionMode = %q, want bypass", st.PermissionMode)
+	}
+	if st.Sandbox != nil {
+		t.Errorf("Sandbox = %+v, want none: the create asked for no sandbox", st.Sandbox)
 	}
 }
 
@@ -184,8 +191,8 @@ func TestBypassInSharedModeIsRefused(t *testing.T) {
 	_, err := d.Create(context.Background(), testReq, "k-shared", fleet.SessionSpec{
 		Cwd: "/work/x", PermissionMode: fleet.PermissionModeBypass, Sandbox: &fleet.SandboxSpec{},
 	})
-	// The sandbox refusal comes first and says why; either way it is unsupported
-	// and nothing was created.
+	// Shared mode cannot give one session a posture of its own; the refusal is
+	// unsupported and nothing was created.
 	assertRefusedUnsupported(t, err, "")
 }
 
@@ -351,11 +358,23 @@ func TestBypassSurvivesARestart(t *testing.T) {
 	}
 }
 
-func TestRecordedBypassWithoutASandboxIsNotRelaunched(t *testing.T) {
+// muster #655: a bypass record with no sandbox is relaunchable. The `send` grant
+// was required when the session was created, and a revive asks for it again, so the
+// record's missing sandbox is not a barrier to a start.
+func TestRecordedBypassWithoutASandboxIsRelaunchable(t *testing.T) {
 	d, _ := newIsolatedDriver(t, WithStateDir(t.TempDir()))
-	_, _, err := d.relaunch(context.Background(), &sessionRecord{PermissionMode: fleet.PermissionModeBypass})
-	if err == nil || !strings.Contains(err.Error(), "without a sandbox") {
-		t.Fatalf("relaunch = %v, want a refusal naming the missing sandbox", err)
+	sess := mustCreate(t, d, "k-nosbx", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(t.TempDir()), PermissionMode: fleet.PermissionModeBypass,
+	})
+	rec := d.store.load(sess.ID)
+	if rec == nil {
+		t.Fatal("the create left no record")
+	}
+	if rec.Sandbox != nil {
+		t.Fatalf("Sandbox = %+v, want none: the create asked for no sandbox", rec.Sandbox)
+	}
+	if err := d.checkRelaunchable(rec); err != nil {
+		t.Fatalf("checkRelaunchable = %v, want a bypass record with no sandbox to be relaunchable", err)
 	}
 }
 

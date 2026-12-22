@@ -14,6 +14,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // Finding sessions again after a restart (muster #282).
@@ -262,6 +263,20 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 
 	spec := rec.spec()
 	spec.Env = env
+	// muster #637: a relaunched session keeps the credential it was created
+	// with; hand it the file the store still holds for it. A clone, so the
+	// caller's own map is left as it was. A session with no record on file
+	// (the feature off, or an id whose credential ended) gets no variable.
+	if d.sessionCreds != nil {
+		if path := d.sessionCreds.PathFor(d.runtime, rec.ID); path != "" {
+			clone := make(map[string]string, len(env)+1)
+			for k, v := range env {
+				clone[k] = v
+			}
+			clone[sessioncred.EnvName] = path
+			spec.Env = clone
+		}
+	}
 	srv, err := d.startServerIn(ctx, spec, rec.Dir, rec.CacheCopy)
 	if err != nil {
 		return nil, nil, err
@@ -381,18 +396,12 @@ func relaunchLineRefusal(rec *sessionRecord, now wireProtocol) error {
 }
 
 // checkRelaunchable is what a start of rec's session needs to be true before any
-// process exists: a posture this driver still enforces and a directory it made and
+// process exists: a sandbox this driver can still enforce, and a directory it made
 // that still holds the session's database. Shared by relaunch, which refuses on it,
 // and by parkedServerFor, which will not leave parked a session that could not be
-// started.
+// started. A pre-approved session with no sandbox is relaunchable: the `send` grant
+// was required when it was created (muster #655), and a revive asks for it again.
 func (d *Driver) checkRelaunchable(rec *sessionRecord) error {
-	if rec.PermissionMode != "" && rec.Sandbox == nil && !d.policyGrantsAllow(rec.spec()) {
-		// Cannot arise from a create this driver accepted, except one the operator's
-		// policy granted (muster #509) and has since withdrawn; a record edited by hand
-		// is refused rather than relaunched pre-approved with nothing confining it.
-		return fmt.Errorf("its record asks for permission mode %q without a sandbox, which this driver starts only where "+
-			"the machine's createPolicy grants it to the agent, and it does not (now)", rec.PermissionMode)
-	}
 	if rec.Sandbox != nil {
 		if sup, why := d.sandboxSupportNow(); sup == nil {
 			return &sandboxGoneError{why: why}

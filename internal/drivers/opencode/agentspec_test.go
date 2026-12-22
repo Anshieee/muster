@@ -10,8 +10,6 @@ import (
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
-	"github.com/futurelastic/muster/internal/createpolicy"
-	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
 // muster #509: a portable agent definition is translated into the session's own
@@ -214,8 +212,6 @@ func TestAgentSpec_Refusals(t *testing.T) {
 		{"an index that is a directory", fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{Name: "r", Knowledge: dirIndex}}, fleet.ErrorInvalid, "a directory"},
 		{"an index that is too large", fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{Name: "r", Knowledge: huge}}, fleet.ErrorInvalid, "larger than"},
 		{"an index that is not text", fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{Name: "r", Knowledge: binary}}, fleet.ErrorInvalid, "UTF-8"},
-		{"allow with no policy", fleet.SessionSpec{PermissionMode: fleet.PermissionModeBypass,
-			AgentSpec: &fleet.AgentSpec{Name: "r", Access: fleet.AgentAccessAllow}}, fleet.ErrorUnsupported, "createPolicy"},
 	}
 	for i, c := range cases {
 		c.spec.Cwd = fleet.AbsolutePath(t.TempDir())
@@ -299,25 +295,16 @@ func TestAgentSpec_AnExplicitOrdinaryModeIsNotRecordedAsAPosture(t *testing.T) {
 	}
 }
 
-func allowPolicy(agent string) createpolicy.Policy {
-	return createpolicy.Policy{{AppliesTo: sessionenv.Scope{Agents: []string{agent}}, Access: fleet.AgentAccessAllow}}
-}
-
-func TestAgentSpec_AllowRunsUnconfinedOnlyWhereThePolicyGrantsIt(t *testing.T) {
+// muster #655: a definition whose access is `allow` runs with no sandbox and no
+// prompt wherever the service admits the create. The service lowers `allow` to a
+// pre-approved posture and requires the `send` grant before it will; the driver
+// takes the posture it is handed and no longer consults a policy of its own.
+func TestAgentSpec_AllowRunsUnconfined(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
-	d, _ := newIsolatedDriver(t, WithCreatePolicy(allowPolicy("trusted")))
-	def := func(name string) *fleet.AgentSpec {
-		return &fleet.AgentSpec{Name: name, Access: fleet.AgentAccessAllow}
-	}
+	d, _ := newIsolatedDriver(t)
+	def := &fleet.AgentSpec{Name: "trusted", Access: fleet.AgentAccessAllow}
 
-	// The create asked for it, and the policy names another agent.
-	_, err := d.Create(context.Background(), testReq, "k-no", fleet.SessionSpec{
-		Cwd: fleet.AbsolutePath(t.TempDir()), PermissionMode: fleet.PermissionModeBypass, AgentSpec: def("other")})
-	if kindOfErr(err) != fleet.ErrorUnsupported || err == nil || !strings.Contains(err.Error(), "createPolicy") {
-		t.Fatalf("an agent no rule names: %v, want an unsupported refusal naming createPolicy", err)
-	}
-
-	sess := mustCreate(t, d, "k-yes", fleet.SessionSpec{PermissionMode: fleet.PermissionModeBypass, AgentSpec: def("trusted")})
+	sess := mustCreate(t, d, "k-yes", fleet.SessionSpec{PermissionMode: fleet.PermissionModeBypass, AgentSpec: def})
 	cfg := sessionConfigOf(t, d, sess.ID)
 	perm, _ := cfg["permission"].(map[string]any)
 	if perm["bash"] != "allow" || perm["edit"] != "allow" {
@@ -394,21 +381,20 @@ func TestAgentSpec_ARelaunchWithTheIndexGoneListsTheSessionUnknownWithTheReason(
 	}
 }
 
-func TestAgentSpec_ARelaunchIsRefusedWhenThePolicyNoLongerGrantsAllow(t *testing.T) {
+// muster #655: a recorded `allow` session with no sandbox is no longer refused for
+// want of a createPolicy grant. A relaunch of it reaches the ordinary directory
+// check and stops there; nothing in the path still names createPolicy.
+func TestAgentSpec_ARelaunchOfAnAllowRecordIsNotRefusedForPolicy(t *testing.T) {
 	d, _ := newIsolatedDriver(t, WithStateDir(t.TempDir()))
 	rec := &sessionRecord{
 		PermissionMode: fleet.PermissionModeBypass, SpecAgent: "trusted",
 		AgentSpec: &recordedAgentSpec{Name: "trusted", Access: fleet.AgentAccessAllow},
 	}
 	_, _, err := d.relaunch(context.Background(), rec)
-	if err == nil || !strings.Contains(err.Error(), "createPolicy") {
-		t.Fatalf("relaunch = %v, want a refusal naming createPolicy", err)
+	if err == nil {
+		t.Fatal("want the relaunch to stop at the missing directory this record does not name")
 	}
-	// With the grant in force the posture check passes; the next thing it needs is a
-	// directory this driver made, which this record does not have.
-	granted, _ := newIsolatedDriver(t, WithStateDir(t.TempDir()), WithCreatePolicy(allowPolicy("trusted")))
-	_, _, err = granted.relaunch(context.Background(), rec)
-	if err == nil || strings.Contains(err.Error(), "createPolicy") {
-		t.Fatalf("relaunch under a granting policy = %v, want it past the posture check", err)
+	if strings.Contains(err.Error(), "createPolicy") {
+		t.Fatalf("relaunch = %v, want no createPolicy refusal", err)
 	}
 }

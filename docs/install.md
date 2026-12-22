@@ -714,7 +714,7 @@ to it.
   `models` ([the model lists a client may offer](#models-a-client-may-offer-for-a-create)),
   `efforts` (the effort levels a client may switch a running session to, `POST …/effort`),
   `maxInputBytes`, `gateRemoteControlInput`, `statusLinePlanLimits`, `closedRetentionDays`,
-  `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `humanProof`,
+  `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `sessionCredentials`, `humanProof`,
   `humanRelay` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —
   principals and peers included — is applied until the service restarts. This is
@@ -1203,10 +1203,11 @@ default `packageCache` for a confined one.
 {
   "createPolicy": [
     { "access": "sandboxed", "appliesTo": { "agents": ["untrusted-reviewer"] } },
-    { "access": "allow",     "appliesTo": { "runtimes": ["opencode"], "agents": ["researcher"] } },
+    { "access": "allow",     "appliesTo": { "agents": ["researcher"] } },
     { "appliesTo": { "agents": ["untrusted-reviewer"] },
       "sandbox": { "mode": "required", "writePaths": ["/srv/work"], "network": "closed" } },
-    { "sandbox": { "mode": "default", "readPaths": ["/srv/shared"] } }
+    { "appliesTo": { "runtimes": ["opencode"] },
+      "sandbox": { "mode": "default", "readPaths": ["/srv/shared"] } }
   ]
 }
 ```
@@ -1239,12 +1240,12 @@ session may do unattended in its `access`: `ask`, `allow` (unconfined) or `sandb
 - **It does not skip the grant.** A session that acts without asking (`allow` or `sandboxed`) needs
   `send` on top of `create` whoever chose that value. A rule is keyed on an agent name the *client*
   picks, so it must not hand a principal that may only start sessions a session that needs no permission.
-- **opencode runs `allow` with no sandbox only through this policy.** Its own rule is that it
-  pre-approves every tool only inside a boundary something other than the approval enforces, so a
-  create asking for `allow` is refused there unless a rule gives that agent `allow`; the driver checks
-  at the create and again at every relaunch, so a rule that has since been withdrawn does not leave a
-  parked session coming back unconfined. The terminal runtime has no such rule: `allow` is the
-  `send`-gated bypass it has always had.
+- **`allow` is the `send`-gated bypass on both runtimes.** A create that asks for `allow`, or one a rule
+  grants it, becomes a session that pre-approves every tool: the terminal runtime's bypass, and on the
+  opencode runtime the same posture, with no sandbox when the create names none. The grant requirement
+  above is the whole of the restriction — whoever chose the value, the principal needs `send` — and the
+  session's record keeps the posture, so a relaunch brings it back the same way. There is no separate
+  per-runtime rule any more (muster #655).
 
 #### `sandbox`: a default or a requirement for the sessions a machine starts
 
@@ -1428,6 +1429,27 @@ session, how many entries, which kind of read and the page limit it ran under, a
 how many bytes it served, never the content. Contract:
 [`spec/api-http.md`](spec/api-http.md) §3.2 and §5, and
 [the decision](adr/441-a-sessions-full-record-is-read-under-its-own-grant.md).
+
+### Giving every session its own credential
+
+Add `"sessionCredentials": true` to the config file and **restart** the service
+(it is read at start; an edit made while the service runs is refused whole, naming
+it). Each session then starts holding one credential of its own: the token is
+written to an owner-only file under the state directory, and the session's
+environment carries only the **path** of that file, as
+`MUSTER_SESSION_TOKEN_FILE` — so the token is in no environment, argv or staged
+file, and a tool shell that prints `env` prints a path. A request presenting the
+token authenticates as `session:<machine>/<id>` and may reach exactly three
+routes: `GET /v1/sessions`, `POST …/sessions/{id}/input` and `GET /v1/whoami`.
+Everything else answers `401 unauthorized`, reason `session-credential`. A send
+to a session on a peer is relayed under this machine's own identity, with the
+session asserted on the wire, so no session token ever reaches the peer.
+
+`MUSTER_SESSION_TOKEN_FILE` is reserved, whether or not the setting is on: no
+create, revive or `sessionEnv` entry may name it. Off by default, because every
+other authority here is denied until written down — and once on, any session can
+type into any session this machine or its peers allow. The full reasoning is in
+[ADR 637](adr/637-a-session-holds-its-own-credential.md).
 
 ## Windows
 

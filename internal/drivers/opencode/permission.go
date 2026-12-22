@@ -21,15 +21,18 @@ import (
 // and a session nobody is watching then stops at the ask for ever. This driver
 // answers that in two separate halves, and keeps them apart on purpose.
 //
-// # Pre-approval: only inside a boundary
+// # Pre-approval: the send-gated bypass, as on the terminal runtime
 //
-// `permissionMode: "bypass"` is honoured ONLY when the same create asks for a
-// sandbox this driver enforces (sandbox.go). Approving every tool is safe
-// exactly when something other than the approval is the boundary; with no such
-// boundary the request is refused `unsupported` with a reason saying so, never
-// narrowed to a weaker posture under the same name (§2.1: refuse rather than
-// drop a hint silently). Shared mode refuses it too: one runtime serves every
-// session there, so the posture could not belong to one of them.
+// `permissionMode: "bypass"` pre-approves every tool in the session, and a
+// caller needs the `send` grant to ask for it: the service requires it on the
+// create and on a revive, exactly as for the terminal runtime's own bypass
+// (muster #655). The driver adds no rule of its own about it — a create that
+// also names a sandbox is configured from that plan (below), and one that names
+// none is configured unconfined, with the outside of its working directory not
+// asked about either. An operator who wants a stricter rule says so with the
+// machine's `createPolicy` (`access`, `sandbox`), which the service applies to
+// both runtimes alike. Shared mode alone still refuses it: one runtime serves
+// every session there, so the posture could not belong to one of them.
 //
 // The posture reaches the runtime through the session's OWN configuration —
 // opencode.json under that session's XDG_CONFIG_HOME, which is inside the
@@ -43,16 +46,18 @@ import (
 // The three families above are not the only thing a bypass session is asked
 // about. A tool that names a path outside the working directory directly — a
 // read, a write, a listing — raises a separate `external_directory` ask, and an
-// unattended session parks on it until somebody interrupts it. The ask protects
-// nothing here: the sandbox is the boundary, and the same path reached through a
-// shell is refused by the sandbox and the turn goes on.
-//
-// So a bypass session's configuration answers that question in advance, from
+// unattended session parks on it until somebody interrupts it. Under a sandbox
+// the ask protects nothing: the sandbox is the boundary, and the same path
+// reached through a shell is refused by the sandbox and the turn goes on. So a
+// confined bypass session's configuration answers that question in advance, from
 // the sandbox plan it is already running under: the paths the sandbox itself
 // opens (read, write, the session's own directory and its package cache) are
 // allowed, and everything else is denied. A deny is an error the model can read,
-// not an ask, so the turn never parks. Without bypass nothing is written and the
-// ask is still a blocked session, as below.
+// not an ask, so the turn never parks. An unconfined bypass session has no plan
+// to derive from, so its configuration allows the outside directory too: the
+// `send`-gated grant is the boundary, exactly as it is for the terminal
+// runtime's bypass (muster #655). Without bypass nothing is written and the ask
+// is still a blocked session, as below.
 //
 // Two properties of the runtime's matching are load-bearing, and the entry is
 // built around them rather than left to map ordering:
@@ -122,7 +127,12 @@ var permissionConfigRel = filepath.Join("xdg", "config", "opencode", "opencode.j
 const pureFlag = "--pure"
 
 // bypassPermissions is the posture a bypass session is configured with: the three
-// tool families that ask by default, allowed.
+// tool families that ask by default, allowed. It is what writeSessionConfig writes
+// into the session's own config (below). It is never sent in a create body: on the
+// 2.x line a create sends NO rule list (muster #697, docs/adr/575 section 2, the
+// #575 ruling's option A) — the rules that are in force are the ones the
+// session's own configuration resolves, because an allow in the create body beats
+// an agent's deny and would turn an operator's deny into an allow.
 var bypassPermissions = map[string]string{
 	"edit":     "allow",
 	"bash":     "allow",
@@ -227,9 +237,6 @@ func externalDirectoryFor(plan *sandboxPlan) externalDirectoryRules {
 type configOption func(*configExtras)
 
 type configExtras struct {
-	// unconfinedBypass allows a bypass session with no sandbox plan: the operator's
-	// policy granted it (muster #509; policyGrantsAllow).
-	unconfinedBypass bool
 	// readRoots are directories a session that is not pre-approved may read without
 	// asking (muster #509: a definition's knowledge home).
 	readRoots []string
@@ -237,8 +244,6 @@ type configExtras struct {
 	// by name (muster #466). They go under `mcp`, a key nothing else here writes.
 	toolServers map[string]any
 }
-
-func withUnconfinedBypass() configOption { return func(c *configExtras) { c.unconfinedBypass = true } }
 
 // withToolServers writes the operator's rendered tool servers under `mcp` (muster
 // #466). It changes nothing else: the provider keys, the agents, the instructions and
@@ -289,13 +294,6 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 		cfg["mcp"] = extras.toolServers
 	}
 	if bypass {
-		// checkPermissionMode refuses a bypass create with no sandbox unless the
-		// operator's policy grants it (muster #509), so a nil plan here without that
-		// grant is a caller bug. Writing the tool posture without the directory rules
-		// would leave a pre-approved session with no boundary at all.
-		if plan == nil && !extras.unconfinedBypass {
-			return errors.New("opencode: a bypass session needs the sandbox plan its permissions are derived from")
-		}
 		perm := make(map[string]any, len(bypassPermissions)+1)
 		for k, v := range bypassPermissions {
 			perm[k] = v
@@ -303,9 +301,9 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 		if plan != nil {
 			perm["external_directory"] = externalDirectoryFor(plan)
 		} else {
-			// The operator granted an unconfined session for this agent, and nothing
-			// is the boundary: a path outside the working directory is not asked
-			// about, the same as every other tool is not.
+			// No sandbox was asked for, and nothing is the boundary: a path outside
+			// the working directory is not asked about, the same as every other tool
+			// is not. Only a caller holding the send grant gets here (muster #655).
 			perm["external_directory"] = externalDirectoryRules{{pattern: "*", action: "allow"}}
 		}
 		cfg["permission"] = perm
@@ -341,6 +339,13 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 // checkPermissionMode decides whether a create asking for permissionMode may
 // proceed. Nil when it did not ask, or asked for the ordinary mode (#329: that
 // is what an absent value already is, so nothing changes). A non-nil error is the refusal to return as-is.
+//
+// Bypass is accepted whether or not a sandbox is named: the `send` grant the
+// service required on the create is what decides it, as on the terminal runtime
+// (muster #655), and a bypass create with no sandbox that reaches this driver
+// already holds it. A sandbox that was named but cannot be enforced is refused
+// earlier in Create, with the capability's own reason, so bypass never reaches a
+// session that asked to be confined and was not.
 func (d *Driver) checkPermissionMode(spec fleet.SessionSpec) error {
 	if spec.PermissionMode == "" || spec.PermissionMode == string(fleet.PermissionModeDefault) {
 		return nil
@@ -358,24 +363,6 @@ func (d *Driver) checkPermissionMode(spec fleet.SessionSpec) error {
 	if d.shared != nil {
 		return refuse("shared mode runs one runtime for every session, so a permission posture cannot be given to one of them")
 	}
-	if spec.Sandbox == nil {
-		// muster #509: the one exception. The operator, who knows what this host can
-		// enforce, may give an agent the unconfined access by name; a caller asking for
-		// it is not enough.
-		if d.policyGrantsAllow(spec) {
-			return nil
-		}
-		if spec.AgentSpec != nil {
-			return refuse("this driver pre-approves every tool only inside a sandbox it enforces, and agentSpec.access " +
-				"\"allow\" asks for none; it is honoured here only where this machine's createPolicy gives that access to this " +
-				"agent, so ask for \"sandboxed\" instead, or have the machine's operator add the rule")
-		}
-		return refuse("this driver pre-approves every tool only inside a sandbox it enforces, and this create asked for none " +
-			"(add a sandbox to the same create, or leave permissionMode out)")
-	}
-	// A sandbox that was asked for but cannot be enforced is refused earlier in
-	// Create, with the capability's own reason: bypass never reaches a session
-	// that is not actually confined.
 	return nil
 }
 

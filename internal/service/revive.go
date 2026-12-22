@@ -10,6 +10,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // handleRevive brings a session a restart left `unknown` ("needs re-creation") back,
@@ -120,6 +121,12 @@ func handleRevive(svc *Service) http.HandlerFunc {
 					writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#185)", Machine: machine})
 					return
 				}
+			}
+			// muster #637: the session-credential variable is reserved on a
+			// revive as on a create, whether or not the setting is on.
+			if err := sessioncred.CheckCallerEnv(body.Env); err != nil {
+				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#637)", Machine: machine})
+				return
 			}
 			// Whether this caller may start a session created in the bypass posture:
 			// the `send` grant, as for the create that asked for it. Without a

@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -40,20 +41,60 @@ import (
 // runtime lists its built-in agents, the operator's configured ones and, when
 // the request carries the session's directory, the project's own.
 type wireAgent struct {
+	// ID is the agent's identifier, the spelling a create names it by and the
+	// one the 2.x list carries (muster #697 landing review: 2.6.6 lists its
+	// default agent as `id:"build"`, `name:"Build"`, so a rule list is looked up
+	// by ID, never by the display Name). Absent on a 1.x listing, which names
+	// only Name.
+	ID   string `json:"id"`
 	Name string `json:"name"`
 	// Model is the model the agent pins, absent for an agent that pins none.
 	Model *struct {
 		ProviderID string `json:"providerID"`
 		ModelID    string `json:"modelID"`
 	} `json:"model"`
+	// Permissions is the ordered rule list the runtime resolved for this agent
+	// (muster #697). The 2.x line lists it under `permissions` as
+	// `{action,effect,resource}` objects; the last matching rule wins, so the
+	// order is the meaning and it is kept as raw bytes. Absent on a 1.x listing,
+	// on an agent the runtime gives no rules, or in the window before the 2.x
+	// configuration is loaded (wire2_readiness.go), all of which are "the runtime
+	// named no rules", never "the rules are empty".
+	Permissions []json.RawMessage `json:"permissions"`
 }
 
-// listedAgent is one agent the runtime listed: its name, and the
+// listedAgent is one agent the runtime listed: its name, the id a create names
+// it by (absent on a 1.x listing, which names only the display name), and the
 // "provider/model" id it pins — the spelling a create asks for — or "" when it
 // pins none. One half of a model alone is not a model, as in turnEvidence.
 type listedAgent struct {
 	name  string
+	id    string
 	model string
+}
+
+// agentMatches reports whether agent — the spelling a create named — is an agent
+// listed under the given id and name (muster #697 landing review). A 2.x list
+// carries an id, and that is the spelling a create names by (2.6.6 lists
+// `id:"build"`, `name:"Build"`), so where there is an id it is what is matched; a
+// 1.x list names only the display name, which is what a 1.x create named by.
+// Matching on the display name would both miss an id a create named and accept a
+// name a create could not have used.
+func agentMatches(id, name, agent string) bool {
+	if id != "" {
+		return id == agent
+	}
+	return name == agent
+}
+
+// label is how this listed agent is named in a driver message: its id when the
+// list gave one (2.x), its display name otherwise (1.x) — the same spelling
+// agentMatches matches, so a "not listed" hint offers names a create could use.
+func (a listedAgent) label() string {
+	if a.id != "" {
+		return a.id
+	}
+	return a.name
 }
 
 // readAgents asks the session's own server which agents it would run a message
@@ -93,7 +134,7 @@ func (d *Driver) readAgentEntries(ctx context.Context, srv *server, cwd fleet.Ab
 		if a.Name == "" {
 			continue
 		}
-		entry := listedAgent{name: a.Name}
+		entry := listedAgent{name: a.Name, id: a.ID}
 		if m := a.Model; m != nil && m.ProviderID != "" && m.ModelID != "" {
 			entry.model = m.ProviderID + "/" + m.ModelID
 		}
@@ -107,7 +148,9 @@ func (d *Driver) readAgentEntries(ctx context.Context, srv *server, cwd fleet.Ab
 // checkAgent refuses a create naming an agent the runtime does not list. Called
 // with the session's own server up and before any session exists on it. The list
 // is read from the runtime on every create, never compiled in: agents change with
-// the project and the operator's configuration.
+// the project and the operator's configuration. The agent is matched on its ID
+// where the 2.x list gives one and on its display name otherwise (agentMatches,
+// muster #697 landing review): a create names the id.
 //
 // A listed agent that pins a model is judged against the provider policy too
 // (muster #402): a turn run as that agent uses the agent's model, whatever the
@@ -134,10 +177,10 @@ func (d *Driver) checkAgent(ctx context.Context, srv *server, cwd fleet.Absolute
 	}
 	names := make([]string, 0, len(agents))
 	for _, have := range agents {
-		if have.name == agent {
+		if agentMatches(have.id, have.name, agent) {
 			return d.checkAgentModel(agent, have.model)
 		}
-		names = append(names, have.name)
+		names = append(names, have.label())
 	}
 	msg := fmt.Sprintf("create: agent %q is not in the runtime's own agent list", agent)
 	// The edit-distance helper belongs to the model catalog but works on any list

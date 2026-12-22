@@ -16,6 +16,7 @@ import (
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/peerkey"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // Config wires the pieces an HTTP server needs beyond the Service itself.
@@ -209,6 +210,30 @@ func withAuthDeferringBody(svc *Service, cfg Config, next http.HandlerFunc) http
 
 func authenticated(svc *Service, cfg Config, deferBody bool, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// A session credential authenticates as the session, never as an
+		// operator or peer (muster #637). This is checked first and outside the
+		// table/single-token split, because it must work in both modes: the
+		// principal it builds is what carries the caller into the audit trail
+		// and what keeps relayTrusted from honouring relay headers on a request
+		// that carries none. A token with the session prefix that names no live
+		// record falls through to today's path and is refused there.
+		if store := svc.sessionCredentialStore(); store != nil {
+			if sessioncred.IsToken(bearerOf(r)) {
+				if id, ok := store.Lookup(bearerOf(r)); ok {
+					p := svc.sessionPrincipal(cfg, id)
+					if ferr := svc.sessionGate(p, r); ferr != nil {
+						writeError(w, ferr)
+						return
+					}
+					ctx := withPrincipal(r.Context(), p)
+					if deferBody {
+						ctx = context.WithValue(ctx, bodyUncheckedKey{}, true)
+					}
+					next(w, r.WithContext(ctx))
+					return
+				}
+			}
+		}
 		if len(cfg.principals()) > 0 {
 			if peerkey.IsSigned(r.Header.Get("Authorization")) {
 				// A peer proving it holds a private key (muster #350). Token
@@ -263,7 +288,14 @@ type bodyUncheckedKey struct{}
 type principalKey struct{}
 
 func withPrincipal(ctx context.Context, p Principal) context.Context {
-	notePrincipal(ctx, p.Name) // tells the route timer above authentication who this is (#555)
+	// The metrics registry is keyed by principal name (#555), so a session —
+	// whose name is unique per session — would grow it once per session. All
+	// sessions report under one constant instead (muster #637).
+	name := p.Name
+	if p.isSession() {
+		name = "session"
+	}
+	notePrincipal(ctx, name) // tells the route timer above authentication who this is (#555)
 	return context.WithValue(ctx, principalKey{}, p)
 }
 
@@ -1641,6 +1673,16 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				return
 			}
 		}
+		// muster #637: the session-credential variable is reserved whether or
+		// not the setting is on. This machine serves the call, so its handler is
+		// the one that refuses it; a relayed create is refused by the machine
+		// that runs the session (via != resolvedPeer below).
+		if via != resolvedPeer {
+			if err := sessioncred.CheckCallerEnv(body.Env); err != nil {
+				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#637)", Machine: machine})
+				return
+			}
+		}
 
 		// muster #256: a resume that names no permissionMode (or no settings)
 		// launches with what the conversation's previous session ran in. Only for
@@ -2228,11 +2270,25 @@ func (svc *Service) labelledSender(r *http.Request, from *fleet.MessageFrom) *fl
 // itself, which FLEET_PEERS permits.
 //
 // Nil in, nil out: no `from` means unlabelled, exactly as before #158.
+//
+// muster #637 adds one exception to "the caller's own statement": a session
+// acting with its own credential cannot misstate WHICH session it is, so
+// from.Session is overwritten with the authenticated id (and `from` is created
+// if the caller sent none). Agent and RelayOfHuman stay the caller's own
+// statement — only the identity it authenticated as is stamped over it.
 func (svc *Service) stampSender(r *http.Request, from *fleet.MessageFrom) *fleet.MessageFrom {
-	if from == nil {
+	p, _ := principalOf(r)
+	if from == nil && !p.isSession() {
 		return nil
 	}
-	out := *from
+	var out fleet.MessageFrom
+	if from != nil {
+		out = *from
+	}
+	if p.isSession() {
+		_, id := p.sessionRuntimeAndID()
+		out.Session = id
+	}
 	out.Machine = ""
 	// #180 M8: an on-behalf-of header from a caller this service does not
 	// trust to relay is ignored — the request is treated as direct, and
@@ -2350,13 +2406,17 @@ func handleClose(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
 
+		// Read the time BEFORE the driver's Close (muster #637): if a create
+		// grabs the same name the instant Close returns, End must not take the
+		// new session's credential. The earlier time spares it.
+		closedAt := time.Now()
 		ack, err := d.Close(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return
 		}
 		if via != resolvedPeer {
-			svc.afterLocalClose(d, resolvedRuntime, id)
+			svc.afterLocalClose(d, resolvedRuntime, id, closedAt)
 		}
 		writeJSON(w, http.StatusAccepted, ack)
 	}
@@ -2364,10 +2424,18 @@ func handleClose(svc *Service) http.HandlerFunc {
 
 // afterLocalClose is what this service keeps up after a driver accepted the
 // close of one of its own sessions: the labels, the final usage figure, the
-// history record and the held sends. The API's close and the closer (muster
-// #694) both end here.
-func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string) {
+// history record, the held sends and the session's credential. The API's close
+// and the closer (muster #694) both end here.
+//
+// at is the time read BEFORE the driver's Close (muster #637): a close that
+// accepted and then a create of the same name would otherwise let the close's
+// End take the new session's credential. Passing the earlier time spares any
+// record that claimed the name after it.
+func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string, at time.Time) {
 	s.labels.remove(runtime, id)
+	if s.sessionCreds != nil {
+		s.sessionCreds.End(runtime, id, at)
+	}
 	// muster #485: the figure the driver kept as it removed the session, taken
 	// before the record is written. Everything drained is stashed, not only
 	// this id's: another session the runtime removed a moment ago has its
@@ -2392,10 +2460,13 @@ func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id s
 	}
 	cctx, cancel := context.WithTimeout(ctx, effectiveDeadline(d.Capabilities().DeadlineMs, 0))
 	defer cancel()
+	// Read the time before the driver acts, the same rule afterLocalClose's own
+	// doc records (muster #637).
+	closedAt := time.Now()
 	if _, err := d.Close(cctx, req, fleet.SessionRef{Machine: s.self, ID: id}); err != nil {
 		return err
 	}
-	s.afterLocalClose(d, runtime, id)
+	s.afterLocalClose(d, runtime, id, closedAt)
 	return nil
 }
 
@@ -2468,6 +2539,11 @@ func handleRename(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
 
+		// Read the time BEFORE the driver's Rename (muster #637, revision 2):
+		// a create that takes the OLD name between the driver renaming and this
+		// bookkeeping must not be moved along by the service's Rename, so the
+		// store only moves records that claimed the name no later than this.
+		renameAt := time.Now()
 		ack, err := d.Rename(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, name)
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
@@ -2499,6 +2575,9 @@ func handleRename(svc *Service) http.HandlerFunc {
 		if via != resolvedPeer {
 			svc.labels.rekey(resolvedRuntime, id, name)
 			svc.history.renamed(resolvedRuntime, id, name)
+			if svc.sessionCreds != nil {
+				svc.sessionCreds.Rename(resolvedRuntime, id, name, renameAt)
+			}
 			ack.Title = syncTitle(ctx, d, req, fleet.SessionRef{Machine: machine, ID: name})
 		}
 		writeJSON(w, http.StatusAccepted, ack)

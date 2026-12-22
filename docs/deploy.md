@@ -145,7 +145,9 @@ reads its index any more, so on every machine:
 
 1. **Unset `FLEET_INBOX_INDEX`** if it is still in the service's environment or
    unit, and stop the index writer that populated the directory. The variable
-   is no longer read and nothing warns about it.
+   is no longer read, and the start still warns about it for at least one
+   release — `FLEET_INBOX_INDEX is set but ignored since v0.28.1 (#600) — remove
+   it from the unit` — so a unit that still sets it is not silent.
 2. **Drop `--skip=inbox.index`, `--skip=inbox.mode-class` and
    `--skip=principals.human-relay`** from any script that runs `muster doctor`:
    those three rows no longer exist, and a `--skip` naming no row is a usage

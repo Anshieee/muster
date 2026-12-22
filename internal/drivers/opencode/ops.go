@@ -11,6 +11,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/sessioncred"
 )
 
 // Create starts a session (§3), honouring the caller's idempotency key
@@ -91,6 +92,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	if spec.Cwd == "" {
 		return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: cwd is required", Machine: d.machine}
+	}
+	// muster #637: the session-credential variable is reserved, whether or not
+	// the feature is on — a caller may never name it and have the session read
+	// a file the caller chose.
+	if err := sessioncred.CheckCallerEnv(spec.Env); err != nil {
+		return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: " + err.Error(), Machine: d.machine}
 	}
 	// muster #509: a portable agent definition is checked before any side effect, and
 	// its name is then the agent this session is pinned to — every message names it,
@@ -226,6 +233,35 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// Names only, taken before anything can touch the map (muster #282).
 	callerEnvNames := envNames(spec.Env)
 
+	// muster #637: mint this session's own credential and hand it the PATH of
+	// its token file through a clone of the caller's environment — cloned, and
+	// taken after callerEnvNames above, so the reserved variable never appears
+	// among the names the record keeps. Shared mode is skipped: one server
+	// serves every session and has no way to give one a variable another does
+	// not see (the create refuses caller env there for the same reason).
+	var credential *sessioncred.Pending
+	if d.sessionCreds != nil && d.shared == nil {
+		p, err := d.sessionCreds.Mint(d.runtime)
+		if err != nil {
+			// muster #637: no credential could be made, so this create cannot
+			// promise the session one. Retryable, not a refusal.
+			return fleet.Session{}, &fleet.Error{
+				Kind:      fleet.ErrorUnreachable,
+				Message:   "create: minting a session credential: " + err.Error(),
+				Machine:   d.machine,
+				Retryable: true,
+			}
+		}
+		credential = p
+		defer p.Drop()
+		clone := make(map[string]string, len(spec.Env)+1)
+		for k, v := range spec.Env {
+			clone[k] = v
+		}
+		clone[sessioncred.EnvName] = p.Path()
+		spec.Env = clone
+	}
+
 	srv := d.shared
 	if srv == nil {
 		started, err := d.startSessionServer(ctx, spec)
@@ -265,11 +301,40 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// start it; whatever was read of the server before is no longer the truth.
 	defer d.invalidateStatus(srv)
 
+	// muster #697: on the 2.x line the rules the session runs under are the ones
+	// its own configuration resolves, so the create sends NO rule list — the #575
+	// ruling's option A. A list in the create body is what makes a SUBAGENT run
+	// under its PARENT's rules, measured 4 of 4 against a create with none that
+	// left the child its own deny (0 of 4); a copy of this driver's own posture is
+	// worse, since an allow sent there beats an agent's own deny. What must be
+	// proved instead, before a session exists, is that the configuration this
+	// start wrote is the one the runtime is running with — so every agent it lists
+	// already resolves this start's readiness marker (wire2ProveRulesInForce,
+	// ruling condition 1). Nothing rides the 1.x path.
+	if srv.wire == wire2 {
+		if err := d.wire2ProveRulesInForce(ctx, srv, spec.Cwd, string(spec.Agent)); err != nil {
+			d.discardServer(srv)
+			return fleet.Session{}, err
+		}
+	}
+
 	var sess wireSession
 	path := "/session?directory=" + url.QueryEscape(string(spec.Cwd))
 	if err := d.do(ctx, srv, "POST", path, body, &sess); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err
+	}
+	// muster #697: the create sent no rule list, so the runtime must have stored
+	// none on the session either (the #575 ruling's condition 3). A session whose
+	// answer holds ANY stored rules is one that would run under a rule set the
+	// configuration did not resolve — the silent downgrade this part exists to
+	// prevent — so it is refused and its server torn down, before any session is
+	// announced. A 1.x answer carries no such field.
+	if srv.wire == wire2 {
+		if err := wire2RefuseStoredRules(&sess, "the create"); err != nil {
+			d.discardServer(srv)
+			return fleet.Session{}, err
+		}
 	}
 	if _, dup := d.wasSeen(sess.ID); dup && d.shared == nil {
 		// A fresh process was handed an id this driver already routes to
@@ -277,6 +342,22 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// than letting two sessions share a key in the routing table.
 		d.discardServer(srv)
 		return fleet.Session{}, fmt.Errorf("create: the runtime returned session id %q, which another session already holds", sess.ID)
+	}
+	// muster #637: the runtime named the session's id; the credential is bound
+	// to it now, before the record that names this session is written.
+	if credential != nil {
+		if err := credential.Bind(sess.ID); err != nil {
+			// Bind removed its own record on a failed write; Drop clears the
+			// token file.
+			credential.Drop()
+			d.discardServer(srv)
+			return fleet.Session{}, &fleet.Error{
+				Kind:      fleet.ErrorUnreachable,
+				Message:   "create: binding a session credential: " + err.Error(),
+				Machine:   d.machine,
+				Retryable: true,
+			}
+		}
 	}
 	startedAt := time.UnixMilli(sess.Time.Created)
 	ref := fleet.SessionRef{Machine: d.machine, ID: sess.ID, Name: sess.Title}
@@ -318,6 +399,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		created.dir = srv.dir
 	}
 	d.markSeen(sess.ID, created)
+	// muster #637: the session is started; settle its credential and end any
+	// earlier holder of the id.
+	if credential != nil {
+		credential.Keep()
+	}
 	// Before the opening prompt: a subscription connects to this session's bus
 	// now, so the prompt's first change is on the stream (muster #284).
 	d.announceCreated(srv, created, ref)
