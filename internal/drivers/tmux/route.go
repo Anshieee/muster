@@ -100,7 +100,13 @@ type unconfirmedEntry struct {
 // dropped above) is not confused with an unlabelled one — a human relay's words
 // go to the terminal with no label and must never be held for an anonymous
 // peer's identical text.
-func deliveryKey(text string, from *fleet.MessageFrom) string {
+//
+// muster #604 folds the proven person in LAST and only when there is one, with
+// no separator: every key already stored, for a send with no person line, is
+// byte-for-byte the same as before this field existed. Two people who render
+// the same name share a key, so the second identical text is held rather than
+// sent twice.
+func deliveryKey(text string, from *fleet.MessageFrom, person string) string {
 	h := sha256.New()
 	h.Write([]byte(text))
 	h.Write([]byte{0})
@@ -116,6 +122,9 @@ func deliveryKey(text string, from *fleet.MessageFrom) string {
 		h.Write([]byte{1})
 	} else {
 		h.Write([]byte{0})
+	}
+	if person != "" {
+		h.Write([]byte(driver.SenderName(person)))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

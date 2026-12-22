@@ -192,6 +192,24 @@ type SendOptions struct {
 	// vanished at the federation boundary would produce no symptom at all.
 	From *fleet.MessageFrom
 
+	// Person is the display name of the proven person who sent this input
+	// (muster #604), set by the service only when the machine is configured
+	// for more than one person and a valid human proof (not a `from` label)
+	// says who it was. The terminal path writes it as a `[person: …]` first
+	// line, AFTER the #53 runtime-syntax guard, the same way and for the same
+	// reason as the `from` label: a label must never move a leading slash
+	// command past the guard.
+	//
+	// It is "" whenever there is no line to add: no proof, one person, no
+	// people file, a `from` that already labels the message, or a name that
+	// normalises to nothing. A driver never derives it from `from`; the two
+	// are independent, and a call with a printable `from` carries no Person.
+	//
+	// The service sets it to the display name or to the literal
+	// "unidentified" when a person is proven but not named; a driver reduces
+	// it to one printable line (driver.PersonName) before writing it.
+	Person string
+
 	// Route (#184) is the delivery path the caller asked for. The zero value
 	// and fleet.RouteAuto both mean "the driver chooses": the session's live
 	// delivery lane when it has one, else the terminal path. fleet.RouteTerminal

@@ -70,11 +70,15 @@ type holdRecord struct {
 	Bytes  int    `json:"bytes"`
 	// The send's shape, as decided when it arrived. A release replays exactly
 	// this and nothing the caller could vary later.
-	From             *fleet.MessageFrom `json:"from,omitempty"`
-	Route            fleet.Route        `json:"route,omitempty"`
-	HumanRelay       bool               `json:"humanRelay,omitempty"`
-	HumanRelayPerson bool               `json:"humanRelayPerson,omitempty"`
-	RemoteControl    bool               `json:"remoteControl,omitempty"`
+	From *fleet.MessageFrom `json:"from,omitempty"`
+	// Person is the proven person's display line (#604), fixed when the send
+	// arrived: the release does not judge a proof again, it replays the line the
+	// arrival chose. Empty when the send gets no person line.
+	Person           string      `json:"person,omitempty"`
+	Route            fleet.Route `json:"route,omitempty"`
+	HumanRelay       bool        `json:"humanRelay,omitempty"`
+	HumanRelayPerson bool        `json:"humanRelayPerson,omitempty"`
+	RemoteControl    bool        `json:"remoteControl,omitempty"`
 	// Audit is the input-audit record the deferred call wrote, kept so the
 	// release writes its own with the same facts about who sent it.
 	Audit     InputRecord `json:"audit"`
@@ -190,7 +194,14 @@ func (hs *holdStore) openFor(session string) bool {
 // duplicate returns the open hold a repeat of this send is the same as: the
 // same idempotency key from the same principal, or the same text from the same
 // principal to the same session.
-func (hs *holdStore) duplicate(session, principal, sha, key string) (holdRecord, bool) {
+//
+// muster #604: on a machine with more than one person, the same text from two
+// people is two sends, and holding the second as a duplicate of the first would
+// silently drop a turn. The text-hash branch therefore also requires the same
+// proven person — compared by the proof's person id (personID), never the
+// display name, so two people who render the same name are still distinct. The
+// idempotency-key branch is the caller's own contract and is left alone.
+func (hs *holdStore) duplicate(session, principal, sha, key, person, personID string) (holdRecord, bool) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	var best *holdRecord
@@ -198,7 +209,11 @@ func (hs *holdStore) duplicate(session, principal, sha, key string) (holdRecord,
 		if r.Session != session || r.Principal != principal {
 			continue
 		}
-		if (key != "" && r.Key == key) || r.SHA256 == sha {
+		keyMatch := key != "" && r.Key == key
+		textMatch := r.SHA256 == sha &&
+			(r.Person != "") == (person != "") &&
+			(person == "" || r.Audit.Person == personID)
+		if keyMatch || textMatch {
 			if best == nil || r.Seq < best.Seq {
 				best = r
 			}
@@ -456,6 +471,7 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 	receipt, err := d.Send(callCtx, req, ref, h.Text, driver.SendOptions{
 		Submit:           true,
 		From:             h.From,
+		Person:           h.Person,
 		Route:            h.Route,
 		HumanRelay:       h.HumanRelay,
 		HumanRelayPerson: h.HumanRelayPerson,

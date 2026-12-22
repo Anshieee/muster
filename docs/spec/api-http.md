@@ -2543,6 +2543,17 @@ the receiving session as follows:
   `[from: …]`, added after the runtime-syntax guard has judged the caller's own
   text. The name in it is normalised to a single printable line; a name that
   normalises to nothing adds no line at all.
+- **A proven turn may name its person (muster #604).** When the input is a
+  valid `Fleet-Human-Proof` (§3.3), it is delivered with no `[from: …]` line; on
+  a machine whose host has said more than one person holds sessions there
+  (`humanProof.people`, `count > 1`), the terminal path puts a first line
+  `[person: <name>]` in the same normalised form as `[from: …]` (round brackets
+  kept). The name is looked up in the host's file by the proof's person id; an
+  unlisted id, or a name that normalises to nothing, reads `[person:
+  unidentified]`. `[from: …]` wins — a labelled send is never also given a person
+  line — and the line is added after the guard, so a slash command is never
+  prefixed. The proof's id stays in the audit (`person`, `via: "proof"`); no
+  caller field decides any of this.
 
 The three caller fields are **unverified statements**, and the label must not
 be read otherwise:
