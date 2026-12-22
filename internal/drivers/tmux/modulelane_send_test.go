@@ -130,6 +130,19 @@ func TestModuleSend_HumanRelayAutoUsesModule(t *testing.T) {
 	}
 }
 
+// A proven person's auto reaches a live lane with the person line, the same text
+// the terminal path would paste (#604).
+func TestModuleSend_PersonLineOnLiveLane(t *testing.T) {
+	r, id := liveRig(t, modtest.Behaviour{})
+	got := r.send(id, "deploy it", driver.SendOptions{HumanRelay: true, Person: "Ada Lovelace"})
+	if got.RouteOf() != fleet.RouteModule {
+		t.Fatalf("receipt = %+v", got)
+	}
+	if r.lastSendText() != "[person: Ada Lovelace]\ndeploy it" {
+		t.Errorf("the module was given %q, want the person line first", r.lastSendText())
+	}
+}
+
 // A forced module the session cannot use is refused — nothing written on either
 // path, and never quietly served by the terminal.
 func TestModuleSend_ForcedNotLiveRefused(t *testing.T) {
@@ -402,7 +415,7 @@ func TestModuleSend_LedgerLateConfirmAnswersQueued(t *testing.T) {
 	if r.sends() != 1 || r.pastes() != 0 {
 		t.Errorf("module sends = %d, pastes = %d", r.sends(), r.pastes())
 	}
-	if _, held := r.d.unconfirmedFor(id, deliveryKey("eventually arrives", agentFrom)); held {
+	if _, held := r.d.unconfirmedFor(id, deliveryKey("eventually arrives", agentFrom, "")); held {
 		t.Error("the ledger entry outlived the message's arrival")
 	}
 }

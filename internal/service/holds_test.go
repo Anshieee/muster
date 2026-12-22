@@ -29,17 +29,30 @@ type holdSession struct {
 	gone      bool
 	delivered []string
 	attempts  int
+	opts      []driver.SendOptions
 }
 
-func (d *holdSession) Send(_ context.Context, _ fleet.Request, _ fleet.SessionRef, text string, _ driver.SendOptions) (fleet.DeliveryReceipt, error) {
+func (d *holdSession) Send(_ context.Context, _ fleet.Request, _ fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.attempts++
+	d.opts = append(d.opts, opts)
 	if d.unsent {
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: "composer holds unsent input"}.Clearing(), nil
 	}
 	d.delivered = append(d.delivered, text)
 	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeQueued}, nil
+}
+
+// lastOpts is the SendOptions of the driver's most recent Send (#604, for the
+// released hold).
+func (d *holdSession) lastOpts() driver.SendOptions {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.opts) == 0 {
+		return driver.SendOptions{}
+	}
+	return d.opts[len(d.opts)-1]
 }
 
 func (d *holdSession) State(context.Context, fleet.Request, fleet.SessionRef) (fleet.SessionState, error) {

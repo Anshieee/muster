@@ -29,7 +29,7 @@ var handbackFrom = &fleet.MessageFrom{Agent: "agent-x", Machine: "entrybox"}
 // handBack puts the labelled delivery back in the composer, unsent, the way a
 // runtime that returned a queued message does.
 func handBack(f *fakeMux, text string, from *fleet.MessageFrom) {
-	f.setCapture("%1", composerHoldingRows(strings.Split(paneLabelled(text, from), "\n")))
+	f.setCapture("%1", composerHoldingRows(strings.Split(paneLabelled(text, from, ""), "\n")))
 }
 
 func stateOf(t *testing.T, d *Driver, ref fleet.SessionRef) fleet.SessionState {
@@ -144,7 +144,7 @@ func TestHandedBackAfterAnEnqueueSurvivesARestart(t *testing.T) {
 	})+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	labelled := paneLabelled(handbackText, handbackFrom)
+	labelled := paneLabelled(handbackText, handbackFrom, "")
 	dir := t.TempDir()
 	f := twoSessions()
 	st, err := state.Open(dir)
@@ -221,7 +221,7 @@ func TestModuleLaneKeepsNoProvisionalRecord(t *testing.T) {
 		}
 
 		// The runtime hands the text back; nothing remembers it as ours.
-		r.mux.setCapture("%"+intToStr(r.pids), composerHoldingRows(strings.Split(paneLabelled(text, agentFrom), "\n")))
+		r.mux.setCapture("%"+intToStr(r.pids), composerHoldingRows(strings.Split(paneLabelled(text, agentFrom, ""), "\n")))
 		st, err := r.d.State(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: id})
 		if err != nil {
 			t.Fatal(err)

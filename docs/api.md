@@ -900,6 +900,57 @@ itself against its own trust list and its own id. The header is covered by the p
 signature (see the spec, §6). Until the owning machine is built with this header it
 ignores it and the input arrives labelled, the safe direction.
 
+### Naming the person in the delivered text (`[person: …]`, #604)
+
+A valid proof makes the input the user's own turn, and a turn from a machine two
+people share then reads exactly like a turn from one person's. Where more than one
+person holds sessions on a machine, the host can say who each proven turn is from,
+and the delivered text carries it as a first line in the same normalised one-line
+form as `[from: …]`:
+
+```
+[person: Ada Lovelace]
+deploy the release
+```
+
+The line is built from a host-supplied people file, not from the proof: the proof
+names a person id, and the file says what that id is called. `humanProof.people` in
+the config file is the absolute path of
+
+```json
+{ "v": 1, "count": 2,
+  "people": [ { "id": "<proof person id>", "name": "Display Name" } ] }
+```
+
+`count` is how many people hold sessions on this machine. **The line is added only
+when `count` is greater than one**; with one person, or no file, or a `count` of
+one, the delivered text is exactly as before. A proven person whose id is not
+listed, or whose name renders to nothing, reads `[person: unidentified]` — the
+turn is still the user's own, it is only unnamed. `[from: …]` wins: a labelled
+send is never also given a person line, and the person line is added after the
+runtime-syntax guard, so a slash command reaches the runtime as typed and is never
+prefixed. The guard treats any text that opens with a `/` as a command — including
+a message that opens with a path such as `/etc/hosts` — so such a message also
+arrives with no line.
+
+The file is re-read whenever it changes; a file that is missing or malformed
+leaves the last good content in place and adds no line until it reads, and `count`
+is one until a file reads. The display name is normalised exactly as a sender name
+is (see `Fleet-From`, above) except that round brackets are kept. The proof's
+person id never appears in the delivered text; it stays in the audit row
+(`person`). `muster doctor` has one row (`humanProof.people`): `warn` when the file
+cannot be read, says more than one person yet names none, names people while
+`count` is one, or holds names that would not tell two turns apart.
+
+**What this does and does not cover.** The line names a proven `input` on the
+terminal runtime. Text that reaches the agent without a service-written label by
+any other route is unchanged, and this feature does not close it: a create's
+`prompt` (`deliverInitialPrompt` sends it itself, in every mode), free text through
+`respond`, the second runtime's driver (no composer, and it writes no `[from: …]`
+label either), and anything typed straight into the terminal. A `[person: …]` line
+is only as strong as the paths it arrives by; `humanRelay: "proof-only"` retires
+the client-vouched routes to a labelled `input`, not the routes above.
+
 ### `GET /v1/machines/{machine}/input-audit`
 
 Parameters: at least one of `session`, `sha256` (64 lowercase hex: the sha256 of
@@ -937,8 +988,12 @@ for — `person` or `personDropped` (below).
 - **`humanRelay`** is the fact the service itself computed: the caller holds the
   `human-relay` grant, its honoured person is in its `humanRelayFor`, a configured
   peer asserted it, or a signed human proof verified here. `via` says which.
-  `true` means the message was delivered unlabelled as a person's own words;
-  `false` means it was labelled as an agent's. Nothing the caller sends can set
+  `true` means the message was delivered with no `[from: …]` label, as a person's
+  own words — on a machine whose host has said more than one person holds its
+  sessions, a proven turn also carries a first line `[person: …]` (*Naming the
+  person*, above), so read the audit's `person` for the id and do not take an
+  absent label as an absent person; `false` means it was labelled as an agent's.
+  Nothing the caller sends can set
   it, and under `"proof-only"` only the proof path is left.
 - **`direction`**: `local` (this machine owns the session), `relayed-out` (this
   machine forwarded the call to a peer), `relayed-in` (a configured peer

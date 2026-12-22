@@ -150,6 +150,12 @@ type Service struct {
 	// turn. Guarded by mu, set once at start.
 	humanRelayProofOnly bool
 
+	// people is the host's people file (muster #604): how many people hold
+	// sessions on this machine and what each proof person id is called. Nil
+	// means one person, which reads exactly as it did before the field existed.
+	// Guarded by mu, set once at start.
+	people *humanproof.People
+
 	// lists keeps the last listing it built for each distinct question, so a read
 	// with no change since can be answered without enumerating (muster #464) —
 	// see listsnapshot.go for what "no change" is allowed to mean.
