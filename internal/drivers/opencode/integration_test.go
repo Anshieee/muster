@@ -835,9 +835,11 @@ func TestIntegration_OperatorAgentsMeetAProjectAgentOfTheSameName(t *testing.T) 
 //
 // Both ways a project names a plugin are exercised, each writing its own marker:
 // a file dropped under .opencode/plugin/, and a path listed under `plugin` in the
-// project's opencode.json. The control is an ordinary session in the same project
-// that must load both, so a marker that never appears says the harness is wrong,
-// not that --pure kept a plugin out.
+// project's opencode.json. The pre-approved session is the subject, and both
+// markers present is already direct evidence that both plugins ran. There is no
+// ordinary-session control: an ordinary session in a project with a plugin was
+// measured not to start on this runtime at all (muster #692 rework), so a control
+// that needs one cannot pass, and the pre-approved run needs none.
 func TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut(t *testing.T) {
 	requireOpencodeIntegration(t)
 
@@ -887,61 +889,39 @@ func TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// startAndWait starts a fresh driver and one session in the project under mode,
-	// then reports which markers appeared. The driver is shut down before it
-	// returns, so the next call's server cannot be the one that wrote a marker.
-	startAndWait := func(key string, mode string) (bool, bool) {
-		t.Helper()
-		d, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()))
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer d.Shutdown()
-		req := fleet.RequestFrom(fleet.Caller{Principal: "integration-test"})
-		sess, err := d.Create(ctx, req, key, fleet.SessionSpec{
-			Cwd: fleet.AbsolutePath(project), Name: key, Model: "standin/m",
-			Prompt: "USER-TEXT-ONE", PermissionMode: mode,
-		})
-		if err != nil {
-			t.Fatalf("Create (%s): %v", key, err)
-		}
-		defer d.Close(ctx, req, sess.SessionRef)
-		deadline := time.Now().Add(45 * time.Second)
-		var sawDiscovered, sawNamed bool
-		for time.Now().Before(deadline) {
-			_, e1 := os.Stat(discoveredMarker)
-			_, e2 := os.Stat(namedMarker)
-			sawDiscovered, sawNamed = e1 == nil, e2 == nil
-			if sawDiscovered && sawNamed {
-				break
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		return sawDiscovered, sawNamed
+	// The subject: a pre-approved session in the project. Both project plugins must
+	// run — that is what the driver's comments now say --pure does not stop.
+	d, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
 	}
+	defer d.Shutdown()
+	req := fleet.RequestFrom(fleet.Caller{Principal: "integration-test"})
+	sess, err := d.Create(ctx, req, "pre-approved", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(project), Name: "pre-approved", Model: "standin/m",
+		Prompt: "USER-TEXT-ONE", PermissionMode: fleet.PermissionModeBypass,
+	})
+	if err != nil {
+		t.Fatalf("Create (pre-approved): %v", err)
+	}
+	defer d.Close(ctx, req, sess.SessionRef)
 
-	// The control: an ordinary session loads both, so the project and the harness
-	// are good and the pre-approved run below can be read.
-	ctrlDiscovered, ctrlNamed := startAndWait("control", "")
-	if !ctrlDiscovered || !ctrlNamed {
-		t.Fatalf("the control session loaded the project's plugins discovered=%v named=%v; "+
-			"without both, the pre-approved run below cannot be read", ctrlDiscovered, ctrlNamed)
-	}
-	// Clear the control's markers so the pre-approved run's are its own.
-	for _, m := range []string{discoveredMarker, namedMarker} {
-		if err := os.Remove(m); err != nil {
-			t.Fatal(err)
+	deadline := time.Now().Add(45 * time.Second)
+	var sawDiscovered, sawNamed bool
+	for time.Now().Before(deadline) {
+		_, e1 := os.Stat(discoveredMarker)
+		_, e2 := os.Stat(namedMarker)
+		sawDiscovered, sawNamed = e1 == nil, e2 == nil
+		if sawDiscovered && sawNamed {
+			break
 		}
+		time.Sleep(200 * time.Millisecond)
 	}
-
-	// The measurement: a pre-approved session in the same project still loads both.
-	// This is what the driver's comments now say --pure does.
-	bypassDiscovered, bypassNamed := startAndWait("pre-approved", fleet.PermissionModeBypass)
-	if !bypassDiscovered || !bypassNamed {
+	if !sawDiscovered || !sawNamed {
 		t.Fatalf("--pure kept a project's own plugins out of a pre-approved session "+
 			"(discovered=%v named=%v); muster #692 measured that it does not, so either the "+
 			"runtime changed or the plugin setup is wrong — if the runtime changed, the "+
-			"driver's comments must change with it", bypassDiscovered, bypassNamed)
+			"driver's comments must change with it", sawDiscovered, sawNamed)
 	}
 }
 
