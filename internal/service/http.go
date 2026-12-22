@@ -128,7 +128,9 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/api-key", withAuth(svc, cfg, credentialsGate(svc, handleLinkKey(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/api-key", withAuth(svc, cfg, credentialsGate(svc, handleUnlinkKey(svc))))
 	mux.HandleFunc("POST /v1/runtimes/{runtime}/credentials/{provider}/subscription/login", withAuth(svc, cfg, credentialsGate(svc, handleLoginStart(svc))))
+	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login", withAuth(svc, cfg, credentialsGate(svc, handleLoginCurrent(svc))))
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginStatus(svc))))
+	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginCode(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription", withAuth(svc, cfg, credentialsGate(svc, handleSignOut(svc))))
 	// A read in every sense but the verb: it carries a body and changes nothing,
 	// so it needs only the read grant (grantForVerb, #344).

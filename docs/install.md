@@ -1246,9 +1246,13 @@ that. So the operator chooses, in the file `FLEET_CONFIG` names:
   `<state dir>/linked/<runtime>/` and supplied to sessions beside your `sessionEnv`
   entries; it is not a config entry, so it needs no restart and your file is never
   rewritten. **Your declaration always wins**: a variable you declared is refused (409),
-  and one you declare later shadows a linked key. The subscription sign-in is the same
-  device flow as `muster grant login`, as a start and a poll. Needs the state directory;
-  without one the routes answer 501. `docs/api.md` and `docs/spec/api-http.md` §3.1.3.
+  and one you declare later shadows a linked key. The subscription sign-in has two
+  shapes: the same device flow as `muster grant login` (the service returns the address
+  and the code to show a person), and, for the terminal runtime, the runtime's own sign-in
+  run **in the sessions' own context**, where the service returns the address and the
+  person copies the code the page shows back — so what is stored is what a session of this
+  service will use. Needs the state directory; without one the routes answer 501.
+  `docs/api.md` and `docs/spec/api-http.md` §3.1.3.
 - The declaration is read at start and changing it needs a restart, like `sessionEnv`;
   a reload that changes it is refused whole.
 

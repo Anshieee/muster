@@ -73,7 +73,27 @@ func (m *managerDriver) SignOut(provider string) (fleet.CredentialRemoval, error
 	return fleet.CredentialRemoval{Provider: provider, Kind: fleet.CredentialSubscription, Removed: true}, nil
 }
 
-var _ driver.CredentialManager = (*managerDriver)(nil)
+// muster #617: the two extra interfaces a runtime that manages a subscription
+// sign-in answers. ManagerDriver takes them so the routes can be held; the
+// "plain" runtime in credServer does not, for the unsupported case.
+func (m *managerDriver) SubmitLoginCode(provider, id string, code []byte) (fleet.CredentialLogin, error) {
+	if err := m.note("login-code " + provider + " " + id + " " + string(code)); err != nil {
+		return fleet.CredentialLogin{}, err
+	}
+	return fleet.CredentialLogin{ID: id, State: fleet.LoginPending, NeedsCode: true}, nil
+}
+func (m *managerDriver) CurrentLogin(provider string) (fleet.CredentialLogin, error) {
+	if err := m.note("login-current " + provider); err != nil {
+		return fleet.CredentialLogin{}, err
+	}
+	return fleet.CredentialLogin{State: fleet.LoginApproved}, nil
+}
+
+var (
+	_ driver.CredentialManager     = (*managerDriver)(nil)
+	_ driver.CredentialLoginCoder  = (*managerDriver)(nil)
+	_ driver.CredentialLoginReader = (*managerDriver)(nil)
+)
 
 var (
 	credHolder         = Principal{Name: "operator", Token: "tok-cred", Grants: []Grant{GrantCredentials}}
@@ -130,6 +150,8 @@ var credRoutes = []struct{ method, path, body string }{
 	{"DELETE", "/v1/runtimes/rt/credentials/openai/api-key", ""},
 	{"POST", "/v1/runtimes/rt/credentials/openai/subscription/login", ""},
 	{"GET", "/v1/runtimes/rt/credentials/openai/subscription/login/a1", ""},
+	{"GET", "/v1/runtimes/rt/credentials/openai/subscription/login", ""},
+	{"PUT", "/v1/runtimes/rt/credentials/openai/subscription/login/a1", `{"code":"ABCD-1234#WXYZ-5678"}`},
 	{"DELETE", "/v1/runtimes/rt/credentials/openai/subscription", ""},
 }
 
@@ -192,7 +214,8 @@ func TestCredentials_ANoPrincipalTableMachineRefusesEveryRoute(t *testing.T) {
 func TestCredentials_AHolderReachesTheDriverOnEveryRoute(t *testing.T) {
 	srv, md := credServer(t, credHolder)
 	want := []string{
-		"link openai " + adminSecret, "unlink openai", "login-start openai", "login-status openai a1", "sign-out openai",
+		"link openai " + adminSecret, "unlink openai", "login-start openai", "login-status openai a1",
+		"login-current openai", "login-code openai a1 ABCD-1234#WXYZ-5678", "sign-out openai",
 	}
 	for i, rt := range credRoutes {
 		code, body := credDo(t, srv, "tok-cred", rt.method, rt.path, rt.body)
@@ -319,5 +342,90 @@ func TestCredentials_TheViewIsStillRead(t *testing.T) {
 	_, body := credDo(t, srv, "tok-read", "GET", "/v1/runtimes", "")
 	if err := json.Unmarshal(body, &env); err != nil {
 		t.Fatalf("%v: %s", err, body)
+	}
+}
+
+// muster #617: the id-less GET reports the runtime's current sign-in and the
+// PUT hands the sign-in page's code to a pending attempt. Both reach the
+// driver, and the audit line names what they did.
+func TestCredentials_TheSignInCodeAndCurrentRoutesReachTheDriver(t *testing.T) {
+	logs := captureCredLog(t)
+	srv, md := credServer(t, credHolder)
+	code, body := credDo(t, srv, "tok-cred", "GET", "/v1/runtimes/rt/credentials/openai/subscription/login", "")
+	if code != http.StatusOK {
+		t.Fatalf("current: %d %s", code, body)
+	}
+	var cur fleet.CredentialLogin
+	if err := json.Unmarshal(body, &cur); err != nil {
+		t.Fatalf("current answered non-JSON: %v %s", err, body)
+	}
+	if cur.State != fleet.LoginApproved {
+		t.Errorf("current state = %q, want approved", cur.State)
+	}
+	code, body = credDo(t, srv, "tok-cred", "PUT", "/v1/runtimes/rt/credentials/openai/subscription/login/a1", `{"code":"ABCD-1234#WXYZ-5678"}`)
+	if code != http.StatusOK {
+		t.Fatalf("code: %d %s", code, body)
+	}
+	if got := md.called(); len(got) != 2 || got[0] != "login-current openai" || got[1] != "login-code openai a1 ABCD-1234#WXYZ-5678" {
+		t.Fatalf("the driver saw %v", got)
+	}
+	out := logs()
+	for _, want := range []string{"kind=subscription action=login-current outcome=performed", "kind=subscription action=login-code outcome=performed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the audit trail lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// The code steers the approval, so it must never come back in an answer or a
+// log line — the same rule the API key is held to.
+func TestCredentials_NeitherAnAnswerNorTheLogCarriesTheCode(t *testing.T) {
+	const code = "SECRET-CODE#SHOULD-NOT-LEAK-4f9a"
+	logs := captureCredLog(t)
+	srv, _ := credServer(t, credHolder)
+	var all [][]byte
+	ok, body := credDo(t, srv, "tok-cred", "PUT", "/v1/runtimes/rt/credentials/openai/subscription/login/a1", `{"code":"`+code+`"}`)
+	if ok != http.StatusOK {
+		t.Fatalf("a good code answered %d: %s", ok, body)
+	}
+	all = append(all, body)
+	for _, bad := range []string{
+		`{"code":"` + code + `"`,                          // truncated
+		`{"code":"` + code + `","extra":1}`,               // unknown field
+		`{"code":"` + code + `"} {"code":"` + code + `"}`, // two documents
+		`{"code":` + strings.Repeat("1", maxCredentialBody+16) + `}`,
+		`{"code": 12}`,
+	} {
+		rc, b := credDo(t, srv, "tok-cred", "PUT", "/v1/runtimes/rt/credentials/openai/subscription/login/a1", bad)
+		if rc != http.StatusBadRequest {
+			t.Errorf("a malformed code body answered %d: %s", rc, b)
+		}
+		all = append(all, b)
+	}
+	for _, b := range all {
+		if strings.Contains(string(b), code) {
+			t.Fatalf("a response carries the code: %s", b)
+		}
+	}
+	if logged := logs(); strings.Contains(logged, code) {
+		t.Fatalf("the log carries the code:\n%s", logged)
+	}
+}
+
+// A runtime that does not answer the sign-in interfaces is refused as
+// unsupported, not answered with an empty success.
+func TestCredentials_ARuntimeWithoutTheSignInInterfacesIsRefused(t *testing.T) {
+	srv, md := credServer(t, credHolder)
+	for _, rt := range []struct{ method, path, body string }{
+		{"GET", "/v1/runtimes/plain/credentials/openai/subscription/login", ""},
+		{"PUT", "/v1/runtimes/plain/credentials/openai/subscription/login/a1", `{"code":"a#b"}`},
+	} {
+		code, body := credDo(t, srv, "tok-cred", rt.method, rt.path, rt.body)
+		if code != http.StatusNotImplemented || errMessage(t, body).Kind != fleet.ErrorUnsupported {
+			t.Errorf("%s %s: %d %s, want 501 unsupported", rt.method, rt.path, code, body)
+		}
+	}
+	if got := md.called(); len(got) != 0 {
+		t.Fatalf("the sign-in server reached the credentials driver for another runtime: %v", got)
 	}
 }

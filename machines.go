@@ -547,14 +547,53 @@ const (
 	// LoginFailed: the provider refused the sign-in or could not be reached. Reason
 	// says which, in a sentence with no token in it.
 	LoginFailed CredentialLoginState = "failed"
+	// LoginProving: a person approved, the credential is stored, and the service is
+	// proving it works by running the engine in the session's own context (muster
+	// #617). Approved follows only once that proof passes; a proof that fails lands
+	// in failed with Reason saying so. A client reads this as "not finished yet".
+	LoginProving CredentialLoginState = "proving"
+	// LoginSignedOut: the runtime reported no stored credential at all while
+	// answering a sign-in status read. Distinct from failed: nothing broke, there
+	// is simply nothing signed in (muster #617).
+	LoginSignedOut CredentialLoginState = "signed-out"
+	// LoginShadowed: a stored credential exists but it is not the plan sign-in —
+	// an API key, or a provider the sign-in route does not manage. Reason names the
+	// method the engine reported (muster #617).
+	LoginShadowed CredentialLoginState = "shadowed"
 )
+
+// CredentialProofState is whether the engine, run in the session's own context,
+// accepted the just-stored subscription credential (muster #617). The set is open
+// on read: a client must treat a state it does not know as inconclusive.
+type CredentialProofState string
+
+const (
+	// ProofPassed: the engine answered, so the credential in the session's context
+	// works.
+	ProofPassed CredentialProofState = "passed"
+	// ProofFailed: the engine did not answer, or answered with the credential
+	// refused. Reason says which.
+	ProofFailed CredentialProofState = "failed"
+)
+
+// CredentialProof is the outcome of running the engine once, in a session's own
+// context, to prove a subscription sign-in works (muster #617). It carries no
+// token: Reason is one sentence, and the engine's own words where it gave any.
+type CredentialProof struct {
+	// State is whether the engine answered.
+	State CredentialProofState `json:"state"`
+	// Reason is one sentence for a person, present when State is failed.
+	Reason string `json:"reason,omitempty"`
+	// At is when the engine was run.
+	At *Timestamp `json:"at,omitempty"`
+}
 
 // CredentialLogin is the answer of the sign-in routes: what to show a person, and
 // where it stands. It never carries a token. URL and Code are present only while
 // the login is pending.
 type CredentialLogin struct {
-	// ID names this attempt; poll it.
-	ID    string               `json:"id"`
+	// ID names this attempt; poll it. Absent when a status read names no attempt.
+	ID    string               `json:"id,omitempty"`
 	State CredentialLoginState `json:"state"`
 	// URL is the address to open on any device, and Code what to type there.
 	URL  string `json:"url,omitempty"`
@@ -563,6 +602,19 @@ type CredentialLogin struct {
 	ExpiresAt *Timestamp `json:"expiresAt,omitempty"`
 	// Reason is one sentence for a person, present when State is failed or expired.
 	Reason string `json:"reason,omitempty"`
+	// NeedsCode is true when the sign-in cannot finish without a code the caller
+	// must submit to the attempt (muster #617). The Claude Code subscription
+	// sign-in returns an address whose page shows a code to paste back.
+	NeedsCode bool `json:"needsCode,omitempty"`
+	// AuthMethod is the sign-in method the engine reports it is using (muster
+	// #617) — "claude.ai" for a plan sign-in, "apiKey" for a key. Present on a
+	// status read; absent when the engine names none.
+	AuthMethod string `json:"authMethod,omitempty"`
+	// Proof is the last proof run for this attempt, if any (muster #617).
+	Proof *CredentialProof `json:"proof,omitempty"`
+	// Account names the account a plan sign-in is signed in to, as the engine's
+	// own metadata reports it, once known (muster #617). It carries no token.
+	Account *RuntimeCredentialAccount `json:"account,omitempty"`
 }
 
 // CredentialRemoval is the answer of the unlink and sign-out routes (muster #498).

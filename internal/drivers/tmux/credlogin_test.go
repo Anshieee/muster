@@ -1,0 +1,515 @@
+package tmux
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+)
+
+// muster #617: the terminal runtime's subscription sign-in. These are the unit
+// oracles: what a measured `auth status` answer classifies as, that the code a
+// person types is validated before it is ever pasted, that a desktop service is
+// refused, that the service's own scratch sessions never surface as a caller's,
+// and — pinned shut — that this lane never spells the CLI's sign-out.
+
+// --- U2: the status shapes the CLI was measured to print --------------------
+
+// TestSignInStatusClassifiesEveryMeasuredShape pins the classification the
+// whole flow rests on: only a `claude.ai` sign-in over `firstParty` is the
+// subscription this lane manages and owes a proof; every other way of being
+// logged in is shadowed, and a signed-out runtime is signed-out.
+func TestSignInStatusClassifiesEveryMeasuredShape(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string // exactly what `auth status --json` printed
+		state   fleet.CredentialLoginState
+		auth    string
+		proof   bool
+		account *fleet.RuntimeCredentialAccount
+	}{
+		{
+			name: "a subscription sign-in needs the proof",
+			body: `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty",
+			        "email":"a@example.invalid","subscriptionType":"max"}`,
+			state: fleet.LoginApproved, auth: "",
+			proof:   true,
+			account: &fleet.RuntimeCredentialAccount{Email: "a@example.invalid", Plan: strPtr("max")},
+		},
+		{
+			// The signed-out answer EXITS 1 and still prints a parseable body;
+			// readAuthStatus reads stdout whatever the exit code.
+			name:  "signed out",
+			body:  `{"loggedIn":false,"authMethod":"","apiProvider":""}`,
+			state: fleet.LoginSignedOut,
+		},
+		{
+			name:  "an operator token is shadowed, not the subscription",
+			body:  `{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}`,
+			state: fleet.LoginShadowed, auth: "oauth_token",
+		},
+		{
+			name:  "an API key is shadowed",
+			body:  `{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}`,
+			state: fleet.LoginShadowed, auth: "api_key",
+		},
+		{
+			name:  "an API key from a helper is shadowed",
+			body:  `{"loggedIn":true,"authMethod":"api_key_helper","apiProvider":"firstParty"}`,
+			state: fleet.LoginShadowed, auth: "api_key_helper",
+		},
+		{
+			name:  "a cloud provider is shadowed",
+			body:  `{"loggedIn":true,"authMethod":"","apiProvider":"third_party"}`,
+			state: fleet.LoginShadowed, auth: "third_party",
+		},
+		{
+			// The measured subscription method with a provider this lane never
+			// wrote: it is not the subscription it manages, so it is shadowed.
+			name:  "claude.ai over a non-first-party provider is shadowed",
+			body:  `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"third_party"}`,
+			state: fleet.LoginShadowed, auth: "claude.ai",
+		},
+		{
+			// A method the CLI adds later defaults to shadowed rather than
+			// being mistaken for the subscription.
+			name:  "an unknown method is shadowed",
+			body:  `{"loggedIn":true,"authMethod":"something_new","apiProvider":"firstParty"}`,
+			state: fleet.LoginShadowed, auth: "something_new",
+		},
+		{
+			name:  "an unnamed method is named for a person",
+			body:  `{"loggedIn":true}`,
+			state: fleet.LoginShadowed, auth: "an unnamed method",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var status signInStatus
+			if err := json.Unmarshal([]byte(c.body), &status); err != nil {
+				t.Fatalf("the measured body did not parse: %v", err)
+			}
+			got, proof := classifyStatus(status)
+			if got.State != c.state {
+				t.Errorf("state = %q, want %q", got.State, c.state)
+			}
+			if proof != c.proof {
+				t.Errorf("needsProof = %v, want %v", proof, c.proof)
+			}
+			if got.AuthMethod != c.auth {
+				t.Errorf("AuthMethod = %q, want %q", got.AuthMethod, c.auth)
+			}
+			switch {
+			case c.account == nil && got.Account != nil:
+				t.Errorf("Account = %+v, want none", got.Account)
+			case c.account != nil && got.Account == nil:
+				t.Errorf("Account = none, want %+v", c.account)
+			case c.account != nil:
+				if got.Account.Email != c.account.Email {
+					t.Errorf("Account.Email = %q, want %q", got.Account.Email, c.account.Email)
+				}
+				switch {
+				case c.account.Plan == nil && got.Account.Plan != nil:
+					t.Errorf("Account.Plan = %q, want none", *got.Account.Plan)
+				case c.account.Plan != nil:
+					if got.Account.Plan == nil || *got.Account.Plan != *c.account.Plan {
+						t.Errorf("Account.Plan = %v, want %q", got.Account.Plan, *c.account.Plan)
+					}
+				}
+			}
+		})
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+// A subscription status with no account fields names no account rather than an
+// empty one, so a caller can tell "the CLI did not say" from "signed in as a
+// blank person".
+func TestAccountFromStatusIsNilWhenTheRuntimeNamesNoAccount(t *testing.T) {
+	if got := accountFromStatus(signInStatus{AuthMethod: "claude.ai"}); got != nil {
+		t.Errorf("Account = %+v, want nil", got)
+	}
+	if got := accountFromStatus(signInStatus{Email: "z@example.invalid"}); got == nil || got.Plan != nil {
+		t.Errorf("Account = %+v, want an email and no plan", got)
+	}
+}
+
+// readRC is what makes a signed-out exit 1 a valid answer instead of an error:
+// it must read the code the capture script wrote, and only that.
+func TestReadRCTakesTheExitCodeOrNothing(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		raw  string
+		want int
+		ok   bool
+	}{
+		{"zero", "0", 0, true},
+		{"non-zero", "1", 1, true},
+		{"multi-digit", "137", 137, true},
+		{"not written yet", "", 0, false},
+		{"not a number", "x", 0, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := filepath.Join(dir, "rc-"+c.name)
+			if err := os.WriteFile(p, []byte(c.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := readRC(p)
+			if ok != c.ok || got != c.want {
+				t.Errorf("readRC(%q) = (%d, %v), want (%d, %v)", c.raw, got, ok, c.want, c.ok)
+			}
+		})
+	}
+	if _, ok := readRC(filepath.Join(dir, "absent")); ok {
+		t.Error("a missing rc file read as present")
+	}
+}
+
+// --- U5: the code is validated whole before it is ever pasted ---------------
+
+func TestValidateSignInCodeAcceptsOnlyAWholeCode(t *testing.T) {
+	ok := []string{
+		"a#b",
+		"ABCD-1234#WXYZ-5678",
+		"abc#def",
+		"!$%^&*#()_+",
+		strings.Repeat("x", 100) + "#" + strings.Repeat("y", 100),
+	}
+	for _, code := range ok {
+		if err := validateSignInCode([]byte(code)); err != nil {
+			t.Errorf("validateSignInCode(%q) refused a valid code: %v", code, err)
+		}
+	}
+
+	long := strings.Repeat("x", maxSignInCode/2) + "#" + strings.Repeat("y", maxSignInCode/2) // 1025 bytes, one over
+	bad := []struct{ name, code string }{
+		{"empty", ""},
+		{"no hash at all", "ABCD-1234-WXYZ-5678"},
+		{"hash first", "#abcdef"},
+		{"hash last", "abcdef#"},
+		{"hash only", "#"},
+		{"a space", "abc def#ghi"},
+		{"a tab", "abc\tdef#ghi"},
+		{"a newline", "abc\ndef#ghi"},
+		{"non-ascii", "abc#é"},
+		{"control byte", "abc#\x01"},
+		{"too long", long},
+	}
+	for _, c := range bad {
+		t.Run(c.name, func(t *testing.T) {
+			err := validateSignInCode([]byte(c.code))
+			if err == nil {
+				t.Fatalf("validateSignInCode(%q) accepted it", c.code)
+			}
+			var fe *fleet.Error
+			if !errors.As(err, &fe) || fe.Kind != fleet.ErrorInvalid {
+				t.Errorf("error = %#v, want a fleet.ErrorInvalid", err)
+			}
+		})
+	}
+}
+
+// The code buffer is zeroed after use, so a long-lived handler copy cannot be
+// read out of memory later.
+func TestZeroBytesOverwrites(t *testing.T) {
+	b := []byte("the-code#value")
+	zeroBytes(b)
+	for i, c := range b {
+		if c != 0 {
+			t.Fatalf("byte %d = %q, want 0", i, c)
+		}
+	}
+}
+
+// --- U1: a token in the sessions' own environment is a conflict -------------
+
+// A token the sessions would receive shadows any subscription sign-in, so the
+// POST must refuse it before a scratch session is ever started. This is the
+// measured shape from §4a: what would be injected, not what is declared.
+func TestStartLoginRefusesAShadowingSessionEnvToken(t *testing.T) {
+	for _, name := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+		t.Run(name, func(t *testing.T) {
+			credFile := filepath.Join(t.TempDir(), "cred")
+			if err := os.WriteFile(credFile, []byte("sk-shadowing-token\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m := &ctxMux{fakeMux: twoSessions()}
+			d := ctxDriver(m, "linux", "Background", WithSessionEnv([]SessionEnvEntry{
+				{Name: name, FromFile: credFile, Required: true},
+			}))
+			_, err := d.StartLogin("anthropic")
+			var fe *fleet.Error
+			if !errors.As(err, &fe) || fe.Kind != fleet.ErrorConflict {
+				t.Fatalf("StartLogin = %v, want a conflict naming %s", err, name)
+			}
+			if !strings.Contains(fe.Message, name) {
+				t.Errorf("the refusal must name %s: %q", name, fe.Message)
+			}
+			if m.newSessions != 0 {
+				t.Fatalf("new-session ran %d times; a shadowing token must be refused before any session starts", m.newSessions)
+			}
+		})
+	}
+}
+
+// shadowingEnv is the small oracle underneath it.
+func TestShadowingEnvNamesTheFirstOffender(t *testing.T) {
+	if _, ok := shadowingEnv(map[string]string{"PATH": "/bin"}); ok {
+		t.Error("a clean environment read as shadowing")
+	}
+	name, ok := shadowingEnv(map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "x", "ANTHROPIC_API_KEY": "y"})
+	if !ok || name != "ANTHROPIC_API_KEY" {
+		t.Errorf("shadowingEnv = (%q, %v), want ANTHROPIC_API_KEY", name, ok)
+	}
+}
+
+// --- U5 (cont.): a desktop service is refused, and only the subscription -----
+
+// StartLogin starts a session, so it pays the same launchd-context guard a
+// create does: from a desktop-launchd service it is refused, and nothing is
+// started.
+func TestStartLoginFromADesktopServiceIsRefusedAndStartsNothing(t *testing.T) {
+	m := &ctxMux{fakeMux: twoSessions()}
+	d := ctxDriver(m, "darwin", "Aqua")
+	_, err := d.StartLogin("anthropic")
+	wantUnsafeContext(t, err)
+	if m.newSessions != 0 {
+		t.Fatalf("new-session ran %d times; the refusal must start nothing", m.newSessions)
+	}
+}
+
+// Only the provider this lane manages is accepted, on every entry point.
+func TestEverySignInEntryPointRefusesAnotherProvider(t *testing.T) {
+	d := newTestDriver(twoSessions())
+	if _, err := d.StartLogin("openai"); !isKind(err, fleet.ErrorInvalid) {
+		t.Errorf("StartLogin(openai) = %v, want invalid", err)
+	}
+	if _, err := d.LoginStatus("openai", "a1"); !isKind(err, fleet.ErrorInvalid) {
+		t.Errorf("LoginStatus(openai) = %v, want invalid", err)
+	}
+	if _, err := d.SubmitLoginCode("openai", "a1", []byte("a#b")); !isKind(err, fleet.ErrorInvalid) {
+		t.Errorf("SubmitLoginCode(openai) = %v, want invalid", err)
+	}
+	if _, err := d.CurrentLogin("openai"); !isKind(err, fleet.ErrorInvalid) {
+		t.Errorf("CurrentLogin(openai) = %v, want invalid", err)
+	}
+	// An attempt that is not held is not-found, not invalid.
+	if _, err := d.LoginStatus(signInProvider, "nope"); !isKind(err, fleet.ErrorNotFound) {
+		t.Errorf("LoginStatus with no attempt = %v, want not-found", err)
+	}
+	// The code is validated before anything about the attempt is consulted,
+	// so a malformed code is invalid even when no attempt is live.
+	if _, err := d.SubmitLoginCode(signInProvider, "nope", []byte("no-hash")); !isKind(err, fleet.ErrorInvalid) {
+		t.Errorf("SubmitLoginCode with a bad code = %v, want invalid", err)
+	}
+}
+
+func isKind(err error, kind fleet.ErrorKind) bool {
+	var fe *fleet.Error
+	return errors.As(err, &fe) && fe.Kind == kind
+}
+
+// --- U3: the service's scratch sessions never surface -----------------------
+
+// dropReservedRows and reservedSignInName keep the service's own sign-in
+// sessions out of every listing, so no reader, cache or event sees one.
+func TestReservedSignInSessionsAreDroppedFromListings(t *testing.T) {
+	rows := []paneRow{
+		{session: "alpha", paneID: "%1"},
+		{session: reservedSignInPrefix + "abc123", paneID: "%9"},
+		{session: "beta", paneID: "%2"},
+	}
+	kept := dropReservedRows(rows)
+	if len(kept) != 2 || kept[0].session != "alpha" || kept[1].session != "beta" {
+		t.Fatalf("dropReservedRows kept %+v", kept)
+	}
+	if !reservedSignInName("muster-signin-anything") {
+		t.Error("the reserved prefix was not recognised")
+	}
+	// A caller's session named to LOOK like one is just a name; only the
+	// prefix as sanitized by the driver is reserved. Here "Muster-Signin-x"
+	// sanitizes to lower case and is caught by Create below.
+	if reservedSignInName("muster-not-signin") {
+		t.Error("a name that merely starts with \"muster\" was reserved")
+	}
+}
+
+// List must not report a scratch session, Create and Rename must refuse to
+// make one a caller's, and no session-keyed verb may address one.
+func TestScratchSignInSessionsAreInvisibleAndUncreatable(t *testing.T) {
+	f := twoSessions()
+	f.sessions = append(f.sessions, fakeSession{
+		name: reservedSignInPrefix + "deadbeef", paneID: "%9", cwd: "/w", pid: 300, created: 1785600002, managed: true,
+	})
+	f.captures["%9"] = idleFixtureFor("scratch")
+	d := newTestDriver(f)
+
+	got, err := d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, s := range got.Items() {
+		if reservedSignInName(s.Name) {
+			t.Errorf("List reported the service's scratch session %q", s.Name)
+		}
+	}
+	if n := len(got.Items()); n != 2 {
+		t.Errorf("List reported %d sessions, want the 2 caller ones: %+v", n, got.Items())
+	}
+
+	if _, err := d.Create(context.Background(), testCaller, "k1", fleet.SessionSpec{
+		Name: reservedSignInPrefix + "abc", Cwd: fleet.AbsolutePath("/work/x"),
+	}); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Errorf("Create with a reserved name = %v, want a refusal naming the reservation", err)
+	}
+	if _, err := d.Rename(context.Background(), testCaller, fleet.SessionRef{Name: "alpha"}, reservedSignInPrefix+"abc"); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Errorf("Rename to a reserved name = %v, want a refusal naming the reservation", err)
+	}
+
+	// And no session-keyed verb may reach it either: State, the composer read,
+	// Send, Close and Rename each address a session by id, and the scratch
+	// session's id is simply not one of this driver's sessions — "no such
+	// session", the same answer any id this machine never had gets, never a
+	// refusal that would confirm the name exists.
+	ctx := context.Background()
+	scratch := fleet.SessionRef{Machine: "testbox", ID: reservedSignInPrefix + "deadbeef"}
+	if _, err := d.State(ctx, testCaller, scratch); !errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Errorf("State on a scratch session = %v, want no-such-session", err)
+	}
+	if _, err := d.Composer(ctx, testCaller, scratch); !errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Errorf("Composer on a scratch session = %v, want no-such-session", err)
+	}
+	if got, err := d.Send(ctx, testCaller, scratch, "hello", driver.SendOptions{}); err != nil {
+		if !errors.Is(err, fleet.ErrNoSuchSession) {
+			t.Errorf("Send to a scratch session = %v, want no-such-session", err)
+		}
+	} else if got.Outcome != fleet.OutcomeRefused {
+		t.Errorf("Send to a scratch session = %+v, want a refusal", got)
+	}
+	// Close predates the fleet-wide not-found shape and answers the package's
+	// own sentinel, so both spellings are "not found" here.
+	if _, err := d.Close(ctx, testCaller, scratch); !errors.Is(err, ErrNotFound) && !errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Errorf("Close on a scratch session = %v, want not-found", err)
+	}
+	if _, err := d.Rename(ctx, testCaller, scratch, "adopted"); !errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Errorf("Rename of a scratch session = %v, want no-such-session", err)
+	}
+}
+
+// --- U4: this lane never spells the CLI's sign-out --------------------------
+
+// The argv this lane builds is pinned, and none of it is a sign-out. Signing
+// out is a separate route and a separate change (#628); no argv here, and no
+// string literal in either file of this lane, spells that subcommand.
+func TestSignInArgvNeverSignsOut(t *testing.T) {
+	d := newTestDriver(twoSessions())
+	wantSignIn := []string{d.agentProgram, "auth", "login", "--claudeai"}
+	if got := d.signInArgv(); !equalStrings(got, wantSignIn) {
+		t.Errorf("signInArgv = %q, want %q", got, wantSignIn)
+	}
+	wantStatus := []string{d.agentProgram, "auth", "status", "--json"}
+	if got := d.statusArgv(); !equalStrings(got, wantStatus) {
+		t.Errorf("statusArgv = %q, want %q", got, wantStatus)
+	}
+	wantProof := []string{d.agentProgram, "-p", "Reply with the single word: ok",
+		"--model", "haiku", "--no-session-persistence", "--strict-mcp-config", "--tools", ""}
+	if got := d.proofArgv(); !equalStrings(got, wantProof) {
+		t.Errorf("proofArgv = %q, want %q", got, wantProof)
+	}
+	for _, argv := range [][]string{d.signInArgv(), d.statusArgv(), d.proofArgv()} {
+		for _, a := range argv {
+			if a == "logout" {
+				t.Fatalf("an argv carries %q: %q", a, argv)
+			}
+		}
+	}
+}
+
+// The source scan: no string literal in credlogin.go or credmanage.go is the
+// sign-out subcommand. The doc comments are allowed to mention it — they must,
+// to say what the lane refuses to do — so this parses the files rather than
+// grepping them.
+func TestNoStringLiteralInTheSignInLaneSpellsSignOut(t *testing.T) {
+	for _, file := range []string{"credlogin.go", "credmanage.go"} {
+		fset := token.NewFileSet()
+		src, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", file, err)
+		}
+		ast.Inspect(src, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			if strings.Trim(lit.Value, "`\"") == "logout" {
+				t.Errorf("%s:%d spells the sign-out subcommand; signing out is #628", file, fset.Position(lit.Pos()).Line)
+			}
+			return true
+		})
+	}
+}
+
+// --- U4b: the three refused write verbs -------------------------------------
+
+// credmanage.go answers the key routes and the sign-out route with a refusal
+// of its own kind and nothing else: a provider key is not how these sessions
+// sign in, and signing out is #628's separate route. Each is refused before
+// anything is started, so the multiplexer is never asked to run the CLI (and
+// in particular never its sign-out). The key is zeroed on the way out, because
+// a refusal is still a path that held it.
+func TestEveryRefusedCredentialWriteRunsNothingAndKeepsItsKind(t *testing.T) {
+	f := &fakeMux{}
+	d := newTestDriver(f)
+
+	key := []byte("sk-not-a-subscription-key")
+	if _, err := d.LinkKey("anthropic", key); !isKind(err, fleet.ErrorUnsupported) {
+		t.Fatalf("LinkKey: %v", err)
+	}
+	for i, b := range key {
+		if b != 0 {
+			t.Fatalf("LinkKey left byte %d of the key in memory", i)
+		}
+	}
+	if _, err := d.UnlinkKey("anthropic"); !isKind(err, fleet.ErrorUnsupported) {
+		t.Fatalf("UnlinkKey: %v", err)
+	}
+	_, err := d.SignOut("anthropic")
+	if !isKind(err, fleet.ErrorUnsupported) {
+		t.Fatalf("SignOut: %v", err)
+	}
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || !strings.Contains(fe.Message, "#628") {
+		t.Fatalf("SignOut's refusal does not name the route that will serve it: %v", err)
+	}
+
+	f.mu.Lock()
+	calls := len(f.calls)
+	f.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("a refused write reached the multiplexer: %d call(s)", calls)
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
