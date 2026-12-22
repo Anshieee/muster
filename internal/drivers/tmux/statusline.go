@@ -312,6 +312,10 @@ func (d *Driver) sweepStatusLines(rows []paneRow) {
 // grouped by that account, never merged across a switch. A reading the relay could
 // not stamp (no account metadata to read) is attributed to whoever is signed in
 // now, so a build with no reader still reports one row as before.
+//
+// A row's plan (muster #732) is the plan the store names now for the account
+// signed in now, so an idle session's older saved word never holds the row back;
+// another account's row takes its newest reading that names one (rowPlan).
 func (d *Driver) Credentials() []fleet.RuntimeCredential {
 	if !d.buildsClaudeArgv {
 		return nil
@@ -350,7 +354,7 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 			}
 			g := groups[account.Email]
 			if g == nil {
-				g = &accountFigures{account: account}
+				g = &accountFigures{account: statusline.Account{Email: account.Email}}
 				groups[account.Email] = g
 				order = append(order, account.Email)
 			}
@@ -371,23 +375,49 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 	// The machine's own sign-in is always a row, even before it has reported any
 	// figures: naming it is the point of the row (muster #632).
 	if current.Email != "" && groups[current.Email] == nil {
-		groups[current.Email] = &accountFigures{account: current}
+		groups[current.Email] = &accountFigures{account: statusline.Account{Email: current.Email}}
 		order = append(order, current.Email)
 	}
 	if len(order) > 0 {
 		rows := make([]fleet.RuntimeCredential, 0, len(order))
 		for _, key := range order {
 			g := groups[key]
+			account := g.account
+			account.Plan = rowPlan(key, g.readings, current)
 			limits := noFigures()
 			if len(g.readings) > 0 {
 				limits = mergedPlanLimits(g.readings, d.now())
 			}
-			rows = append(rows, d.credentialRow(g.account, limits))
+			rows = append(rows, d.credentialRow(account, limits))
 		}
 		sort.Slice(rows, func(i, j int) bool { return accountEmail(rows[i]) < accountEmail(rows[j]) })
 		return rows
 	}
 	return []fleet.RuntimeCredential{d.credentialRow(current, noFigures())}
+}
+
+// rowPlan is the plan a credentials row names. The account signed in now takes
+// the plan the engine's store names as read now, when it names one, so a saved
+// reading from before a plan change never holds the row at the old word. Any
+// other account — and a signed-in account whose store names no plan — takes the
+// plan of its newest reading that names one, by fetchedAt, never the order the
+// session directories happen to be read in (muster #732). Empty when nothing
+// names one.
+func rowPlan(email string, readings []statusline.AccountReading, current statusline.Account) string {
+	if email == current.Email && current.Plan != "" {
+		return current.Plan
+	}
+	var plan string
+	var at time.Time
+	for _, r := range readings {
+		if r.Account.Plan == "" {
+			continue
+		}
+		if plan == "" || r.FetchedAt.After(at) {
+			plan, at = r.Account.Plan, r.FetchedAt
+		}
+	}
+	return plan
 }
 
 // credentialRow is one engine-store row for an account and its figures.

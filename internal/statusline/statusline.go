@@ -59,9 +59,9 @@ type Window struct {
 
 // Account is the engine account a relay run was signed in to (muster #632): the
 // email the engine's own account metadata names, and the plan it reports ("pro",
-// "max", …). Plan is empty when the engine names none; both are empty when no
-// account metadata was read at all. It carries no token and no secret, and the
-// email is never logged.
+// "max", "ultra", "max_5x", "max_20x", …). Plan is empty when the engine names
+// none; both are empty when no account metadata was read at all. It carries no
+// token and no secret, and the email is never logged.
 type Account struct {
 	Email string `json:"email,omitempty"`
 	Plan  string `json:"plan,omitempty"`
@@ -212,9 +212,12 @@ func parseResetsAt(raw json.RawMessage) (time.Time, bool) {
 // The email field is the one confirmed on a real engine store
 // (oauthAccount.emailAddress). The plan is read from the first field that names
 // one: oauthAccount.subscriptionType, then oauthAccount.organizationType with the
-// engine's "claude_" prefix removed, then a top-level subscriptionType. A real
-// engine store carries "claude_max" under oauthAccount.organizationType and no
-// subscriptionType, so it reads as "max"; a build that names none reads as unknown.
+// engine's "claude_" prefix removed, then a top-level subscriptionType, except
+// that an oauthAccount.planDisplayName of "Ultra" (any case) names the plan
+// outright. A real engine store carries "claude_max" under
+// oauthAccount.organizationType and no subscriptionType, so it reads as "max";
+// when that base word is "max" the engine's rate-limit tier names the tier
+// ("max_5x", "max_20x"), see maxTier. A build that names none reads as unknown.
 func ReadAccount(path string) Account {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -222,9 +225,12 @@ func ReadAccount(path string) Account {
 	}
 	var doc struct {
 		OAuthAccount *struct {
-			EmailAddress     string `json:"emailAddress"`
-			SubscriptionType string `json:"subscriptionType"`
-			OrganizationType string `json:"organizationType"`
+			EmailAddress              string `json:"emailAddress"`
+			SubscriptionType          string `json:"subscriptionType"`
+			OrganizationType          string `json:"organizationType"`
+			PlanDisplayName           string `json:"planDisplayName"`
+			UserRateLimitTier         string `json:"userRateLimitTier"`
+			OrganizationRateLimitTier string `json:"organizationRateLimitTier"`
 		} `json:"oauthAccount"`
 		SubscriptionType string `json:"subscriptionType"`
 	}
@@ -232,26 +238,38 @@ func ReadAccount(path string) Account {
 		return Account{}
 	}
 	var a Account
+	var display, userTier, orgTier string
 	if doc.OAuthAccount != nil {
 		a.Email = strings.TrimSpace(doc.OAuthAccount.EmailAddress)
-		a.Plan = planName(doc.OAuthAccount.SubscriptionType, doc.OAuthAccount.OrganizationType)
+		display = doc.OAuthAccount.PlanDisplayName
+		userTier = doc.OAuthAccount.UserRateLimitTier
+		orgTier = doc.OAuthAccount.OrganizationRateLimitTier
 	}
 	// An account is named by its email: with none there is no account to report,
 	// and a bare top-level plan is not attributed to anyone.
 	if a.Email == "" {
 		return Account{}
 	}
-	if a.Plan == "" {
-		a.Plan = planName(doc.SubscriptionType, "")
+	var base string
+	if doc.OAuthAccount != nil {
+		base = planName(display, doc.OAuthAccount.SubscriptionType, doc.OAuthAccount.OrganizationType)
 	}
+	if base == "" {
+		base = planName("", doc.SubscriptionType, "")
+	}
+	a.Plan = maxTier(base, userTier, orgTier)
 	return a
 }
 
-// planName is the plan the engine's metadata names, as the engine spells it: a
-// subscription type when it carries one, else an organization type with the
-// engine's own "claude_" prefix stripped ("claude_max" -> "max"). Empty when
-// neither names one.
-func planName(subscription, organization string) string {
+// planName is the base plan word the engine's metadata names, as the engine
+// spells it: an oauthAccount.planDisplayName of "Ultra" (trimmed, any case) is
+// "ultra"; otherwise a subscription type when it carries one, else an
+// organization type with the engine's own "claude_" prefix stripped ("claude_max"
+// -> "max"). Empty when none names one. maxTier refines a "max" it returns.
+func planName(display, subscription, organization string) string {
+	if strings.EqualFold(strings.TrimSpace(display), "ultra") {
+		return "ultra"
+	}
 	if s := strings.TrimSpace(subscription); s != "" {
 		return s
 	}
@@ -259,6 +277,29 @@ func planName(subscription, organization string) string {
 		return strings.TrimPrefix(o, "claude_")
 	}
 	return ""
+}
+
+// maxTier refines a base plan word of "max" with the engine's rate-limit tier: a
+// tier ending in "max_5x" or "max_20x" names the tier ("max_5x", "max_20x"). The
+// user's tier is read first when it is a non-empty string, then the
+// organization's; any other tier leaves a bare "max", which means the tier is not
+// known. A base word that is not "max" is returned untouched, so a tier never
+// turns a team, enterprise or pro plan into a Max one.
+func maxTier(base, userTier, organizationTier string) string {
+	if base != "max" {
+		return base
+	}
+	tier := strings.TrimSpace(userTier)
+	if tier == "" {
+		tier = strings.TrimSpace(organizationTier)
+	}
+	switch {
+	case strings.HasSuffix(tier, "max_5x"):
+		return "max_5x"
+	case strings.HasSuffix(tier, "max_20x"):
+		return "max_20x"
+	}
+	return base
 }
 
 // Write records a session's figures in dir as FileName, atomically and owner-only,

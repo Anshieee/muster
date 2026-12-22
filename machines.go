@@ -325,9 +325,10 @@ type RuntimeCredentialAccount struct {
 	// Email is the signed-in account's email, as the engine reports it. Always
 	// present on a row that carries an account.
 	Email string `json:"email"`
-	// Plan is the plan the engine reports the account is on ("pro", "max", …), or
-	// null when the engine names none. The set is open on read: render a name you
-	// do not know as it is.
+	// Plan is the plan the engine reports the account is on ("pro", "max",
+	// "ultra", "max_5x", "max_20x", …), or null when the engine names none. The
+	// set is open on read: render a name you do not know as it is. A bare "max"
+	// means the engine named no rate-limit tier.
 	Plan *string `json:"plan"`
 }
 

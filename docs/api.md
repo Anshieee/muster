@@ -499,7 +499,9 @@ reports the plan's windows only to its status line command, so they exist only f
 was started with `statusLinePlanLimits` (below). A login switch keeps both accounts: each session
 holds its figures under the account they were recorded under, so the account that is gone keeps
 its own row rather than merging into the new one (#632). `plan` is the engine's own name for the
-plan and is absent when it names none; the row of the sign-in that is current is always present,
+plan (`"pro"`, `"max"`, `"ultra"`, `"max_5x"`, `"max_20x"`, …) and is always present, null when it
+names none; a bare `max` means the engine named no rate-limit tier. The row of the sign-in that is
+current is always present,
 saying `{available: false, reason}` when it has no figures of its own. With nobody opted in the
 row says `{available: false, reason}` and the reason names the opt-in. It is the machine's own
 sign-in: sessions that were handed a credential of their own do not speak for it. A window whose
