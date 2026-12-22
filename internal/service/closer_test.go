@@ -844,3 +844,80 @@ func TestCloser_UnknownNeverStartsTheClock(t *testing.T) {
 		t.Fatalf("closed = %v, want closed 10m after the first quiet reading", got)
 	}
 }
+
+// muster #705: with no client on the event lane a turn typed straight into the
+// terminal is invisible to the feed. The closer takes its own reading of a
+// session whose turn end it cannot read on every pass, so the turn is caught and
+// the session stays open a full quiet period after it was last seen working.
+// The old code read only when due, missed the whole turn, and closed at +61m.
+func TestCloser_DirectTypedTurnSeenWithoutAListener(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelIdleClose: "60"})
+	// The driver's default state carries no usage: no turn end is readable, and
+	// nothing is published to the event plane.
+
+	// One pass a minute. A turn runs from +10m to +58m, typed straight into the
+	// terminal; the service accepts no input for it and sees no event.
+	for m := 0; m <= 118; m++ {
+		r.at(t0.Add(time.Duration(m) * time.Minute))
+		if m >= 10 && m <= 58 {
+			r.drv.set(id, workingState())
+		} else if m >= 59 {
+			r.drv.set(id, quietState())
+		}
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed at +%dm: %v", m, got)
+		}
+	}
+	// The turn was last seen working at +58m, so one full quiet period later is
+	// +118m and the pass at +119m closes.
+	r.at(t0.Add(119 * time.Minute))
+	r.drv.set(id, quietState())
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want closed one full quiet period after the turn", got)
+	}
+	ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}}})
+	if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != CloseReasonIdleLease {
+		t.Errorf("reason = %q, want idle-lease", p.Reason)
+	}
+}
+
+// muster #705, `done`: a turn typed straight into the terminal with nobody on
+// the event lane is still seen. The done window is a full hour here, so the old
+// code's single reading a minute apart never saw the turn: it closed at +61m
+// with the work unseen. With the closer's own reading every pass the work is
+// seen more than 15 minutes after `done`, and the direct-typing veto holds.
+func TestCloser_DirectTypingVetoWithoutAListener(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	// The done window is an hour, and the closer's coarse timer a real minute,
+	// so a pass a minute is what the loop would do.
+	r.svc.SetCloser(CloserConfig{Mode: CloserOn, DoneIdle: 60 * time.Minute, Tick: time.Minute})
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+	// No usage readable: the turn end cannot be read, and no client is listening.
+
+	// One pass a minute. A turn runs from +10m to +58m, typed straight into the
+	// terminal. Its work is seen more than 15 minutes after `done`, so `done`
+	// must not close it.
+	for m := 0; m <= 120; m++ {
+		r.at(t0.Add(time.Duration(m) * time.Minute))
+		if m >= 10 && m <= 58 {
+			r.drv.set(id, workingState())
+		} else if m >= 59 {
+			r.drv.set(id, quietState())
+		}
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed at +%dm although work was seen after done + 15m: %v", m, got)
+		}
+	}
+	r.at(t0.Add(10 * time.Hour))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v although someone typed after the done time", got)
+	}
+}

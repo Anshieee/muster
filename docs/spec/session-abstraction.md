@@ -400,7 +400,11 @@ saw the session not working — the current reading counts — and until it has 
 (4) with no turn end, no input and no work ever seen, it starts at the later of the label's last change and
 the moment the service first followed the session, and not before the session was seen not working;
 (5) `unknown` is neither working nor quiet and never starts the clock. A restart, or a runtime that cannot
-read its turn figures yet, therefore costs at most one more quiet period. At close time — a single-session read, never a listing — the closer
+read its turn figures yet, therefore costs at most one more quiet period. Because a session whose turn end
+the service cannot read has no other way to be seen working — the event lane runs only while a client
+listens — the closer reads such a session on **every** pass, not only when it is due, so a turn typed
+straight into the terminal between two readings is never missed; a session that reports its turn end keeps
+the due-gated reading. At close time — a single-session read, never a listing — the closer
 does **not** close a session that has a `keep` label (any value); input the service holds (`deferred`);
 a pending prompt or permission dialog, or unsent text in the composer; a turn in progress or a status
 it cannot read; or, for `done`, a last turn that ended — or work the service saw — more than 15 minutes after the label's time

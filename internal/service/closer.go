@@ -61,8 +61,12 @@ import (
 // about a session only when that session is DUE by what the service already
 // knows — the activity it saw go by on the event plane, and the input it
 // accepted. A due session costs one single-session State read, and a session
-// that read as not closable is not read again until a backed-off time. Nothing
-// here ever lists the fleet.
+// that read as not closable is not read again until a backed-off time. The one
+// exception is a session whose turn end this service cannot read: no event lane
+// runs while nobody listens, so only the closer's own reading can show such a
+// session working, and it is read on every pass — a turn typed straight into
+// the terminal is never missed, and the clock still starts where quietStart
+// says. Nothing here ever lists the fleet.
 //
 // # Reasons on the feed
 //
@@ -561,8 +565,12 @@ func (s *Service) closerConsider(ctx context.Context, cand closerCandidate) {
 		c.mu.Unlock()
 		return
 	}
-	if !a.read {
-		// Nothing is known about its turns yet: one reading, then it is judged.
+	if !a.read || a.lastTurn.IsZero() {
+		// Nothing is known about its turns yet, or its turn end is not readable
+		// (muster #705). Either way only a reading can show the session working,
+		// and no event lane runs while nobody listens, so it is read every pass:
+		// a turn typed straight into the terminal between two passes is never
+		// missed. A session that reports its turn end keeps the due-gated cost.
 	} else if start, ok := a.quietStart(cand); ok {
 		if now.Sub(start) < cand.idle {
 			c.mu.Unlock()
@@ -691,16 +699,25 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 	// work: the clock follows quietStart's one rule.
 	quietSince, known := a.quietStart(cand)
 	snap := *a
+	// A session whose turn end this service cannot read is read again on the
+	// next pass, so a turn between two passes is never missed (muster #705). It
+	// gets no long retry, and a reading that shows it working does not back it
+	// off; a session that reports its turn end keeps today's timing and cost.
+	unreadable := a.lastTurn.IsZero()
 	mode := c.mode
 	if !known {
 		// Work seen, and no moment since it at which the session was seen not
 		// working: nothing is closed on this pass.
 		c.mu.Unlock()
-		s.closerBackoff(cand.id)
+		if !unreadable {
+			s.closerBackoff(cand.id)
+		}
 		return
 	}
 	if now.Sub(quietSince) < cand.idle {
-		a.retryAt = quietSince.Add(cand.idle)
+		if !unreadable {
+			a.retryAt = quietSince.Add(cand.idle)
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -713,7 +730,7 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 		cand.reason, cand.idle = CloseReasonIdleLease, cand.lease
 		if now.Sub(quietSince) < cand.idle {
 			c.mu.Lock()
-			if a := c.act[cand.id]; a != nil {
+			if a := c.act[cand.id]; a != nil && !a.lastTurn.IsZero() {
 				a.retryAt = quietSince.Add(cand.idle)
 			}
 			c.mu.Unlock()
