@@ -129,7 +129,10 @@ func (d *Driver) switchSetting(ctx context.Context, req fleet.Request, ref fleet
 	if st.Prompt != nil {
 		return refuse("the session is waiting on a prompt; answer it first, nothing was typed")
 	}
-	if st.Status != fleet.StatusIdle {
+	// #622: quota_blocked is the account's fact, not evidence the composer
+	// holds anything, so a session cut off by a usage limit is as ready for a
+	// typed command as an idle one. The prompt guard above still wins.
+	if st.Status != fleet.StatusIdle && st.Status != fleet.StatusQuotaBlocked {
 		return refuse("the session is %s, not idle; the switch is a command typed into it, nothing was typed", st.Status)
 	}
 

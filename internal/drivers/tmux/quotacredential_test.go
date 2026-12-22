@@ -176,9 +176,11 @@ func TestEvidenceFromAnotherCredentialClearsNothing(t *testing.T) {
 }
 
 // A single-session read applies the block of the session's own credential, the
-// way a listing does. This is the read a create's 201 is built from: a session
-// started on a refused credential must not come back as an unqualified idle, and
-// one started on another must not be told its credential is refused.
+// way a listing does. This is the read a create's 201 is built from. #622: a
+// refused credential does not decide a session's status — a session holding no
+// refusal of its own keeps its own status and carries the block in state.quota —
+// so one started on a refused credential reads its own status with the block
+// named, and one on another is not told its credential is refused.
 func TestAOneSessionReadAppliesTheBlockOfItsOwnCredential(t *testing.T) {
 	c := newCredentialFixture(t)
 	// Two idle sessions that have never shown a notice: one on the refused
@@ -200,7 +202,7 @@ func TestAOneSessionReadAppliesTheBlockOfItsOwnCredential(t *testing.T) {
 		}
 		return st
 	}
-	if st := read("gamma"); st.Status != fleet.StatusQuotaBlocked || st.Quota == nil || st.Quota.Credential != credA {
+	if st := read("gamma"); st.Status != fleet.StatusIdle || st.Quota == nil || st.Quota.Credential != credA || st.Quota.CutOffAt != nil {
 		t.Errorf("gamma shares the refused credential and reads %q (quota %+v)", st.Status, st.Quota)
 	}
 	for _, id := range []string{"beta", "delta"} {
@@ -316,7 +318,9 @@ func TestOneCredentialRecoveringLeavesTheOtherBlocked(t *testing.T) {
 
 // A session started with none of its own credential, a run this driver did not
 // start, and one started before the option existed are all the ambient
-// credential: one block among them, as the machine-wide block was.
+// credential: one block among them, as the machine-wide block was. #622: the
+// block names the credential on every one of them, but only the session whose
+// own record ends in the refusal is cut off and reads quota_blocked.
 func TestSessionsWithoutACredentialShareTheAmbientOne(t *testing.T) {
 	f := twoSessions() // neither session carries credentialOption
 	f.captures["%1"] = refusalScreen
@@ -335,11 +339,16 @@ func TestSessionsWithoutACredentialShareTheAmbientOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"alpha💬", "beta"} {
-		sess := sessionOf(t, col, name)
-		if sess.State.Status != fleet.StatusQuotaBlocked || sess.State.Quota == nil || sess.State.Quota.Credential != credentialDefault {
-			t.Errorf("%s: status %q quota %+v, want quota_blocked on %q", name, sess.State.Status, sess.State.Quota, credentialDefault)
-		}
+	// alpha's own record ends in the refusal: it is cut off, so it reads
+	// quota_blocked and its own cut-off dates the block it carries.
+	if st := sessionOf(t, col, "alpha💬").State; st.Status != fleet.StatusQuotaBlocked ||
+		st.Quota == nil || st.Quota.Credential != credentialDefault || st.Quota.CutOffAt == nil {
+		t.Errorf("alpha💬: status %q quota %+v, want quota_blocked with its own cut-off on %q", st.Status, st.Quota, credentialDefault)
+	}
+	// beta only ever served: it keeps its own status and carries the block.
+	if st := sessionOf(t, col, "beta").State; st.Status != fleet.StatusIdle ||
+		st.Quota == nil || st.Quota.Credential != credentialDefault || st.Quota.CutOffAt != nil {
+		t.Errorf("beta: status %q quota %+v, want idle carrying the block on %q", st.Status, st.Quota, credentialDefault)
 	}
 }
 

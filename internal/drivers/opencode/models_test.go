@@ -2,6 +2,8 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -238,5 +240,147 @@ func TestModels_EffortsAreTheValuesEachModelTakes(t *testing.T) {
 	flash, ok := got.Efforts["deepseek/deepseek-flash"]
 	if !ok || len(flash) != 0 {
 		t.Errorf("deepseek/deepseek-flash efforts = %v (present %v), want present and empty — it takes none", flash, ok)
+	}
+}
+
+// muster #665: the list carries each model's input modalities, so a client can
+// tell a model that takes images from one that does not. The runtime reports
+// them as a `capabilities.input` object of booleans (measured on the real 1.x
+// server); the driver lists the kinds set true. A model the runtime named no
+// modalities for is absent from the map, which is "not known" and is never
+// confused with "takes no image".
+func TestModels_InputModalitiesAreWhatEachModelTakes(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"deepseek-v4-pro", "deepseek-flash"}}
+	f.catalogInputs = map[string]map[string]map[string]bool{
+		"deepseek": {"deepseek-v4-pro": {"text": true, "image": true, "audio": false, "video": false, "pdf": false}},
+	}
+	d := newTestDriver(t, f)
+	if _, err := createWithModel(t, d, "deepseek/deepseek-flash"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := d.Models()
+	if got.Source != fleet.ModelsFromRuntime {
+		t.Fatalf("source = %v, want runtime", got.Source)
+	}
+	pro, ok := got.Input["deepseek/deepseek-v4-pro"]
+	if !ok {
+		t.Fatalf("input = %v, want an entry for deepseek/deepseek-v4-pro", got.Input)
+	}
+	if len(pro) != 2 || pro[0] != "text" || pro[1] != "image" {
+		t.Errorf("deepseek/deepseek-v4-pro input = %v, want [text image]", pro)
+	}
+	if flash, ok := got.Input["deepseek/deepseek-flash"]; ok {
+		t.Errorf("deepseek/deepseek-flash input = %v present, want absent — the runtime named none, which is 'not known'", flash)
+	}
+}
+
+// muster #665: the modalities come out in a fixed order — the common kinds
+// first, then any other kind set true, sorted — not the runtime's wire order,
+// which a JSON object does not preserve. Two reads of the same entry name the
+// kinds the same way.
+func TestModels_InputModalitiesComeOutInAFixedOrder(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"m"}}
+	// A wire order the driver must not echo back: pdf before image before text.
+	f.catalogInputs = map[string]map[string]map[string]bool{
+		"deepseek": {"m": {"pdf": true, "video": false, "image": true, "text": true, "audio": false}},
+	}
+	d := newTestDriver(t, f)
+	if _, err := createWithModel(t, d, "deepseek/m"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := d.Models().Input["deepseek/m"]
+	if len(got) != 3 || got[0] != "text" || got[1] != "image" || got[2] != "pdf" {
+		t.Errorf("input = %v, want [text image pdf] in the fixed order", got)
+	}
+}
+
+// muster #665: the driving proof — the real 1.x entry, read whole. The runtime
+// serves each model's input modalities as `capabilities.input` booleans and its
+// token budget under `limit` (measured on the real server). A test built from
+// that exact entry must read input = [text image] and context = 983040 (the
+// model's own input budget, not the 1048576 whole window).
+func TestModels_TheRealWireEntryReadsInputAndContext(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"hy4-flash-free"}}
+	f.catalogInputs = map[string]map[string]map[string]bool{
+		"deepseek": {"hy4-flash-free": {"text": true, "audio": false, "image": true, "video": false, "pdf": false}},
+	}
+	f.catalogLimits = map[string]map[string]map[string]int{
+		"deepseek": {"hy4-flash-free": {"context": 1048576, "input": 983040, "output": 65536}},
+	}
+	d := newTestDriver(t, f)
+	if _, err := createWithModel(t, d, "deepseek/hy4-flash-free"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := d.Models()
+	if in := got.Input["deepseek/hy4-flash-free"]; len(in) != 2 || in[0] != "text" || in[1] != "image" {
+		t.Errorf("input = %v, want [text image]", in)
+	}
+	if n, ok := got.Context["deepseek/hy4-flash-free"]; !ok || n != 983040 {
+		t.Errorf("context = %d (present %v), want 983040 — the model's input budget, not its 1048576 window", n, ok)
+	}
+}
+
+// muster #665: the largest input in tokens (its context) is the model's own
+// `limit.input` where the runtime reports a positive one — the budget a request
+// actually gets — and `limit.context` only where it does not, so a caller sees
+// the bound on what it may send, not the whole window shared with output. A
+// model the runtime named no positive size for is absent, which is "not known"
+// and is never confused with "unbounded".
+func TestModels_ContextPrefersInputLimitThenFallsBackToContext(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"both", "window-only", "none"}}
+	f.catalogLimits = map[string]map[string]map[string]int{
+		"deepseek": {
+			"both":        {"context": 200000, "input": 160000},
+			"window-only": {"context": 200000},
+		},
+	}
+	d := newTestDriver(t, f)
+	if _, err := createWithModel(t, d, "deepseek/window-only"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := d.Models()
+	if n, ok := got.Context["deepseek/both"]; !ok || n != 160000 {
+		t.Errorf("deepseek/both context = %d (present %v), want 160000 — the input limit, not the 200000 window", n, ok)
+	}
+	if n, ok := got.Context["deepseek/window-only"]; !ok || n != 200000 {
+		t.Errorf("deepseek/window-only context = %d (present %v), want 200000 — limit.context is all it named", n, ok)
+	}
+	if n, ok := got.Context["deepseek/none"]; ok {
+		t.Errorf("deepseek/none context = %d present, want absent — the runtime named none, which is 'not known'", n)
+	}
+}
+
+// muster #665: a read that named no input modalities or sizes leaves both fields
+// off the wire entirely (nil, omitted), so a client that does not know them reads
+// the same row it always did — never an empty map it could take for "takes none".
+func TestModels_NoInputOrSizesLeavesBothFieldsOff(t *testing.T) {
+	f := newFakeServer(t)
+	f.catalog = map[string][]string{"deepseek": {"deepseek-v4-pro"}}
+	d := newTestDriver(t, f)
+	if _, err := createWithModel(t, d, "deepseek/deepseek-v4-pro"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := d.Models()
+	if got.Input != nil {
+		t.Errorf("input = %v, want nil (omitted) when the read named none", got.Input)
+	}
+	if got.Context != nil {
+		t.Errorf("context = %v, want nil (omitted) when the read named none", got.Context)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"input"`) || strings.Contains(string(raw), `"context"`) {
+		t.Errorf("the wire carries input/context when nothing was named: %s", raw)
 	}
 }

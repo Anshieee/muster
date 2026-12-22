@@ -89,6 +89,19 @@ type fakeServer struct {
 	// is served with no `variants` key, like the runtime's own shape for a model
 	// that takes none.
 	catalogVariants map[string]map[string][]string
+	// catalogInputs, when non-nil, gives the input modalities GET
+	// /config/providers serves for a listed model: provider id to model id to
+	// the modality-name-to-boolean object the runtime reports under
+	// `capabilities.input` (muster #665), e.g. {"text": true, "image": false}.
+	// A model with no entry is served with no `capabilities` key, like the
+	// runtime's own shape for a model it described without one.
+	catalogInputs map[string]map[string]map[string]bool
+	// catalogLimits, when non-nil, gives the token-limit object GET
+	// /config/providers serves for a listed model: provider id to model id to
+	// the `limit` object (muster #665), e.g. {"context": 1048576, "input":
+	// 983040, "output": 65536}. A model with no entry is served with no `limit`
+	// key, like the runtime's own shape for a model it described without one.
+	catalogLimits map[string]map[string]map[string]int
 
 	// config, when non-nil, is served by GET /config (the merged configuration);
 	// nil makes the endpoint 404, like a runtime without it. configStatus, when
@@ -906,6 +919,7 @@ func (f *fakeServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 func (f *fakeServer) handleProviders(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	catalog, status, defaults, variants := f.catalog, f.catalogStatus, f.catalogDefaults, f.catalogVariants
+	inputs, limits := f.catalogInputs, f.catalogLimits
 	if len(f.catalogSeq) > 0 {
 		catalog = f.catalogSeq[0]
 		if len(f.catalogSeq) > 1 {
@@ -942,6 +956,12 @@ func (f *fakeServer) handleProviders(w http.ResponseWriter, r *http.Request) {
 					vs[name] = map[string]any{}
 				}
 				entry["variants"] = vs
+			}
+			if flags := inputs[id][m]; len(flags) > 0 {
+				entry["capabilities"] = map[string]any{"input": flags}
+			}
+			if lim := limits[id][m]; len(lim) > 0 {
+				entry["limit"] = lim
 			}
 			p.Models[m] = entry
 		}

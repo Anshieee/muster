@@ -40,6 +40,14 @@ go build ./...
 echo "== go vet =="
 go vet ./...
 
+# The live suite (e2e/live) sits behind the `live` build tag so it never runs in
+# the ordinary suite; `go vet ./...` therefore never type-checks it. Vet it here,
+# on the host only, so a broken suite fails in seconds on any machine rather
+# than on the first real live run (#642). Only the entry/host needs this: the
+# suite's own code is stdlib-only and run from one machine.
+echo "== go vet -tags live (e2e/live) =="
+go vet -tags live ./e2e/live/...
+
 # Windows must keep compiling (#303). The port is staged, and a Windows runner
 # is not in this job: cross-compiling is. `go vet` type-checks the test files
 # too, so a new `syscall.Kill` in a test fails here, in seconds, on any machine,

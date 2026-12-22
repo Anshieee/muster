@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -637,12 +638,21 @@ func TestSubscribeCapsContentClients(t *testing.T) {
 }
 
 // The account blocking is one fact about the machine, and a supervisor should
-// be told once. Before this, 48 sessions each discovered it by being dispatched
-// work and stalling — every discovery costing a session that was already sent.
+// be told once — and told explicitly when the account is proved serving again.
+// #621: a session merely SEEN working is not that proof, so the retraction comes
+// only when a turn this driver saw begin after the refusal ends clean.
 func TestSubscribeAnnouncesAndRetractsAnAccountBlock(t *testing.T) {
 	f := twoSessions()
 	r := &ctlRegistry{}
-	d := newSubDriver(f, r)
+	var clock atomic.Int64
+	clock.Store(1785760000)
+	d := New("testbox",
+		withExec(f.exec),
+		withCtlDialer(r.dial),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(0, clock.Load()) }),
+	)
+	tick := func() { clock.Add(int64(time.Minute)) }
 
 	s, err := d.Subscribe(context.Background(), testCaller, driver.SubscribeFilter{})
 	if err != nil {
@@ -669,8 +679,41 @@ func TestSubscribeAnnouncesAndRetractsAnAccountBlock(t *testing.T) {
 		t.Errorf("machine = %q, want testbox", p.Machine)
 	}
 
-	// Recovery is a positive statement, not an absence to infer.
+	// alpha starts a turn. Seen working, it is not proof: a retry a refusing
+	// account is about to fail looks the same, so no retraction may precede the
+	// session.state that reports it working.
+	tick()
 	f.setCapture("%1", fixtureWorking)
+	fire(r.contentFor("alpha💬"), "output")
+
+	deadline := time.Now().Add(4 * time.Second)
+	var sawWorking bool
+	for !sawWorking && time.Now().Before(deadline) {
+		ev, ok := nextWithin(t, s, time.Until(deadline))
+		if !ok {
+			break
+		}
+		if ev.Kind == fleet.EventMachineQuota {
+			qp, _ := ev.Payload.(fleet.MachineQuotaPayload)
+			if !qp.Blocked {
+				t.Fatal("a session seen working retracted the block; a spinner is not an answer")
+			}
+		}
+		if ev.Kind == fleet.EventSessionState {
+			if sp, ok := ev.Payload.(fleet.SessionStatePayload); ok &&
+				sp.Ref.ID == "alpha💬" && sp.State.Status == fleet.StatusWorking {
+				sawWorking = true
+			}
+		}
+	}
+	if !sawWorking {
+		t.Fatal("alpha went working and the stream never said so")
+	}
+
+	// The turn ends clean. Now the account is proved serving, and the block is
+	// retracted — a positive statement, not an absence to infer.
+	tick()
+	f.setCapture("%1", idleFixtureFor("alpha"))
 	fire(r.contentFor("alpha💬"), "output")
 
 	p, ok = awaitQuota(t, s)

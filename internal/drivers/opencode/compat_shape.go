@@ -214,13 +214,17 @@ func jsonKind(v any) string {
 var (
 	// shapeSession is wireSession (client.go): GET /session/{id} and the create
 	// response. parentID is absent on a top-level session; the runtime may not
-	// name the agent on a session that runs the default one.
+	// name the agent on a session that runs the default one. permissions is
+	// absent on 1.x and on a session the runtime gives no rules (muster #697), and
+	// each entry is an object the driver carries through without naming its
+	// members.
 	shapeSession = objectShape(
 		field("id", strShape),
 		field("directory", strShape),
 		field("title", strShape),
 		optField("agent", strShape),
 		optField("parentID", strShape),
+		optField("permissions", arrayShape(anyObjShape)),
 		field("time", objectShape(
 			field("created", intShape),
 			field("updated", intShape),
@@ -294,19 +298,25 @@ var (
 		field("patterns", arrayShape(strShape)),
 	))
 
-	// shapeAgentList is the wireAgent array (agents.go): GET /agent. An agent
-	// that pins no model is listed without the key.
+	// shapeAgentList is the wireAgent array (agents.go): GET /agent. id is absent
+	// on a 1.x listing, which names only name; an agent that pins no model is
+	// listed without the key. permissions is absent on 1.x and carries the agent's
+	// resolved rule list on 2.x (muster #697), each entry an object the driver
+	// carries through without naming its members.
 	shapeAgentList = arrayShape(objectShape(
+		optField("id", strShape),
 		field("name", strShape),
 		optField("model", objectShape(
 			field("providerID", strShape),
 			field("modelID", strShape),
 		)),
+		optField("permissions", arrayShape(anyObjShape)),
 	))
 
 	// shapeProviders is wireProviders (catalog.go): GET /config/providers. A
-	// provider's models is an object keyed by model id; the driver keeps the
-	// keys only, so the shape is not pinned.
+	// provider's models is an object keyed by model id, and the driver reads
+	// only a few named fields inside each entry (variants, capabilities, limit),
+	// so the object as a whole is not pinned.
 	shapeProviders = objectShape(
 		field("providers", arrayShape(objectShape(
 			field("id", strShape),

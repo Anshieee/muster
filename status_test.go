@@ -239,3 +239,38 @@ func TestMateriallyDiffers_IdenticalStatesAreNotAnEvent(t *testing.T) {
 		t.Error("a state that did not change must not produce an event")
 	}
 }
+
+// #622: a client branches on a session's own cut-off and on whether it is
+// lifted, so a change in either ALONE — the account block otherwise identical —
+// is material. sameQuota compares both; this pins that they stay compared, so a
+// feed cannot go quiet on the moment a block clears or a cut-off begins.
+func TestMateriallyDiffers_CutOffAndLiftedAreMaterialAlone(t *testing.T) {
+	since := Timestamp(time.Date(2026, 8, 20, 9, 0, 0, 0, time.UTC))
+	cut := Timestamp(since.Add(time.Minute))
+	later := Timestamp(since.Add(2 * time.Minute))
+	base := SessionState{Status: StatusQuotaBlocked, Quota: &QuotaBlock{Credential: "acct", Since: since, CutOffAt: &cut}}
+
+	// A change in cutOffAt alone is material.
+	moved := base
+	moved.Quota = &QuotaBlock{Credential: "acct", Since: since, CutOffAt: &later}
+	if !base.MateriallyDiffers(moved) {
+		t.Error("a change in cutOffAt alone was not material")
+	}
+	// A change in lifted alone is material.
+	lifted := base
+	lifted.Quota = &QuotaBlock{Credential: "acct", Since: since, CutOffAt: &cut, Lifted: true}
+	if !base.MateriallyDiffers(lifted) {
+		t.Error("a change in lifted alone was not material")
+	}
+	// A cut-off appearing where there was none is material.
+	none := SessionState{Status: StatusQuotaBlocked, Quota: &QuotaBlock{Credential: "acct", Since: since}}
+	if !none.MateriallyDiffers(base) {
+		t.Error("a cut-off appearing was not material")
+	}
+	// Control: an identical block, copied, is not a change.
+	same := base
+	same.Quota = &QuotaBlock{Credential: "acct", Since: since, CutOffAt: &cut}
+	if base.MateriallyDiffers(same) {
+		t.Error("an identical block was reported as material")
+	}
+}

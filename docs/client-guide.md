@@ -360,29 +360,51 @@ starts recreating work that is already running.
 
 Two rules that will save you an incident:
 
-- **`quota_blocked` is a CREDENTIAL fact, so it applies to sessions that look
-  perfectly idle — and only to the sessions on that credential.** A machine can
-  run sessions on several credentials at once (the sign-in the service runs
-  under, plus any token a create or the machine's declared environment hands a
-  session), and one of them running out of quota says nothing about the others,
-  so `state.quota.credential` names which one a session is blocked on and a
-  session on another credential never reads `quota_blocked` because of it. The
-  service remembers the block from whichever session on the credential announced
-  it, keeps it across restarts, and clears it when any session on that
-  credential is seen working again, or when any session's own record on it
-  shows the credential served a real turn after the refusal began. Once cleared
-  it stays cleared: a limit notice still on an idle screen that has not changed
-  since the credential was last seen serving is the old refusal, not a new one,
-  and does not bring the block back. `credential` is an opaque name — compare it
-  for equality, do not parse it, and do not confuse it with `usage.credential`,
-  which says whether a spend was a subscription or an API key. It is never the
-  credential itself: a session started with none of its own shares the name
-  `"default"`. `state.quota.resetHint` carries the runtime's own words about when it
-  lifts — **display it, do not parse it**; it is scraped prose and another
-  consumer of the same line ended up with the next widget glued onto the end.
-- **`quota_blocked` means the provider refused it** — alive, but out of quota.
-  Nothing you send will unblock it; it clears with time or a different account.
-  Do not dispatch work to it and do not treat it as stuck.
+- **A block is the CREDENTIAL's fact; `quota_blocked` is the SESSION's.** When an
+  account runs out, the service remembers it once per credential and keeps it
+  across restarts, and it reaches you two ways that are deliberately not the
+  same. The **account block** rides on every session started with that
+  credential as `state.quota`, and is listed machine-wide as `sources[].quotas`
+  (and on `machine.quota`). The **`quota_blocked` status** is narrower: it means
+  *this* session's own record shows the runtime refused it. So **read
+  `state.quota`, not `quota_blocked`, to ask whether this session's credential is
+  refusing work — a block is in force only while `state.quota` is present and not
+  `lifted`** — the two disagreed by 95 sessions on the
+  machine that prompted this, where 97 sessions carried a blocked account and 2
+  had actually been refused. A session on a blocked credential that was not
+  itself refused keeps its own status (`idle`, `working`, `waiting_input`) and
+  carries the block beside it; `state.quota.cutOffAt` tells you which case a read
+  is: present means this session was refused, and `state.quota.lifted` means the
+  account recovered while this session's own refusal still stands. **Do not send
+  while a block is in force; send to a `lifted` session — that is how its cut-off
+  resumes.**
+
+  A machine can run sessions on several credentials at once (the sign-in the
+  service runs under, plus any token a create or the machine's declared
+  environment hands a session), and one of them running out of quota says nothing
+  about the others, so `state.quota.credential` names which one a session is on
+  and a session on another credential carries no block at all. The block clears
+  only on evidence: a turn the account served after the refusal, recorded in any
+  session on that credential — a session merely *seen working* does not clear it,
+  because a spinner only means a turn started and can be a retry the account is
+  about to fail. Once cleared it stays cleared: a limit notice still on an idle
+  screen that has not changed since the credential was last seen serving is the
+  old refusal, not a new one, and does not bring the block back. `credential` is
+  an opaque name — compare it for equality, do not parse it, and do not confuse
+  it with `usage.credential`, which says whether a spend was a subscription or an
+  API key. It is never the credential itself: a session started with none of its
+  own shares the name `"default"`. `state.quota.resetHint` carries the runtime's
+  own words about when it lifts — **display it, do not parse it**; it is scraped
+  prose and another consumer of the same line ended up with the next widget glued
+  onto the end.
+- **`quota_blocked` means the provider refused THIS session** — alive, but out
+  of quota. Do not dispatch work to it and do not treat it as stuck: the account
+  clears with time or a different sign-in, not with anything you send. A send to
+  it does count as an attempt and stops the *status* reporting `quota_blocked`
+  (the entry no longer stands once a fresh turn is tried), but the account is
+  still out, so read `state.quota` before sending more — do not send while it is
+  present and not `lifted`, and send to a `lifted` session, because that is how
+  its own cut-off resumes.
 - **`waiting_input` has two causes — branch on `waitingOn`, never on the
   evidence text.** `prompt` (a question is on screen, answer it) and
   `unsent-input` (the composer holds text nobody submitted — do NOT send more;
@@ -956,7 +978,13 @@ offer `ids` as the choices (the create is still the authority, and the list is
 as old as `readAt`; `stored: true` only says an earlier run of the service made that
 read, and changes nothing about how to offer it); with `declared` or `none`, offer the list if there is one
 but **keep accepting a typed value**, because the runtime has no catalogue to
-check it against. Treat a `source` you do not know as `none`. **A value that WOULD be
+check it against. Treat a `source` you do not know as `none`. **To tell whether
+a model takes images, or how long a context it takes, read `input` and
+`context` on the same list** (#665): each names a fact the runtime reported, so a
+model **absent** from one — or the field absent entirely — is **not known**,
+never "takes no image" or "unbounded". Whether the driver reads the two at all,
+as against the runtime naming none, is `reportsModelFacts` in `/v1/runtimes`.
+**A value that WOULD be
 mistaken for a flag is refused outright at creation** (`invalid`, naming the
 field) rather than silently dropped; a value that reaches the runtime intact
 can still be defaulted or ignored there, which is what the response's `agent`
@@ -1771,11 +1799,12 @@ earliest signal that exists; if you want a margin, keep it in your own dispatch
 budget, not in this event.  And
 `quota.resetHint` is prose the runtime printed (`"aug 10 at 12am (asia/tokyo)"`),
 so show it to a human rather than parsing it into a timer — the service itself
-never uses it to expire a block. What clears a block is a session on that
-credential being observed working, or any session's runtime record on it
-showing a turn the credential served after the block began — so a credential
-whose sessions all sit idle still reports `blocked: false` once it serves again.
-Evidence from a session on another credential clears nothing.
+never uses it to expire a block. What clears a block is any session's runtime
+record on that credential showing an answer the credential served after the
+block began — not a session merely observed *working*, which is only a turn that
+has started. So a credential whose sessions all sit idle still reports
+`blocked: false` once it serves again. Evidence from a session on another
+credential clears nothing.
 
 ### `machine.account` tells you which identity, never whether it still works
 

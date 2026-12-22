@@ -343,6 +343,14 @@ func (s *eventStream) syncWatches(sess fleet.Session) {
 			s.watchRemove(sess.ID, p)
 		}
 	}
+	// A path that failed and is no longer wanted must not stay remembered: if
+	// the same path comes back later, that is a new failure to report. A failed
+	// path is never in watchPaths, so watchRemove above never sees it.
+	for p := range s.watchWarned[sess.ID] {
+		if !want[p] {
+			s.forgetWatchWarning(sess.ID, p)
+		}
+	}
 	for p := range want {
 		s.watchAdd(sess.ID, p)
 	}
@@ -362,14 +370,15 @@ func (s *eventStream) watchAdd(id, path string) {
 	if err := s.watcher.add(path); err != nil {
 		// The pass still covers this session's record, so a watch that cannot
 		// be added must not take the stream down; it costs latency, not the
-		// event. Said once, and an unsupported platform stops the retries.
-		s.warnWatch(err)
+		// event. Said once per path, and an unsupported platform stops the
+		// retries.
+		s.warnWatch(id, path, err)
 		return
 	}
 	if s.watchPaths[id] == nil {
 		s.watchPaths[id] = map[string]bool{}
 	}
-	s.watchWarned = false // a later failure is news again
+	s.forgetWatchWarning(id, path) // a later failure is news again
 	s.watchPaths[id][path] = true
 	if s.pathSessions[path] == nil {
 		s.pathSessions[path] = map[string]bool{}
@@ -402,6 +411,7 @@ func (s *eventStream) dropWatches(id string) {
 	for path := range s.watchPaths[id] {
 		s.watchRemove(id, path)
 	}
+	delete(s.watchWarned, id)
 }
 
 // ensureWatcher creates the watcher on first use, and reports whether a backend
@@ -418,21 +428,38 @@ func (s *eventStream) ensureWatcher() bool {
 	return true
 }
 
-// warnWatch says once, with the real error, that a record watch could not be set
-// up. Only an unsupported platform is remembered as final; any other failure (no
-// free notification instance, a path that vanished) is tried again on the next
-// pass and logged again only after a success has intervened.
-func (s *eventStream) warnWatch(err error) {
+// warnWatch says once per path, with the real error, that a record watch could
+// not be set up. Only an unsupported platform is remembered as final; any other
+// failure (no free notification instance, a path that vanished) is tried again
+// on the next pass and logged again only after that path has been added, or
+// after it stops being wanted (see forgetWatchWarning).
+func (s *eventStream) warnWatch(id, path string, err error) {
 	if errors.Is(err, errWatchUnsupported) {
 		s.watchFailed = true
 	}
-	if s.watchWarned {
+	if s.watchWarned[id][path] {
 		return
 	}
-	s.watchWarned = true
-	log.Printf("tmux: cannot watch a record for file-change notifications (%v); "+
+	if s.watchWarned == nil {
+		s.watchWarned = map[string]map[string]bool{}
+	}
+	if s.watchWarned[id] == nil {
+		s.watchWarned[id] = map[string]bool{}
+	}
+	s.watchWarned[id][path] = true
+	log.Printf("tmux: cannot watch %s for file-change notifications (%v); "+
 		"session.record is emitted from the listing pass only, so a record that grows "+
-		"behind a static screen waits for the next repaint", err)
+		"behind a static screen waits for the next repaint", path, err)
+}
+
+// forgetWatchWarning drops the record that a path's watch failure was already
+// logged, so a later failure is news again. It is called when the path is added
+// (the failure is over) and when the path stops being wanted.
+func (s *eventStream) forgetWatchWarning(id, path string) {
+	delete(s.watchWarned[id], path)
+	if len(s.watchWarned[id]) == 0 {
+		delete(s.watchWarned, id)
+	}
 }
 
 // watchHubFor is the driver's shared hub, created on first use. The factory is

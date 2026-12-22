@@ -1284,6 +1284,8 @@ func TestModelsComeFromThePeersRowAndAreAsFreshAsItsCapabilities(t *testing.T) {
 			Models: &fleet.RuntimeModels{
 				Source: fleet.ModelsFromRuntime, ReadAt: &readAt,
 				IDs: []string{"deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"}, Default: &def,
+				Input:   map[string][]string{"deepseek/deepseek-v4-pro": {"text", "image"}},
+				Context: map[string]int{"deepseek/deepseek-v4-pro": 200000},
 			},
 		}},
 		"sources":  []fleet.SourceStatus{{Machine: "peerbox", Status: fleet.SourceOK, ObservedAt: time.Now()}},
@@ -1309,10 +1311,20 @@ func TestModelsComeFromThePeersRowAndAreAsFreshAsItsCapabilities(t *testing.T) {
 	if got.Default == nil || *got.Default != def {
 		t.Errorf("default = %v, want %q", got.Default, def)
 	}
+	if mods := got.Input["deepseek/deepseek-v4-pro"]; len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
+		t.Errorf("input = %v, want the peer's modalities passed through", got.Input)
+	}
+	if n := got.Context["deepseek/deepseek-v4-pro"]; n != 200000 {
+		t.Errorf("context = %v, want the peer's 200000 passed through", got.Context)
+	}
 	// A caller that edits what it was handed must not reach the cache.
 	got.IDs[0] = "tampered"
-	if again := d.Models(); again.IDs[0] != "deepseek/deepseek-flash" {
-		t.Errorf("the cache was reached through the returned slice: %v", again.IDs)
+	got.Input["deepseek/deepseek-v4-pro"][0] = "tampered"
+	got.Context["deepseek/deepseek-v4-pro"] = 1
+	if again := d.Models(); again.IDs[0] != "deepseek/deepseek-flash" ||
+		again.Input["deepseek/deepseek-v4-pro"][0] != "text" ||
+		again.Context["deepseek/deepseek-v4-pro"] != 200000 {
+		t.Errorf("the cache was reached through the returned value: %+v", again)
 	}
 
 	now = now.Add(capabilityStaleness + time.Second)

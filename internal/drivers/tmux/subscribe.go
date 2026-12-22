@@ -428,14 +428,14 @@ type eventStream struct {
 	// File-change watches (#650, recordwatch.go). watcher is created on first
 	// use; watchPaths maps a session id to the record paths watched for it, and
 	// pathSessions is the reverse so a changed path names the session(s) to
-	// re-read. watchWarned records that the one-time warning was printed, and
-	// watchFailed that no backend is available on this platform. All of it is
-	// owned by run() alone, except seedWatches, which Subscribe runs before
-	// starting run() — no lock.
+	// re-read. watchWarned records, per session and path, that the one-time
+	// warning was printed, and watchFailed that no backend is available on this
+	// platform. All of it is owned by run() alone, except seedWatches, which
+	// Subscribe runs before starting run() — no lock.
 	watcher      *recordWatcher
 	watchPaths   map[string]map[string]bool
 	pathSessions map[string]map[string]bool
-	watchWarned  bool
+	watchWarned  map[string]map[string]bool
 	watchFailed  bool
 
 	// senders counts the goroutines OTHER than run() that write to out — today
@@ -526,6 +526,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 
 		watchPaths:   map[string]map[string]bool{},
 		pathSessions: map[string]map[string]bool{},
+		watchWarned:  map[string]map[string]bool{},
 	}
 
 	trigger := s.trigger

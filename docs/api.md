@@ -386,6 +386,10 @@ form can offer a picker instead of a free-text box. Every row has one:
             "ids": ["deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"],
             "efforts": { "deepseek/deepseek-flash": [],
                          "deepseek/deepseek-v4-pro": ["low", "high"] },
+            "input": { "deepseek/deepseek-flash": ["text"],
+                       "deepseek/deepseek-v4-pro": ["text", "image"] },
+            "context": { "deepseek/deepseek-flash": 128000,
+                         "deepseek/deepseek-v4-pro": 200000 },
             "default": null }
 ```
 
@@ -420,6 +424,24 @@ form can offer a picker instead of a free-text box. Every row has one:
   absent (a source other than `runtime`, or a read that carried none, such as
   the opencode 2.x catalogue), means the values are **not known**, and a create
   naming an effort on it proceeds unchecked.
+- `input` names, per model, the input modalities that model takes (#665) — the
+  kinds of attachment a task on it can carry, in the runtime's own spelling
+  (`text`, `image`, …), in a fixed order the driver imposes (the wire reports
+  them as an unordered object of booleans). A model **present** with a list takes
+  those; a modality missing from it is a modality the model does not take. A
+  model **absent** from `input`, or the whole field absent (a source other than
+  `runtime`, or a read that carried none, such as the opencode 2.x catalogue),
+  means the modalities are **not known** — never "takes no image". Whether an
+  absent entry means "not named here" or "this driver never reads the fact at all
+  is `reportsModelFacts` in `/v1/runtimes`.
+- `context` names, per model, the largest input that model takes, in tokens
+  (#665) — the model's own input budget (`limit.input`) where the runtime reports
+  one, else its whole window (`limit.context`). A model **present** with a
+  positive number takes an input at most that long. A model **absent** from
+  `context`, or the whole field absent (a source other than `runtime`, or a read
+  that carried none, such as the opencode 2.x catalogue), means the size is **not
+  known** — never "unbounded". As with `input`, `reportsModelFacts` in
+  `/v1/runtimes` says whether the driver reads it at all.
 - A peer's row carries the list the peer reported when its capabilities were last
   read, with the peer's own `readAt`. It is `none` while those are unreached or
   stale, and for a peer on an older build. No request is made to build any of it.
@@ -2552,6 +2574,31 @@ record; do not branch on its shape. A re-enable replaces it and fires
 **`status`** — `starting`, `working`, `waiting_input`, `idle`, `quota_blocked`,
 `dead`, `unknown`. A closed set with a strict decoder: an unrecognised value is
 a decode error, never a silent default.
+
+**`quota_blocked` is a session's OWN cut-off, not merely "on a blocked
+credential"** (muster #622). A usage limit belongs to the account, so the service
+remembers the block once for the credential and lists it in `sources[].quotas`
+(and fires `machine.quota`); that is what a scheduler stops dispatching to. But
+the runtime refuses session by session, so a session reports `quota_blocked` only
+while its own record shows the newest entry is the refusal. Every other session
+on the same blocked credential keeps the status its own screen shows — `idle`,
+`working`, `waiting_input` — and carries the account block as `state.quota`
+instead, with `state.quota.lifted` false. **A client that used to read a
+session's `quota_blocked` to mean "the account is blocked" must now read
+`state.quota`** (equivalently the credential in `sources[].quotas`) **and check
+`state.quota.lifted`**; the per-session status answers a narrower question — *was
+this session refused?* — and the two disagree the moment one account covers many
+sessions. `state.quota` is present on a cut-off session too (with
+`state.quota.cutOffAt` set), so the single test for "there is a block in force on
+this session's credential" is `state.quota != null && !state.quota.lifted`. **Do
+not send while `state.quota` is present and not `lifted`**: a `lifted` block means
+the account has recovered, and sending to the session is how its cut-off resumes.
+A cut-off ends on evidence, never on a clock: a turn the
+account served after the refusal, recorded in this session, or a send the caller
+submits to it — a session merely seen working does not end it, because a spinner
+is a turn that only just started and a retry a still-refusing account will fail
+looks the same. When the account block ends first, a cut-off session reads
+`quota_blocked` with `state.quota.lifted` true until its own refusal is answered.
 
 **`confidence`** — `observed` (read from a structured API) or `inferred`
 (deduced from a screen). It survives a relay rather than being flattened, so a

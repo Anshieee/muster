@@ -1238,6 +1238,13 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// process, and elsewhere there is no /proc. The test seam can measure
 		// anywhere, so its presence also makes the capability true.
 		ReportsMemory: d.shared == nil && (rssAvailable || d.rssOf != nil),
+		// muster #665: the 1.x catalog names each listed model's input
+		// modalities and its token budget in GET /config/providers, and the
+		// driver reads both into the models block. A 2.x catalog carries no
+		// per-model metadata (ADR 575), so the driver does not claim it there —
+		// an absent input/context on a wire the driver cannot describe would be
+		// indistinguishable from one it never reads.
+		ReportsModelFacts: d.sharedWire != wire2,
 		// muster #379, declared (never derived): see DriverCapabilities.
 		//
 		// turns: GET …/turns reads the runtime's own message record (#369).
