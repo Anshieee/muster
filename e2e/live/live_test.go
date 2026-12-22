@@ -181,6 +181,10 @@ func TestLive(t *testing.T) {
 		return
 	}
 	h.runCells()
+	// The federation pass runs after the lifecycle cells and before the
+	// fixtures: it creates sessions through a peer and reads a peer's event
+	// stream, so it only runs in the full tier.
+	h.runFederation()
 	if h.cfg.Tier == tierFull {
 		h.runFixtures()
 	}
@@ -320,6 +324,9 @@ func (h *harness) skipEverything(reason string) {
 	for _, cell := range h.cells() {
 		h.skipCell(cell, kit.Skip{Reason: reason}, kit.KindSkip)
 		h.skipFixtures(cell, kit.Skip{Reason: reason}, kit.KindSkip)
+	}
+	for _, cell := range h.federationCells() {
+		h.skipFederation(cell, kit.Skip{Reason: reason}, kit.KindSkip)
 	}
 }
 
