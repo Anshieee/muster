@@ -206,6 +206,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/procgroup"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
@@ -368,6 +369,13 @@ type Driver struct {
 	// See credmanage.go.
 	linked *sessionenv.Linked
 	logins LoginManager
+
+	// sessionCreds, when non-nil, mints each created session a credential of
+	// its own (muster #637, WithSessionCredentials) and hands it the path of
+	// its token file. Nil leaves the feature off, and this driver then behaves
+	// exactly as it did before it existed. Skipped in shared mode, where one
+	// server serves every session.
+	sessionCreds *sessioncred.Store
 
 	// providerIDs is the operator's allow-list (WithProviders), providers the
 	// policy built from it in New (muster #293). Empty means the default: the
@@ -656,6 +664,14 @@ func WithLinkedEnv(l *sessionenv.Linked) Option { return func(d *Driver) { d.lin
 // WithLogins gives the driver the means to run a subscription sign-in as a
 // start-and-poll pair (muster #498). Nil leaves the sign-in routes unsupported.
 func WithLogins(m LoginManager) Option { return func(d *Driver) { d.logins = m } }
+
+// WithSessionCredentials makes this driver mint each created session a
+// credential of its own (muster #637) and hand the session the owner-only path
+// of its token file through its environment. Nil leaves the feature off, and
+// this driver then behaves exactly as it did before it existed.
+func WithSessionCredentials(st *sessioncred.Store) Option {
+	return func(d *Driver) { d.sessionCreds = st }
+}
 
 // WithSessionRoot sets the directory session-scoped directories are made in.
 // Empty (the default) uses the OS temp directory.

@@ -1016,6 +1016,15 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	if cfg.InputAuditRetentionDays < 0 {
 		return fmt.Errorf("inputAuditRetentionDays must be positive, got %d", cfg.InputAuditRetentionDays)
 	}
+	// Per-session credentials (muster #637) are kept in this machine's state
+	// directory, owner-only, because a token file is how the session reads its
+	// own credential. A machine that switches the feature on with nowhere to
+	// keep them stops here rather than minting credentials it cannot remember
+	// across a restart — which is exactly the promise #637 makes.
+	if cfg.SessionCredentials && getenv("FLEET_STATE_DIR") == "" {
+		return errors.New("sessionCredentials is set but FLEET_STATE_DIR is unset: " +
+			"session credentials are kept in this machine's state directory, so there is nowhere to keep them")
+	}
 	// A machine list that is the only source of peers and does not verify stops
 	// the start. In prefer and shadow mode it is reported and the start goes on, so
 	// it is not a failure here (the machine-list row says it).

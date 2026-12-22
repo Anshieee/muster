@@ -714,7 +714,7 @@ to it.
   `models` ([the model lists a client may offer](#models-a-client-may-offer-for-a-create)),
   `efforts` (the effort levels a client may switch a running session to, `POST …/effort`),
   `maxInputBytes`, `gateRemoteControlInput`, `statusLinePlanLimits`, `closedRetentionDays`,
-  `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `humanProof`,
+  `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `sessionCredentials`, `humanProof`,
   `humanRelay` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —
   principals and peers included — is applied until the service restarts. This is
@@ -1428,6 +1428,27 @@ session, how many entries, which kind of read and the page limit it ran under, a
 how many bytes it served, never the content. Contract:
 [`spec/api-http.md`](spec/api-http.md) §3.2 and §5, and
 [the decision](adr/441-a-sessions-full-record-is-read-under-its-own-grant.md).
+
+### Giving every session its own credential
+
+Add `"sessionCredentials": true` to the config file and **restart** the service
+(it is read at start; an edit made while the service runs is refused whole, naming
+it). Each session then starts holding one credential of its own: the token is
+written to an owner-only file under the state directory, and the session's
+environment carries only the **path** of that file, as
+`MUSTER_SESSION_TOKEN_FILE` — so the token is in no environment, argv or staged
+file, and a tool shell that prints `env` prints a path. A request presenting the
+token authenticates as `session:<machine>/<id>` and may reach exactly three
+routes: `GET /v1/sessions`, `POST …/sessions/{id}/input` and `GET /v1/whoami`.
+Everything else answers `401 unauthorized`, reason `session-credential`. A send
+to a session on a peer is relayed under this machine's own identity, with the
+session asserted on the wire, so no session token ever reaches the peer.
+
+`MUSTER_SESSION_TOKEN_FILE` is reserved, whether or not the setting is on: no
+create, revive or `sessionEnv` entry may name it. Off by default, because every
+other authority here is denied until written down — and once on, any session can
+type into any session this machine or its peers allow. The full reasoning is in
+[ADR 637](adr/637-a-session-holds-its-own-credential.md).
 
 ## Windows
 

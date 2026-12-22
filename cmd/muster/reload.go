@@ -382,6 +382,10 @@ func restartOnly(running, next *fileConfig) []string {
 	// copied into the service's config once, so a live edit would read as applied
 	// while changing nothing.
 	check("refuseRecordReads", running.RefuseRecordReads, next.RefuseRecordReads)
+	// The per-session credential store (#637) is opened once and handed to the
+	// drivers and the service at start, so an edit that flipped it would read as
+	// applied while every create either minted nothing or kept the old store.
+	check("sessionCredentials", running.SessionCredentials, next.SessionCredentials)
 	check("machineList", running.MachineList, next.MachineList)
 	return out
 }

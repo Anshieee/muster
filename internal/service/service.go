@@ -27,6 +27,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/peerkey"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/state"
 	"github.com/futurelastic/muster/internal/telemetry"
 )
@@ -116,6 +117,12 @@ type Service struct {
 	// labels is where caller-supplied session labels live (muster
 	// #153) — see labels.go for why the service stores them, not a driver.
 	labels *labelStore
+
+	// sessionCreds is where the credentials sessions act as themselves with
+	// live (muster #637) — see sessioncred.go. Nil when the operator has not
+	// turned the feature on, in which case no bearer carries the session
+	// prefix and every request authenticates exactly as it did before.
+	sessionCreds *sessioncred.Store
 
 	// history keeps one record per ended local session for a bounded time
 	// (muster #179) — see history.go.
@@ -873,7 +880,8 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 		// labels for sessions that never went away. The first complete read
 		// after the window closes prunes as usual.
 		complete := filter.IsZero() && allSourcesOK(srcs)
-		if reconciling, _ := s.Reconciling(); complete && !reconciling {
+		reconciling, _ := s.Reconciling()
+		if complete && !reconciling {
 			s.labels.retain(rt, its, listedAt)
 		}
 		// muster #235: a driver capable of it already removed these
@@ -884,6 +892,26 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 		var exits []driver.CapturedExit
 		if er, ok := d.(driver.ExitReporter); ok {
 			exits = er.DrainExits()
+		}
+		// muster #637: a captured exit is the exact time a session ended, so it
+		// ends its credential outright — whether or not this read was filtered
+		// — but never one that claimed the same name AFTER this exit (a later
+		// session). End takes the exit's own time for exactly that reason, and
+		// it runs BEFORE the Retain below, so a dead session's record is gone
+		// before any move could hand it to somebody else (revision 2, order
+		// note).
+		if s.sessionCreds != nil {
+			for _, e := range exits {
+				s.sessionCreds.End(rt, e.ID, e.Exit.At)
+			}
+		}
+		// muster #637: Retain reconciles the credential store against THIS
+		// listing. Same rule as labels above — only a complete, unfiltered
+		// answer, and never while the service is reconciling at startup. It is
+		// placed after the drain so the exits applied just above are the last
+		// word on a name that several records might claim.
+		if complete && !reconciling {
+			s.sessionCreds.Retain(rt, its, listedAt)
 		}
 		// Closed-session records (#179) take the same rule: only a complete
 		// answer may end anything by absence, but every answer is a

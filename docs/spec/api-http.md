@@ -272,8 +272,14 @@ POST /v1/posture/dry-run                                        ← needs only `
 
 GET /v1/whoami[?machine=<id>][&peer=<id>]
 → 200 { "principal": "...", "machine": "...", "grants": ["read", "send"],
-        "source": "observed", "scope": "fleet", "listsYou": null }
+        "source": "observed", "scope": "fleet", "listsYou": null,
+        "session": { "machine": "...", "id": "..." } }
 ```
+
+`session` is present only when the presented credential is a session's own
+(muster #637, ADR 637): it names the session that credential belongs to, on this
+machine. It carries no `name` — the credential is minted before a name belongs
+to the session — and is omitted for every other caller.
 
 `scope` is `"local"` for a principal pinned to this machine (§5, muster #395)
 and `"fleet"` for every other, including a machine in single-token mode. It is
@@ -4408,7 +4414,22 @@ the only one, which is why the list has no `since=`.
   to a different key, so that a retired key is never a way to take a principal
   over. A bearer token MUST NOT be accepted for it. A service with no state
   directory MUST refuse it (`unsupported`): a rotation it would forget at restart
-  locks the peer out. A machine MAY have peers of both kinds at once.
+  locks the peer out.   A machine MAY have peers of both kinds at once.
+- **A session can hold a credential of its own** (muster #637, ADR 637). On a
+  machine with `sessionCredentials` on, a create mints each session a token,
+  handed to the session's environment only as `MUSTER_SESSION_TOKEN_FILE`, whose
+  value is an owner-only **file path** — the token itself is in no environment,
+  argv or staged file. A request presenting it authenticates as
+  `session:<machine>/<id>` and may reach exactly `GET /v1/sessions`,
+  `POST /v1/machines/{machine}/sessions/{id}/input` and `GET /v1/whoami`; every
+  other route answers `401 unauthorized`, `reason: "session-credential"`. The
+  credential holds no token for a peer: a send across a relay travels under the
+  relaying machine's own identity, with the session asserted in
+  `Fleet-On-Behalf-Of`, and no session token reaches the peer. On a machine with
+  no principal table the existing flags bound it as they bound the shared token:
+  `read` always, `send` only with `FLEET_ALLOW_MUTATIONS`, `relay` only with
+  `FLEET_ALLOW_RELAY`. `MUSTER_SESSION_TOKEN_FILE` is reserved whether or not
+  the feature is on: no create, revive or `sessionEnv` entry may name it.
 - Each caller presents its own credential and holds per-verb grants (§6).
 - **`GET /v1/whoami` is the one read exempt from needing the `read` grant
   itself** (§3.1, session-abstraction.md §7.7, muster #106). It reports
