@@ -93,9 +93,53 @@ func TestHumanProofDoctor_PeopleRow(t *testing.T) {
 	}
 }
 
+// The people-file row names an entry by its position and never echoes the id or
+// the name the file holds (plan step 7, ADR 604 item 10): a doctor row is not
+// the place the operator's content is printed. This covers every branch that
+// could carry content: two ids that render alike, a name that renders to
+// nothing, and a repeated id — whose parse error reaches the service log too.
+func TestHumanProofDoctor_PeopleRowNamesNoContent(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name    string
+		path    string
+		secrets []string
+	}{
+		{"two ids render alike",
+			write("clash.json", `{"v":1,"count":2,"people":[{"id":"id-ada","name":"Ada"},{"id":"id-two","name":"Ada"}]}`),
+			[]string{"id-ada", "id-two", "Ada"}},
+		{"a name that renders to nothing",
+			write("empty.json", `{"v":1,"count":2,"people":[{"id":"secret-id","name":"\u200b"}]}`),
+			[]string{"secret-id"}},
+		{"a repeated id",
+			write("dup.json", `{"v":1,"count":2,"people":[{"id":"dup-id","name":"One"},{"id":"dup-id","name":"Two"}]}`),
+			[]string{"dup-id", "One", "Two"}},
+	} {
+		rows := checkHumanProofPeople(tc.path)
+		if len(rows) != 1 {
+			t.Fatalf("%s: rows = %+v, want one row", tc.name, rows)
+		}
+		line := rows[0].Summary + "\n" + rows[0].Detail
+		for _, secret := range tc.secrets {
+			if strings.Contains(line, secret) {
+				t.Errorf("%s: row echoes %q:\n%s", tc.name, secret, line)
+			}
+		}
+	}
+}
+
 // configureHumanProof must be safe with no humanProof block and with one, and it
 // must actually hand the people file to the service — the start-up wiring the
-// feature depends on. Deleting the SetPeople call turns this red.
+// feature depends on. The people half is read back from the service itself
+// (PeopleStatus), so deleting the SetPeople call turns this red; a log line
+// alone would not.
 func TestConfigureHumanProof_WiresTrustAndPeople(t *testing.T) {
 	st, err := state.Open(t.TempDir())
 	if err != nil {
@@ -112,25 +156,30 @@ func TestConfigureHumanProof_WiresTrustAndPeople(t *testing.T) {
 	log.SetOutput(&logBuf)
 	t.Cleanup(func() { log.SetOutput(prev) })
 
-	// No block: no wiring, no lines.
+	// No block: nothing is wired, so the service has no people reader at all.
 	configureHumanProof(svc, &fileConfig{})
-	if strings.Contains(logBuf.String(), "people named") {
-		t.Errorf("a service with no humanProof block named people: %q", logBuf.String())
+	if got := svc.PeopleStatus(); got.Path != "" || got.Count != 0 || len(got.People) != 0 {
+		t.Errorf("a service with no humanProof block has a people reader: %+v", got)
 	}
 
-	// Trust and people together: both facts are wired.
-	pp := filepath.Join(t.TempDir(), "people.json")
+	// Trust and people together: the people file is wired, and the service reads
+	// its content back (two people, one per entry).
+	dir := t.TempDir()
+	pp := filepath.Join(dir, "people.json")
+	if err := os.WriteFile(pp, []byte(`{"v":1,"count":2,"people":[{"id":"boss","name":"Ada"},{"id":"other","name":"Grace"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	logBuf.Reset()
 	configureHumanProof(svc, &fileConfig{HumanProof: &humanProofConfig{
-		Trust:  []string{filepath.Join(t.TempDir(), "keys.json")},
+		Trust:  []string{filepath.Join(dir, "keys.json")},
 		People: pp,
 	}})
-	got := logBuf.String()
-	if !strings.Contains(got, "signed human proofs trusted from 1 key list(s)") {
+	if got := logBuf.String(); !strings.Contains(got, "signed human proofs trusted from 1 key list(s)") {
 		t.Errorf("the trust list was not wired: %q", got)
 	}
-	if !strings.Contains(got, "people named for signed turns from "+pp) {
-		t.Errorf("the people file was not wired: %q", got)
+	got := svc.PeopleStatus()
+	if got.Path != pp || got.Count != 2 || len(got.People) != 2 || got.Err != nil {
+		t.Errorf("the people file %s was not wired into the service: %+v", pp, got)
 	}
 }
 

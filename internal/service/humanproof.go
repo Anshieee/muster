@@ -73,6 +73,19 @@ func (s *Service) peopleReader() *humanproof.People {
 	return s.people
 }
 
+// PeopleStatus reports the host's people file as this service's reader last read
+// it (muster #604) — the reader SetPeople was handed, not a fresh read of any
+// path. The zero value means no file was wired. Nothing else reads it: it exists
+// so the start-up wiring can be asserted as an effect (the service's own view of
+// the file) rather than as a log line.
+func (s *Service) PeopleStatus() humanproof.PeopleStatus {
+	people := s.peopleReader()
+	if people == nil {
+		return humanproof.PeopleStatus{}
+	}
+	return people.Status()
+}
+
 // personLine is the display name for a proven input's person line (muster #604),
 // or "" when the delivered text gets no person line. It is the "who" half of the
 // rule in ADR 604: a machine with more than one person labels the turn with

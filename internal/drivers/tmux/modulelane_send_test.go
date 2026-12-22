@@ -143,6 +143,70 @@ func TestModuleSend_PersonLineOnLiveLane(t *testing.T) {
 	}
 }
 
+// A proven slash command reaches a live lane exactly as typed — no person line,
+// and allowLeadingSlash set so the module runs it as a command. A shell escape
+// is refused before any path, for a proven turn too.
+func TestModuleSend_ProvenSlashCommandGetsNoPersonLine(t *testing.T) {
+	r, id := liveRig(t, modtest.Behaviour{})
+	got := r.send(id, "/clear", driver.SendOptions{HumanRelay: true, Person: "Ada Lovelace"})
+	if got.RouteOf() != fleet.RouteModule {
+		t.Fatalf("receipt = %+v, want the module", got)
+	}
+	if a := r.lastSendArgs(); a.Text != "/clear" || !a.AllowLeadingSlash {
+		t.Errorf("args = %+v, want the command as typed with the slash allowed", a)
+	}
+
+	before := r.sends()
+	got = r.send(id, "!ls", driver.SendOptions{HumanRelay: true, Person: "Ada Lovelace"})
+	if got.Outcome != fleet.OutcomeRefused {
+		t.Errorf("a proven shell escape was not refused: %+v", got)
+	}
+	if r.sends() != before {
+		t.Errorf("a refused shell escape reached the module (%d -> %d)", before, r.sends())
+	}
+}
+
+// #604: the person is part of the ledger key, at BOTH call sites — the lookup
+// before any path is chosen (`send`) and the entry the lane records when its
+// confirm goes unanswered (`sendViaModule`). So an unconfirmed person send is
+// held under that person: the SAME person's retry is answered from the ledger
+// and writes nothing again, while the same text by a DIFFERENT person is a
+// different message and is not held as that entry. Dropping the person from
+// either call site makes the same-person retry stop being held (it writes a
+// second time, or the degraded lane's own hold refuses it) and turns this red.
+func TestModuleSend_PersonIsPartOfTheLedgerKey(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	ctx, cancel := short(t)
+	defer cancel()
+	first := r.sendCtx(ctx, id, "deploy it", driver.SendOptions{HumanRelay: true, Person: "Ada"})
+	if first.Outcome != fleet.OutcomeUnknown || first.ModuleOf() != modName {
+		t.Fatalf("first = %+v", first)
+	}
+	if r.sends() != 1 || r.pastes() != 0 {
+		t.Fatalf("after the first send: module sends = %d, pastes = %d", r.sends(), r.pastes())
+	}
+
+	// The same person's retry is the same message: answered from the ledger,
+	// nothing written on either path.
+	same := r.send(id, "deploy it", driver.SendOptions{HumanRelay: true, Person: "Ada"})
+	if same.Outcome != fleet.OutcomeUnknown || same.ModuleOf() != modName || !strings.Contains(same.Reason, "been sent again") {
+		t.Errorf("the same person's retry was not answered from the ledger: %+v", same)
+	}
+	if r.sends() != 1 || r.pastes() != 0 {
+		t.Errorf("the same person's retry wrote again: module sends = %d, pastes = %d", r.sends(), r.pastes())
+	}
+
+	// A different person's identical text is a different message: never held as
+	// the first person's entry, so it is not answered as "already sent".
+	other := r.send(id, "deploy it", driver.SendOptions{HumanRelay: true, Person: "Grace"})
+	if other.Outcome == fleet.OutcomeUnknown && other.ModuleOf() == modName {
+		t.Errorf("a different person's identical text was held as the first person's message: %+v", other)
+	}
+}
+
 // A forced module the session cannot use is refused — nothing written on either
 // path, and never quietly served by the terminal.
 func TestModuleSend_ForcedNotLiveRefused(t *testing.T) {

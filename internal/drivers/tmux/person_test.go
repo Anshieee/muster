@@ -84,3 +84,72 @@ func TestSend_LabelWinsOverPerson(t *testing.T) {
 		}
 	}
 }
+
+// A proven slash command reaches the runtime exactly as typed, with no person
+// line; a shell escape is refused even for a proven turn, because the #53 guard
+// judges the bytes, not who sent them.
+func TestSend_ProvenCommandAndShellGuard(t *testing.T) {
+	d, f := personSendDriver(t)
+	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
+
+	got, err := d.Send(context.Background(), testCaller, ref, "/clear", driver.SendOptions{Submit: true, HumanRelay: true, Person: "Ada Lovelace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Outcome == fleet.OutcomeRefused {
+		t.Fatalf("the proven command was refused: %s", got.Reason)
+	}
+	if pastedPrefixedBy(f, "[person: ") {
+		t.Errorf("a command got a person line; pasted = %q", f.pasteLog)
+	}
+	if !pastedPrefixedBy(f, "/clear") {
+		t.Errorf("the command was not pasted as typed; pasted = %q", f.pasteLog)
+	}
+
+	got, err = d.Send(context.Background(), testCaller, ref, "!ls", driver.SendOptions{Submit: true, HumanRelay: true, Person: "Ada Lovelace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Outcome != fleet.OutcomeRefused {
+		t.Errorf("a proven shell escape was not refused: %+v", got)
+	}
+}
+
+// A person line the caller typed is ordinary text: this driver's own line goes
+// above it, so the delivered turn reads person-then-text and the typed words are
+// never mistaken for the label this driver wrote.
+func TestSend_TypedPersonLineStaysBelowTheServices(t *testing.T) {
+	d, f := personSendDriver(t)
+	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
+	typed := "[person: Other]\nhi"
+	if _, err := d.Send(context.Background(), testCaller, ref, typed, driver.SendOptions{Submit: true, Person: "Ada Lovelace"}); err != nil {
+		t.Fatal(err)
+	}
+	if !pastedPrefixedBy(f, "[person: Ada Lovelace]\n"+typed) {
+		t.Errorf("the service's line did not go above the typed one; pasted = %q", f.pasteLog)
+	}
+}
+
+// #604: `[person: …]` is a label this driver writes, so a composer that opens
+// with one is an unexplained labelled composer like an `[agent-x…]` one, and
+// must raise the same counter. Removing the personPrefix clause in
+// noteUnexplainedLabelled leaves the counter at zero and turns this red.
+func TestNoteUnexplainedLabelled_CountsAPersonLineComposer(t *testing.T) {
+	d, _ := personSendDriver(t)
+	const id, cwd = "alpha💬", "/work"
+	count := func() int64 { return d.Counters()[counterStrandedUnexplainedLabelledInput] }
+	before := count()
+
+	d.noteUnexplainedLabelled(id, cwd, "[person: Ada Lovelace]\ndeploy it")
+	if got := count(); got != before+1 {
+		t.Errorf("a composer opening with [person: was not counted: %d -> %d", before, got)
+	}
+
+	// A plain line, and a person-looking line that does not OPEN the composer,
+	// are not this driver's labels.
+	d.noteUnexplainedLabelled(id, cwd, "a person's own draft")
+	d.noteUnexplainedLabelled(id, cwd, "see [person: Ada] above")
+	if got := count(); got != before+1 {
+		t.Errorf("text that does not open with a label was counted: %d", got)
+	}
+}

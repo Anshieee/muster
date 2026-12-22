@@ -87,7 +87,8 @@ it can name the people the same way.
 - The file is re-read on a modification-time or size change, so changing the count
   or a name needs no restart; changing the path does (`restartOnly` already
   compares the whole `humanProof` block). A file that becomes missing or invalid
-  keeps the last good content and adds no line until it reads.
+  keeps the last good content in force, so turns are still named from it; before
+  the first good read `count` is one and no line is added.
 - **A first line is only as strong as the unlabelled paths left open.** A proven
   `input` on the terminal runtime is named. Every other path that reaches the agent
   with no service-written label is not, and this issue does not close them. They

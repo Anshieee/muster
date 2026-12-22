@@ -3,6 +3,7 @@ package humanproof
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -38,10 +39,10 @@ func TestParsePeople(t *testing.T) {
 			want: peopleSnapshot{count: 2, byID: map[string]string{}, listed: []Person{}},
 		},
 		{
-			name: "list is sorted by id",
+			name: "list keeps the file's order",
 			raw:  `{"v":1,"count":2,"people":[{"id":"zeta","name":"Z"},{"id":"alpha","name":"A"}]}`,
 			want: peopleSnapshot{count: 2, byID: map[string]string{"zeta": "Z", "alpha": "A"},
-				listed: []Person{{ID: "alpha", Name: "A"}, {ID: "zeta", Name: "Z"}}},
+				listed: []Person{{ID: "zeta", Name: "Z"}, {ID: "alpha", Name: "A"}}},
 		},
 		{name: "missing v", raw: `{"count":2}`, wantErr: true},
 		{name: "wrong v", raw: `{"v":2,"count":2}`, wantErr: true},
@@ -84,6 +85,23 @@ func TestParsePeople(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The parse error that reaches the service log refers to the entries by
+// position: the id and the name are the operator's own content and are not
+// echoed back (muster #604).
+func TestParsePeople_RepeatedIdErrorNamesPositionsNotContent(t *testing.T) {
+	_, err := parsePeople([]byte(`{"v":1,"count":2,"people":[{"id":"secret-id","name":"Secret Name"},{"id":"secret-id","name":"Other"}]}`))
+	if err == nil {
+		t.Fatal("a repeated id parsed")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "secret-id") || strings.Contains(msg, "Secret Name") {
+		t.Errorf("error = %q, want the entries named by position only", msg)
+	}
+	if !strings.Contains(msg, "people[1]") || !strings.Contains(msg, "people[0]") {
+		t.Errorf("error = %q, want both positions named", msg)
 	}
 }
 

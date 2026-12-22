@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"sort"
 	"sync"
 	"time"
 )
@@ -30,8 +29,9 @@ type PeopleStatus struct {
 	// Count is the number of people who share the machine, as the file wrote
 	// it. One means "nobody to name".
 	Count int
-	// People is the list as the file wrote it, sorted by id. Empty when the
-	// file listed nobody.
+	// People is the list in the order the file wrote it. Empty when the file
+	// listed nobody. The order is kept so the doctor can name an entry by its
+	// position without printing the id or the name the file holds.
 	People []Person
 	// Err is why the file could not be read or parsed, when it could not. A
 	// file that is fine has no Err, even if it lists nobody.
@@ -187,17 +187,21 @@ func parsePeople(raw []byte) (peopleSnapshot, error) {
 		count = *doc.Count
 	}
 	byID := make(map[string]string, len(doc.People))
+	pos := make(map[string]int, len(doc.People))
 	listed := make([]Person, 0, len(doc.People))
 	for i, e := range doc.People {
 		if e.ID == "" {
 			return peopleSnapshot{}, fmt.Errorf("people[%d] has no id", i)
 		}
-		if _, dup := byID[e.ID]; dup {
-			return peopleSnapshot{}, fmt.Errorf("people[%d] repeats id %q", i, e.ID)
+		if prev, dup := pos[e.ID]; dup {
+			// Refer to the entries by position: the id itself is what the
+			// operator wrote down and this error reaches the service log, so it
+			// must not echo the file's content back.
+			return peopleSnapshot{}, fmt.Errorf("people[%d] repeats the id at people[%d]", i, prev)
 		}
+		pos[e.ID] = i
 		byID[e.ID] = e.Name
 		listed = append(listed, e)
 	}
-	sort.Slice(listed, func(i, j int) bool { return listed[i].ID < listed[j].ID })
 	return peopleSnapshot{count: count, byID: byID, listed: listed}, nil
 }

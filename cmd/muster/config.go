@@ -398,7 +398,8 @@ type humanProofConfig struct {
 	// "people": [{"id": "...", "name": "..."}]}`: how many people hold sessions
 	// on this machine and what each proof person id is called. Absolute path. A
 	// proven input gets a `[person: …]` first line only when count is more than
-	// one and the id is listed; absent means one person, which reads exactly as
+	// one; an id the file does not list, or a name that renders to nothing, reads
+	// `[person: unidentified]`. Absent means one person, which reads exactly as
 	// it did before the field existed. Re-read whenever it changes, like Trust.
 	People string `json:"people,omitempty"`
 }

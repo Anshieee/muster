@@ -934,8 +934,9 @@ a message that opens with a path such as `/etc/hosts` — so such a message also
 arrives with no line.
 
 The file is re-read whenever it changes; a file that is missing or malformed
-leaves the last good content in place and adds no line until it reads, and `count`
-is one until a file reads. The display name is normalised exactly as a sender name
+leaves the last good content in force, so turns are still named from it. `count`
+is one only until the first good read of the service's life, when nothing is
+named. The display name is normalised exactly as a sender name
 is (see `Fleet-From`, above) except that round brackets are kept. The proof's
 person id never appears in the delivered text; it stays in the audit row
 (`person`). `muster doctor` has one row (`humanProof.people`): `warn` when the file

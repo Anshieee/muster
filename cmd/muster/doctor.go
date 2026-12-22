@@ -2683,21 +2683,27 @@ func checkHumanProof(paths []string) []doctorRow {
 
 // checkHumanProofPeople is one row for the host's people file (muster #604). The
 // file says how many people share this machine and what each proof person id is
-// called. A file that cannot be read, or that says more than one person yet names
-// none, leaves every proven turn unlabelled: the safe direction, but not what the
-// operator wrote down, and the reason two people's turns read alike. A file that
-// names people but sets count to one labels nothing either.
+// called. On a machine whose count is above one a proven turn is named; a file
+// that cannot be read, or that says more than one person yet names none, leaves a
+// proven turn reading `[person: unidentified]` rather than unlabelled — the safe
+// direction, but not what the operator wrote down, and the reason two people's
+// turns read alike. A file that names people but sets count to one labels nothing
+// either: the count, not the list, decides.
+//
+// The doctor is its own reader. It reports the file's state now; it cannot know
+// whether a running service has ever read the file well, so it never claims what
+// a live service would print — only whether this read was good.
 func checkHumanProofPeople(path string) []doctorRow {
 	st := humanproof.NewPeople(path).Status()
 	row := doctorRow{ID: "humanProof.people", Refs: []int{604}}
 	switch {
 	case st.Err != nil:
 		row.Status = statusWarn
-		row.Summary = "people file " + st.Path + " cannot be read — every proven turn reads as one person's"
-		row.Detail = redactPathErr(st.Err) + "; no [person: …] line is added until the file reads"
+		row.Summary = "people file " + st.Path + " cannot be read"
+		row.Detail = redactPathErr(st.Err) + "; a service keeps the last good content it read and still names turns from it, so a turn loses its line only if the file never read well since the service started"
 	case st.Count > 1 && len(st.People) == 0:
 		row.Status = statusWarn
-		row.Summary = fmt.Sprintf("people file %s says %d people but names none — a proven turn gets no [person: …] line", st.Path, st.Count)
+		row.Summary = fmt.Sprintf("people file %s says %d people but names none — a proven turn reads [person: unidentified]", st.Path, st.Count)
 		row.Detail = `list each person as {"id": "<proof person id>", "name": "Display Name"}`
 	case len(st.People) > 1 && st.Count == 1:
 		row.Status = statusWarn
@@ -2716,23 +2722,27 @@ func checkHumanProofPeople(path string) []doctorRow {
 	return []doctorRow{row}
 }
 
-// peopleNameIssues reports the names in the people file that render to nothing or
-// to the same line as another, in the driver's normalised form — the form a
-// `[person: …]` line is actually built in.
+// peopleNameIssues reports the entries in the people file whose names render to
+// nothing or to the same line as another's, in the driver's normalised form — the
+// form a `[person: …]` line is actually built in. Entries are named by their
+// position in the file (`people[0]`, `people[1]`, …), never by the id or name the
+// file holds: those are the operator's content and a doctor row is not the place
+// to echo it. The reader keeps the file's order (see `humanproof.PeopleStatus`),
+// so the position points at the entry the operator wrote.
 func peopleNameIssues(people []humanproof.Person) []string {
 	var issues []string
-	seen := map[string]string{}
-	for _, p := range people {
+	seen := map[string]int{}
+	for i, p := range people {
 		name := driver.PersonName(p.Name)
 		if name == "" {
-			issues = append(issues, fmt.Sprintf("%q renders to nothing and will read as unidentified", p.Name))
+			issues = append(issues, fmt.Sprintf("people[%d] renders to nothing and will read as unidentified", i))
 			continue
 		}
 		if prev, ok := seen[name]; ok {
-			issues = append(issues, fmt.Sprintf("ids %s and %s both render as %q", prev, p.ID, name))
+			issues = append(issues, fmt.Sprintf("people[%d] and people[%d] render alike and will read as the same person", prev, i))
 			continue
 		}
-		seen[name] = p.ID
+		seen[name] = i
 	}
 	return issues
 }
