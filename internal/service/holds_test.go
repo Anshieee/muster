@@ -28,18 +28,44 @@ type holdSession struct {
 	unsent    bool
 	gone      bool
 	delivered []string
-	attempts  int
+	// deliveredOpts is the SendOptions of each delivery, in the same order as
+	// delivered. Unlike opts it excludes the refusals the composer returned
+	// while the hold waited, so a test can read the options a release actually
+	// used (#604: the person line of each released turn).
+	deliveredOpts []driver.SendOptions
+	attempts      int
+	opts          []driver.SendOptions
 }
 
-func (d *holdSession) Send(_ context.Context, _ fleet.Request, _ fleet.SessionRef, text string, _ driver.SendOptions) (fleet.DeliveryReceipt, error) {
+func (d *holdSession) Send(_ context.Context, _ fleet.Request, _ fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.attempts++
+	d.opts = append(d.opts, opts)
 	if d.unsent {
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: "composer holds unsent input"}.Clearing(), nil
 	}
 	d.delivered = append(d.delivered, text)
+	d.deliveredOpts = append(d.deliveredOpts, opts)
 	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeQueued}, nil
+}
+
+// gotOpts is the SendOptions of each delivery, in delivery order (#604).
+func (d *holdSession) gotOpts() []driver.SendOptions {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]driver.SendOptions(nil), d.deliveredOpts...)
+}
+
+// lastOpts is the SendOptions of the driver's most recent Send (#604, for the
+// released hold).
+func (d *holdSession) lastOpts() driver.SendOptions {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.opts) == 0 {
+		return driver.SendOptions{}
+	}
+	return d.opts[len(d.opts)-1]
 }
 
 func (d *holdSession) State(context.Context, fleet.Request, fleet.SessionRef) (fleet.SessionState, error) {

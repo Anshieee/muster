@@ -3266,11 +3266,22 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 		return receipt, nil
 	}
 
+	// #604: the proven person's display name, reduced once here. Placed after
+	// both guards above, because it becomes a first line of the delivered text:
+	// a leading slash command must be judged and reach the runtime exactly as
+	// typed, so it gets no person line. A printable `from` label also wins — a
+	// labelled send is never also given a person line — and an empty
+	// opts.Person (no proof, one person, no file, an unknown name) adds nothing.
+	person := ""
+	if driver.SenderName(driver.SenderLabel(opts.From)) == "" && leadingCommand(text) == "" {
+		person = driver.PersonName(opts.Person)
+	}
+
 	// #184: the cross-path ledger, before any path is chosen. An earlier lane
 	// write of this same text that could not be confirmed may already be in the
 	// receiver's hands: nothing is written on EITHER path, whatever the flags —
 	// a resumeIfStranded retry is a terminal operation and would paste it again.
-	if receipt, held := d.answerFromLedger(ctx, req, ref, deliveryKey(text, opts.From)); held {
+	if receipt, held := d.answerFromLedger(ctx, req, ref, deliveryKey(text, opts.From, person)); held {
 		return receipt, nil
 	}
 
@@ -3279,8 +3290,9 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// included — sees the labelled text, so a resume must repeat the same `from`
 	// as well as the same text. Computed here, after the #53 guard has judged
 	// the caller's own text: prefixing first would move a leading slash command
-	// off the first line and past the guard.
-	labelled := paneLabelled(text, opts.From)
+	// off the first line and past the guard. A proven person's `[person: …]`
+	// line (#604) is added in the same place, for the same reason.
+	labelled := paneLabelled(text, opts.From, person)
 
 	// #185: an optional external delivery module, when this session holds a
 	// lane and the send is eligible for it (modulelane_send.go). Nothing has
@@ -3297,7 +3309,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 				return fleet.DeliveryReceipt{}, fmt.Errorf("%s; nothing was written, send again in a moment: %w", why, driver.ErrSessionNotReady)
 			}
 		}
-		if receipt, handled := d.sendViaModule(ctx, req, ref, text, labelled, opts, forced, pinned, note); handled {
+		if receipt, handled := d.sendViaModule(ctx, req, ref, text, labelled, person, opts, forced, pinned, note); handled {
 			return receipt, nil
 		}
 	} else {
@@ -8164,8 +8176,13 @@ func (d *Driver) noteStrandedLanding(id, cwd, text, composerDigest string, src t
 // #240 means a hop other than the queue hand-back leaves a labelled delivery
 // unrecorded; the log line says whether a record exists under a different
 // working directory, the one other way a record is hidden from this lookup.
+//
+// muster #604: a proven person's `[person: …]` line is a label this driver also
+// writes, so it opens the counter too; without that a stranded person turn would
+// not be counted.
 func (d *Driver) noteUnexplainedLabelled(id, cwd, pending string) {
-	if !strings.HasPrefix(strings.TrimSpace(pending), panePrefix) {
+	trimmed := strings.TrimSpace(pending)
+	if !strings.HasPrefix(trimmed, panePrefix) && !strings.HasPrefix(trimmed, personPrefix) {
 		return
 	}
 	d.counters.incr(counterStrandedUnexplainedLabelledInput)

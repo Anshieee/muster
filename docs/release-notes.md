@@ -7,6 +7,21 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A proven turn can name the person in the delivered text** (muster #604). Where
+  the host says more than one person holds sessions on a machine — a new optional
+  `humanProof.people` file with `count` and a list of `{id, name}` — an `input`
+  carrying a valid `Fleet-Human-Proof` arrives with a first line `[person: <name>]`
+  in the same form as `[from: …]`. With one person, no file, or `count` of one,
+  the delivered text is byte-for-byte as before; the feature is opt-in per machine
+  and re-read on the file's change, so no restart is needed to change a name or the
+  count. The name comes from the host's file, never the proof, and the proof's
+  person id stays in the input audit (`person`). `[from: …]` wins — a labelled send
+  is never also given a person line — and a proven slash command is delivered
+  exactly as typed, with no line above it. An unlisted id, or a name that
+  normalises to nothing, reads `[person: unidentified]`. A send held by the service
+  fixes the name when it arrives and replays it on release. See `docs/api.md` and
+  ADR 604.
+
 - **A session's `quota_blocked` status now means the runtime refused THAT session,
   and the account block is reported separately** (muster #622; a compatibility
   change, so a minor bump). A usage limit belongs to a credential, so the service

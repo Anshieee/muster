@@ -50,7 +50,10 @@ func (i *proofIssuer) keyList(t *testing.T, path string) {
 
 type proofFor struct {
 	aud, target, verb, text, id string
-	iat, exp                    time.Time
+	// person is the proof's person id. Empty means "boss", the id every other
+	// test already relied on before #604 needed to name a second person.
+	person   string
+	iat, exp time.Time
 }
 
 func (i *proofIssuer) mint(t *testing.T, p proofFor) string {
@@ -58,12 +61,15 @@ func (i *proofIssuer) mint(t *testing.T, p proofFor) string {
 	if p.verb == "" {
 		p.verb = "input"
 	}
+	if p.person == "" {
+		p.person = "boss"
+	}
 	if p.iat.IsZero() {
 		p.iat = time.Now()
 		p.exp = p.iat.Add(30 * time.Second)
 	}
 	claims, _ := json.Marshal(map[string]any{
-		"v": 1, "typ": "human-proof", "iss": i.fp, "person": "boss", "app": "viewer", "sid": "ses_1",
+		"v": 1, "typ": "human-proof", "iss": i.fp, "person": p.person, "app": "viewer", "sid": "ses_1",
 		"aud": p.aud, "target": p.target, "verb": p.verb, "bodyHash": humanproof.BodyHash(p.text),
 		"iat": p.iat.UnixMilli(), "exp": p.exp.UnixMilli(), "id": p.id,
 	})
