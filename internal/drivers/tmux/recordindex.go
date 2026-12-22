@@ -57,8 +57,10 @@ const (
 	// directory, so an ordinary List does not read it every pass.
 	recordIndexSweepEvery = time.Minute
 
-	// recIndexVersion lets a later on-disk shape be told from this one.
-	recIndexVersion = 1
+	// recIndexVersion lets a later on-disk shape be told from this one. v2 added
+	// HeadLen, so a head fingerprint records how many bytes it covers (muster
+	// #690).
+	recIndexVersion = 2
 
 	// recIndexHeadBytes is how much of the head of the file is fingerprinted.
 	// Enough to tell a replaced file from an appended one without reading it
@@ -102,11 +104,17 @@ type recOpenCall struct {
 // built for; Size is the offset of the last complete line it covers; Head
 // fingerprints the file's start, so a replaced file rebuilds.
 type recIndex struct {
-	Version int             `json:"v"`
-	Session string          `json:"session"`
-	Path    string          `json:"path"`
-	Size    int64           `json:"size"`
-	Head    string          `json:"head,omitempty"`
+	Version int    `json:"v"`
+	Session string `json:"session"`
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	Head    string `json:"head,omitempty"`
+	// HeadLen is how many bytes Head covers (capped at recIndexHeadBytes). It is
+	// stored so an append is told from a replacement by the same prefix: an append
+	// leaves the first HeadLen bytes alone, and a record under the window would
+	// otherwise rehash a longer prefix on every append and rebuild each time
+	// (muster #690).
+	HeadLen int64           `json:"headLen,omitempty"`
 	PriorAt int64           `json:"priorAt"`
 	PriorOK bool            `json:"priorOK,omitempty"`
 	Entries []recIndexEntry `json:"entries,omitempty"`
@@ -172,7 +180,7 @@ func (s *recIndexStore) tailStart(session, path string, f *os.File, size int64, 
 	if err := s.refreshLocked(ix, path, f, size); err != nil {
 		return 0, false
 	}
-	return tailStartOf(ix.Entries, limit)
+	return tailStartOf(ix.Entries, size, limit)
 }
 
 // beforeStart returns where a `before=` scan of `limit` visible entries should
@@ -188,45 +196,76 @@ func (s *recIndexStore) beforeStart(session, path string, f *os.File, size, end 
 	return beforeStartOf(ix.Entries, end, cut, limit)
 }
 
-// refreshLocked brings one index up to `size`. It holds the disk copy once, then
-// extends from the last covered offset; a shorter or differently headed file is
-// rebuilt from the start. A rebuild is the only time the index is written back
-// soon after, so it does not cost a write per read.
+// refreshLocked brings one index up to at least `size`. It holds the disk copy
+// once, then extends from the last covered offset; a shorter or differently
+// headed file is rebuilt from the start. A rebuild is the only time the index is
+// written back soon after, so it does not cost a write per read.
+//
+// `size` was read from the caller's own Stat before it waited for this lock, so
+// a concurrent read of the same growing record may already have carried the
+// index past it. An index larger than `size` is not by itself a truncation: the
+// file is re-statted under the lock and the index is kept when the file is still
+// at least as long and its head is unchanged. Only a file that really is shorter
+// is rebuilt (muster #690).
 func (s *recIndexStore) refreshLocked(ix *recIndex, path string, f *os.File, size int64) error {
-	head, ok := fileHead(f, size)
-	if !ok {
-		return errRecIndexUnavailable
+	// The file as it is under the lock, which may be longer than the caller saw.
+	fileSize := size
+	if ix.Size > size {
+		if fi, err := f.Stat(); err == nil {
+			fileSize = fi.Size()
+		}
 	}
 	if !ix.loaded {
 		ix.loaded = true
 		if d, ok := s.readDisk(ix.Session); ok {
 			if d.Version == recIndexVersion && d.Session == ix.Session && d.Path == path &&
-				d.Head == head && d.Size <= size {
+				d.Size <= fileSize && headMatches(f, d.Head, d.HeadLen) {
 				ix.adopt(d)
 			}
 		}
 	}
-	if ix.Version != recIndexVersion || ix.Path != path || ix.Size > size || ix.Head != head {
-		ix.reset(path, head)
+	rebuild := ix.Version != recIndexVersion || ix.Path != path
+	if !rebuild && fileSize < ix.Size {
+		rebuild = true // the file is shorter than the index covers: it was cut
 	}
-	if ix.Size < size {
-		if err := extendRecIndex(f, ix, size); err != nil {
+	if !rebuild && !headMatches(f, ix.Head, ix.HeadLen) {
+		rebuild = true // a different file now sits at this path
+	}
+	if rebuild {
+		ix.reset(path)
+	}
+	if ix.Size < fileSize {
+		if err := extendRecIndex(f, ix, fileSize); err != nil {
 			return err
 		}
 	}
-	if ix.persisted == 0 || size-ix.persisted >= recordIndexPersistBytes {
+	// Keep the fingerprint covering as much of the file as the window allows, so
+	// a record under the window stops rehashing a longer prefix (and rebuilding)
+	// on every append, and a replaced one is still told once it outgrows a short
+	// first window.
+	if fileSize > ix.HeadLen || ix.Head == "" {
+		head, headLen, ok := headFor(f, fileSize)
+		if !ok {
+			return errRecIndexUnavailable
+		}
+		ix.Head, ix.HeadLen = head, headLen
+	}
+	if ix.persisted == 0 || fileSize-ix.persisted >= recordIndexPersistBytes {
 		s.writeDisk(ix)
-		ix.persisted = size
+		ix.persisted = fileSize
 	}
 	return nil
 }
 
 // reset makes the index describe a file from the start. It keeps mu and loaded,
-// which are this process's, not the file's.
-func (ix *recIndex) reset(path, head string) {
+// which are this process's, not the file's. Head and HeadLen are left to the
+// refresh that follows an extend, so the fingerprint always covers the offset
+// the index ends up at.
+func (ix *recIndex) reset(path string) {
 	ix.Version = recIndexVersion
 	ix.Path = path
-	ix.Head = head
+	ix.Head = ""
+	ix.HeadLen = 0
 	ix.Size = 0
 	ix.PriorAt = 0
 	ix.PriorOK = false
@@ -240,6 +279,7 @@ func (ix *recIndex) adopt(d *recIndex) {
 	ix.Version = d.Version
 	ix.Path = d.Path
 	ix.Head = d.Head
+	ix.HeadLen = d.HeadLen
 	ix.Size = d.Size
 	ix.PriorAt = d.PriorAt
 	ix.PriorOK = d.PriorOK
@@ -248,22 +288,33 @@ func (ix *recIndex) adopt(d *recIndex) {
 	ix.persisted = d.Size
 }
 
-// fileHead fingerprints the first recIndexHeadBytes of a file, or false when it
-// cannot be read. ReadAt is used so the file's own offset is not consulted.
-func fileHead(f *os.File, size int64) (string, bool) {
-	if size <= 0 {
-		return "", false
+// headFor fingerprints the first n bytes of a file and reports how many bytes
+// that is, capped at recIndexHeadBytes. ok is false when n is not positive or the
+// bytes cannot be read (a file shorter than n, or an I/O error). ReadAt is used
+// so the file's own offset is not consulted.
+func headFor(f *os.File, n int64) (string, int64, bool) {
+	if n <= 0 {
+		return "", 0, false
 	}
-	n := size
 	if n > recIndexHeadBytes {
 		n = recIndexHeadBytes
 	}
 	buf := make([]byte, n)
 	if _, err := f.ReadAt(buf, 0); err != nil {
-		return "", false
+		return "", 0, false
 	}
 	sum := sha256.Sum256(buf)
-	return hex.EncodeToString(sum[:]), true
+	return hex.EncodeToString(sum[:]), n, true
+}
+
+// headMatches reports whether the file still begins with the bytes a fingerprint
+// covers. A length of zero (a fresh index) cannot match.
+func headMatches(f *os.File, head string, headLen int64) bool {
+	if head == "" || headLen <= 0 {
+		return false
+	}
+	h, _, ok := headFor(f, headLen)
+	return ok && h == head
 }
 
 // extendRecIndex classifies every complete line of [ix.Size, to) and appends
@@ -444,12 +495,17 @@ func (s *recIndexStore) sweep(live map[string]bool, now time.Time) {
 // tailStartOf is where a newest-page scan of `limit` visible entries begins: the
 // offset of the oldest entry that fits. It walks the entries backward, counting
 // a finished message or a result as one slot and a call with a result as none
-// (the result that follows it is the slot, as selectTail counts them). Reaching
-// the start returns false, and the caller widens as before.
-func tailStartOf(entries []recIndexEntry, limit int) (int64, bool) {
+// (the result that follows it is the slot, as selectTail counts them). An entry
+// at or past the caller's `size` is skipped: the index may cover a longer file
+// than this read saw, and the caller wants the page as of its own size (muster
+// #690). Reaching the start returns false, and the caller widens as before.
+func tailStartOf(entries []recIndexEntry, size int64, limit int) (int64, bool) {
 	v := 0
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
+		if e.Off >= size {
+			continue
+		}
 		if recEntryKind(e.Kind) == recCall {
 			if !e.Pair {
 				v++
