@@ -528,9 +528,57 @@ func (d *Driver) quotaRecordPath(s fleet.Session) (string, bool) {
 	return d.conversations.recordPath(string(s.Cwd), s.Conversation.ID), true
 }
 
+// quotaRecordPathFor is quotaRecordPath for a read that has only a paneRow
+// (#622): State returns a bare SessionState, not a Session, so it does the
+// conversation lookup State already does for its other record upgrades, then
+// answers as quotaRecordPath does. The lookup memoises successes, so a session
+// List already resolved this cycle costs a map read here.
+func (d *Driver) quotaRecordPathFor(ctx context.Context, r paneRow) (string, bool) {
+	if d.conversations == nil {
+		return "", false
+	}
+	ref := d.conversations.lookup(conversationKey{pane: r.paneID, created: r.created}, r.cwd, r.session, r.created,
+		processGeneration{pid: r.pid}, d.liveConversationSource(ctx, r.pid, r.cwd))
+	if ref == nil || !ref.Known {
+		return "", false
+	}
+	return d.conversations.recordPath(r.cwd, ref.ID), true
+}
+
+// quotaEvidenceResult is what quotaEvidence learned about one CREDENTIAL's
+// account across a whole listing (#621), and the two things noteQuotaBlock
+// needs from it.
+type quotaEvidenceResult struct {
+	// fact and verdict are the evidence. recordCleanTurn means the account is
+	// shown serving AFTER the newest refusal there is evidence of; recordAPIError
+	// means a refusal is the newest thing known and fact carries the newest
+	// RECORD-DATED refusal (its time, category "rate_limit", and the record's
+	// own text, which holds the reset words); recordUnavailable means no usable
+	// record said anything and the caller keeps its screen-derived fallback.
+	fact    apiErrorFact
+	verdict recordVerdict
+	// sawLimit is true when this read still shows something that counts as a
+	// live limit sighting: a flagged session whose own record confirms a
+	// rate_limit refusal, or one whose record cannot date a refusal at all.
+	// noteQuotaBlock uses it to let a working session stop an UNDATED block
+	// from being created, while a record-dated refusal is created regardless.
+	sawLimit bool
+	// refusal is the NEWEST refusal there is evidence of, whether a record dates
+	// it or only a screen does. It is what the block is dated at; it can be later
+	// than fact.at, which is only the newest record-dated half.
+	refusal time.Time
+	// refusalObserved reports whether that newest refusal is record-dated. When
+	// it is not — an undated notice is newer than every record-dated refusal —
+	// the block takes the notice's own time and stays undated, so a later answer
+	// dated after the record-dated refusal but before the notice cannot end it
+	// (#621 ship-grade finding 1).
+	refusalObserved bool
+}
+
 // quotaEvidence settles, for one whole listing, what the evidence says about
-// one CREDENTIAL's account (#489, #490): the fact and verdict noteQuotaBlock
-// takes, in place of "whichever flagged session the loop met first".
+// one CREDENTIAL's account (#489, #490, #621): the fact and verdict
+// noteQuotaBlock takes, in place of "whichever flagged session the loop met
+// first".
 //
 // sessions are the sessions of that credential, and only them: a turn another
 // credential served proves nothing about this one, and a refusal on another
@@ -549,104 +597,166 @@ func (d *Driver) quotaRecordPath(s fleet.Session) (string, bool) {
 //     not need the session to be one whose screen happens to show a notice.
 //
 // "Evidence of a refusal" is, newest first wins: the block's own since; the
-// refusal any record dates (a rate_limit entry's own timestamp); and a limit
-// notice on a screen whose record dates nothing, which cannot be newer than
-// the moment this driver first saw that screen (screenSince). That last one
-// is what keeps an old notice, still sitting on an idle screen nobody has
-// typed into, from re-creating a block the account has outlived: its screen
-// has not changed since before the proof, so it is the old refusal. A NEW
-// refusal changes the screen, so it is dated after the proof and blocks.
+// newest refusal any record on this credential dates (a rate_limit entry's own
+// timestamp, remembered in quotaAccount.refused so a later listing that omits
+// the session cannot unblock the account); and a limit notice on a screen whose
+// record dates nothing, which cannot be newer than the moment this driver first
+// saw that screen (screenSince). That last one is what keeps an old notice,
+// still sitting on an idle screen nobody has typed into, from re-creating a
+// block the account has outlived: its screen has not changed since before the
+// proof, so it is the old refusal. A NEW refusal changes the screen, so it is
+// dated after the proof and blocks.
 //
-// Before this the record half read only the FIRST session whose screen showed
-// a notice. With no notice on any screen, which is how a block outlives the
-// notices that announced it, nobody was read; with a refusal nobody ever
-// resumed listed first, it answered for every session after it; and a notice
-// left on an idle screen put the block back as soon as it cleared.
+// #621's rule is that only a RECORDED answer ends a block: a spinner is not an
+// answer. So a flagged session's own record is read FIRST and in full before
+// any other session's — a notice whose own newest entry is a served answer or a
+// different kind of failure is history, not a live limit. A session whose
+// record cannot be opened, or which has none, proves nothing either way: its
+// screen still counts as a sighting (sawLimit) but dates no refusal.
 //
-// recordAPIError is the first flagged session's refusal, which noteQuotaBlock
-// uses to date a block at the refusal itself; recordUnavailable is "no usable
-// record said anything", and the caller keeps its screen-derived fallback.
+// recordAPIError means a refusal is the newest thing known and fact carries the
+// newest RECORD-DATED refusal (category "rate_limit") for its reset words; when
+// no record dates one, fact.at is zero and the refusal is the screen's sighting
+// alone (refusal/refusalObserved). recordUnavailable is "no usable record said
+// anything", and the caller keeps its screen-derived fallback.
 //
 // The cost is paid only by a listing with something to settle: no block and no
 // notice on any screen reads nothing at all, and a block costs one stat per
 // session (recordProbe), not a read.
-func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) (apiErrorFact, recordVerdict) {
+func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quotaEvidenceResult {
 	now := d.now()
 	q, observed := d.quotaBlockFor(credential)
+	remembered, rememberedText := d.refusedAt(credential)
 	var flagged []int
 	for i := range sessions {
-		if sessions[i].State.Status == fleet.StatusQuotaBlocked {
+		if noticeOnScreen(sessions[i].State) {
 			flagged = append(flagged, i)
 		}
 	}
 	if q == nil && len(flagged) == 0 {
-		return apiErrorFact{}, recordUnavailable
+		return quotaEvidenceResult{verdict: recordUnavailable}
 	}
 
-	var fact apiErrorFact
-	verdict := recordUnavailable
-	var undated []int // flagged sessions whose record dates no refusal
+	// The newest refusal the machine has evidence of. remembered is the high
+	// water mark of refusals a record has dated on this credential, so a listing
+	// that omits the session whose refusal set it cannot unblock the account
+	// (#621); q.Since is the block's own, already record-dated when observed.
+	// newestRefusal tracks the record-dated half alone, which is what gets
+	// remembered and what carries the reset words. refusal is that newest, and
+	// refusalObserved says whether it is record-dated: an undated notice newer
+	// than every record-dated refusal gives the block the notice's own time and
+	// keeps it undated, so an answer dated before the notice cannot end it
+	// (#621 ship-grade finding 1).
+	refusal := remembered
+	newestRefusal, newestText := remembered, rememberedText
+	refusalObserved := !remembered.IsZero()
+	if q != nil && q.Since.After(refusal) {
+		refusal = q.Since
+		refusalObserved = observed
+		if observed {
+			// The remembered text belongs to the older refusal; a record read
+			// below supplies this one's.
+			newestRefusal, newestText = q.Since, ""
+		}
+	}
+	// seeRefusal keeps the newest record-dated refusal together with its own
+	// text, so the reset words reported are the ones that refusal carried.
+	seeRefusal := func(f apiErrorFact) {
+		if f.at.After(newestRefusal) || (f.at.Equal(newestRefusal) && newestText == "") {
+			newestRefusal, newestText = f.at, f.text
+		}
+	}
+
+	var sawLimit bool
+	var undated []int // flagged sessions whose own record dates no refusal
+
+	// Pass 1: each flagged session's own record, before any other session's. A
+	// notice whose own newest entry is a served answer, or a different kind of
+	// failure, is history and neither marks a live limit nor dates a refusal.
 	for _, i := range flagged {
 		path, ok := d.quotaRecordPath(sessions[i])
 		if !ok {
+			sawLimit = true
 			undated = append(undated, i)
 			continue
 		}
-		f, v := d.quotaProbe.latest(path)
-		switch {
-		case v == recordCleanTurn:
-			d.noteServed(credential, f.at, now)
-			return f, v
-		case v == recordAPIError && verdict == recordUnavailable:
-			fact, verdict = f, v
-		}
-		if !(v == recordAPIError && f.category == "rate_limit") {
+		f, v, usable := d.quotaProbe.latestAt(path)
+		if !usable || v == recordUnavailable {
+			// A record this driver cannot open, or one that opens but holds no
+			// answer or refusal yet, dates nothing: the screen is the only
+			// evidence, and an undated notice still counts as a sighting (#621
+			// ship-grade finding 2). "An unanswered record is not proof" is about
+			// clearing the account block; it is not proof for the cut-off either.
+			sawLimit = true
 			undated = append(undated, i)
+			continue
 		}
-	}
-
-	// The time the account is known to have refused work at, which a turn must
-	// come after to prove it serves again. A refusal the record dates is that
-	// time — unless the block already carries a record-confirmed one that is
-	// later. With neither (a block first seen on a screen, no record to date
-	// it) it is the moment the block began being remembered, which nothing can
-	// precede and so cannot be disproved by a turn recorded before it.
-	var refusal time.Time
-	switch {
-	case verdict == recordAPIError && fact.category == "rate_limit" &&
-		(q == nil || !observed || fact.at.After(q.Since)):
-		refusal = fact.at
-	case q != nil:
-		refusal = q.Since
+		if v == recordAPIError && f.category == "rate_limit" {
+			sawLimit = true
+			seeRefusal(f)
+			// This session shows the notice, and its own record dates the
+			// refusal behind it. An undated time is only an upper bound for
+			// its refusal — the first moment this driver saw the notice — so
+			// the record's own time replaces it even when it is EARLIER
+			// (#621 ship-grade finding 4): the record is normally written
+			// just before the notice is first listed, so the recorded time is
+			// normally the earlier one. A refusal already the record's own is
+			// never moved backwards here, and neither is an undated time by
+			// an OLD refusal (mayBackdate): this may be another session's
+			// stale notice.
+			if f.at.After(refusal) || (!refusalObserved && d.mayBackdate(credential, sessions[i].ID, f.at)) {
+				refusal = f.at
+				refusalObserved = true
+			}
+		}
+		// A recordCleanTurn or a non-rate_limit recordAPIError is history: the
+		// notice is not the newest thing this session's record says.
 	}
 	// A notice no record dates is newest-bounded by when its screen was first
-	// seen. A session this driver has never seen adds nothing it can claim.
+	// seen. A session this driver has never seen adds nothing it can claim. But
+	// a block already in force whose Since a record dated is the account's
+	// authoritative cut-off time: this driver merely re-seeing the same notice,
+	// even long after a restart, must not move it to a first-sighting time that
+	// says nothing (#56). So a screen sighting outranks only a block with no
+	// record-dated Since.
+	blockRecordDated := q != nil && observed
 	for _, i := range undated {
+		if blockRecordDated {
+			break
+		}
 		if t := d.screenSince(sessions[i].ID); t.After(refusal) {
 			refusal = t
+			refusalObserved = false
 		}
-	}
-	if refusal.IsZero() {
-		return fact, verdict
 	}
 
-	// Newest evidence wins. Every record on the machine is read (a stat each,
-	// recordProbe) for the newest refusal it dates and the newest turn it shows
-	// served; the account serves again exactly when the turn is the later of
-	// the two. A turn proved by an earlier listing stands, whichever sessions
-	// this one happens to show.
+	// Pass 2: every session's record, for the newest refusal it dates and the
+	// newest turn it shows served. A turn is positive proof the account serves;
+	// the later of the two decides. A session with no record at all falls back
+	// to a turn this driver saw END after the refusal; a session whose record
+	// resolves but cannot be opened falls back to nothing.
 	proof := d.servedAt(credential)
-	paths := make([]string, 0, len(sessions))
 	for i := range sessions {
-		if path, ok := d.quotaRecordPath(sessions[i]); ok {
-			paths = append(paths, path)
+		path, ok := d.quotaRecordPath(sessions[i])
+		if !ok {
+			if t := d.cleanTurnSince(sessions[i].ID); t.After(proof) && !t.After(now) {
+				proof = t
+			}
+			continue
 		}
-	}
-	for _, path := range paths {
-		f, v := d.quotaProbe.latest(path)
+		f, v, usable := d.quotaProbe.latestAt(path)
+		if !usable {
+			// A record store resolved for this session, so its screen is not
+			// trusted either: an un-openable record proves nothing.
+			continue
+		}
 		switch {
-		case v == recordAPIError && f.category == "rate_limit" && f.at.After(refusal):
-			refusal = f.at
+		case v == recordAPIError && f.category == "rate_limit":
+			seeRefusal(f)
+			if f.at.After(refusal) {
+				refusal = f.at
+				refusalObserved = true
+			}
 		case v == recordCleanTurn && f.at.After(proof) && !f.at.After(now):
 			// A turn dated after now is a record this machine's clock
 			// disagrees with; counting one would outrank every refusal
@@ -654,11 +764,48 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) (api
 			proof = f.at
 		}
 	}
+	if !newestRefusal.IsZero() {
+		d.noteRefused(credential, newestRefusal, newestText)
+	}
+	// A backdated time is never older than a newer refusal a record dated, even
+	// one remembered from a session this listing no longer holds.
+	if refusalObserved && newestRefusal.After(refusal) {
+		refusal = newestRefusal
+	}
 	if proof.After(refusal) {
 		d.noteServed(credential, proof, now)
-		return apiErrorFact{at: proof}, recordCleanTurn
+		return quotaEvidenceResult{
+			fact:            apiErrorFact{at: proof},
+			verdict:         recordCleanTurn,
+			sawLimit:        sawLimit,
+			refusal:         refusal,
+			refusalObserved: refusalObserved,
+		}
 	}
-	return fact, verdict
+	if !refusal.IsZero() {
+		return quotaEvidenceResult{
+			fact:            apiErrorFact{at: newestRefusal, category: "rate_limit", text: newestText},
+			verdict:         recordAPIError,
+			sawLimit:        sawLimit,
+			refusal:         refusal,
+			refusalObserved: refusalObserved,
+		}
+	}
+	return quotaEvidenceResult{verdict: recordUnavailable, sawLimit: sawLimit}
+}
+
+// mayBackdate reports whether the refusal session id's record dates at at may
+// move an undated refusal time back to it (#621). Only a refusal that is new to
+// this driver may: not one an answer it has already seen outranked, and not one
+// the session's own remembered cut-off already recorded. The first guard covers
+// a session that holds no cut-off yet, the second a restart, which forgets the
+// answers but keeps the cut-offs.
+func (d *Driver) mayBackdate(credential, id string, at time.Time) bool {
+	if !at.After(d.servedAt(credential)) {
+		return false
+	}
+	c := d.cutOffFor(id)
+	return c == nil || !c.observed || c.refusal.Before(at)
 }
 
 // screenSince is when this driver first saw session id's screen showing what it
@@ -703,6 +850,38 @@ func (d *Driver) servedAt(credential string) time.Time {
 		return a.served
 	}
 	return time.Time{}
+}
+
+// noteRefused remembers the newest refusal a RECORD dated on this credential,
+// and that record's own text for its reset words (#621): the counterpart to
+// noteServed for the other kind of evidence. The block's own Since is not
+// enough, because a later listing may omit the session whose record carried
+// the refusal — without this mark the account would read as
+// unblocked the moment that session dropped out of the listing.
+//
+// A high-water mark only: an older refusal never overwrites a newer one. Unlike
+// noteServed it does NOT guard against a time after now — a refusal this
+// machine's clock disagrees with is still a refusal the account made, and
+// dropping it would let the block clear against a clock that disagrees with the
+// record.
+func (d *Driver) noteRefused(credential string, at time.Time, text string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	a := d.accountLocked(credential)
+	if at.After(a.refused) || (at.Equal(a.refused) && text != "") {
+		a.refused, a.refusedText = at, text
+	}
+}
+
+// refusedAt is the newest refusal any record has dated on credential's account,
+// with that record's text.
+func (d *Driver) refusedAt(credential string) (time.Time, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if a := d.quotas[credential]; a != nil {
+		return a.refused, a.refusedText
+	}
+	return time.Time{}, ""
 }
 
 // upgradeLastTurnFromRecord applies #56's LastTurn upgrade to a bare
@@ -766,34 +945,68 @@ type probeRead struct {
 	modTime time.Time
 	fact    apiErrorFact
 	verdict recordVerdict
+	// usable records whether the path could be opened when this answer was
+	// read. A record that opened and said nothing useful is still a fact
+	// (#621); one this driver cannot reach proves nothing and the caller
+	// keeps its screen fallback. See latestAt.
+	usable bool
 }
 
 // latest is latestServedEntry(path), re-read only when the record has changed
 // since the answer held for it. recordUnavailable whenever the record cannot be
 // statted: a missing record is never answered from memory.
 func (p *recordProbe) latest(path string) (apiErrorFact, recordVerdict) {
+	fact, verdict, _ := p.latestAt(path)
+	return fact, verdict
+}
+
+// latestAt is latest, plus whether the record could be OPENED at all — the line
+// #621 draws between "a record exists here and says nothing this driver can
+// act on" (usable, so its absence of an answer is a real fact the caller must
+// not overrule with a screen-derived one) and "there is no readable record
+// here" (not usable, so the caller keeps its screen fallback).
+//
+// The openness check is a cheap extra os.Open on a memo MISS only: an answer
+// already held for this exact size and modification time carries its own
+// usability forward, so a fleet of unchanged records still costs one stat
+// each.
+func (p *recordProbe) latestAt(path string) (apiErrorFact, recordVerdict, bool) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return apiErrorFact{}, recordUnavailable
+		return apiErrorFact{}, recordUnavailable, false
 	}
 	p.mu.Lock()
 	prior, ok := p.seen[path]
 	p.mu.Unlock()
 	if ok && prior.size == info.Size() && prior.modTime.Equal(info.ModTime()) {
-		return prior.fact, prior.verdict
+		return prior.fact, prior.verdict, prior.usable
 	}
 	read := p.read
 	if read == nil {
 		read = latestServedEntry
 	}
 	fact, verdict := read(path)
+	usable := recordUsable(path)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.seen == nil {
 		p.seen = map[string]probeRead{}
 	}
-	p.seen[path] = probeRead{size: info.Size(), modTime: info.ModTime(), fact: fact, verdict: verdict}
-	return fact, verdict
+	p.seen[path] = probeRead{size: info.Size(), modTime: info.ModTime(), fact: fact, verdict: verdict, usable: usable}
+	return fact, verdict, usable
+}
+
+// recordUsable reports whether path could be opened at all. It is not a claim
+// that the record holds an answer — a record that opens but has none is still a
+// usable fact (the runtime wrote it and it says nothing), while an un-openable
+// path is no evidence either way.
+func recordUsable(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	return true
 }
 
 // keep drops every memo whose record is not in live, so the memo cannot

@@ -2570,6 +2570,31 @@ record; do not branch on its shape. A re-enable replaces it and fires
 `dead`, `unknown`. A closed set with a strict decoder: an unrecognised value is
 a decode error, never a silent default.
 
+**`quota_blocked` is a session's OWN cut-off, not merely "on a blocked
+credential"** (muster #622). A usage limit belongs to the account, so the service
+remembers the block once for the credential and lists it in `sources[].quotas`
+(and fires `machine.quota`); that is what a scheduler stops dispatching to. But
+the runtime refuses session by session, so a session reports `quota_blocked` only
+while its own record shows the newest entry is the refusal. Every other session
+on the same blocked credential keeps the status its own screen shows — `idle`,
+`working`, `waiting_input` — and carries the account block as `state.quota`
+instead, with `state.quota.lifted` false. **A client that used to read a
+session's `quota_blocked` to mean "the account is blocked" must now read
+`state.quota`** (equivalently the credential in `sources[].quotas`) **and check
+`state.quota.lifted`**; the per-session status answers a narrower question — *was
+this session refused?* — and the two disagree the moment one account covers many
+sessions. `state.quota` is present on a cut-off session too (with
+`state.quota.cutOffAt` set), so the single test for "there is a block in force on
+this session's credential" is `state.quota != null && !state.quota.lifted`. **Do
+not send while `state.quota` is present and not `lifted`**: a `lifted` block means
+the account has recovered, and sending to the session is how its cut-off resumes.
+A cut-off ends on evidence, never on a clock: a turn the
+account served after the refusal, recorded in this session, or a send the caller
+submits to it — a session merely seen working does not end it, because a spinner
+is a turn that only just started and a retry a still-refusing account will fail
+looks the same. When the account block ends first, a cut-off session reads
+`quota_blocked` with `state.quota.lifted` true until its own refusal is answered.
+
 **`confidence`** — `observed` (read from a structured API) or `inferred`
 (deduced from a screen). It survives a relay rather than being flattened, so a
 proxied answer never looks more certain than the original.

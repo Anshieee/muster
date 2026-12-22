@@ -141,7 +141,10 @@ func (t rcToggler) set(ctx context.Context, req fleet.Request, ref fleet.Session
 	if st.Prompt != nil {
 		return fleet.Ack{}, rcConflict("the session is waiting on a prompt; answer it first")
 	}
-	if st.Status != fleet.StatusIdle {
+	// #622: quota_blocked is the account's fact, not evidence the composer
+	// holds anything, so a session cut off by a usage limit is as ready for a
+	// typed command as an idle one. The prompt guard above still wins.
+	if st.Status != fleet.StatusIdle && st.Status != fleet.StatusQuotaBlocked {
 		return fleet.Ack{}, rcConflict("the session is %s, not idle; the toggle is a command typed into it", st.Status)
 	}
 
