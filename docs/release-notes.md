@@ -7,6 +7,27 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session's `quota_blocked` status now means the runtime refused THAT session,
+  and the account block is reported separately** (muster #622; a compatibility
+  change, so a minor bump). A usage limit belongs to a credential, so the service
+  states it once — `sources[].quotas`, `machine.quota` — and every session on that
+  credential carries it as `state.quota`. The `status: "quota_blocked"` value
+  narrows to the session whose own record shows the newest entry is the refusal;
+  a session on a blocked credential that was not itself refused keeps the status
+  its own screen shows (`idle`, `working`, `waiting_input`) and carries the block
+  beside it. Measured on the machine that prompted this, 97 sessions read
+  `quota_blocked` while 2 had been refused. **A client that read a session's
+  `quota_blocked` to mean "the account is blocked" must read `state.quota` and
+  check `state.quota.lifted`** (equivalently the credential in
+  `sources[].quotas`); `state.quota.cutOffAt` is present on a session that was
+  itself refused, and `state.quota.lifted` says the account recovered while that
+  session's own refusal stands. A block is in force only while `state.quota` is
+  present and not `lifted`: **do not send while one is in force, and send to a
+  `lifted` session — that is how its cut-off resumes.** A cut-off session's
+  status still clears only on a recorded answer dated after the refusal, or on a
+  send the caller submits to it — never on a session merely seen working. See
+  `docs/client-guide.md`, `docs/spec/session-abstraction.md` (F65) and ADR 622.
+- **A quota block now clears only on a recorded answer, not on a session merely seen working** (muster #621). A session observed `working` used to end a credential's usage block, but a spinner is a turn that only just started — a retry a still-refusing account will fail looks the same — so it could clear the block for a session that then failed. The block now ends when a turn the credential served, dated after the newest refusal, appears in any session's own record on that credential (#489), or, where no record store exists, when a turn this driver saw begin after the refusal and then finish clean. A record that opens but holds no answer is not proof the account serves, and the newest refusal is remembered across reads, so a listing that omits the session whose record dated it does not read the account as unblocked. See `docs/client-guide.md` and `docs/spec/session-abstraction.md`.
 - **`muster doctor` gains an `env.overrides` row** (muster #675). It judges the `FLEET_*` variables the environment sets against the binary's own key table (`cmd/muster/envkeys.go`), warning on a temporary **escape hatch** (naming its value, the issue it works around and, once that issue is fixed, the release that fixed it, so the row reads as a reason to remove the setting rather than to keep it — today only `FLEET_TMUX_COMMAND_CHANNEL`: #543, fixed in v0.23.2), a **retired** variable the binary no longer reads (only its name and the release that dropped it), and any `FLEET_*` name the binary does not know at all. It is a warning, never a failure, and it prints a value only for an escape hatch (`FLEET_TOKEN` and `FLEET_PEERS` may hold credentials). See `docs/install.md`.
 - **The start-up trust-seed pass runs after the port opens** (muster #679): the fixed start-up steps no longer include the pass over the configured trust roots, so a pass that a contended disk makes slow cannot keep `/v1/health` from answering (#508's bound). A worktree created before the pass ends is still seeded per-create. See `docs/deploy.md` and ADR 508.
 - **Muster closes a session that is `done` or past its idle lease** (muster #694). A session carrying `done` that has been quiet for `FLEET_DONE_IDLE` (default 5m), or `idle-close=<minutes>` and quiet that long, is closed by the service, and `session.closed` says why (`reason: done|idle-lease`, `principal: muster`). Never closed: a `keep` label, input the service holds, a pending prompt, unsent text, a turn in progress, or (for `done`) a turn that ended 15 minutes after the label. It is **on by default and acts only on those two labels**; `FLEET_AUTO_CLOSE=off` turns it off and `dry-run` reports what it would close on `GET /v1/health` and closes nothing. A client that swept for `done` itself may stop; its sweep stays safe alongside this. See `docs/spec/session-abstraction.md` §2.1.

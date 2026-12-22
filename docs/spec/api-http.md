@@ -452,8 +452,12 @@ GrantQuota {
   absent the moment none is. The signal is what the runtime states and the cause is **not
   parsed**: an exhausted plan window is the case it exists for, and `message` is the
   provider's own words for which it was. It does not change `state` — a limited plan is
-  still a good sign-in — and it is not the session-level `quota` block of a `quota_blocked`
-  session, which is one session's own report. Sessions on an API key are not
+  still a good sign-in — and it is not the session-level `quota` block of a session on a
+  refused credential. Those are two neighbouring facts (#622): a session's `quota` says the
+  credential it runs on is blocked, while `status: "quota_blocked"` says THIS session's own
+  record shows the runtime refused it. Every session on the credential carries `quota`;
+  only a refused one reads the status, and `quota.cutOffAt`/`quota.lifted` tell the cases
+  apart. Sessions on an API key are not
   counted: their limits are per token and theirs alone.
 
 **`credentials` is which provider credentials this machine can give a session of the
@@ -3286,7 +3290,19 @@ are separable only by reading `evidence` — prose explicitly not to be parsed.
 Absent means unclassified (§5.7), not "no reason".
 
 A session out of quota is **not** one of these: it reports `quota_blocked`
-(§2.3), because nothing a caller sends will unblock it.
+(§2.3) while its own record stands on the refusal, because a further send is not
+what the account needs. It is not a `waiting_input` for a caller to work through:
+the two `waitingOn` values above are about a prompt or held text, neither of which
+is "the account is out". The one exception is genuine and deliberate (#622): a
+session the runtime refused that is *also* holding unsent text reports
+`waiting_input` with `quota.cutOffAt`, because the held text is the more specific
+truth of that screen, and `waitingOn` then still discriminates it from a prompt.
+Where the account block is in force but this session was not itself refused, the
+session keeps its own status and carries the block as `state.quota` — so
+`state.quota != null && !state.quota.lifted`, not `quota_blocked`, is how a
+caller asks whether a session's credential is refusing work. A `lifted` block is
+not in force: the account has recovered, and sending to the cut-off session is
+how it resumes.
 
 `state.lastTurn` — when present — says how the most recent turn **ended**:
 `{"outcome":"failed","reason":"…","retryable":true}`, or — for a session a
@@ -4083,9 +4099,12 @@ only the credential it names. A subscriber that joins mid-outage is told once
 per credential already blocked. `quotas` on each event lists every credential
 that is blocked once that event's change is applied, whichever credential the
 event is about, so an event is correct without the ones before it. The same
-blocks are listed as `sources[].quotas` on every listing, and a session started
-with a blocked credential reads `quota_blocked` while one started with another
-does not.
+blocks are listed as `sources[].quotas` on every listing. A session started with
+a blocked credential carries that block as `state.quota`; since #622 it reads
+`quota_blocked` only when its OWN record shows the runtime refused it — the
+account block and the session refusal are different facts, and 97 sessions on one
+blocked account once all read `quota_blocked` while 2 had been refused. A session
+started with another credential carries no block at all.
 
 The alternative, measured: an account hit its weekly limit and 48 autopilot
 sessions each discovered it separately, by being dispatched work and stalling.

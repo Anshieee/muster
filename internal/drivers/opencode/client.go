@@ -35,6 +35,14 @@ type wireSession struct {
 	// a delegated sub-task, empty on one a person or a client created (muster #531).
 	ParentID string   `json:"parentID"`
 	Time     wireTime `json:"time"`
+	// Permissions is the ordered permission rule list the 2.x line carries on a
+	// session (muster #697), each `{action,effect,resource}`. Under the #575
+	// ruling's option A a create sends NO rule list, so a create answer holding
+	// any stored rules is refused (they are rules the configuration did not
+	// resolve), and a relaunch reads it back to confirm an empty update cleared
+	// it. Absent on a 1.x answer, which is "the runtime named no rules", never
+	// "the rules are empty".
+	Permissions []json.RawMessage `json:"permissions"`
 }
 
 // wireStatus is one entry of GET /session/status's response map — the

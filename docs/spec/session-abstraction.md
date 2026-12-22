@@ -478,7 +478,7 @@ SessionState {
   composerDigest? : string        // fingerprint of unsent composer text
   strandedDelivery? : boolean     // true only with waitingOn unsent-input: the unsent text is a message THIS driver delivered and reported queued, handed back by the runtime (#240)
   screenDigest?   : string        // fingerprint of the screen read — corroborates `keys` (§3); only from a driver declaring deliversRawKeys (§4.3)
-  quota?          : QuotaBlock    // the block of the credential THIS session runs on (muster #490): set when status is quota_blocked, and also with waiting_input when a usage-limit notice shares the screen with unsent composer text (#625) — the unsent text wins the status, the notice rides here
+  quota?          : QuotaBlock    // the block of the credential THIS session runs on (muster #490): set on any session whose credential is blocked — including one that is not itself refused, which is why status and this field can disagree (#622) — and also with waiting_input when a usage-limit notice shares the screen with unsent composer text (#625) — the unsent text wins the status, the notice rides here
   lastTurn?       : TurnEnd       // how the most recent turn ended, if the driver knows
   stalled?        : Stall         // status is `working` and nothing has been drawn for the whole stall bound (#391); only from a driver declaring observesStall (§4.3); absent = not judged stalled, never "healthy"
   turns?          : integer       // agent turns completed since the most recent prompt delivery (#111); 0 is a finding, absent means the driver could not count
@@ -561,7 +561,7 @@ Status =
   | "working"         // actively producing
   | "waiting_input"   // blocked on a human or caller
   | "idle"            // alive, finished, awaiting more work
-  | "quota_blocked"   // alive but refused by its provider
+  | "quota_blocked"   // alive but refused by its provider — THIS session, per its own record (#622); a session merely on a blocked credential keeps its own status and carries `quota`
   | "dead"            // process gone
   | "unknown"         // driver cannot determine — a real answer, not an error
 
@@ -575,6 +575,8 @@ QuotaBlock {
   since     : Timestamp   // when the refusal happened, per a driver able to say so; otherwise when this driver first saw the notice — evidence states which (#56)
   resetHint?: string      // the runtime's own words on when it lifts; display, never parse
   cause?    : "credential-refused"  // muster #614: absent = a usage limit. "credential-refused" = the runtime refused the credential itself (revoked or signed out), seen as a session on it standing on the "sign-in-required" prompt; no resetHint exists, and no wait lifts it
+  cutOffAt? : Timestamp   // muster #622: present only when THIS session was itself refused — the moment of its own refusal, which is what `status: quota_blocked` now turns on. Absent when the session merely runs on a blocked credential; absent too on a session refused but now working (#622 keeps the observed status)
+  lifted?   : boolean     // muster #622: true when this session is still cut off but the credential's account block has ended, so the annotation now says the account is serving again and only this session's refusal stands. Absent (false) while a block is in force, and always absent when there is no cut-off
 }
 
 TurnEnd {
@@ -937,8 +939,12 @@ Stall {
 > session whose screen announced the notice: an account-level block is
 > taken out of `quota_blocked` by a turn the account served after the
 > refusal in ANY session's record on the machine (#489), because the
-> account is what the block is about and a turn is positive proof of it, or
-> by a session observed working. "The account" is a CREDENTIAL (muster #490):
+> account is what the block is about and a turn is positive proof of it.
+> A session merely observed working does not take it out (#621): a spinner
+> is a turn that only just started, and a retry a still-refusing account
+> will fail looks the same — only where no record store exists does a turn
+> this driver saw begin after the refusal and then finish clean stand in
+> for the record. "The account" is a CREDENTIAL (muster #490):
 > evidence from a session started with another credential proves nothing about
 > this one and clears nothing. A notice on a screen that has not changed
 > since the account was last shown serving is that old refusal, so it does
@@ -946,6 +952,37 @@ Stall {
 > falls back to the time this driver first observed the notice — a real
 > fact, just not the one the field name promises — and `evidence` says so
 > explicitly rather than presenting one as the other.
+
+> **A credential being blocked and a session being refused are two facts, and
+> `status: quota_blocked` is the second (muster #622).** #621 settled the
+> account block; what it did not say is which of the sessions on that account
+> the runtime actually refused. Measured on the machine that prompted this:
+> 97 sessions read `quota_blocked` while 2 had a refusal in their record. So a
+> block is a CREDENTIAL's fact — listed in `sources[].quotas`, announced once on
+> `machine.quota`, and carried on every session on the credential as `quota` —
+> while `status: quota_blocked` is now a SESSION's own cut-off, true only while
+> that session's own record shows the newest entry is the refusal (or, where no
+> record store can be read, while its own screen still shows the notice). Every
+> other session on the blocked credential keeps the status its own screen shows
+> and carries the block as an annotation, so `quota` is no longer
+> implied by, and does not imply, `status: quota_blocked`. A client that read
+> per-session `quota_blocked` as "the account is blocked" reads `quota`
+> (`sources[].quotas`) instead — and must test `quota.lifted`, because a block is
+> in force only while `quota` is present and not lifted. **Do not send while a
+> block is in force; send to a `lifted` session, because that is how its cut-off
+> resumes.** While a block is in force, a session's `quota.since` and
+> `quota.resetHint` are the account block's (a cut-off session's own reset words
+> stand in only where a usage-limit block has none); once lifted, both are the
+> session's own. A cut-off ends on the same evidence the account
+> block does (#621) applied to this session's own record, plus one thing a
+> session has that the account does not: a **send** the caller submits to it,
+> whose start is a deliberate attempt at the account — the entry stops counting
+> at that moment, even though the send may yet fail. A session command
+> (`/rename`, `/remote-control`, `/clear`) or runtime syntax (`!cmd`, any other
+> slash command) is not that attempt and never ends an entry. When the account
+> block ends before the session's own refusal is answered, the session reads
+> `quota_blocked` still, with `quota.lifted` true — the account is serving
+> again, this session's entry is not yet cleared.
 
 > **`turns` is the liveness fact muster #111 asked for, and it answers
 > a question no other field here can.** A caller that dispatched a worker
@@ -1328,8 +1365,9 @@ in the machine's quotas with `cause: "credential-refused"` and `machine.quota`
 is sent. The block ends on exactly two conditions: a session that stood on the
 screen is now working (its retry left the screen into a turn), or the credential
 store's generation changed since the block began **and** a session on the
-credential was served. A session seen working, or a clean turn, does not end it
-alone, as it ends a usage limit. A screen a session has not left does not raise
+credential was served. Neither a session seen working nor a clean turn ends it
+alone — unlike a usage limit, which a clean turn ends and a session merely seen
+working no longer does (#621). A screen a session has not left does not raise
 the block again once it has ended.
 
 The question a session is blocked on, carried **on `SessionState`** so every
@@ -5272,8 +5310,13 @@ otherwise read `idle`. Only `idle` is rewritten: a session mid-turn, at a
 prompt, or holding unsent text has a more specific truth observed just now, and
 a remembered fact must not overwrite it.
 
-**It clears on evidence, not on a clock.** One session observed WORKING proves
-the account works. The scraped reset time is deliberately not used to expire it
+**It clears on evidence, not on a clock.** An ANSWER proves the account works —
+a turn the account served, recorded after the refusal, in any session's record
+on the credential (#621). A session merely observed WORKING is not that answer:
+a spinner is a turn that only just started, and a retry a still-refusing account
+will fail looks the same; where no record store exists, a turn this driver saw
+begin after the refusal and then finish clean stands in for the record. The
+scraped reset time is deliberately not used to expire it
 — a supervisor next door parsed the same line into `"Aug 10 at 12am
 (Asia/Tokyo)      /usage-"`, with the next widget glued on. That hint is worth
 showing a human and is not worth acting on, so it travels as a field a caller
@@ -5314,8 +5357,9 @@ after the limit lifts, because nobody types into a session that refused them, so
 nothing overwrites it. Measured on a working machine: two sessions reporting
 `quota_blocked` from expired notices while two others on that account worked. A
 session working NOW outranks a screen that has not changed since it was refused
-— the same divider as above, with the evidence in another pane instead of a
-lower line.
+— when no account-level block is in force to be that notice's reason; with one,
+only a turn the account served ends it (#621) — the same divider as above, with
+the evidence in another pane instead of a lower line.
 
 > **A rule about freshness needs a clock on both ends.** F54 asked how long the
 > condition outlives its evidence. It did not ask how long the evidence outlives
@@ -5615,6 +5659,40 @@ takes the bullet first).
 > how many rows it takes. Get every state onto a screen before recognising any of
 > them, and when reaching one has an external effect, find the seam that stops the
 > effect and leaves the screen — and test the seam before pressing the key.
+
+**F65 · The account was blocked; 97 sessions said *I* was.** #621 got the block
+right and applied it to every session on the credential — which is what an
+account-level fact should do — and then let each of those sessions report
+`quota_blocked`, the status that reads *this session cannot work*. Measured on
+the machine that prompted this:
+
+| | |
+|---|---|
+| sessions reading `quota_blocked` | **97** |
+| sessions with a refusal in their own record | **2** |
+| sessions the runtime had actually refused | **2** |
+
+The block was true 97 times. The refusal was true twice. A supervisor that read
+per-session `quota_blocked` as "this session is stuck" was wrong 95 times, and
+one that read it as "the account is blocked" was right — but got its answer 97
+times, from a field that says nothing about the account. **A fact about a whole
+credential does not become 97 facts about sessions by being copied onto each of
+them.** It becomes one fact with 97 readers.
+
+So the block stays the credential's — `sources[].quotas`, `machine.quota`, and a
+`quota` annotation on each session on it — and `status: quota_blocked` narrows to
+the session whose own record was refused. The annotation carries the two things a
+reader now needs to tell the cases apart: `quota.cutOffAt` present means *this
+session* was refused, and `quota.lifted` means the account recovered while this
+session's own entry stands. A client written for the old shape, which read
+`quota_blocked` for the account, reads `quota` and keeps working; the session
+status simply stops over-claiming.
+
+> **A fact that applies to many things is not many facts.** Copying an account's
+> state onto each session on it multiplies the report without adding information,
+> and turns one wrong read into as many wrong reads as there are sessions — 2
+> findings into 97. Keep the fact at the level it is true of, and let the thing
+> that is not itself in that state say so.
 
 ### The pattern worth naming
 

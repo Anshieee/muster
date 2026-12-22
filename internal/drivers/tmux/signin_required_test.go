@@ -143,8 +143,19 @@ func TestARefusedCredentialIsListedWithItsCause(t *testing.T) {
 				t.Errorf("the session on the screen reads %s", s.State.Status)
 			}
 		default:
-			if s.State.Status != fleet.StatusQuotaBlocked || s.State.Quota == nil || s.State.Quota.Cause != fleet.QuotaCauseCredentialRefused {
-				t.Errorf("%s reads %s %+v, want quota_blocked with the refused cause", s.ID, s.State.Status, s.State.Quota)
+			// #622: an account's refusal is not a session's status. Only the
+			// session standing on the refused screen reads its own prompt; a
+			// session that merely shares the credential keeps the status its
+			// own screen showed and carries the block beside it.
+			if s.State.Status != fleet.StatusIdle {
+				t.Errorf("%s reads %s, want idle with the block beside it", s.ID, s.State.Status)
+			}
+			if s.State.Quota == nil || s.State.Quota.Cause != fleet.QuotaCauseCredentialRefused {
+				t.Errorf("%s quota = %+v, want the refused cause", s.ID, s.State.Quota)
+			}
+			if s.State.Quota != nil && s.State.Quota.CutOffAt != nil {
+				t.Errorf("%s carries cutOffAt %v; a refused credential is not that session's own cut-off",
+					s.ID, s.State.Quota.CutOffAt)
 			}
 		}
 	}
