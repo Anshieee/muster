@@ -214,12 +214,33 @@ func TestCreate_DeliversTheSessionTokenFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading the token file: %v", err)
 	}
-	id, ok := s.Lookup(strings.TrimSpace(string(tok)))
+	token := strings.TrimSpace(string(tok))
+	id, ok := s.Lookup(token)
 	if !ok {
 		t.Fatal("the token in the delivered file does not look up")
 	}
 	if id.Runtime != DefaultRuntime || id.ID != sess.ID {
 		t.Fatalf("the token looks up as %+v, want %s/%s", id, DefaultRuntime, sess.ID)
+	}
+
+	// The credential reaches the session through the staged FILE, never on the
+	// multiplexer's command line: an argument is visible to every process on the
+	// machine. A create really ran the multiplexer — asserted first, so an empty
+	// call list cannot pass this by having nothing to look at — and none of the
+	// arguments the driver handed it carries the token.
+	ranNewSession := false
+	for _, call := range f.calls {
+		if len(call) > 0 && call[0] == "new-session" {
+			ranNewSession = true
+		}
+		for _, arg := range call {
+			if strings.Contains(arg, token) {
+				t.Fatalf("a multiplexer argument carries the session's token: %q", arg)
+			}
+		}
+	}
+	if !ranNewSession {
+		t.Fatal("no new-session call was recorded; the argument scan would prove nothing")
 	}
 
 	// Delivery is through the file, not the spec: the caller's env is untouched.
@@ -309,44 +330,107 @@ func TestCreate_ReplayMintsNothing(t *testing.T) {
 
 // A duplicate requested name is resolved to a numbered one, and each credential
 // is bound to the name its own session actually carries — the earlier holder of
-// the requested name keeps its own, and the newcomer is not handed it.
+// the requested name keeps its own, and the newcomer is not handed it. The pair
+// of cases below differ in whether the newcomer starts: one resolves to the SAME
+// name and fails, one is numbered and lives. Either way the winner keeps its own.
 func TestCreate_DuplicateNameLeavesTheWinnersCredential(t *testing.T) {
-	st, s := credentialStoreForTest(t)
-	f := twoSessions()
-	d := New("testbox",
-		withExec(f.exec),
-		withNonce(func() string { return testNonce }),
-		WithState(st),
-		WithSessionCredentials(s),
-	)
-	spec := fleet.SessionSpec{Cwd: "/w", Name: "n"}
-	first, err := d.Create(context.Background(), testCaller, "k1", spec)
-	if err != nil {
-		t.Fatalf("first create: %v", err)
-	}
-	if first.ID != "n" {
-		t.Fatalf("first create resolved to %q, want %q", first.ID, "n")
-	}
-	// The requested name is taken now, so the next create must be numbered.
-	f.addSession(fakeSession{name: "n", paneID: "%n", cwd: "/w", pid: 901,
-		created: 1785760000, title: "2_1_220"}, idleFixtureFor("n"))
-	second, err := d.Create(context.Background(), testCaller, "k2", spec)
-	if err != nil {
-		t.Fatalf("second create: %v", err)
-	}
-	if second.ID != "n-2" {
-		t.Fatalf("a duplicate name resolved to %q, want %q", second.ID, "n-2")
-	}
-
-	owners := tokenOwners(t, st, s)
-	if len(owners) != 2 {
-		t.Fatalf("token owners = %v, want exactly the two sessions", owners)
-	}
-	for _, want := range []string{"n", "n-2"} {
-		if !containsString(owners, want) {
-			t.Errorf("no token file looks up as %q: %v", want, owners)
+	// The losing create resolves to the name the winner already carries (the
+	// winner is not live in the fake, so the name is free to resolve to again),
+	// mints and binds its own credential — and then the multiplexer refuses to
+	// start it. Its minted credential must go, and the winner's must remain,
+	// still bound to "n".
+	t.Run("a failed duplicate create leaves the winner's", func(t *testing.T) {
+		st, s := credentialStoreForTest(t)
+		f := twoSessions()
+		d := New("testbox",
+			withExec(f.exec),
+			withNonce(func() string { return testNonce }),
+			WithState(st),
+			WithSessionCredentials(s),
+		)
+		spec := fleet.SessionSpec{Cwd: "/w", Name: "n"}
+		first, err := d.Create(context.Background(), testCaller, "k1", spec)
+		if err != nil {
+			t.Fatalf("first create: %v", err)
 		}
-	}
+		if first.ID != "n" {
+			t.Fatalf("first create resolved to %q, want %q", first.ID, "n")
+		}
+		winnerPath := s.PathFor(DefaultRuntime, "n")
+		if winnerPath == "" {
+			t.Fatal("the winning create left no credential record for n")
+		}
+		winnerRaw, err := os.ReadFile(winnerPath)
+		if err != nil {
+			t.Fatalf("reading the winner's token file: %v", err)
+		}
+		winnerToken := strings.TrimSpace(string(winnerRaw))
+
+		// The winner is deliberately NOT added to the fake's sessions, so this
+		// next create resolves to the same "n" and then fails at new-session.
+		f.failCreate = true
+		if _, err := d.Create(context.Background(), testCaller, "k2", spec); err == nil {
+			t.Fatal("a duplicate create whose start failed returned no error")
+		}
+
+		if n := tokenFilesForTest(t, st); n != 1 {
+			t.Fatalf("token files = %d, want 1: a failed duplicate must leave only the winner's", n)
+		}
+		if got := s.PathFor(DefaultRuntime, "n"); got != winnerPath {
+			t.Fatalf("the credential for n is now %q, want the winner's %q", got, winnerPath)
+		}
+		if owners := tokenOwners(t, st, s); len(owners) != 1 || owners[0] != "n" {
+			t.Fatalf("token owners = %v, want only the winning session %q", owners, "n")
+		}
+		raw, err := os.ReadFile(winnerPath)
+		if err != nil {
+			t.Fatalf("the winner's token file did not survive the failed duplicate: %v", err)
+		}
+		if got := strings.TrimSpace(string(raw)); got != winnerToken {
+			t.Fatal("the surviving token file is not the one the winning create wrote")
+		}
+	})
+
+	// The newcomer starts, is numbered because the name is taken, and keeps its
+	// own credential beside the winner's.
+	t.Run("a numbered newcomer keeps its own", func(t *testing.T) {
+		st, s := credentialStoreForTest(t)
+		f := twoSessions()
+		d := New("testbox",
+			withExec(f.exec),
+			withNonce(func() string { return testNonce }),
+			WithState(st),
+			WithSessionCredentials(s),
+		)
+		spec := fleet.SessionSpec{Cwd: "/w", Name: "n"}
+		first, err := d.Create(context.Background(), testCaller, "k1", spec)
+		if err != nil {
+			t.Fatalf("first create: %v", err)
+		}
+		if first.ID != "n" {
+			t.Fatalf("first create resolved to %q, want %q", first.ID, "n")
+		}
+		// The requested name is taken now, so the next create must be numbered.
+		f.addSession(fakeSession{name: "n", paneID: "%n", cwd: "/w", pid: 901,
+			created: 1785760000, title: "2_1_220"}, idleFixtureFor("n"))
+		second, err := d.Create(context.Background(), testCaller, "k2", spec)
+		if err != nil {
+			t.Fatalf("second create: %v", err)
+		}
+		if second.ID != "n-2" {
+			t.Fatalf("a duplicate name resolved to %q, want %q", second.ID, "n-2")
+		}
+
+		owners := tokenOwners(t, st, s)
+		if len(owners) != 2 {
+			t.Fatalf("token owners = %v, want exactly the two sessions", owners)
+		}
+		for _, want := range []string{"n", "n-2"} {
+			if !containsString(owners, want) {
+				t.Errorf("no token file looks up as %q: %v", want, owners)
+			}
+		}
+	})
 }
 
 // tokenOwners returns the session id every token file under the store's token

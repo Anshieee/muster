@@ -13,6 +13,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/privfs"
+	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/state"
 )
@@ -147,53 +148,160 @@ func TestCreate_FailedStartLeavesNoCredential(t *testing.T) {
 // A relaunched session keeps the credential it was created with: the store still
 // holds a record for its id, so the process started in its place is handed the SAME
 // token file — across a service restart, which is exactly when nothing else of the
-// create survives.
+// create survives. The same holds whenever the driver starts the session's process
+// again without re-creating the session: a park and its next input, a restart that
+// left the session unknown and a revive, and — for a sandboxed session — the record
+// it leaves behind, which must never gain the token's path.
 func TestRelaunchKeepsTheSessionCredential(t *testing.T) {
-	dir := t.TempDir()
-	st1, err := state.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s1, err := sessioncred.Open(st1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d1 := newStateDriver(t, dir, WithSessionCredentials(s1))
-	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Name: "survivor"})
-	tokenPath := inside(t, d1, sess.ID).vars()[sessioncred.EnvName]
-	if tokenPath == "" {
-		t.Fatalf("the created session has no %s", sessioncred.EnvName)
-	}
-	if err := d1.Shutdown(); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("a service restart", func(t *testing.T) {
+		dir := t.TempDir()
+		st1, err := state.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1, err := sessioncred.Open(st1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d1 := newStateDriver(t, dir, WithSessionCredentials(s1))
+		sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Name: "survivor"})
+		tokenPath := inside(t, d1, sess.ID).vars()[sessioncred.EnvName]
+		if tokenPath == "" {
+			t.Fatalf("the created session has no %s", sessioncred.EnvName)
+		}
+		if err := d1.Shutdown(); err != nil {
+			t.Fatal(err)
+		}
 
-	// The restart reloads the credential store from the same directory.
-	st2, err := state.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s2, err := sessioncred.Open(st2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d2 := newStateDriver(t, dir, WithSessionCredentials(s2))
-	t.Cleanup(func() { _ = d2.Shutdown() })
-	if _, ok := listed(t, d2)[sess.ID]; !ok {
-		t.Fatalf("the session is not listed after the restart")
-	}
-	after := inside(t, d2, sess.ID).vars()
-	if got := after[sessioncred.EnvName]; got != tokenPath {
-		t.Fatalf("a relaunched session's %s = %q, want the created file %q", sessioncred.EnvName, got, tokenPath)
-	}
-	raw, err := os.ReadFile(tokenPath)
-	if err != nil {
-		t.Fatalf("the token file did not survive the restart: %v", err)
-	}
-	id, ok := s2.Lookup(strings.TrimSpace(string(raw)))
-	if !ok || id.ID != sess.ID {
-		t.Fatalf("the token looks up as %+v (ok=%v), want the relaunched session %s", id, ok, sess.ID)
-	}
+		// The restart reloads the credential store from the same directory.
+		st2, err := state.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := sessioncred.Open(st2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2 := newStateDriver(t, dir, WithSessionCredentials(s2))
+		t.Cleanup(func() { _ = d2.Shutdown() })
+		if _, ok := listed(t, d2)[sess.ID]; !ok {
+			t.Fatalf("the session is not listed after the restart")
+		}
+		after := inside(t, d2, sess.ID).vars()
+		if got := after[sessioncred.EnvName]; got != tokenPath {
+			t.Fatalf("a relaunched session's %s = %q, want the created file %q", sessioncred.EnvName, got, tokenPath)
+		}
+		raw, err := os.ReadFile(tokenPath)
+		if err != nil {
+			t.Fatalf("the token file did not survive the restart: %v", err)
+		}
+		id, ok := s2.Lookup(strings.TrimSpace(string(raw)))
+		if !ok || id.ID != sess.ID {
+			t.Fatalf("the token looks up as %+v (ok=%v), want the relaunched session %s", id, ok, sess.ID)
+		}
+	})
+
+	// A park stops the session's server; the next input starts it again on a NEW
+	// process (park_test.go's model). The credential survives that, because the
+	// session was never re-created, and the new process is handed the SAME file.
+	t.Run("a park and its next input", func(t *testing.T) {
+		_, s := credentialStoreForTest(t)
+		d, clock, _, _ := newParkDriver(t, WithSessionCredentials(s))
+		sess := mustCreate(t, d, "k1", fleet.SessionSpec{Name: "parker"})
+		before := inside(t, d, sess.ID).vars()[sessioncred.EnvName]
+		if before == "" {
+			t.Fatalf("the created session has no %s", sessioncred.EnvName)
+		}
+		parkSession(t, d, clock, sess.ID)
+
+		if _, err := sendText(t, d, sess.SessionRef, "wake up"); err != nil {
+			t.Fatalf("Send to a parked session: %v", err)
+		}
+		after := inside(t, d, sess.ID).vars()[sessioncred.EnvName]
+		if after != before {
+			t.Fatalf("an unparked session's %s = %q, want the created file %q", sessioncred.EnvName, after, before)
+		}
+	})
+
+	// A restart that could not reach a session's runtime leaves it "needs
+	// re-creation"; the caller brings it back with Revive, which starts a fresh
+	// process (leftUnknown/reviveWith). That process, too, is handed the file the
+	// create minted, which the shared store still holds.
+	t.Run("a revive", func(t *testing.T) {
+		_, s := credentialStoreForTest(t)
+		d2, sess := leftUnknown(t, t.TempDir(), fleet.SessionSpec{Env: map[string]string{"MODEL_KEY": "v"}}, nil, WithSessionCredentials(s))
+		want := s.PathFor(DefaultRuntime, sess.ID)
+		if want == "" {
+			t.Fatalf("the created session left no credential record for %s", sess.ID)
+		}
+		if _, err := reviveWith(d2, sess, map[string]string{"MODEL_KEY": "v"}); err != nil {
+			t.Fatalf("Revive: %v", err)
+		}
+		if got := inside(t, d2, sess.ID).vars()[sessioncred.EnvName]; got != want {
+			t.Fatalf("a revived session's %s = %q, want the created file %q", sessioncred.EnvName, got, want)
+		}
+	})
+
+	// The other half of the driver's sandbox grant (launch.go): the path is added
+	// to a COPY of the sandbox the create asked for, so the record — which keeps
+	// the caller's own spec.Sandbox and its own environment names — never gains it.
+	// The process itself really is handed the path, so the absence below is the
+	// record's doing and not a create that minted nothing.
+	t.Run("a sandboxed session's record", func(t *testing.T) {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev := sandbox.Launcher()
+		sandbox.SetLauncher(exe)
+		t.Cleanup(func() { sandbox.SetLauncher(prev) })
+
+		dir := t.TempDir()
+		_, s := credentialStoreForTest(t)
+		d := newStateDriver(t, dir, WithSessionCredentials(s))
+		t.Cleanup(func() { _ = d.Shutdown() })
+		requireSandboxHost(t, d)
+
+		cwd, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A grant the create really has to carry, so the record's read paths are
+		// not empty by accident: exactly the caller's, and never the token's.
+		grant, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb := fleet.SandboxSpec{ReadPaths: []fleet.AbsolutePath{fleet.AbsolutePath(grant)}}
+		sess := mustCreate(t, d, "k-sbx", fleet.SessionSpec{
+			Cwd:     fleet.AbsolutePath(cwd),
+			Sandbox: &sb,
+			Env:     map[string]string{"MODEL_KEY": "v"},
+		})
+		tokenPath := inside(t, d, sess.ID).vars()[sessioncred.EnvName]
+		if tokenPath == "" {
+			t.Fatalf("the sandboxed session was handed no %s", sessioncred.EnvName)
+		}
+
+		rec := parkedRecordOf(t, dir, sess.ID)
+		if !containsString(rec.EnvNames, "MODEL_KEY") {
+			t.Errorf("the record lost the caller's own environment names: %v", rec.EnvNames)
+		}
+		if containsString(rec.EnvNames, sessioncred.EnvName) {
+			t.Errorf("the record names %s among the caller's environment names: %v", sessioncred.EnvName, rec.EnvNames)
+		}
+		if rec.Sandbox == nil {
+			t.Fatal("the record of a sandboxed session states no sandbox, so its read paths cannot be checked")
+		}
+		if len(rec.Sandbox.ReadPaths) != 1 || rec.Sandbox.ReadPaths[0] != fleet.AbsolutePath(grant) {
+			t.Errorf("the record's sandbox read paths = %v, want the caller's own [%s]", rec.Sandbox.ReadPaths, grant)
+		}
+		for _, p := range rec.Sandbox.ReadPaths {
+			if string(p) == tokenPath {
+				t.Errorf("the record's sandbox holds the token path %q; the grant belongs to a copy, not the caller's spec", tokenPath)
+			}
+		}
+	})
 }
 
 // The catalog probe starts a runtime of its own to read the model list at
