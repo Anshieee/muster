@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -73,6 +74,45 @@ func TestEnvKeysTableShape(t *testing.T) {
 	}
 	if !sort.StringsAreSorted(names) {
 		t.Errorf("envkeys.go is not sorted by name: %v", names)
+	}
+}
+
+// TestRetiredKeyWarnings is issue #677's done-when at the unit: with a retired
+// key set, start-up renders one line naming the key, the release that stopped
+// reading it and the issue that retired it, and never its value; with nothing
+// set (the intended state) there is nothing to log. It walks the table, so a key
+// moved to envRetired is covered without another test.
+func TestRetiredKeyWarnings(t *testing.T) {
+	if got := retiredKeyWarnings(func(string) string { return "" }); len(got) != 0 {
+		t.Fatalf("an environment with no retired key set warned %q, want silence", got)
+	}
+
+	for _, k := range envKeys {
+		if k.Class != envRetired {
+			continue
+		}
+		const value = "must-not-be-echoed"
+		got := retiredKeyWarnings(func(name string) string {
+			if name == k.Name {
+				return value
+			}
+			return ""
+		})
+		if len(got) != 1 {
+			t.Fatalf("%s set produced %d line(s) %q, want exactly one", k.Name, len(got), got)
+		}
+		line := got[0]
+		for _, want := range []string{"muster: ", k.Name, "is set but ignored since " + k.Since, "remove it from the unit"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s warning must mention %q: %s", k.Name, want, line)
+			}
+		}
+		if k.Issue != 0 && !strings.Contains(line, fmt.Sprintf("(#%d)", k.Issue)) {
+			t.Errorf("%s warning must name the issue that retired it (#%d): %s", k.Name, k.Issue, line)
+		}
+		if strings.Contains(line, value) {
+			t.Errorf("%s warning echoes the value: %s", k.Name, line)
+		}
 	}
 }
 
