@@ -144,6 +144,12 @@ func (s *Service) carryResumeLaunch(r *http.Request, machine fleet.MachineId, rt
 		Conversation: firstNonEmpty(body.Resume, body.ConversationId),
 		// What this launch gave the session in configuration, for the next resume (#392).
 		IsolateConfiguration: body.IsolateConfiguration,
+		// How this create launched the session, for a relaunch that starts it the
+		// same way (#713). The machine's sandbox and package-cache policies have
+		// already run by the time this is called (http.go), so this records the
+		// sandbox the create ended up with and flags a policy that may have
+		// decided it.
+		Recipe: s.recipeFor(rt, body),
 	}
 	out.facts = launch
 	return out, nil
