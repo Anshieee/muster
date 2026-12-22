@@ -837,9 +837,9 @@ func TestIntegration_OperatorAgentsMeetAProjectAgentOfTheSameName(t *testing.T) 
 // a file dropped under .opencode/plugin/, and a path listed under `plugin` in the
 // project's opencode.json. The pre-approved session is the subject, and both
 // markers present is already direct evidence that both plugins ran. There is no
-// ordinary-session control: an ordinary session in a project with a plugin was
-// measured not to start on this runtime at all (muster #692 rework), so a control
-// that needs one cannot pass, and the pre-approved run needs none.
+// ordinary-session control: an ordinary session in such a project does not
+// reliably become ready within the driver's budget (#722), so a control that needs
+// one cannot be relied on, and the pre-approved run needs none.
 func TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut(t *testing.T) {
 	requireOpencodeIntegration(t)
 

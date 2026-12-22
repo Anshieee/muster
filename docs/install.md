@@ -858,9 +858,9 @@ no `--pure` and instead starts a pre-approved session with the project's own
 configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG=1`), which does keep a
 project's plugins out (docs/adr/575).
 
-So a pre-approved session is not a way to keep a project's plugin from running.
-Start the session somewhere that has no such plugin, or do not pre-approve it, if
-that matters.
+So on the 1.x line neither pre-approval nor its absence keeps a project's plugin
+out: an ordinary session runs it too, before any permission ask. The way to avoid
+it is to start the session in a project that has no such plugin.
 
 ### The runtime's file watcher is off
 

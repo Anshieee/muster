@@ -354,7 +354,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		cleanup()
 		return nil, d.invalidStart(err)
 	}
-	// muster #283: a pre-approved (bypass) session must not run a plugin the
+	// muster #283: a pre-approved (bypass) session should not run a plugin the
 	// project it works in names — a plugin loads with every tool already
 	// approved. Which line keeps that out, and how, is the wire's own decision
 	// (permission.go): the 2.x line (no --pure flag) disables the project's own
