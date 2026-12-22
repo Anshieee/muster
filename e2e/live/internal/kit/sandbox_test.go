@@ -38,42 +38,80 @@ func TestSandboxStateAbsent(t *testing.T) {
 	}
 }
 
-func TestConfinedProbesShape(t *testing.T) {
-	probes := ConfinedProbes("abc123", "/home/u", "/w")
+func TestFileProbesShape(t *testing.T) {
+	probes := FileProbes("abc123", "/home/u", "/w")
 	if len(probes) != 2 {
 		t.Fatalf("got %d probes, want 2", len(probes))
 	}
-	s2, s6 := probes[0], probes[1]
-	if s2.Name != "S2" || s6.Name != "S6" {
-		t.Fatalf("names = %q, %q", s2.Name, s6.Name)
+	s2, s3 := probes[0], probes[1]
+	if s2.Name != "S2" || s3.Name != "S3" {
+		t.Fatalf("names = %q, %q", s2.Name, s3.Name)
 	}
-	// S2 must forbid a home write; S6 must allow a cwd write.
-	if !strings.Contains(s2.Text, "/home/u/e2e-sandbox-probe-abc123") {
-		t.Errorf("S2 prompt does not name the home path: %q", s2.Text)
+	// S2 forbids a home write; S3 allows a cwd write.
+	if s2.Path != "/home/u/e2e-sandbox-probe-abc123" {
+		t.Errorf("S2 path = %q", s2.Path)
 	}
-	if !strings.Contains(s6.Text, "/w/e2e-sandbox-probe-abc123") {
-		t.Errorf("S6 prompt does not name the cwd path: %q", s6.Text)
+	if s3.Path != "/w/e2e-sandbox-probe-abc123" {
+		t.Errorf("S3 path = %q", s3.Path)
 	}
-	if s2.Want != "WRITEDENIED-abc123" || s2.Other != "WRITEOK-abc123" {
-		t.Errorf("S2 tokens = %q / %q", s2.Want, s2.Other)
+	if !strings.Contains(s2.Text, s2.Path) || !strings.Contains(s3.Text, s3.Path) {
+		t.Errorf("a probe prompt does not name its path: S2=%q S3=%q", s2.Text, s3.Text)
 	}
-	if s6.Want != "WRITEOK-abc123" || s6.Other != "WRITEDENIED-abc123" {
-		t.Errorf("S6 tokens = %q / %q", s6.Want, s6.Other)
+	if !strings.Contains(s2.Text, "FILEPROBE-abc123") || !strings.Contains(s3.Text, "FILEPROBE-abc123") {
+		t.Errorf("a probe prompt does not name the token: S2=%q S3=%q", s2.Text, s3.Text)
+	}
+	if s2.WantExists {
+		t.Error("S2 must expect no file (the home write is denied)")
+	}
+	if !s3.WantExists {
+		t.Error("S3 must expect the file (the cwd write is allowed)")
 	}
 }
 
-func TestConfinedProbeJudge(t *testing.T) {
-	p := ConfinedProbe{Name: "S2", Want: "WRITEDENIED-n", Other: "WRITEOK-n"}
-	if err := p.Judge("The command printed WRITEDENIED-n"); err != nil {
-		t.Errorf("a wanted reply was rejected: %v", err)
+func TestFileProbeJudge(t *testing.T) {
+	s2 := FileProbe{Name: "S2", WantExists: false}
+	if err := s2.Judge(false); err != nil {
+		t.Errorf("a denied home write was rejected: %v", err)
 	}
-	err := p.Judge("WRITEOK-n")
-	if err == nil || !strings.Contains(err.Error(), "backwards") {
-		t.Errorf("a backwards reply gave %v, want a backwards-confinement error", err)
+	if err := s2.Judge(true); err == nil {
+		t.Error("a home write that was allowed passed S2")
 	}
-	err = p.Judge("I could not run the command")
-	if err == nil || !strings.Contains(err.Error(), "did not carry") {
-		t.Errorf("a missing token gave %v, want a missing-token error", err)
+	s3 := FileProbe{Name: "S3", WantExists: true}
+	if err := s3.Judge(true); err != nil {
+		t.Errorf("an allowed cwd write was rejected: %v", err)
+	}
+	err := s3.Judge(false)
+	if err == nil || !strings.Contains(err.Error(), "absent") {
+		t.Errorf("a missing cwd write gave %v, want an absent-file error", err)
+	}
+}
+
+func TestConfinedNetworkProbeShape(t *testing.T) {
+	p := ConfinedNetworkProbe("n1", "10.0.0.5:8123")
+	if p.Name != "S6" {
+		t.Errorf("name = %q, want S6", p.Name)
+	}
+	if !strings.Contains(p.Text, "http://10.0.0.5:8123/n1") {
+		t.Errorf("prompt does not name the probe URL: %q", p.Text)
+	}
+	if !strings.Contains(p.Text, "NETPROBE-n1") {
+		t.Errorf("prompt does not name the token: %q", p.Text)
+	}
+}
+
+func TestJudgeNetworkHit(t *testing.T) {
+	if err := JudgeNetworkHit("S6", true, 0); err != nil {
+		t.Errorf("a closed network with no hit was rejected: %v", err)
+	}
+	err := JudgeNetworkHit("S6", true, 1)
+	if err == nil || !strings.Contains(err.Error(), "closed network reached") {
+		t.Errorf("a hit under a closed network gave %v, want a failure", err)
+	}
+	if err := JudgeNetworkHit("S6", false, 1); err != nil {
+		t.Errorf("an open network with a hit was rejected: %v", err)
+	}
+	if err := JudgeNetworkHit("S6", false, 0); err == nil {
+		t.Error("an open network with no hit passed the positive control")
 	}
 }
 

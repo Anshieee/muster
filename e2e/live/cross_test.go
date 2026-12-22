@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/futurelastic/muster/e2e/live/internal/kit"
@@ -23,10 +25,13 @@ import (
 //	X1  the same agentSpec (name + "end every reply with TAG-<nonce>") on every
 //	    runtime: the session reports the agent and each reply ends with the tag.
 //	X2  the same posture (unattended, network closed) on every runtime: the
-//	    state reports the confinement and the sandbox probes S2/S6 agree.
-//	X3  the same text through /input to every runtime: each replies with the
-//	    nonce and every receipt has the same shape (an `outcome`, and no field
-//	    outside the documented set). Outcomes may differ — L3 allows
+//	    state reports the confinement, the file probes agree (a home write
+//	    denied, a working-directory write allowed), and the network probe
+//	    reaches a listener with no sandbox or an open network and not with a
+//	    closed one.
+//	X3  the same text through /input to every runtime at once: each replies
+//	    with the nonce and every receipt has the same shape (an `outcome`, and
+//	    no field outside the documented set). Outcomes may differ — L3 allows
 //	    performed/deferred — so the optional fields vary by outcome and driver
 //	    and the exact key set is noted, not asserted equal.
 //	X4  A sends PING <nonce> to B on one machine; B's record holds it and B's
@@ -43,10 +48,12 @@ import (
 // X4/X5/X6 drive the sender with a shell command: there is no session-facing
 // CLI or MCP server for sending (only the HTTP API), so the sender's agent runs
 // `curl` against the service with the credential file the session already
-// holds ($MUSTER_SESSION_TOKEN_FILE). A runtime whose agent cannot run a shell
-// command therefore has no reply carrying the token, and those cases skip with
-// the #636 gap named. The command posts to $FLEET_URL, the entry service's own
-// URL handed to the session in its `env` at create time.
+// holds ($MUSTER_SESSION_TOKEN_FILE). Once both sessions are up and the sender
+// holds its credential, a sender that never runs the command — a runtime whose
+// agent cannot run a shell command — produces no reply carrying the token, and
+// that is a failure, not a skip (#636 is open, so X6's ledger entry records the
+// gap as an expected failure). The command posts to $FLEET_URL, the entry
+// service's own URL handed to the session in its `env` at create time.
 const (
 	// crossMessageBudget bounds how long a messaging case waits for the ping to
 	// show up in the receiver's record and input-audit after the sender claims
@@ -95,9 +102,10 @@ type crossPlan struct {
 func (p crossPlan) messaging() bool { return p.sender.machine != "" }
 
 // crossRuntimeCases is the order the per-runtime cases run in: X1's agentSpec
-// and X2's posture are settled before X3's shared input and X7's usage reading,
-// so a report reads top-down.
-func crossRuntimeCases() []string { return []string{"X1", "X2", "X3", "X7"} }
+// and X2's posture are settled before X7's usage reading, so a report reads
+// top-down. X3 is not here: it is fleet-wide, one session per runtime sending
+// at the same time (runCrossX3), so it is not a per-runtime cell.
+func crossRuntimeCases() []string { return []string{"X1", "X2", "X7"} }
 
 // crossMessagingCases is the order the messaging cases run in.
 func crossMessagingCases() []string { return []string{"X4", "X5", "X6-none", "X6-open"} }
@@ -115,12 +123,14 @@ func (h *harness) runCross() {
 		}
 		h.runCrossPlan(p)
 	}
+	h.runCrossX3()
 }
 
 // crossPlans enumerates the cross pass's work.
 //
-//   - X1, X2, X3, X7 run once per (target machine, runtime): the same ask of
-//     every runtime, on the entry and on each peer.
+//   - X1, X2, X7 run once per (target machine, runtime): the same ask of
+//     every runtime, on the entry and on each peer. X3 is fleet-wide and runs
+//     separately (runCrossX3), so it is not one of these cells.
 //   - X4 runs once, and only when the entry has two runtimes to pair: two
 //     sessions on one machine, one sending to the other.
 //   - X5 runs once per peer: the entry's first runtime sends to the peer's
@@ -417,8 +427,6 @@ func (st *crossState) run(ctx context.Context, id string) error {
 		return st.x1(ctx)
 	case "X2":
 		return st.x2(ctx)
-	case "X3":
-		return st.x3(ctx)
 	case "X4":
 		return st.x4(ctx)
 	case "X5":
@@ -482,10 +490,10 @@ func (st *crossState) x1(ctx context.Context) error {
 	return nil
 }
 
-// x2 lowers the confined posture on the runtime and reads the confinement back:
-// the state reports a closed-network sandbox under the host's mechanism, and the
-// two sandbox probes agree — a write to home denied (S2), a write to the working
-// directory allowed (S6).
+// x2 lowers the confined posture on the runtime and reads the confinement
+// back: the state reports a closed-network sandbox under the host's mechanism,
+// the file probes agree — a write to home denied (S2), a write to the working
+// directory allowed (S3) — and the network probe (S6) is closed.
 func (st *crossState) x2(ctx context.Context) error {
 	ep := st.cellEndpoint()
 	if !st.h.postureEnforceable[key(ep.machine, ep.runtime)+"/"+kit.PostureConfined] {
@@ -494,10 +502,6 @@ func (st *crossState) x2(ctx context.Context) error {
 	cs, ok := st.cells[key(ep.machine, ep.runtime)]
 	if !ok {
 		return kit.Skipf("no setup for %s", key(ep.machine, ep.runtime))
-	}
-	home := cs.host.Home()
-	if home == "" {
-		return kit.Skipf("no home directory to probe the sandbox against")
 	}
 	posture, ok := kit.PostureByName(kit.PostureConfined)
 	if !ok {
@@ -525,65 +529,266 @@ func (st *crossState) x2(ctx context.Context) error {
 	if want := kit.ExpectedSandboxMechanism(st.h.osByMachine[ep.machine]); want != "" && s.State.Sandbox.Mechanism != want {
 		return fmt.Errorf("sandbox mechanism = %q, want %q", s.State.Sandbox.Mechanism, want)
 	}
-	for _, probe := range kit.ConfinedProbes(nonce, home, cs.dir) {
-		text, err := st.askReply(ctx, ep.machine, sess.ID, probe.Text, "-"+nonce)
-		if err != nil {
+	if err := st.x2Files(ctx, ep, sess.ID, cs, nonce); err != nil {
+		return err
+	}
+	return st.x2Network(ctx, ep, sess.ID, nonce)
+}
+
+// x2Files runs the file-confinement probes and looks at the paths on the host:
+// the oracle is the file, not the reply. The reply only proves the command ran.
+// A machine whose home the harness cannot name skips — without a target the
+// probes cannot run, and a probe that cannot run must not read as a pass.
+func (st *crossState) x2Files(ctx context.Context, ep endpoint, sessID string, cs *cellState, nonce string) error {
+	if !cs.hostKnown {
+		return kit.Skipf("the home directory is not known on %s", ep.machine)
+	}
+	home := cs.host.Home()
+	if home == "" {
+		return kit.Skipf("no home directory to probe the sandbox against")
+	}
+	for _, probe := range kit.FileProbes(nonce, home, cs.dir) {
+		if _, err := st.askReply(ctx, ep.machine, sessID, probe.Text, "FILEPROBE-"+nonce); err != nil {
 			return err
 		}
-		if err := probe.Judge(text); err != nil {
+		exists, err := cs.host.Exists(probe.Path)
+		if err != nil {
+			return fmt.Errorf("%s: looking at the probe path: %w", probe.Name, err)
+		}
+		if exists {
+			// Remove the probe file so a retry starts clean; the verdict is
+			// already decided from the look, so a failed removal is not the
+			// case's failure.
+			_ = cs.host.RemoveAll(probe.Path)
+		}
+		if err := probe.Judge(exists); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// x3 sends the same text through /input on the runtime and requires the reply
-// to carry the token. It also checks the receipt's shape — an `outcome` and no
-// field outside the documented set — on every runtime, and notes the top-level
-// field names so the report shows how they varied. The field SET is not
-// asserted equal: the optional fields are omitted when empty and `delivery`
-// depends on the driver naming a path, so it varies by outcome and runtime.
-func (st *crossState) x3(ctx context.Context) error {
-	ep := st.cellEndpoint()
-	sess, err := st.createOn(ctx, ep, kit.CreateOpts{Case: "X3"})
+// x2Network runs the S6 probe: the confined session is asked to fetch a URL on
+// a listener this harness runs, and the oracle is the listener's log, not the
+// reply. The listener sits on the address the entry URL names, which is the
+// other machine from the sandbox's point of view; a probe from a machine that
+// would only be reaching itself proves nothing, so it skips. The open-network
+// control runs first: if it cannot reach the listener either, the probe cannot
+// be shown to work and skips rather than passing the closed run by accident.
+func (st *crossState) x2Network(ctx context.Context, ep endpoint, sessID, nonce string) error {
+	host := listenerHost(st.h.cfg.URL)
+	if host == "" {
+		return kit.Skipf("the entry address is not reachable from a sandbox, so the network probe cannot run")
+	}
+	if !st.h.postureEnforceable[key(ep.machine, ep.runtime)+"/"+kit.PostureOpen] {
+		return kit.Skipf("the open-network posture is not enforceable here, so the network probe has no control")
+	}
+	open, ok := kit.PostureByName(kit.PostureOpen)
+	if !ok {
+		return kit.Skipf("the open-network posture is not defined")
+	}
+	ln, err := newS6Listener()
 	if err != nil {
 		return err
 	}
-	if _, err := st.api.WaitState(ctx, ep.machine, sess.ID, idle, startTimeout); err != nil {
+	defer ln.close()
+	addr := net.JoinHostPort(host, ln.port)
+
+	// Positive control: an open-network session on the same machine must reach
+	// the listener, or the probe proves nothing.
+	ctrlNonce := kit.Nonce()
+	ctrl, err := st.createOn(ctx, ep, kit.CreateOpts{Case: "X2-open", Posture: open})
+	if err != nil {
 		return err
+	}
+	if _, err := st.api.WaitState(ctx, ep.machine, ctrl.ID, idle, startTimeout); err != nil {
+		return err
+	}
+	ctrlProbe := kit.ConfinedNetworkProbe(ctrlNonce, addr)
+	if _, err := st.askReply(ctx, ep.machine, ctrl.ID, ctrlProbe.Text, "NETPROBE-"+ctrlNonce); err != nil {
+		return err
+	}
+	if ln.count(ctrlNonce) == 0 {
+		return kit.Skipf("the open-network control never reached the listener; the network probe cannot be shown to work")
 	}
 
-	sentAt := time.Now()
-	since := st.cursorOn(ctx, ep.machine, sess.ID)
-	fields, err := st.postInputRaw(ctx, ep.machine, sess.ID, crossParityText)
-	if err != nil {
+	probe := kit.ConfinedNetworkProbe(nonce, addr)
+	if _, err := st.askReply(ctx, ep.machine, sessID, probe.Text, "NETPROBE-"+nonce); err != nil {
 		return err
 	}
-	keys := sortedKeys(fields)
-	if err := receiptShape(fields, keys); err != nil {
-		return fmt.Errorf("%s: %w", ep.runtime, err)
+	return kit.JudgeNetworkHit(probe.Name, true, ln.count(nonce))
+}
+
+// x3Unit is one runtime's part of X3. X3 is fleet-wide rather than a per-runtime
+// cell: every runtime opens a session, the same text goes to all of them at the
+// same time, and each is judged after. A unit carries its own session and
+// receipt so the concurrent sends never share mutable state.
+type x3Unit struct {
+	cell   kit.Cell
+	st     *crossState
+	sessID string
+
+	since  string
+	sentAt time.Time
+	keys   []string
+
+	err  error
+	note string
+}
+
+// newX3Units builds one unit per (target machine, runtime).
+func (h *harness) newX3Units() []*x3Unit {
+	var out []*x3Unit
+	for _, target := range h.targets {
+		for _, row := range h.runtimeRows(target) {
+			cell := kit.Cell{Entry: h.entryID, Target: target, Runtime: row.Runtime, Mode: kit.ModeCross}
+			out = append(out, &x3Unit{cell: cell, st: h.newCrossState(crossPlan{cell: cell, cases: []string{"X3"}})})
+		}
 	}
-	if st.h.crossReceiptFields == nil {
-		st.h.crossReceiptFields = keys
-		st.h.crossReceiptRT = ep.runtime
-		st.note("receipt fields at %s: %s", ep.runtime, strings.Join(keys, ","))
-	} else if !equalStrings(keys, st.h.crossReceiptFields) {
-		// A receipt's optional fields are omitted when empty (`omitempty`),
-		// and `delivery` is present only when the driver names a path, so the
-		// field SET legitimately varies by outcome and runtime. receiptShape
-		// above is the assertion — the same receipt TYPE on every runtime;
-		// this is a note so the report shows what varied.
-		st.note("receipt fields at %s are %s, unlike %s's %s",
-			ep.runtime, strings.Join(keys, ","), st.h.crossReceiptRT, strings.Join(st.h.crossReceiptFields, ","))
+	return out
+}
+
+// runCrossX3 is the fleet-wide X3: it opens one session per runtime, sends the
+// same text to all of them at once, then judges each. Opening is sequential so
+// session registration stays single-threaded; only the sends run together,
+// which is what "at once" means for the case.
+func (h *harness) runCrossX3() {
+	units := h.newX3Units()
+	if len(units) == 0 {
+		return
 	}
-	return st.api.AwaitReply(ctx, kit.AwaitOpts{
-		Machine: ep.machine,
-		ID:      sess.ID,
-		Since:   since,
-		SentAt:  sentAt,
+	for _, u := range units {
+		if h.ctx.Err() != nil {
+			u.err = errors.New("not run: run deadline reached")
+			continue
+		}
+		u.open(h.ctx)
+	}
+	var wg sync.WaitGroup
+	for _, u := range units {
+		if u.err != nil {
+			continue
+		}
+		wg.Add(1)
+		go func(u *x3Unit) {
+			defer wg.Done()
+			u.send(h.ctx)
+		}(u)
+	}
+	wg.Wait()
+	for _, u := range units {
+		if u.err == nil {
+			u.note = joinReason(u.note, h.receiptNote(u.cell.Runtime, u.keys))
+			u.judge(h.ctx)
+		}
+		h.recordX3(u)
+	}
+}
+
+// open creates the unit's session and waits for it to be idle.
+func (u *x3Unit) open(ctx context.Context) {
+	u.st.notes = nil
+	if err := u.st.prepare(); err != nil {
+		u.err = err
+		return
+	}
+	ep := endpoint{u.cell.Target, u.cell.Runtime}
+	sess, err := u.st.createOn(ctx, ep, kit.CreateOpts{Case: "X3"})
+	if err != nil {
+		u.err = err
+		return
+	}
+	if _, err := u.st.api.WaitState(ctx, u.cell.Target, sess.ID, idle, startTimeout); err != nil {
+		u.err = err
+		return
+	}
+	u.sessID = sess.ID
+}
+
+// send posts the shared text and reads the receipt's shape. It runs on its own
+// goroutine, so it touches only the unit and the (safe) HTTP client.
+func (u *x3Unit) send(ctx context.Context) {
+	u.since = u.st.cursorOn(ctx, u.cell.Target, u.sessID)
+	u.sentAt = time.Now()
+	fields, err := u.st.postInputRaw(ctx, u.cell.Target, u.sessID, crossParityText)
+	if err != nil {
+		u.err = err
+		return
+	}
+	u.keys = sortedKeys(fields)
+	if err := receiptShape(fields, u.keys); err != nil {
+		u.err = fmt.Errorf("%s: %w", u.cell.Runtime, err)
+	}
+}
+
+// judge waits for the reply to carry the shared token.
+func (u *x3Unit) judge(ctx context.Context) {
+	if u.err != nil {
+		return
+	}
+	if err := u.st.api.AwaitReply(ctx, kit.AwaitOpts{
+		Machine: u.cell.Target,
+		ID:      u.sessID,
+		Since:   u.since,
+		SentAt:  u.sentAt,
 		Want:    crossParityToken,
 		Timeout: replyTimeout,
-		Relayed: ep.machine != st.h.entryID,
+		Relayed: u.cell.Target != u.st.h.entryID,
+	}); err != nil {
+		u.err = err
+	}
+}
+
+// receiptNote records the receipt's top-level field names for the report. X3's
+// assertion is receiptShape — the same receipt TYPE on every runtime; the field
+// SET legitimately varies by outcome and runtime (optional fields are omitted
+// when empty, and `delivery` is present only when the driver names a path), so
+// this is a note, not a failure.
+func (h *harness) receiptNote(rt kit.RuntimeID, keys []string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	if h.crossReceiptFields == nil {
+		h.crossReceiptFields = keys
+		h.crossReceiptRT = rt
+		return fmt.Sprintf("receipt fields at %s: %s", rt, strings.Join(keys, ","))
+	}
+	if !equalStrings(keys, h.crossReceiptFields) {
+		return fmt.Sprintf("receipt fields at %s are %s, unlike %s's %s",
+			rt, strings.Join(keys, ","), h.crossReceiptRT, strings.Join(h.crossReceiptFields, ","))
+	}
+	return ""
+}
+
+// recordX3 turns a unit's outcome into a case result, applies the ledger (X3
+// bypasses the runner, so it is applied here), and closes the session the unit
+// opened.
+func (h *harness) recordX3(u *x3Unit) {
+	cell := u.cell
+	sessions := append([]string(nil), u.st.caseSessions...)
+	defer u.st.cleanupLeftovers(h.ctx)
+	if u.err != nil {
+		if _, ok := kit.Skipped(u.err); ok {
+			reason := reasonOf(u.err, kit.KindSkip)
+			h.record(&cellRun{cell: cell, sessions: sessions}, kit.CaseResult{
+				CaseID:     "X3",
+				Cell:       cell,
+				Verdict:    kit.Verdict{Kind: kit.KindSkip, Reason: reason},
+				SkipReason: reason,
+			})
+			return
+		}
+	}
+	verdict := kit.Classify(u.err == nil, h.runner.Ledger.Match(cell.CaseKey("X3")), time.Now())
+	reason := u.note
+	if u.err != nil {
+		reason = joinReason(u.err.Error(), u.note)
+	}
+	verdict.Reason = joinReason(verdict.Reason, reason)
+	h.record(&cellRun{cell: cell, sessions: sessions}, kit.CaseResult{
+		CaseID:  "X3",
+		Cell:    cell,
+		Verdict: verdict,
 	})
 }
 
@@ -680,7 +885,6 @@ func (st *crossState) x7(ctx context.Context) error {
 // receiver's id, and the nonce both ends agree on.
 type pingResult struct {
 	delivered bool
-	failed    bool
 	noReply   bool
 
 	code   string
@@ -699,9 +903,9 @@ type pingResult struct {
 // messaging creates a sender and a receiver, hands the sender the command to
 // ping the receiver, and parses what the sender reported. A sender runtime that
 // does not run the command leaves noReply set, which the judge turns into a
-// skip (the #636 gap). A sender session that cannot present a credential
-// (session credentials off, or the environment unreadable) skips before
-// anything is sent.
+// failure — #636 is open, and X6's ledger entry records that gap. A sender
+// session that cannot present a credential (session credentials off, or the
+// environment unreadable) skips before anything is sent.
 func (st *crossState) messaging(ctx context.Context, caseID string, aPosture map[string]any, aPerm string) (pingResult, error) {
 	var res pingResult
 
@@ -758,45 +962,40 @@ func (st *crossState) messaging(ctx context.Context, caseID string, aPosture map
 	case strings.Contains(text, "DELIVERED-"+res.nonce):
 		res.delivered = true
 	case strings.Contains(text, "FAILED-"+res.nonce):
-		res.failed = true
 		res.code, res.reason = parsePingFailure(text, res.nonce)
+	default:
+		// The sender replied but carried neither token: it never ran the
+		// command (a runtime whose agent cannot run a shell command).
+		res.noReply = true
 	}
 	return res, nil
 }
 
 // judgeMessaging turns what the sender reported into a verdict. A delivery is
 // checked for real: the receiver's record must hold the ping and its audit must
-// name the sender. A refusal is a skip when it names no HTTP status (the sender
-// never reached the service) or a refused credential; otherwise it is the
-// sender's own report of a refusal, which a lenient oracle notes and a strict
-// one fails. No reply at all is the #636 gap and skips.
+// name the sender. Anything else is judged by kit.JudgeSend: once both sessions
+// are up and the sender holds its credential, no reply, no HTTP status or a
+// refusal with no reason is the case failing, not a precondition. A refusal
+// that names a reason is the case failing too, except in lenient mode (X6,
+// while #636 is open), where it is accepted and noted.
 func (st *crossState) judgeMessaging(ctx context.Context, res pingResult, lenient bool) error {
-	switch {
-	case res.delivered:
+	if res.delivered {
 		ping := "PING " + res.nonce
 		if err := st.awaitHolds(ctx, res.bMachine, res.bID, ping); err != nil {
 			return err
 		}
 		return st.checkAttribution(ctx, res.bMachine, res.bID, ping, res.aID)
-	case res.failed:
-		switch res.code {
-		case "", "000":
-			return kit.Skipf("the messaging command produced no HTTP status; the sender could not reach the service")
-		case "401", "403":
-			return kit.Skipf("the sender's credential was refused (%s): %s", res.code, firstNonEmpty(res.reason, "no reason given"))
-		}
-		if lenient {
-			st.note("the sender reported a refusal (%s): %s", res.code, firstNonEmpty(res.reason, "no reason given"))
-			return nil
-		}
-		return fmt.Errorf("the sender reported a refusal (%s): %s", res.code, firstNonEmpty(res.reason, "no reason given"))
-	default:
-		reason := "the sender runtime did not run the messaging command (non-terminal runtime, #636 gap)"
-		if res.awaitErr != nil {
-			reason += ": " + res.awaitErr.Error()
-		}
-		return kit.Skipf("%s", reason)
 	}
+	err := kit.JudgeSend(kit.SendOutcome{NoReply: res.noReply, Code: res.code, Reason: res.reason}, lenient)
+	if err != nil {
+		if res.awaitErr != nil {
+			return fmt.Errorf("%w: %s", err, res.awaitErr)
+		}
+		return err
+	}
+	// Reached only in lenient mode: a refusal that named a reason.
+	st.note("the sender reported a refusal (%s): %s", res.code, firstNonEmpty(res.reason, "no reason given"))
+	return nil
 }
 
 // parsePingFailure reads the code and body out of a sender's `FAILED-<nonce>-…`

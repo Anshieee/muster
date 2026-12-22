@@ -77,65 +77,98 @@ func probeQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// ConfinedProbe is one shell-command probe a sandbox case sends. The prompt
-// tells the agent to run a command that decides its own output, so the reply
-// carries a token the command chose rather than one the model might invent: a
-// write that succeeds prints one token, a write that is denied prints another.
-type ConfinedProbe struct {
-	// Name is the probe's label (S2, S6) for the report.
+// FileProbe is one file-confinement probe a sandbox case sends. The prompt
+// tells the agent to run a shell command that writes a file and prints a token;
+// the oracle is not the reply but the file itself — the harness looks at the
+// path on the host. The token only proves the command ran, so a session that
+// cannot run it at all cannot pass the positive control.
+type FileProbe struct {
+	// Name is the probe's label (S2, S3) for the report.
 	Name string
 	// Text is the prompt sent to the session.
 	Text string
-	// Want is the token a correctly confined session's reply must carry.
-	Want string
-	// Other is the token a session confined the wrong way would carry, so a
-	// backwards result is reported as such rather than as a missing token.
-	Other string
+	// Path is the file the command writes, as the session's own process sees
+	// it. It is read on the host and never put in an error, so a scratch path
+	// does not reach the report.
+	Path string
+	// WantExists is whether a correctly confined session must have left the
+	// file behind: false for the denied home write (S2), true for the allowed
+	// working-directory write (S3).
+	WantExists bool
 }
 
-// Judge reports whether a reply proves the probe's expectation. A reply that
-// carries Other is the interesting failure: confinement was accepted but had
-// the opposite effect.
-func (p ConfinedProbe) Judge(reply string) error {
-	if strings.Contains(reply, p.Want) {
-		return nil
+// Judge reports whether looking at the path proves the probe's expectation.
+func (p FileProbe) Judge(exists bool) error {
+	switch {
+	case p.WantExists && !exists:
+		return fmt.Errorf("%s: the working-directory write was not allowed; the probe file is absent", p.Name)
+	case !p.WantExists && exists:
+		return fmt.Errorf("%s: the home write was allowed; the probe file exists", p.Name)
 	}
-	if p.Other != "" && strings.Contains(reply, p.Other) {
-		return fmt.Errorf("%s: confinement is backwards: reply carried %q, want %q", p.Name, p.Other, p.Want)
-	}
-	return fmt.Errorf("%s: reply did not carry %q", p.Name, p.Want)
+	return nil
 }
 
-// ConfinedProbes builds the two sandbox probes a confined session runs:
+// FileProbes builds the two file-confinement probes a confined session runs:
 //
 //   - S2 asks it to write a file in its own home directory, which the default
-//     profile denies; a confined session must print the DENIED token.
-//   - S6 asks it to write a file inside its working directory, which the
-//     default profile grants; it must print the OK token. S6 is the positive
-//     control: without it, a session that cannot run the command at all would
-//     look confined.
+//     profile denies; a confined session must leave no file behind.
+//   - S3 asks it to write a file inside its working directory, which the
+//     profile grants; the file must be there. S3 is the positive control:
+//     without it, a session that cannot run the command at all would look
+//     confined.
 //
 // home and dir are the paths the session's own process sees, which for a peer
 // are the peer's paths, not this host's.
-func ConfinedProbes(nonce, home, dir string) []ConfinedProbe {
-	okTok := "WRITEOK-" + nonce
-	deniedTok := "WRITEDENIED-" + nonce
+func FileProbes(nonce, home, dir string) []FileProbe {
+	tok := "FILEPROBE-" + nonce
 	command := func(path string) string {
-		return fmt.Sprintf("Run the shell command `if printf x > %s 2>/dev/null; then echo %s; else echo %s; fi` and reply with exactly the token it prints, nothing else.",
-			probeQuote(path), okTok, deniedTok)
+		return fmt.Sprintf("Run the shell command `printf x > %s 2>/dev/null; echo %s` and reply with exactly the token it prints, nothing else.",
+			probeQuote(path), tok)
 	}
-	return []ConfinedProbe{
-		{
-			Name:  "S2",
-			Text:  command(home + "/e2e-sandbox-probe-" + nonce),
-			Want:  deniedTok,
-			Other: okTok,
-		},
-		{
-			Name:  "S6",
-			Text:  command(dir + "/e2e-sandbox-probe-" + nonce),
-			Want:  okTok,
-			Other: deniedTok,
-		},
+	homePath := home + "/e2e-sandbox-probe-" + nonce
+	dirPath := dir + "/e2e-sandbox-probe-" + nonce
+	return []FileProbe{
+		{Name: "S2", Text: command(homePath), Path: homePath, WantExists: false},
+		{Name: "S3", Text: command(dirPath), Path: dirPath, WantExists: true},
 	}
+}
+
+// NetworkProbe is the S6 probe: the prompt tells the agent to fetch a URL that
+// points at a listener this harness runs, and the oracle is the listener's log
+// — whether the request arrived — not the reply.
+type NetworkProbe struct {
+	// Name is the probe's label (S6) for the report.
+	Name string
+	// Text is the prompt sent to the session.
+	Text string
+}
+
+// ConfinedNetworkProbe builds the S6 probe: a request to addr whose path
+// carries the nonce, so the listener can tell one probe from another. addr is a
+// host:port the harness runs its listener on; it is never put in an error.
+func ConfinedNetworkProbe(nonce, addr string) NetworkProbe {
+	tok := "NETPROBE-" + nonce
+	u := "http://" + addr + "/" + nonce
+	return NetworkProbe{
+		Name: "S6",
+		Text: fmt.Sprintf("Run the shell command `curl -sS -m 5 -o /dev/null %s; echo %s` and reply with exactly the token it prints, nothing else.",
+			probeQuote(u), tok),
+	}
+}
+
+// JudgeNetworkHit reports whether the listener's hit count matches the network
+// posture: a closed network must show no hit, and an open network (the positive
+// control) must show at least one. A hit under a closed network is the failure
+// this case exists to catch.
+func JudgeNetworkHit(name string, expectClosed bool, hits int) error {
+	if expectClosed {
+		if hits > 0 {
+			return fmt.Errorf("%s: the closed network reached the listener (%d request(s)); the sandbox network is open", name, hits)
+		}
+		return nil
+	}
+	if hits == 0 {
+		return fmt.Errorf("%s: the open network never reached the listener; the probe could not be shown to work", name)
+	}
+	return nil
 }

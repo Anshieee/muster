@@ -100,6 +100,26 @@ func (h *Host) ReadFile(path string) ([]byte, error) {
 	return h.ssh("cat " + ShellQuote(path))
 }
 
+// Exists reports whether a path exists on the host. A missing path is
+// (false, nil); only an operation that could not be carried out is an error, so
+// a caller never reads "could not look" as "not there".
+func (h *Host) Exists(path string) (bool, error) {
+	if !h.Remote() {
+		if _, err := os.Stat(path); err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	}
+	out, err := h.ssh("if [ -e " + ShellQuote(path) + " ]; then echo yes; else echo no; fi")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "yes", nil
+}
+
 // Home asks the host for the home directory of the user it acts as, or "" when
 // it cannot be told. A remote base directory is resolved against it rather than
 // guessed, so a scratch path is never written under the wrong home.

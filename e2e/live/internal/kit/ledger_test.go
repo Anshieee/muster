@@ -66,6 +66,39 @@ func TestLedgerMatchIsSegmentWise(t *testing.T) {
 	}
 }
 
+func TestLedgerX6GridEntries(t *testing.T) {
+	l, err := LoadLedgerFile("../../ledger.json")
+	if err != nil {
+		t.Fatalf("LoadLedgerFile: %v", err)
+	}
+	// The two X6 entries must excuse exactly the cells #636 is open for: the
+	// open sender on either runtime, and the unsandboxed sender on the
+	// non-terminal runtime that cannot run the send command. The unsandboxed
+	// terminal sender can run it, so its cell must stay uncovered: a failure
+	// there is real, not an expected gap.
+	cases := []struct {
+		key    string
+		wantXF bool
+	}{
+		{"X6-open/peer/opencode/cross/entry", true},
+		{"X6-open/peer/claude-code-tmux/cross/entry", true},
+		{"X6-none/peer/opencode/cross/entry", true},
+		{"X6-none/peer/claude-code-tmux/cross/entry", false},
+	}
+	for _, c := range cases {
+		e := l.Match(c.key)
+		if c.wantXF {
+			if e == nil || e.Kind != LedgerXFail || e.Issue != 636 {
+				t.Errorf("%s: match = %+v, want xfail #636", c.key, e)
+			}
+			continue
+		}
+		if e != nil {
+			t.Errorf("%s: matched %+v, want no rule", c.key, e)
+		}
+	}
+}
+
 func TestLedgerClassify(t *testing.T) {
 	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
 	xfail := &LedgerEntry{Case: "a/b/c/d/e", Kind: LedgerXFail, Issue: 42}

@@ -73,15 +73,16 @@ healthy fleet does not have, so it normally skips.
 
 The federation pass proves the *link*; the cross-runtime pass proves the
 *runtimes agree*. Every runtime the service reports, on every machine, is asked
-the same question, and the answers are compared. `X1`–`X3` and `X7` run once per
-(target machine, runtime); `X4`–`X6` are the session-to-session messaging grid
-and run once per sender, with a receiver on the same machine (`X4`) or another
-(`X5`, `X6`).
+the same question, and the answers are compared. `X1`, `X2` and `X7` run once per
+(target machine, runtime); `X3` is fleet-wide — one session per runtime, the
+same text to all of them at the same time; `X4`–`X6` are the session-to-session
+messaging grid and run once per sender, with a receiver on the same machine
+(`X4`) or another (`X5`, `X6`).
 
 | Case | What it proves |
 |---|---|
 | `X1` | The same agent spec — a name and an instruction to end every reply with `TAG-<nonce>` — is accepted by every runtime, and each reports the agent name and answers with the tag. A runtime whose capability says it cannot take an agent spec is skipped with that reason. |
-| `X2` | The same posture (`unattended`) confines the session on every runtime: the state reports the confinement, and the sandbox probes `S2`/`S6` agree on what the session can reach. |
+| `X2` | The same posture (`unattended` with the network closed) confines the session on every runtime: the state reports the closed-network confinement, the file probes agree — a write to the home directory denied, a write to the working directory allowed — and the network probe shows a closed network reaching no listener, after an open-network control proves the probe can work. |
 | `X3` | The same text through `/input` on every runtime at once: each replies with the nonce, and every receipt has the same *shape* — an `outcome`, and no field outside the documented set. Outcomes may differ (a performed or a deferred delivery, per `L3`), and the receipt's optional fields are omitted when empty, so the exact key set is noted in the report rather than asserted equal. |
 | `X4` | Session A on one machine is told to send `PING <nonce>` to session B; B's record holds it and B's input-audit names A as the sender. |
 | `X5` | As `X4` with A and B on different machines, the message crossing the peer. |
@@ -94,11 +95,14 @@ and run once per sender, with a receiver on the same machine (`X4`) or another
 `X4`–`X6` run `unattended` (confined files, open network). `X6`'s "no sandbox"
 column is the `bypass` permission mode.
 
-**Refusals are outcomes, not failures.** A send can be refused by the service —
-a grant the session principal does not hold, or a sandbox that closes the path —
-and `X4`–`X6` accept a refusal that carries a reason. What they will not accept
-is a silent no-op: the receiver's record and audit are the evidence the message
-either arrived or was refused.
+**Only `X6` accepts a refusal.** `X6` covers the #636 grid while that gap is
+open, so a refusal that carries a reason is accepted there (and the cell is
+excused by the ledger entry for #636). `X4` and `X5` do not: once both sessions
+are up and the sender holds its credential, a refusal is a failure. So is a
+sender that produced no reply, no HTTP status, or a refusal with no reason at
+all — a silent no-op is exactly what the case exists to catch. The skips that
+remain are real preconditions: session credentials off, no client to read the
+receiver's audit, or a runtime the fleet says cannot do the case.
 
 **Full-tier only.** `X1`–`X7` each cost a model call per runtime, and the
 messaging grid a second session per cell, which the smoke budget does not carry.

@@ -349,6 +349,18 @@ func (h *harness) skipEverything(reason string) {
 	for _, p := range h.crossPlans() {
 		h.skipCrossPlan(p, kit.Skip{Reason: reason}, kit.KindSkip)
 	}
+	// X3 is fleet-wide, not a per-runtime cell, so it is skipped separately:
+	// one row per runtime, and only in the full tier.
+	if h.cfg.Tier == tierFull {
+		for _, u := range h.newX3Units() {
+			h.record(&cellRun{cell: u.cell}, kit.CaseResult{
+				CaseID:     "X3",
+				Cell:       u.cell,
+				Verdict:    kit.Verdict{Kind: kit.KindSkip, Reason: reason},
+				SkipReason: reason,
+			})
+		}
+	}
 }
 
 // record files one case result, indexes its sessions and usage, and fails the

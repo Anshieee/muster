@@ -1,6 +1,8 @@
 package kit
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 )
@@ -57,5 +59,20 @@ func TestHostRemote(t *testing.T) {
 	h := NewHost("machine-b", "user@host")
 	if !h.Remote() {
 		t.Fatalf("ssh dest read as local")
+	}
+}
+
+func TestHostExistsLocal(t *testing.T) {
+	h := NewHost("machine-a", "")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "probe")
+	if ok, err := h.Exists(path); err != nil || ok {
+		t.Fatalf("Exists(missing) = %v, %v; want false, nil", ok, err)
+	}
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if ok, err := h.Exists(path); err != nil || !ok {
+		t.Fatalf("Exists(present) = %v, %v; want true, nil", ok, err)
 	}
 }
