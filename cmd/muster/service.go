@@ -785,6 +785,64 @@ func (e svcEnv) state(ctx context.Context) svcState {
 	}
 }
 
+// svcLive is what the manager says about the unit at one moment (muster #731):
+// whether it is registered and running, and the main process it is running when
+// the manager can name one. A wait uses the process id to tell a start that is
+// still running from one that died and began again under `Restart=on-failure`.
+type svcLive struct {
+	Loaded bool
+	Active bool
+	PID    string // "" when the manager does not name a main process
+}
+
+// live reads the manager once, with the main process id. It is the costlier
+// sibling of state, called only where a difference in the process matters.
+func (e svcEnv) live(ctx context.Context) svcLive {
+	switch e.GOOS {
+	case "darwin":
+		out, err := e.run(ctx, "launchctl", "print", e.domain()+"/"+svcLabel)
+		return svcLive{
+			Loaded: err == nil,
+			Active: err == nil && strings.Contains(string(out), "state = running"),
+			PID:    launchdMainPID(string(out)),
+		}
+	default:
+		_, enabledErr := e.run(ctx, "systemctl", "--user", "is-enabled", "--quiet", svcUnitName)
+		_, activeErr := e.run(ctx, "systemctl", "--user", "is-active", "--quiet", svcUnitName)
+		l := svcLive{Loaded: enabledErr == nil, Active: activeErr == nil}
+		if out, err := e.run(ctx, "systemctl", "--user", "show", "-p", "MainPID", svcUnitName); err == nil {
+			l.PID = systemdMainPID(string(out))
+		}
+		return l
+	}
+}
+
+// systemdMainPID pulls the MainPID out of `systemctl show -p MainPID`; "" means
+// the manager named none (a stopped unit gives MainPID=0).
+func systemdMainPID(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "MainPID="); ok {
+			if v = strings.TrimSpace(v); v != "" && v != "0" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// launchdMainPID pulls the `pid = N` line out of `launchctl print`; "" means the
+// job is not running.
+func launchdMainPID(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "pid = "); ok {
+			if v = strings.TrimSpace(v); v != "" && v != "0" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 func (e svcEnv) managerErr(what string, out []byte, err error) error {
 	msg := strings.TrimSpace(string(out))
 	hint := ""
@@ -1618,12 +1676,21 @@ func shortRev(r string) string {
 // and the wait is extended by HealthStartWait: a restart re-adopts its sessions
 // before it binds, which on a busy machine takes minutes, and rolling that back
 // would be wrong. A service that is not running fails at HealthWait, as it
-// always did. When the extended bound runs out too, the failure says the service
-// is still starting rather than that it never became healthy.
+// always did.
+//
+// The extension only holds while that same process keeps running, so it is
+// re-read on every poll, not once. A service that stops after the wait was
+// extended fails then and there; one that `Restart=on-failure` brought back as a
+// new process (a different main process id) fails too, rather than being waited
+// on for the wrong service. When the extended bound runs out with the same
+// process still running, the failure says the service is still starting rather
+// than that it never became healthy. When the manager names no main process, the
+// running check alone decides, as before.
 func (e svcEnv) waitHealthy(ctx context.Context, addr, token string) (healthBuild, error) {
 	deadline := time.Now().Add(e.HealthWait)
 	var last error
 	extended := false
+	startPID := ""
 	for {
 		b, err := e.probeBuild(ctx, addr, token)
 		if err == nil {
@@ -1633,16 +1700,27 @@ func (e svcEnv) waitHealthy(ctx context.Context, addr, token string) (healthBuil
 		if ctx.Err() != nil {
 			return healthBuild{}, last
 		}
-		if time.Now().After(deadline) {
-			if !extended && e.HealthStartWait > 0 {
-				if st := e.state(ctx); st.Loaded && st.Active {
-					deadline = time.Now().Add(e.HealthStartWait)
+		now := time.Now()
+		switch {
+		case extended:
+			live := e.live(ctx)
+			if !(live.Loaded && live.Active) {
+				return healthBuild{}, last
+			}
+			if startPID != "" && live.PID != "" && live.PID != startPID {
+				return healthBuild{}, last
+			}
+			if now.After(deadline) {
+				return healthBuild{}, &errStillStarting{last: last}
+			}
+		case now.After(deadline):
+			if e.HealthStartWait > 0 {
+				if live := e.live(ctx); live.Loaded && live.Active {
+					startPID = live.PID
+					deadline = now.Add(e.HealthStartWait)
 					extended = true
 					continue
 				}
-			}
-			if extended {
-				return healthBuild{}, &errStillStarting{last: last}
 			}
 			return healthBuild{}, last
 		}

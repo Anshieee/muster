@@ -48,6 +48,17 @@ type fakeManager struct {
 	// not running, the way a service that dies while it comes up would (muster
 	// #731). The manager still reports it registered; only its state differs.
 	exitsOnStart bool
+	// stopAt, when set, makes the unit read as not running from that instant on,
+	// standing in for a service that stops after the wait was already extended
+	// (muster #731).
+	stopAt time.Time
+	// pidBefore/pidAfter with pidSwitchAt model `Restart=on-failure`: the manager
+	// keeps the unit running but its main process id changes at pidSwitchAt,
+	// which must be told from the same process still starting (muster #731). An
+	// empty pair means the manager names no main process.
+	pidBefore   string
+	pidAfter    string
+	pidSwitchAt time.Time
 	// a second unit, made by an operator under a label of its own, that --adopt
 	// takes over (muster #492)
 	other *fakeOtherUnit
@@ -73,6 +84,24 @@ func (f *fakeManager) runningBuild() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.running
+}
+
+// activeNow is running, with stopAt applied: a service that stops after the wait
+// was extended reads as not running from stopAt on. The caller holds f.mu.
+func (f *fakeManager) activeNow() bool {
+	if !f.stopAt.IsZero() && time.Now().After(f.stopAt) {
+		return false
+	}
+	return f.active
+}
+
+// pidNow is the main process the manager names, with a Restart=on-failure switch
+// applied. "" means the manager names none. The caller holds f.mu.
+func (f *fakeManager) pidNow() string {
+	if f.pidAfter != "" && !f.pidSwitchAt.IsZero() && time.Now().After(f.pidSwitchAt) {
+		return f.pidAfter
+	}
+	return f.pidBefore
 }
 
 func (f *fakeManager) run(_ context.Context, env []string, name string, args ...string) ([]byte, error) {
@@ -105,7 +134,7 @@ func (f *fakeManager) run(_ context.Context, env []string, name string, args ...
 		}
 	}
 	// Reads are not part of the sequence a test asserts on.
-	read := strings.Contains(line, "launchctl print") || strings.Contains(line, "is-enabled") || strings.Contains(line, "is-active")
+	read := strings.Contains(line, "launchctl print") || strings.Contains(line, "is-enabled") || strings.Contains(line, "is-active") || strings.Contains(line, " show ")
 	if !read {
 		f.calls = append(f.calls, line)
 	}
@@ -128,8 +157,12 @@ func (f *fakeManager) run(_ context.Context, env []string, name string, args ...
 		if !f.loaded {
 			return nil, errors.New("not found")
 		}
-		if f.active {
-			return []byte("state = running\n"), nil
+		if f.activeNow() {
+			out := "state = running\n"
+			if pid := f.pidNow(); pid != "" {
+				out += "\tpid = " + pid + "\n"
+			}
+			return []byte(out), nil
 		}
 		return []byte("state = waiting\n"), nil
 	case strings.Contains(line, "launchctl bootstrap user/"):
@@ -163,12 +196,19 @@ func (f *fakeManager) run(_ context.Context, env []string, name string, args ...
 			f.active = true
 			f.launched()
 		}
+	case strings.Contains(line, " show "):
+		// `systemctl show -p MainPID`: the main process the manager names, or 0
+		// when it names none (muster #731).
+		if !f.loaded {
+			return nil, errors.New("not found")
+		}
+		return []byte("MainPID=" + f.pidNow() + "\nNRestarts=0\n"), nil
 	case strings.Contains(line, "is-enabled"):
 		if !f.loaded {
 			return nil, errors.New("disabled")
 		}
 	case strings.Contains(line, "is-active"):
-		if !f.active {
+		if !f.activeNow() {
 			return nil, errors.New("inactive")
 		}
 	}
@@ -607,6 +647,8 @@ func TestServiceInstallWaitsOutASlowRestart(t *testing.T) {
 	f.env.HealthWait = 50 * time.Millisecond
 	f.env.HealthPoll = 5 * time.Millisecond
 	f.env.HealthStartWait = 2 * time.Second
+	// The same process is running throughout; only its port is late.
+	f.mgr.pidBefore = "4242"
 	f.readyAt.Store(time.Now().Add(300 * time.Millisecond).UnixNano())
 	if code := f.install(t); code != 0 {
 		t.Fatalf("exit %d, want 0\nout: %s\nerr: %s", code, f.out, f.errb)
@@ -638,6 +680,61 @@ func TestServiceInstallFailsWhenTheServiceExitsAtStart(t *testing.T) {
 	}
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("a dead service waited %v, not the ordinary %v", took, f.env.HealthWait)
+	}
+}
+
+// The extension is not a licence to wait on anything: it holds only while the
+// same process keeps running, so a service that stops after the wait was already
+// extended fails then and there, not when the longer bound runs out (muster
+// #731). Without the re-read this sits on the 2 s bound; the test forbids that.
+func TestServiceInstallFailsSoonAfterASlowStartStops(t *testing.T) {
+	f := newSvcFixture(t, "linux")
+	f.env.HealthWait = 50 * time.Millisecond
+	f.env.HealthPoll = 5 * time.Millisecond
+	f.env.HealthStartWait = 2 * time.Second
+	f.mgr.pidBefore = "4242"
+	// Running when the wait is extended, stopped ~500 ms in, well before 2 s.
+	f.mgr.stopAt = time.Now().Add(500 * time.Millisecond)
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	dead := l.Addr().String()
+	l.Close()
+	start := time.Now()
+	code := f.run(t, "install", "--addr", dead, "--tmux", f.tmux)
+	if code != 1 || !strings.Contains(f.errb.String(), "did not become healthy") {
+		t.Fatalf("exit %d, stderr: %s", code, f.errb)
+	}
+	if strings.Contains(f.errb.String(), "still starting") {
+		t.Errorf("a service that stopped was called still starting: %s", f.errb)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("a service that stopped waited %v, not until it stopped", took)
+	}
+}
+
+// Running the whole time is not enough either: `Restart=on-failure` brings the
+// unit back as a new process, which is a failed start, not a slow one, so it
+// fails rather than being waited on for the wrong service (muster #731).
+func TestServiceInstallFailsWhenTheServiceRestartsDuringTheWait(t *testing.T) {
+	f := newSvcFixture(t, "linux")
+	f.env.HealthWait = 50 * time.Millisecond
+	f.env.HealthPoll = 5 * time.Millisecond
+	f.env.HealthStartWait = 2 * time.Second
+	f.mgr.pidBefore = "111"
+	f.mgr.pidAfter = "222"
+	f.mgr.pidSwitchAt = time.Now().Add(500 * time.Millisecond)
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	dead := l.Addr().String()
+	l.Close()
+	start := time.Now()
+	code := f.run(t, "install", "--addr", dead, "--tmux", f.tmux)
+	if code != 1 || !strings.Contains(f.errb.String(), "did not become healthy") {
+		t.Fatalf("exit %d, stderr: %s", code, f.errb)
+	}
+	if strings.Contains(f.errb.String(), "still starting") {
+		t.Errorf("a service that restarted was called still starting: %s", f.errb)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("a service that restarted waited %v, not until the process changed", took)
 	}
 }
 
