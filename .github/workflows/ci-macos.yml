@@ -59,3 +59,14 @@ jobs:
       # these tests fail, not skip, when the host answers EINVAL or ENOSYS to it.
       - name: package-cache clone (clonefileat by number)
         run: go test ./internal/drivers/opencode -run 'CloneDirectory|CopyTree' -count=1 -v
+      # The record file-change backend (#650) is kqueue here, and no Linux job
+      # can run it. The tests are named narrowly so a failure elsewhere in the
+      # package cannot turn `CI` red through the verdict; the race detector is
+      # on because the Linux backend's faults were races and lost watches.
+      # MUSTER_TMUX_WATCH_REQUIRE makes a skip for want of a free notification
+      # instance a failure: a step that cannot run the backend must not pass by
+      # skipping it (#685).
+      - name: record file-change watch (kqueue, race)
+        run: go test -race ./internal/drivers/tmux -run '^(TestSubscribe(EmitsRecordEventFromTheWatch|ServesTheWatch|CoalescesRecordGrowth|AddsNoWatch|FallsBackToThePassWhenTheWatch|RewatchesARecord|RetriesTheWatch|LogsAFailedWatch|ForgetsAFailedWatch)|TestWatchHub|TestRecordWatcher)' -count=1 -v
+        env:
+          MUSTER_TMUX_WATCH_REQUIRE: "1"
