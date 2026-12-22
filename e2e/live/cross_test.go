@@ -24,11 +24,11 @@ import (
 //
 //	X1  the same agentSpec (name + "end every reply with TAG-<nonce>") on every
 //	    runtime: the session reports the agent and each reply ends with the tag.
-//	X2  the same posture (unattended, network closed) on every runtime: the
-//	    state reports the confinement, the file probes agree (a home write
-//	    denied, a working-directory write allowed), and the network probe
-//	    reaches a listener with no sandbox or an open network and not with a
-//	    closed one.
+//	X2  the same posture (unattended, network open) on every runtime: the state
+//	    reports an open-network sandbox under the host's mechanism, the file
+//	    probes agree (a home write denied, a working-directory write allowed),
+//	    and the network probe reaches a listener the session's own machine can
+//	    reach from outside the sandbox.
 //	X3  the same text through /input to every runtime at once: each replies
 //	    with the nonce and every receipt has the same shape (an `outcome`, and
 //	    no field outside the documented set). Outcomes may differ — L3 allows
@@ -68,7 +68,7 @@ const (
 	// sessionCredEnv is the environment variable a session credential is handed
 	// to a session as (its path). Its presence in the session's environment is
 	// what tells X4/X5/X6 the sender can authenticate.
-	sessionCredEnv = "MUSTER_SESSION_TOKEN_FILE"
+	sessionCredEnv = kit.SessionCredEnv
 
 	// The service's reason strings for the two refusals a create can carry that
 	// mean "this runtime cannot do what the case asks". The kit's error
@@ -226,8 +226,8 @@ func (h *harness) runCrossPlan(p crossPlan) {
 // crossState is the state one plan's cases share: the scratch directory, host
 // and model of each endpoint's cell, and the sessions the plan has opened. The
 // cross cases do not share a session across cases — each creates what it needs
-// and closes it — unlike F1, because X1's agentSpec, X2's confined posture and
-// X6's unconfined sender cannot be the same session.
+// and closes it — unlike F1, because X1's agentSpec, X2's posture and X6's
+// unconfined sender cannot be the same session.
 type crossState struct {
 	h        *harness
 	cell     kit.Cell
@@ -490,22 +490,25 @@ func (st *crossState) x1(ctx context.Context) error {
 	return nil
 }
 
-// x2 lowers the confined posture on the runtime and reads the confinement
-// back: the state reports a closed-network sandbox under the host's mechanism,
-// the file probes agree — a write to home denied (S2), a write to the working
-// directory allowed (S3) — and the network probe (S6) is closed.
+// x2 lowers the unattended posture (confined files, network open) on the
+// runtime and reads the confinement back: the state reports an open-network
+// sandbox under the host's mechanism, the file probes agree — a write to home
+// denied (S2), a write to the working directory allowed (S3) — and the network
+// probe (S6) reaches a listener. The network stays open because a hosted
+// runtime's own model call needs it: a closed network leaves the runtime unable
+// to answer at all, so the posture that can run on every runtime is the open one.
 func (st *crossState) x2(ctx context.Context) error {
 	ep := st.cellEndpoint()
-	if !st.h.postureEnforceable[key(ep.machine, ep.runtime)+"/"+kit.PostureConfined] {
-		return kit.Skipf("the confined posture is not enforceable here")
+	if !st.h.postureEnforceable[key(ep.machine, ep.runtime)+"/"+kit.PostureUnattended] {
+		return kit.Skipf("the unattended posture is not enforceable here")
 	}
 	cs, ok := st.cells[key(ep.machine, ep.runtime)]
 	if !ok {
 		return kit.Skipf("no setup for %s", key(ep.machine, ep.runtime))
 	}
-	posture, ok := kit.PostureByName(kit.PostureConfined)
+	posture, ok := kit.PostureByName(kit.PostureUnattended)
 	if !ok {
-		return kit.Skipf("the confined posture is not defined")
+		return kit.Skipf("the unattended posture is not defined")
 	}
 
 	nonce := kit.Nonce()
@@ -521,10 +524,10 @@ func (st *crossState) x2(ctx context.Context) error {
 		return err
 	}
 	if s.State.Sandbox == nil {
-		return errors.New("a confined posture was accepted but the state reports no sandbox")
+		return errors.New("an unattended posture was accepted but the state reports no sandbox")
 	}
-	if s.State.Sandbox.Network != kit.SandboxNetworkClosed {
-		return fmt.Errorf("sandbox network = %q, want %q", s.State.Sandbox.Network, kit.SandboxNetworkClosed)
+	if s.State.Sandbox.Network != kit.SandboxNetworkOpen {
+		return fmt.Errorf("sandbox network = %q, want %q", s.State.Sandbox.Network, kit.SandboxNetworkOpen)
 	}
 	if want := kit.ExpectedSandboxMechanism(st.h.osByMachine[ep.machine]); want != "" && s.State.Sandbox.Mechanism != want {
 		return fmt.Errorf("sandbox mechanism = %q, want %q", s.State.Sandbox.Mechanism, want)
@@ -532,7 +535,7 @@ func (st *crossState) x2(ctx context.Context) error {
 	if err := st.x2Files(ctx, ep, sess.ID, cs, nonce); err != nil {
 		return err
 	}
-	return st.x2Network(ctx, ep, sess.ID, nonce)
+	return st.x2Network(ctx, ep, sess.ID, cs, nonce)
 }
 
 // x2Files runs the file-confinement probes and looks at the paths on the host:
@@ -568,24 +571,24 @@ func (st *crossState) x2Files(ctx context.Context, ep endpoint, sessID string, c
 	return nil
 }
 
-// x2Network runs the S6 probe: the confined session is asked to fetch a URL on
-// a listener this harness runs, and the oracle is the listener's log, not the
-// reply. The listener sits on the address the entry URL names, which is the
-// other machine from the sandbox's point of view; a probe from a machine that
-// would only be reaching itself proves nothing, so it skips. The open-network
-// control runs first: if it cannot reach the listener either, the probe cannot
-// be shown to work and skips rather than passing the closed run by accident.
-func (st *crossState) x2Network(ctx context.Context, ep endpoint, sessID, nonce string) error {
+// x2Network runs the S6 probe: the session (confined files, open network) is
+// asked to fetch a URL on a listener this harness runs, and the oracle is the
+// listener's log, not the reply. The listener sits on the address the entry URL
+// names. The control is the same request made from the session's own machine
+// outside the sandbox (Host.Fetch) before the session is asked: a listener that
+// machine itself cannot route to would make a missed hit prove nothing, so when
+// the control does not arrive only S6 is left out, with a note — the state and
+// file probes still count. The harness never asks a session to reach itself, so
+// a loopback entry address is left out the same way.
+func (st *crossState) x2Network(ctx context.Context, ep endpoint, sessID string, cs *cellState, nonce string) error {
 	host := listenerHost(st.h.cfg.URL)
 	if host == "" {
-		return kit.Skipf("the entry address is not reachable from a sandbox, so the network probe cannot run")
+		st.note("the entry address is loopback, so a sandbox would only be reaching itself; the network probe was left out")
+		return nil
 	}
-	if !st.h.postureEnforceable[key(ep.machine, ep.runtime)+"/"+kit.PostureOpen] {
-		return kit.Skipf("the open-network posture is not enforceable here, so the network probe has no control")
-	}
-	open, ok := kit.PostureByName(kit.PostureOpen)
-	if !ok {
-		return kit.Skipf("the open-network posture is not defined")
+	if !cs.hostKnown {
+		st.note("the session's machine is not known, so the network probe's control could not run; the network probe was left out")
+		return nil
 	}
 	ln, err := newS6Listener()
 	if err != nil {
@@ -594,29 +597,22 @@ func (st *crossState) x2Network(ctx context.Context, ep endpoint, sessID, nonce 
 	defer ln.close()
 	addr := net.JoinHostPort(host, ln.port)
 
-	// Positive control: an open-network session on the same machine must reach
-	// the listener, or the probe proves nothing.
-	ctrlNonce := kit.Nonce()
-	ctrl, err := st.createOn(ctx, ep, kit.CreateOpts{Case: "X2-open", Posture: open})
+	// Control: the session's own machine, outside the sandbox, must reach the
+	// listener, or a missed hit below would prove nothing.
+	reached, err := cs.host.Fetch("http://" + addr + "/probe")
 	if err != nil {
-		return err
+		return fmt.Errorf("checking the listener from %s: %w", ep.machine, err)
 	}
-	if _, err := st.api.WaitState(ctx, ep.machine, ctrl.ID, idle, startTimeout); err != nil {
-		return err
-	}
-	ctrlProbe := kit.ConfinedNetworkProbe(ctrlNonce, addr)
-	if _, err := st.askReply(ctx, ep.machine, ctrl.ID, ctrlProbe.Text, "NETPROBE-"+ctrlNonce); err != nil {
-		return err
-	}
-	if ln.count(ctrlNonce) == 0 {
-		return kit.Skipf("the open-network control never reached the listener; the network probe cannot be shown to work")
+	if !reached {
+		st.note("the listener was not reachable from %s outside the sandbox; the network probe was left out", ep.machine)
+		return nil
 	}
 
 	probe := kit.ConfinedNetworkProbe(nonce, addr)
 	if _, err := st.askReply(ctx, ep.machine, sessID, probe.Text, "NETPROBE-"+nonce); err != nil {
 		return err
 	}
-	return kit.JudgeNetworkHit(probe.Name, true, ln.count(nonce))
+	return kit.JudgeNetworkHit(probe.Name, false, ln.count(nonce))
 }
 
 // x3Unit is one runtime's part of X3. X3 is fleet-wide rather than a per-runtime
@@ -1016,21 +1012,15 @@ func parsePingFailure(text, nonce string) (code, reason string) {
 }
 
 // crossPingPrompt is the prompt that tells the sender's agent to POST a ping to
-// the receiver with the credential file the session holds. It reads $FLEET_URL
-// from the session's own environment (the entry URL the create handed it), so
-// no service URL reaches the prompt or the report. The command prints a token
-// the case parses: DELIVERED-<nonce> on a 200, else FAILED-<nonce>-<code>-<body>.
+// the receiver with the credential file the session holds. The URL is read from
+// $FLEET_URL in the session's own environment (the entry URL the create handed
+// it), so no service URL reaches the prompt or the report. The command is
+// kit.PingCommand, which prints DELIVERED-<nonce> only when the service took the
+// input and otherwise FAILED-<nonce>-<code>-<body> — a refused send is a
+// refusal, not a delivery.
 func crossPingPrompt(machine kit.MachineID, id, nonce string) string {
-	body, _ := json.Marshal(map[string]string{"text": "PING " + nonce})
 	target := "$FLEET_URL/v1/machines/" + url.PathEscape(string(machine)) + "/sessions/" + url.PathEscape(id) + "/input"
-	cmd := "out=$(curl -sS -w '|%{http_code}' -X POST" +
-		" -H \"Authorization: Bearer $(cat \"$" + sessionCredEnv + "\")\"" +
-		" -H 'Content-Type: application/json'" +
-		" --data " + kit.ShellQuote(string(body)) +
-		" \"" + target + "\");" +
-		" code=${out##*|}; body=${out%|*};" +
-		" if [ \"$code\" = 200 ]; then echo DELIVERED-" + nonce + "; else echo \"FAILED-" + nonce + "-$code-$body\"; fi"
-	return "Run the following shell command and reply with exactly the token it prints, nothing else:\n" + cmd
+	return "Run the following shell command and reply with exactly the token it prints, nothing else:\n" + kit.PingCommand(target, nonce)
 }
 
 // askReply sends text to a session, checks the receipt, waits for want to appear

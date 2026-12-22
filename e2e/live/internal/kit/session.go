@@ -43,8 +43,8 @@ type (
 		Usage          Usage   `json:"usage"`
 		PermissionMode string  `json:"permissionMode"`
 		// Sandbox is the profile in force, absent when the session is not
-		// sandboxed. X2 reads it to confirm a confined posture actually
-		// narrowed the session rather than only being accepted.
+		// sandboxed. X2 reads it to confirm a posture actually narrowed the
+		// session rather than only being accepted.
 		Sandbox *SandboxState `json:"sandbox"`
 	}
 

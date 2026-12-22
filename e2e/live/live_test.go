@@ -78,8 +78,8 @@ type harness struct {
 	credList     map[string][]kit.Credential // key: machine/runtime, the rows themselves
 	postureOK    map[string]bool             // key: machine/runtime, unattended posture enforceable
 	// postureEnforceable is keyed machine/runtime/posture-name: each named
-	// posture a runtime's dry run accepted. X2's confined posture and X6's
-	// open sender read it; postureOK stays the unattended-only view FX1 uses.
+	// posture a runtime's dry run accepted. X2's unattended posture reads it;
+	// postureOK stays the unattended-only view FX1 uses.
 	postureEnforceable map[string]bool
 
 	// crossReceiptFields and crossReceiptRT are X3's cross-runtime receipt

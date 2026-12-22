@@ -455,8 +455,7 @@ func (h *harness) p5() {
 // not failed; a runtime that can enforce one is remembered for FX1 and for the
 // cross pass. The two memories are kept apart: `postureOK` (unattended only) is
 // what FX1 and the fixture cells consult, while `postureEnforceable` names each
-// posture a runtime accepts, which is what X2's confined posture and X6's open
-// sender need.
+// posture a runtime accepts, which is what X2's unattended posture needs.
 func (h *harness) p6() {
 	for _, p := range kit.Postures {
 		resp, err := h.entry.Post(h.ctx, "/v1/posture/dry-run", map[string]any{"posture": p.Body})

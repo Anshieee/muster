@@ -2,11 +2,17 @@ package kit
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
+
+// hostFetchTimeout bounds the local side of Host.Fetch. It is longer than the
+// remote curl's own -m so the remote side decides the answer first.
+const hostFetchTimeout = 8 * time.Second
 
 // Host is the one seam for work on another machine. With no ssh destination it
 // acts on the machine the harness runs on; with one, every operation is a
@@ -118,6 +124,32 @@ func (h *Host) Exists(path string) (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(string(out)) == "yes", nil
+}
+
+// Fetch requests rawURL over HTTP on the host, outside any sandbox, and reports
+// whether a response arrived. It is the S6 control: the harness asks the
+// listener from the session's own machine before asking the sandbox to, so a
+// listener that machine cannot route to is told apart from a sandbox that
+// blocked the request. A request that does not arrive is (false, nil); only an
+// operation that could not be carried out is an error.
+func (h *Host) Fetch(rawURL string) (bool, error) {
+	if !h.Remote() {
+		client := &http.Client{Timeout: hostFetchTimeout}
+		resp, err := client.Get(rawURL)
+		if err != nil {
+			return false, nil
+		}
+		_ = resp.Body.Close()
+		return true, nil
+	}
+	// The remote curl's own budget decides; `|| echo 000` keeps an unreachable
+	// listener a plain "no", not an ssh failure.
+	out, err := h.ssh("curl -sS -o /dev/null -m 5 -w '%{http_code}' " + ShellQuote(rawURL) + " 2>/dev/null || echo 000")
+	if err != nil {
+		return false, err
+	}
+	code := strings.TrimSpace(string(out))
+	return code != "" && code != "000", nil
 }
 
 // Home asks the host for the home directory of the user it acts as, or "" when
