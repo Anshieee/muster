@@ -277,8 +277,10 @@ func (d *Driver) buildEnvFor(wire wireProtocol, dir string, extra map[string]str
 		// muster #722: the runtime's npm AUDIT request for a project's plugin
 		// install did not finish on 1.19.6, so the readiness wait ran out with the
 		// packages already in place; with the audit off a start was ready in 5 to
-		// 9 s. Replaced by `extra` below, like the file-watcher default.
-		m["npm_config_audit"] = "false"
+		// 9 s. Folded with envKey (it is lower case on unix, upper on Windows,
+		// where the name is case-insensitive) so a caller's own `extra` entry is
+		// the same key and replaces it, like the file-watcher default.
+		m[envKey("npm_config_audit")] = "false"
 	}
 	if lang := os.Getenv("LANG"); lang != "" {
 		m["LANG"] = lang

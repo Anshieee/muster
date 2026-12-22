@@ -166,7 +166,8 @@ func opencodeCompatEnv(dir string, getenv func(string) string) []string {
 	m["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] = "1"
 	// muster #722: a project's plugin install hangs on its npm audit on 1.19.6, so
 	// the compat check turns it off the same way a session's server does (env.go).
-	m["npm_config_audit"] = "false"
+	// Folded with envKey so the name matches the case-insensitive Windows env.
+	m[envKey("npm_config_audit")] = "false"
 	if lang := getenv("LANG"); lang != "" {
 		m["LANG"] = lang
 	}

@@ -145,8 +145,8 @@ func TestIsolation_ServiceEnvDoesNotReachSession(t *testing.T) {
 		"PATH": true, "LANG": true, "HOME": true, "TMPDIR": true,
 		"XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true, "XDG_STATE_HOME": true, "XDG_CACHE_HOME": true,
 		"OPENCODE_DISABLE_CLAUDE_CODE": true, "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": true, "OPENCODE_SERVER_USERNAME": true, "OPENCODE_SERVER_PASSWORD": true,
-		"npm_config_audit": true,
-		"LANE_KEY":         true,
+		envKey("npm_config_audit"): true,
+		"LANE_KEY":                 true,
 	}
 	for _, name := range platformSessionEnv {
 		allowed[name] = true
@@ -162,8 +162,8 @@ func TestIsolation_ServiceEnvDoesNotReachSession(t *testing.T) {
 	if vars["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] != "1" {
 		t.Errorf("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER = %q, want 1", vars["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"])
 	}
-	if vars["npm_config_audit"] != "false" {
-		t.Errorf("npm_config_audit = %q, want false (muster #722)", vars["npm_config_audit"])
+	if vars[envKey("npm_config_audit")] != "false" {
+		t.Errorf("npm_config_audit = %q, want false (muster #722)", vars[envKey("npm_config_audit")])
 	}
 	if vars["LANG"] != "C.UTF-8" {
 		t.Errorf("LANG = %q, want the service's value", vars["LANG"])
