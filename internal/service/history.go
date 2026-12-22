@@ -126,9 +126,10 @@ type launchFacts struct {
 	// conversationId), known before the session's own record shows up.
 	Conversation string `json:"conversation,omitempty"`
 	// Recipe is how the create launched the session (muster #713): the caller's
-	// environment by name, the model and effort, and the sandbox — for a later
-	// resume that starts it the same way. Nil when the create gave nothing to
-	// remember.
+	// environment by name, the model and effort, the sandbox the create asked
+	// for, and the rest of what a relaunch needs to start it the same way. A
+	// create through this service always sets it; a session started some other
+	// way has no launchFacts at all and so no recipe.
 	Recipe *launchRecipe `json:"recipe,omitempty"`
 }
 
@@ -148,11 +149,6 @@ type launchRecord struct {
 	// next resume (muster #392).
 	IsolateConfiguration bool      `json:"isolateConfiguration,omitempty"`
 	At                   time.Time `json:"at"`
-	// Recipe is launchFacts.Recipe (muster #713): how the conversation's last
-	// session was launched, for a resume that starts it the same way. Only a
-	// create teaches it, so a session this service did not launch leaves the
-	// conversation's earlier one standing.
-	Recipe *launchRecipe `json:"recipe,omitempty"`
 }
 
 type historyDoc struct {
@@ -500,10 +496,12 @@ func labelsEqual(a, b map[string]string) bool {
 //
 // The mode is the last one the session reported, falling back to the one it
 // was launched with while no listing has read one, and finally to what the
-// conversation's previous record said. Settings, the send flag and the launch
-// recipe are facts only a create knows, so a session this service did not launch
-// (Launch nil) leaves the conversation's earlier ones standing instead of
-// erasing them.
+// conversation's previous record said. Settings, the send flag and the
+// configuration choice are facts only a create knows, so a session this service
+// did not launch (Launch nil) leaves the conversation's earlier ones standing
+// instead of erasing them. The launch recipe (#713) is not one of them: it lives
+// on the session's seen record, beside the run it describes, so a session
+// started outside the service never inherits the conversation's earlier one.
 func (h *historyStore) syncLaunchLocked(r *seenRecord, at time.Time) bool {
 	conv := ""
 	switch {
@@ -521,19 +519,16 @@ func (h *historyStore) syncLaunchLocked(r *seenRecord, at time.Time) bool {
 	if prev != nil {
 		next.Mode, next.Settings, next.SendAuth = prev.Mode, prev.Settings, prev.SendAuth
 		next.IsolateConfiguration = prev.IsolateConfiguration
-		next.Recipe = prev.Recipe
 	}
 	if r.Launch != nil {
 		next.Mode, next.Settings, next.SendAuth = r.Launch.Mode, r.Launch.Settings, r.Launch.SendAuth
 		next.IsolateConfiguration = r.Launch.IsolateConfiguration
-		next.Recipe = r.Launch.Recipe
 	}
 	if r.ObsMode != "" {
 		next.Mode = r.ObsMode
 	}
 	if prev != nil && prev.Mode == next.Mode && prev.SendAuth == next.SendAuth &&
 		prev.IsolateConfiguration == next.IsolateConfiguration &&
-		recipeEqual(prev.Recipe, next.Recipe) &&
 		string(prev.Settings) == string(next.Settings) {
 		// Nothing a resume would read has changed, so this is not a reason to
 		// write — but the conversation is still being seen, and its record must
@@ -557,6 +552,21 @@ func (h *historyStore) launchFor(rt fleet.RuntimeId, conversation string) (launc
 		return launchRecord{}, false
 	}
 	return *l, true
+}
+
+// seenRecipe returns a copy of the seen record for a session, if the store holds
+// one. It is how recipeFor (#713) reads a session's run and recipe by its own id,
+// rather than through the conversation record a session started outside the
+// service could share. The copy is taken under the lock so a caller outside it
+// never races a sighting folding in.
+func (h *historyStore) seenRecipe(rt fleet.RuntimeId, id string) (seenRecord, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r, ok := h.seen[labelKey{rt, id}]
+	if !ok {
+		return seenRecord{}, false
+	}
+	return *r, true
 }
 
 // stashFinal keeps the final usage a local driver reported for sessions it

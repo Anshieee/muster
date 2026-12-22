@@ -1,7 +1,7 @@
 package service
 
 import (
-	"fmt"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,15 +18,14 @@ import (
 	"github.com/futurelastic/muster/internal/state"
 )
 
-// muster #713: the launch recipe a create records — the caller's environment by
-// name (never its values), the model and effort, and the sandbox the create
-// ended up with, with the machine-policy flag that says the sandbox may not be
-// the caller's own.
+// muster #713: the launch recipe a create records — every kept field (the
+// caller's environment by NAME, never its values), the sandbox the create asked
+// for BEFORE the machine's policies, and what a later relaunch reads back.
 
 // A create's environment is remembered by NAME, and never by value — the same
 // rule a driver's own record follows (#282) — so a recipe is safe to persist and
-// to hand to a peer. The stored document is read back to prove the values did
-// not reach it.
+// to hand to a peer. Every file the store wrote is read back to prove no value
+// reached it.
 func TestLaunchRecipe_KeepsEnvNamesNeverValues(t *testing.T) {
 	dir := t.TempDir()
 	st, err := state.Open(dir)
@@ -43,141 +42,58 @@ func TestLaunchRecipe_KeepsEnvNamesNeverValues(t *testing.T) {
 	srv := httptest.NewServer(NewMux(svc, Config{Token: testToken, AllowLocalMutations: true}))
 	t.Cleanup(srv.Close)
 
-	body := fmt.Sprintf(`{"runtime":"confined","cwd":"/w","conversationId":%q,"env":{"ZED":"sekret-value-xyz","ALPHA":"another-secret"}}`, convBypass)
+	body := `{"runtime":"confined","cwd":"/w","env":{"ZED":"secret-value-xyz","ALPHA":"another-secret-value"}}`
 	if code, _, raw := carryCreate(t, srv, testToken, "k1", body); code != http.StatusCreated {
 		t.Fatalf("create = %d %s", code, raw)
 	}
 
-	rec, ok := svc.history.launchFor("confined", convBypass)
-	if !ok || rec.Recipe == nil {
-		t.Fatalf("launchFor = %+v %v, want a recipe", rec, ok)
+	rec, ok := svc.history.seenRecipe("confined", "created-1")
+	if !ok || rec.Launch == nil || rec.Launch.Recipe == nil {
+		t.Fatalf("no recipe recorded: %+v %v", rec.Launch, ok)
 	}
-	if got := rec.Recipe.EnvNames; !slices.Equal(got, []string{"ALPHA", "ZED"}) {
-		t.Errorf("EnvNames = %v, want the two names sorted", got)
+	if got := rec.Launch.Recipe.EnvNames; !slices.Equal(got, []string{"ALPHA", "ZED"}) {
+		t.Errorf("envNames = %v, want the two names sorted", got)
 	}
 
-	doc, err := os.ReadFile(filepath.Join(dir, "session-history.json"))
+	// No file of the state directory carries a value: not only the history
+	// document, every file the store wrote.
+	values := []string{"secret-value-xyz", "another-secret-value"}
+	named := false
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		for _, v := range values {
+			if strings.Contains(string(data), v) {
+				t.Errorf("%s carries the env value %q", path, v)
+			}
+		}
+		if strings.Contains(string(data), "ALPHA") && strings.Contains(string(data), "ZED") {
+			named = true
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(doc), "ALPHA") || !strings.Contains(string(doc), "ZED") {
-		t.Errorf("the stored document does not name the variables: %s", doc)
-	}
-	if strings.Contains(string(doc), "sekret-value-xyz") || strings.Contains(string(doc), "another-secret") {
-		t.Errorf("a value reached the stored document: %s", doc)
+	if !named {
+		t.Error("no state file names the variables, want the recipe to keep them")
 	}
 }
 
-// The model and effort a create asked for are kept beside the environment, so a
-// session view (#611) reads them from one place rather than storing them again.
-func TestLaunchRecipe_KeepsModelAndEffort(t *testing.T) {
-	r := newPolicyRig(t, nil)
-	if code, _, raw := r.create(t, "confined", `"conversationId":"`+convAuto+`","model":"opus-ish","effort":"high"`); code != http.StatusCreated {
-		t.Fatalf("create = %d %s", code, raw)
-	}
-	rec, ok := r.svc.history.launchFor("confined", convAuto)
-	if !ok || rec.Recipe == nil || rec.Recipe.Model != "opus-ish" || rec.Recipe.Effort != "high" {
-		t.Fatalf("launchFor = %+v %v, want model and effort kept", rec, ok)
-	}
-	// The same recipe sits on the seen record, the half a listing teaches.
-	seen := r.svc.history.seen[labelKey{"confined", "created-1"}]
-	if seen == nil || seen.Launch == nil || seen.Launch.Recipe == nil || seen.Launch.Recipe.Model != "opus-ish" {
-		t.Errorf("the seen record does not carry the recipe: %+v", seen)
-	}
-}
-
-// A create that asks for nothing memorable records no recipe at all, rather than
-// an empty one every reader would have to treat as a real launch.
-func TestLaunchRecipe_APlainCreateRecordsNothing(t *testing.T) {
-	svc, _, srv := carryServer(t, nil)
-	if code, _, raw := carryCreate(t, srv, testToken, "k1", `{"runtime":"stub","cwd":"/w"}`); code != http.StatusCreated {
-		t.Fatalf("create = %d %s", code, raw)
-	}
-	seen := svc.history.seen[labelKey{"stub", "created-1"}]
-	if seen == nil || seen.Launch == nil {
-		t.Fatalf("the create was not recorded: %+v", seen)
-	}
-	if seen.Launch.Recipe != nil {
-		t.Errorf("a plain create recorded a recipe: %+v", seen.Launch.Recipe)
-	}
-}
-
-// The four rows of the sandbox table: whether the create named its own sandbox,
-// and whether a machine rule had one for it. The stored sandbox is what the
-// create ended up with, and SandboxByPolicy says when that may be the machine's
-// rather than the caller's.
-func TestLaunchRecipe_RecordsTheSandboxAndThePolicyFlag(t *testing.T) {
-	defaultWork := createpolicy.Policy{sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, workProfile)}
-	cases := []struct {
-		name       string
-		policy     createpolicy.Policy
-		runtime    string
-		extra      string
-		wantBox    bool
-		wantNet    fleet.SandboxNetwork
-		wantPaths  []fleet.AbsolutePath
-		wantPolicy bool
-	}{
-		{
-			name: "no policy, none named", runtime: "confined",
-		},
-		{
-			name: "no policy, own named", runtime: "confined",
-			extra:   `"sandbox":{"readPaths":["/elsewhere"],"network":"open"}`,
-			wantBox: true, wantNet: fleet.SandboxNetworkOpen, wantPaths: []fleet.AbsolutePath{"/elsewhere"},
-		},
-		{
-			name: "policy default, none named", policy: defaultWork, runtime: "confined",
-			wantBox: true, wantNet: fleet.SandboxNetworkClosed, wantPaths: []fleet.AbsolutePath{"/srv/data"}, wantPolicy: true,
-		},
-		{
-			name: "policy default, own named", policy: defaultWork, runtime: "confined",
-			extra:   `"sandbox":{"network":"open"}`,
-			wantBox: true, wantNet: fleet.SandboxNetworkOpen, wantPolicy: true,
-		},
-		{
-			name: "policy default, runtime cannot enforce", policy: defaultWork, runtime: "plain",
-			wantPolicy: true,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			r := newPolicyRig(t, tc.policy)
-			extra := `"conversationId":"` + convBypass + `","env":{"K":"v"}`
-			if tc.extra != "" {
-				extra += "," + tc.extra
-			}
-			if code, _, raw := r.create(t, tc.runtime, extra); code != http.StatusCreated {
-				t.Fatalf("create = %d %s", code, raw)
-			}
-			rec, ok := r.svc.history.launchFor(fleet.RuntimeId(tc.runtime), convBypass)
-			if !ok || rec.Recipe == nil {
-				t.Fatalf("launchFor = %+v %v, want a recipe", rec, ok)
-			}
-			if rec.Recipe.SandboxByPolicy != tc.wantPolicy {
-				t.Errorf("SandboxByPolicy = %v, want %v", rec.Recipe.SandboxByPolicy, tc.wantPolicy)
-			}
-			sb := rec.Recipe.Sandbox
-			switch {
-			case !tc.wantBox && sb != nil:
-				t.Errorf("sandbox = %+v, want none", sb)
-			case tc.wantBox && sb == nil:
-				t.Errorf("sandbox = nil, want one with network %q", tc.wantNet)
-			case tc.wantBox:
-				if sb.EffectiveNetwork() != tc.wantNet {
-					t.Errorf("network = %q, want %q", sb.EffectiveNetwork(), tc.wantNet)
-				}
-				if !slices.Equal(sb.ReadPaths, tc.wantPaths) {
-					t.Errorf("readPaths = %v, want %v", sb.ReadPaths, tc.wantPaths)
-				}
-			}
-		})
-	}
-}
-
-// The recipe outlives the session and survives a restart: it is the whole reason
-// the record is persisted rather than held in memory.
-func TestLaunchRecipe_SurvivesRestart(t *testing.T) {
+// Every kept field rides one recipe: a direct build (a posture excludes the
+// isolation flags, so one HTTP create cannot carry them all, and buildRecipe
+// validates nothing), then the record is read back after a rename and after a
+// restart. The first prompt, the agent definition's text and the environment
+// values are never in it.
+func TestLaunchRecipe_EveryKeptFieldSurvivesReloadAndRename(t *testing.T) {
 	dir := t.TempDir()
 	st, err := state.Open(dir)
 	if err != nil {
@@ -187,16 +103,332 @@ func TestLaunchRecipe_SurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipe := &launchRecipe{
-		EnvNames: []string{"ALPHA", "ZED"},
-		Model:    "opus-ish", Effort: "high",
-		Sandbox:         &fleet.SandboxSpec{Network: fleet.SandboxNetworkClosed},
-		SandboxByPolicy: true,
+
+	remote, status := true, false
+	body := &createSessionBody{
+		Agent:                "builder",
+		Model:                "provider/model",
+		Effort:               "high",
+		Marker:               "m1",
+		RemoteControl:        &remote,
+		ContextRef:           "/srv/ctx/brief.md",
+		McpConfig:            []fleet.AbsolutePath{"/srv/mcp/a.json", "/srv/mcp/b.json"},
+		Sandbox:              &fleet.SandboxSpec{ReadPaths: []fleet.AbsolutePath{"/srv/data"}, Network: fleet.SandboxNetworkClosed},
+		noPackageCache:       true,
+		IsolateEnvironment:   true,
+		IsolateConfiguration: true,
+		TrustCwd:             true,
+		StatusLinePlanLimits: &status,
+		Consents:             []fleet.PromptKind{fleet.PromptResumeChooser, fleet.PromptFolderTrust},
+		Env:                  map[string]string{"ZED": "secret-value-xyz", "ALPHA": "another-secret"},
+		AgentSpec:            &fleet.AgentSpec{Name: "researcher"},
 	}
-	svc.history.created("stub", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}}, &launchFacts{
-		Conversation: convBypass, Recipe: recipe})
-	// Closing the session ends the seen record, never the launch record.
-	svc.history.closedByRequest("stub", "s1")
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	recipe := svc.buildRecipe(req, "confined", body)
+	assertFullRecipe(t, recipe)
+
+	started := time.Now()
+	svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}, StartedAt: &started},
+		&launchFacts{Recipe: recipe})
+
+	// In memory, beside the run it describes.
+	rec, ok := svc.history.seenRecipe("confined", "s1")
+	if !ok || rec.Launch == nil || !recipeEqual(recipe, rec.Launch.Recipe) {
+		t.Fatalf("seenRecipe = %+v %v, want the recipe back", rec.Launch, ok)
+	}
+
+	// A rename carries the record, and the recipe with it.
+	svc.history.renamed("confined", "s1", "s2")
+	rec, ok = svc.history.seenRecipe("confined", "s2")
+	if !ok || rec.Launch == nil || !recipeEqual(recipe, rec.Launch.Recipe) {
+		t.Fatalf("after rename = %+v %v, want the recipe", rec.Launch, ok)
+	}
+	if _, stale := svc.history.seenRecipe("confined", "s1"); stale {
+		t.Error("the old id still holds a record after a rename")
+	}
+
+	// And across a restart.
+	st2, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc2, err := NewWithState("testbox", st2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok = svc2.history.seenRecipe("confined", "s2")
+	if !ok || rec.Launch == nil || !recipeEqual(recipe, rec.Launch.Recipe) {
+		t.Fatalf("after reload = %+v %v, want the recipe", rec.Launch, ok)
+	}
+	assertFullRecipe(t, rec.Launch.Recipe)
+
+	raw, err := json.Marshal(rec.Launch.Recipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, never := range []string{"secret-value-xyz", "another-secret", "researcher"} {
+		if strings.Contains(string(raw), never) {
+			t.Errorf("the recipe carries %q: %s", never, raw)
+		}
+	}
+}
+
+func assertFullRecipe(t *testing.T, r *launchRecipe) {
+	t.Helper()
+	if r == nil {
+		t.Fatal("recipe is nil")
+	}
+	if r.Agent != "builder" || r.Model != "provider/model" || r.Effort != "high" || r.Marker != "m1" {
+		t.Errorf("agent/model/effort/marker = %q/%q/%q/%q", r.Agent, r.Model, r.Effort, r.Marker)
+	}
+	if r.RemoteControl == nil || !*r.RemoteControl {
+		t.Errorf("remoteControl = %v, want true", r.RemoteControl)
+	}
+	if r.StatusLinePlanLimits == nil || *r.StatusLinePlanLimits {
+		t.Errorf("statusLinePlanLimits = %v, want false", r.StatusLinePlanLimits)
+	}
+	if r.ContextRef != "/srv/ctx/brief.md" {
+		t.Errorf("contextRef = %q", r.ContextRef)
+	}
+	if !slices.Equal(r.McpConfig, []fleet.AbsolutePath{"/srv/mcp/a.json", "/srv/mcp/b.json"}) {
+		t.Errorf("mcpConfig = %v", r.McpConfig)
+	}
+	if r.Sandbox == nil || r.Sandbox.Network != fleet.SandboxNetworkClosed ||
+		!slices.Equal(r.Sandbox.ReadPaths, []fleet.AbsolutePath{"/srv/data"}) {
+		t.Errorf("sandbox = %+v, want the create's own", r.Sandbox)
+	}
+	if r.SandboxUnknown {
+		t.Error("sandboxUnknown = true, want false with no matching rule")
+	}
+	if !r.NoPackageCache || !r.IsolateEnvironment || !r.IsolateConfiguration || !r.TrustCwd {
+		t.Errorf("flags = noCache:%v isolateEnv:%v isolateCfg:%v trustCwd:%v, want all true",
+			r.NoPackageCache, r.IsolateEnvironment, r.IsolateConfiguration, r.TrustCwd)
+	}
+	if !slices.Equal(r.Consents, []fleet.PromptKind{fleet.PromptResumeChooser, fleet.PromptFolderTrust}) {
+		t.Errorf("consents = %v", r.Consents)
+	}
+	if !slices.Equal(r.EnvNames, []string{"ALPHA", "ZED"}) {
+		t.Errorf("envNames = %v, want the names sorted", r.EnvNames)
+	}
+	if !r.AgentSpecSet {
+		t.Error("agentSpecSet = false, want true")
+	}
+}
+
+// The four rows of the sandbox table (launchrecipe.go): whether the create
+// captured its own sandbox, and whether a machine rule had one for it. The seam
+// here is #714's: captureOwnSandbox runs after the posture is lowered and before
+// applySandboxPolicy, and the recipe holds what the create asked for.
+func TestLaunchRecipe_SandboxTable(t *testing.T) {
+	defaultWork := createpolicy.Policy{sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, workProfile)}
+	requiredWork := createpolicy.Policy{sandboxRule(createpolicy.SandboxRequired, sessionenv.Scope{}, workProfile)}
+	cacheDefault := createpolicy.Policy{cacheRule(sessionenv.Scope{}, fleet.PackageManagerGo)}
+
+	t.Run("row 1: a captured sandbox is what the create asked for, whatever the policy did", func(t *testing.T) {
+		r := newPolicyRig(t, requiredWork)
+		body := &createSessionBody{Runtime: "confined", Cwd: "/w",
+			Sandbox: &fleet.SandboxSpec{ReadPaths: []fleet.AbsolutePath{"/srv/data"}}}
+		req := captureOwnSandbox(httptest.NewRequest(http.MethodPost, "/", nil), body.Sandbox)
+		if ferr := r.svc.applySandboxPolicy("testbox", "confined", r.confined.Capabilities(), body); ferr != nil {
+			t.Fatalf("sandbox policy refused: %v", ferr)
+		}
+		r.svc.applyPackageCachePolicy("confined", r.confined.Capabilities(), body)
+		// The required policy closed the network on the body...
+		if body.Sandbox == nil || body.Sandbox.Network != fleet.SandboxNetworkClosed {
+			t.Fatalf("the policy did not reshape the body: %+v", body.Sandbox)
+		}
+		recipe := r.svc.buildRecipe(req, "confined", body)
+		// ...but the recipe holds what the create asked for: no network named.
+		if recipe.Sandbox == nil || recipe.Sandbox.Network != "" || recipe.SandboxUnknown {
+			t.Fatalf("recipe sandbox = %+v unknown=%v, want the captured ask with no network", recipe.Sandbox, recipe.SandboxUnknown)
+		}
+	})
+
+	t.Run("row 1: a captured none stays none even when a default fills the body", func(t *testing.T) {
+		r := newPolicyRig(t, defaultWork)
+		body := &createSessionBody{Runtime: "confined", Cwd: "/w"}
+		req := captureOwnSandbox(httptest.NewRequest(http.MethodPost, "/", nil), nil)
+		_ = r.svc.applySandboxPolicy("testbox", "confined", r.confined.Capabilities(), body)
+		r.svc.applyPackageCachePolicy("confined", r.confined.Capabilities(), body)
+		if body.Sandbox == nil {
+			t.Fatal("the default did not fill the body")
+		}
+		recipe := r.svc.buildRecipe(req, "confined", body)
+		if recipe.Sandbox != nil || recipe.SandboxUnknown {
+			t.Fatalf("recipe sandbox = %+v unknown=%v, want none and not unknown", recipe.Sandbox, recipe.SandboxUnknown)
+		}
+	})
+
+	t.Run("row 2: no capture and no body sandbox is none", func(t *testing.T) {
+		r := newPolicyRig(t, nil)
+		body := &createSessionBody{Runtime: "confined", Cwd: "/w"}
+		recipe := r.svc.buildRecipe(httptest.NewRequest(http.MethodPost, "/", nil), "confined", body)
+		if recipe.Sandbox != nil || recipe.SandboxUnknown {
+			t.Fatalf("recipe sandbox = %+v unknown=%v, want none and not unknown", recipe.Sandbox, recipe.SandboxUnknown)
+		}
+	})
+
+	t.Run("row 3: no capture, an own sandbox, no rule matches is the body's", func(t *testing.T) {
+		r := newPolicyRig(t, nil)
+		body := &createSessionBody{Runtime: "confined", Cwd: "/w",
+			Sandbox: &fleet.SandboxSpec{ReadPaths: []fleet.AbsolutePath{"/elsewhere"}, Network: fleet.SandboxNetworkOpen}}
+		recipe := r.svc.buildRecipe(httptest.NewRequest(http.MethodPost, "/", nil), "confined", body)
+		if recipe.SandboxUnknown || recipe.Sandbox == nil ||
+			recipe.Sandbox.Network != fleet.SandboxNetworkOpen ||
+			!slices.Equal(recipe.Sandbox.ReadPaths, []fleet.AbsolutePath{"/elsewhere"}) {
+			t.Fatalf("recipe sandbox = %+v unknown=%v, want the body's own", recipe.Sandbox, recipe.SandboxUnknown)
+		}
+	})
+
+	t.Run("row 4: no capture and a matching sandbox rule is unknown", func(t *testing.T) {
+		r := newPolicyRig(t, defaultWork)
+		body := &createSessionBody{Runtime: "confined", Cwd: "/w",
+			Sandbox: &fleet.SandboxSpec{Network: fleet.SandboxNetworkOpen}}
+		recipe := r.svc.buildRecipe(httptest.NewRequest(http.MethodPost, "/", nil), "confined", body)
+		if recipe.Sandbox != nil || !recipe.SandboxUnknown {
+			t.Fatalf("recipe sandbox = %+v unknown=%v, want nil and unknown", recipe.Sandbox, recipe.SandboxUnknown)
+		}
+	})
+
+	t.Run("row 4: no capture and a matching package-cache rule is unknown", func(t *testing.T) {
+		r := newPolicyRig(t, cacheDefault)
+		body := &createSessionBody{Runtime: "confined", Cwd: "/w",
+			Sandbox: &fleet.SandboxSpec{ReadPaths: []fleet.AbsolutePath{"/srv/data"}}}
+		recipe := r.svc.buildRecipe(httptest.NewRequest(http.MethodPost, "/", nil), "confined", body)
+		if recipe.Sandbox != nil || !recipe.SandboxUnknown {
+			t.Fatalf("recipe sandbox = %+v unknown=%v, want nil and unknown", recipe.Sandbox, recipe.SandboxUnknown)
+		}
+	})
+}
+
+// recipeFor reads the seen record for the session's own id and answers how its
+// run was launched: exact, not-repeatable with the field that stops a relaunch,
+// or unrecorded with the reason. The order matters — caller-environment and
+// agent-spec are reported before an unknown sandbox, so "a field is not
+// repeatable" is never hidden behind "the sandbox is not known".
+func TestLaunchRecipe_ReaderVerdicts(t *testing.T) {
+	svc := New("testbox")
+	t1 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+
+	seeds := map[string]struct {
+		start  *fleet.Timestamp
+		launch *launchFacts
+	}{
+		"exact":       {start: &t1, launch: &launchFacts{Recipe: &launchRecipe{Agent: "builder", Model: "m"}}},
+		"nostart":     {launch: &launchFacts{Recipe: &launchRecipe{Agent: "builder"}}},
+		"norecipe":    {launch: &launchFacts{}},
+		"nolaunch":    {},
+		"env":         {launch: &launchFacts{Recipe: &launchRecipe{EnvNames: []string{"K"}, SandboxUnknown: true}}},
+		"spec":        {launch: &launchFacts{Recipe: &launchRecipe{AgentSpecSet: true}}},
+		"specunknown": {launch: &launchFacts{Recipe: &launchRecipe{AgentSpecSet: true, SandboxUnknown: true}}},
+		"envspec":     {launch: &launchFacts{Recipe: &launchRecipe{EnvNames: []string{"K"}, AgentSpecSet: true}}},
+		"unknown":     {launch: &launchFacts{Recipe: &launchRecipe{SandboxUnknown: true}}},
+	}
+	for id, s := range seeds {
+		svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: id}, StartedAt: s.start}, s.launch)
+	}
+
+	cases := []struct {
+		name    string
+		id      string
+		ask     *fleet.Timestamp
+		verdict launchRecipeVerdict
+		reason  launchRecipeReason
+	}{
+		{"exact with a matching start", "exact", &t1, recipeExact, ""},
+		{"exact on silence about the start", "nostart", nil, recipeExact, ""},
+		{"a record with no recipe", "norecipe", nil, recipeUnrecorded, recipeReasonNoRecipe},
+		{"a record with no launch", "nolaunch", nil, recipeUnrecorded, recipeReasonNoRecipe},
+		{"an unknown session", "missing", nil, recipeUnrecorded, recipeReasonNoRecipe},
+		{"another run of the same id", "exact", &t2, recipeUnrecorded, recipeReasonNotThisRun},
+		{"caller environment before an unknown sandbox", "env", nil, recipeNotRepeatable, recipeReasonCallerEnvironment},
+		{"an agent definition", "spec", nil, recipeNotRepeatable, recipeReasonAgentSpec},
+		{"an agent definition before an unknown sandbox", "specunknown", nil, recipeNotRepeatable, recipeReasonAgentSpec},
+		{"an environment before an agent definition", "envspec", nil, recipeNotRepeatable, recipeReasonCallerEnvironment},
+		{"only the sandbox is unknown", "unknown", nil, recipeUnrecorded, recipeReasonUnknownSandbox},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ans := svc.recipeFor("confined", tc.id, tc.ask)
+			if ans.Verdict != tc.verdict || ans.Reason != tc.reason {
+				t.Fatalf("recipeFor = %q/%q, want %q/%q", ans.Verdict, ans.Reason, tc.verdict, tc.reason)
+			}
+			if tc.verdict == recipeExact && ans.Recipe == nil {
+				t.Error("exact with no recipe")
+			}
+		})
+	}
+}
+
+// The most ordinary session: a plain create through this service reads exact,
+// because buildRecipe records a recipe even when the create named nothing.
+func TestLaunchRecipe_APlainCreateReadsExact(t *testing.T) {
+	svc, _, srv := carryServer(t, nil)
+	if code, _, raw := carryCreate(t, srv, testToken, "k1", `{"runtime":"stub","cwd":"/w"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+	if ans := svc.recipeFor("stub", "created-1", nil); ans.Verdict != recipeExact || ans.Recipe == nil {
+		t.Fatalf("recipeFor = %+v, want exact with the recipe", ans)
+	}
+}
+
+// A create that a machine rule matched, but that never captured its own ask
+// (no #714 relaunch), leaves the sandbox unsettleable: the reader says so
+// rather than guess, and #714 treats that as different from a create that named
+// none.
+func TestLaunchRecipe_ARuleDecidedSandboxReadsUnrecorded(t *testing.T) {
+	r := newPolicyRig(t, createpolicy.Policy{sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, workProfile)})
+	if code, _, raw := r.create(t, "confined", `"conversationId":"`+convBypass+`","sandbox":{"network":"open"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+	ans := r.svc.recipeFor("confined", "created-1", nil)
+	if ans.Verdict != recipeUnrecorded || ans.Reason != recipeReasonUnknownSandbox {
+		t.Fatalf("recipeFor = %+v, want unrecorded/sandbox-unknown", ans)
+	}
+}
+
+// A create carrying environment is not repeatable, whatever else it carries: the
+// names are kept and the values are not, so the reason names the environment
+// even when a rule also left the sandbox unknown.
+func TestLaunchRecipe_CallerEnvironmentIsReportedBeforeTheSandbox(t *testing.T) {
+	r := newPolicyRig(t, createpolicy.Policy{sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, workProfile)})
+	if code, _, raw := r.create(t, "confined", `"conversationId":"`+convBypass+`","env":{"K":"v"},"sandbox":{"network":"open"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+	ans := r.svc.recipeFor("confined", "created-1", nil)
+	if ans.Verdict != recipeNotRepeatable || ans.Reason != recipeReasonCallerEnvironment {
+		t.Fatalf("recipeFor = %+v, want not-repeatable/caller-environment", ans)
+	}
+}
+
+// A create carrying a portable agent definition is not repeatable: only the fact
+// was kept, not the definition to run the session as. It is reported before an
+// unknown sandbox too — here a matching sandbox rule also left that unsettled.
+func TestLaunchRecipe_AnAgentDefinitionIsNotRepeatable(t *testing.T) {
+	r := newPolicyRig(t, createpolicy.Policy{sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, workProfile)})
+	if code, _, raw := r.create(t, "spec", `"conversationId":"`+convBypass+`","agentSpec":{"name":"researcher"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+	ans := r.svc.recipeFor("spec", "created-1", nil)
+	if ans.Verdict != recipeNotRepeatable || ans.Reason != recipeReasonAgentSpec {
+		t.Fatalf("recipeFor = %+v, want not-repeatable/agent-spec", ans)
+	}
+}
+
+// A stored record with no recipe — a session this service did not launch, or one
+// from before this build — loads as unrecorded, not as a guess, after a restart.
+func TestLaunchRecipe_ARecordWithoutARecipeLoadsAsUnrecorded(t *testing.T) {
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewWithState("testbox", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: "outside"}}, nil)
 
 	st2, err := state.Open(dir)
 	if err != nil {
@@ -206,45 +438,24 @@ func TestLaunchRecipe_SurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, ok := svc2.history.launchFor("stub", convBypass)
-	if !ok || !recipeEqual(rec.Recipe, recipe) {
-		t.Fatalf("after restart recipe = %+v %v, want %+v", rec.Recipe, ok, recipe)
+	ans := svc2.recipeFor("confined", "outside", nil)
+	if ans.Verdict != recipeUnrecorded || ans.Reason != recipeReasonNoRecipe {
+		t.Fatalf("recipeFor = %+v, want unrecorded/no-recipe after reload", ans)
 	}
 }
 
-// A launch that changes the recipe is written, and a later sighting of a session
-// this service did NOT launch leaves it standing — a listing teaches no recipe,
-// so it must not erase the one a create gave.
-func TestLaunchRecipe_AChangedRecipeIsWrittenAndNotErasedByASighting(t *testing.T) {
+// The posture's "no package cache" needs no capture: it is the create's own
+// answer past the lowering, and no policy changes it, so the recipe holds it.
+func TestLaunchRecipe_RecordsThePosturesNoPackageCache(t *testing.T) {
 	r := newPolicyRig(t, nil)
-	launch := func(name string) string {
-		return `"conversationId":"` + convBypass + `","env":{"` + name + `":"v"}`
+	if code, _, raw := r.create(t, "confined", `"conversationId":"`+convBypass+`","posture":{"packageCache":{"none":true}}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
 	}
-	if code, _, raw := r.create(t, "confined", launch("FIRST")); code != http.StatusCreated {
-		t.Fatalf("first create = %d %s", code, raw)
+	rec, ok := r.svc.history.seenRecipe("confined", "created-1")
+	if !ok || rec.Launch == nil || rec.Launch.Recipe == nil {
+		t.Fatalf("no recipe recorded: %+v %v", rec.Launch, ok)
 	}
-	rec, _ := r.svc.history.launchFor("confined", convBypass)
-	if rec.Recipe == nil || !slices.Equal(rec.Recipe.EnvNames, []string{"FIRST"}) {
-		t.Fatalf("recipe = %+v, want FIRST", rec.Recipe)
-	}
-
-	if code, _, raw := r.create(t, "confined", launch("SECOND")); code != http.StatusCreated {
-		t.Fatalf("second create = %d %s", code, raw)
-	}
-	rec, _ = r.svc.history.launchFor("confined", convBypass)
-	if rec.Recipe == nil || !slices.Equal(rec.Recipe.EnvNames, []string{"SECOND"}) {
-		t.Fatalf("recipe = %+v, want SECOND: a changed launch must be written", rec.Recipe)
-	}
-
-	// A session in the same conversation this service did not launch: it carries
-	// no recipe, so it must leave the conversation's launch record alone.
-	r.svc.history.observe("confined", []fleet.Session{{
-		SessionRef: fleet.SessionRef{Machine: "testbox", ID: "outside"},
-		Conversation: &fleet.ConversationRef{Known: true, ID: convBypass,
-			Source: fleet.ConversationCaptured, Evidence: "test fixture"},
-	}}, false, time.Now(), nil)
-	rec, _ = r.svc.history.launchFor("confined", convBypass)
-	if rec.Recipe == nil || !slices.Equal(rec.Recipe.EnvNames, []string{"SECOND"}) {
-		t.Errorf("recipe = %+v, want SECOND: a sighting erased the recipe", rec.Recipe)
+	if !rec.Launch.Recipe.NoPackageCache {
+		t.Errorf("noPackageCache = false, want the posture's none kept")
 	}
 }
