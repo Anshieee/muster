@@ -842,6 +842,26 @@ machine whose provider allowlist excludes the test's own provider, on 1.18.3 and
 runtime's bootstrap, not a session's failure, and the capped log keeps it by
 design (#288).
 
+### A session loads the plugins of the project it is started in
+
+On the 1.x line a session runs the plugins the project it is started in names, and
+it runs them **before** any permission ask, so a plugin's code is already running
+when the first tool the session wants is put to a supervisor. `--pure`, which the
+driver adds to a pre-approved (bypass) session, keeps the **user's** plugins out — a
+plugin loaded from the user's own package list would run with every tool already
+approved — but it does not keep a project's own plugins out: a file dropped under
+`.opencode/plugin/` and a path listed under `plugin` in the project's
+`opencode.json` both run under `--pure` just the same (muster #692, measured on
+1.19.6; the gated integration test
+`TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut` pins it). The 2.x line has
+no `--pure` and instead starts a pre-approved session with the project's own
+configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG=1`), which does keep a
+project's plugins out (docs/adr/575).
+
+So on the 1.x line neither pre-approval nor its absence keeps a project's plugin
+out: an ordinary session runs it too, before any permission ask. The way to avoid
+it is to start the session in a project that has no such plugin.
+
 ### The runtime's file watcher is off
 
 The driver starts every opencode runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -820,6 +821,107 @@ func TestIntegration_OperatorAgentsMeetAProjectAgentOfTheSameName(t *testing.T) 
 	defer d2.Shutdown()
 	if _, err := d2.Create(ctx, req, "k-bad", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Agent: "persona"}); err == nil {
 		t.Error("a definition with a mode the runtime rejects started a session")
+	}
+}
+
+// muster #692: what --pure does and does not keep out of a pre-approved session
+// on the supported 1.x runtime. The issue measured it and this test pins it:
+// --pure keeps the USER's plugins out, but a plugin the PROJECT the session is
+// started in names runs under --pure just the same. No runtime switch was found
+// on 1.19.x that stops a project's own plugins, so the driver's comments say so
+// and this test is the measurement behind them. If a future runtime change makes
+// --pure stop a project's plugin, this fails and the comments must change with
+// it (that is the point of "no comment claims it unless this test shows it").
+//
+// Both ways a project names a plugin are exercised, each writing its own marker:
+// a file dropped under .opencode/plugin/, and a path listed under `plugin` in the
+// project's opencode.json. The pre-approved session is the subject, and both
+// markers present is already direct evidence that both plugins ran. There is no
+// ordinary-session control: an ordinary session in such a project does not
+// reliably become ready within the driver's budget (#722), so a control that needs
+// one cannot be relied on, and the pre-approved run needs none.
+func TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut(t *testing.T) {
+	requireOpencodeIntegration(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// A local stand-in provider, so no credential is spent: the plugins load with
+	// the session, and the one turn it runs only has to reach a model that answers.
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk := `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}`
+		done := `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+		_, _ = io.WriteString(w, "data: "+chunk+"\n\ndata: "+done+"\n\ndata: [DONE]\n\n")
+	}))
+	defer model.Close()
+
+	project := t.TempDir()
+	sentinels := t.TempDir()
+	discoveredMarker := filepath.Join(sentinels, "discovered-loaded")
+	namedMarker := filepath.Join(sentinels, "named-loaded")
+	pluginBody := func(out string) []byte {
+		return []byte(fmt.Sprintf("import { writeFileSync } from \"node:fs\"\nwriteFileSync(%q, \"loaded\")\nexport const Probe = async () => ({})\n", out))
+	}
+	pluginDir := filepath.Join(project, ".opencode", "plugin")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "discovered.js"), pluginBody(discoveredMarker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	namedPath := filepath.Join(project, "named-plugin.js")
+	if err := os.WriteFile(namedPath, pluginBody(namedMarker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": [%q],
+  "provider": {
+    "standin": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": %q, "apiKey": "not-a-real-key" },
+      "models": { "m": { "name": "M" } }
+    }
+  }
+}`, namedPath, model.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(project, "opencode.json"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// The subject: a pre-approved session in the project. Both project plugins must
+	// run — that is what the driver's comments now say --pure does not stop.
+	d, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer d.Shutdown()
+	req := fleet.RequestFrom(fleet.Caller{Principal: "integration-test"})
+	sess, err := d.Create(ctx, req, "pre-approved", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(project), Name: "pre-approved", Model: "standin/m",
+		Prompt: "USER-TEXT-ONE", PermissionMode: fleet.PermissionModeBypass,
+	})
+	if err != nil {
+		t.Fatalf("Create (pre-approved): %v", err)
+	}
+	defer d.Close(ctx, req, sess.SessionRef)
+
+	deadline := time.Now().Add(45 * time.Second)
+	var sawDiscovered, sawNamed bool
+	for time.Now().Before(deadline) {
+		_, e1 := os.Stat(discoveredMarker)
+		_, e2 := os.Stat(namedMarker)
+		sawDiscovered, sawNamed = e1 == nil, e2 == nil
+		if sawDiscovered && sawNamed {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if !sawDiscovered || !sawNamed {
+		t.Fatalf("--pure kept a project's own plugins out of a pre-approved session "+
+			"(discovered=%v named=%v); muster #692 measured that it does not, so either the "+
+			"runtime changed or the plugin setup is wrong — if the runtime changed, the "+
+			"driver's comments must change with it", sawDiscovered, sawNamed)
 	}
 }
 
