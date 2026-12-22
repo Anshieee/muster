@@ -48,6 +48,20 @@ and restarts the service when it exits.
   (`KillMode=process`, `AbandonProcessGroup`). The opencode runtimes it started are
   left running too, and the next start adopts them (`FLEET_OPENCODE_ADOPT`, muster
   #576; see `docs/deploy.md`).
+- **An update waits out a slow start instead of rolling it back (muster #731).** A
+  restart re-adopts the opencode runtimes it left running before it binds its port,
+  and on a machine with many sessions that outlasts the 30 s the command used to
+  allow. When `/v1/health` has not answered by then but the manager still reports
+  the same process running, `install` (and `restore`) keep waiting, up to 30
+  minutes, for that start to finish; only then does it report `the service is still
+  starting`. The longer wait is not a licence to wait on anything: the unit is
+  re-read as it waits, so a service that stops, or that `Restart=on-failure` brings
+  back as a new process (a different main process id), fails at once as if it never
+  became healthy, and the release installer puts the previous version back. A
+  service that is not running fails at the ordinary 30 s, as it always did. A new or
+  put-back version that is alive, the same process, and still starting is left to
+  come up and reported as such, not rolled back: the older binary would only start
+  the same wait again.
 - **A memory-killed process does not end the service, and a session's memory can be
   bounded (muster #534).** On Linux the unit `muster service install` writes sets
   `OOMPolicy=continue`: systemd's default, `stop`, ends the whole service when any
@@ -249,7 +263,9 @@ It checks the download against the version's `SHA256SUMS`, then runs that binary
 [`muster service install`](#the-short-way-muster-service-install), so what is above applies unchanged: a new machine
 gets a service, an existing one keeps its configuration and gets the new binary and a restart, and the command ends
 by asking the service whether it is healthy. If the new version does not come up, the previous one is put back and
-the installer exits 1; when `service install` refused before changing anything (exit status 3, described under the
+the installer exits 1; a version that is installed, still the same process, and still re-adopting its sessions is
+left to come up and reported as `still starting`, not rolled back (muster #731). When `service install` refused before changing
+anything (exit status 3, described under the
 short way above), there is nothing to put back, and the installer says the machine was not changed and exits 1. npm
 remains the other way in; [`release-host.md`](release-host.md) says how a final reaches the host.
 

@@ -78,6 +78,15 @@ const (
 	svcPrincipal   = "supervisor"
 )
 
+// defaultHealthStartWait is how long `service install` keeps waiting for a
+// service that is alive under the manager but has not opened its port yet
+// (muster #731). A restart re-adopts the sessions it had before it binds, paced
+// at roughly two process starts a second (WithResumePacing, #554), so a machine
+// with a few hundred sessions takes minutes. The bound is there so a service
+// that is alive but wedged still ends the install at all; it is not a figure a
+// usual machine reaches.
+const defaultHealthStartWait = 30 * time.Minute
+
 func usageService() string {
 	return strings.Join([]string{
 		"usage: muster service install [--addr HOST:PORT[,HOST:PORT...]] [--serves-peers] [--adopt UNIT] [--machine ID] [--tmux PATH] [--no-start]",
@@ -146,6 +155,12 @@ type svcEnv struct {
 	// How long install waits for /v1/health, and how often it asks.
 	HealthWait time.Duration
 	HealthPoll time.Duration
+	// How long the wait is allowed to run when the service is alive under the
+	// manager but its port has not opened within HealthWait (muster #731): on a
+	// restart it re-adopts every session it had before it binds, and that can
+	// outlast the ordinary wait on a machine with many sessions. Zero is "no
+	// extension": the wait ends at HealthWait, as it always did.
+	HealthStartWait time.Duration
 	// How long a launchd job is waited for after bootout; zero is ten seconds.
 	BootoutWait time.Duration
 }
@@ -182,6 +197,9 @@ func defaultSvcEnv(out, errw io.Writer) (svcEnv, error) {
 		Err:        errw,
 		HealthWait: 30 * time.Second,
 		HealthPoll: 500 * time.Millisecond,
+		// muster #731: a restart can spend minutes re-adopting its sessions
+		// before it answers /v1/health, so an alive start is given this much.
+		HealthStartWait: defaultHealthStartWait,
 	}, nil
 }
 
@@ -267,6 +285,22 @@ func runServiceWith(ctx context.Context, env svcEnv, args []string) int {
 // may have left a file, a unit or a binary behind. It is not 2 (a usage error) and
 // not 75, which docs/install.md already uses for "busy".
 const svcExitNothingChanged = 3
+
+// svcStillStartingWords is how `service install` describes a service that is
+// alive under the manager but has not answered /v1/health by the time it gives
+// up (muster #731). The release installer greps for this phrase to tell that
+// case from a service that died, so its message about the put-back is true: the
+// previous version is installed and coming up, not broken.
+const svcStillStartingWords = "the service is still starting"
+
+// errStillStarting marks a waitHealthy failure where the service is running
+// under the manager but never opened its port, as opposed to one that is not
+// running at all. Its message is the phrase above and the last probe's own
+// error, so `service install` can report it plainly.
+type errStillStarting struct{ last error }
+
+func (e *errStillStarting) Error() string { return svcStillStartingWords + ": " + e.last.Error() }
+func (e *errStillStarting) Unwrap() error { return e.last }
 
 // errNothingChanged marks an error `service install` returned before its first
 // write, so that a caller can tell a refusal from a failure partway through. The
@@ -749,6 +783,64 @@ func (e svcEnv) state(ctx context.Context) svcState {
 		_, activeErr := e.run(ctx, "systemctl", "--user", "is-active", "--quiet", svcUnitName)
 		return svcState{Loaded: enabledErr == nil, Active: activeErr == nil}
 	}
+}
+
+// svcLive is what the manager says about the unit at one moment (muster #731):
+// whether it is registered and running, and the main process it is running when
+// the manager can name one. A wait uses the process id to tell a start that is
+// still running from one that died and began again under `Restart=on-failure`.
+type svcLive struct {
+	Loaded bool
+	Active bool
+	PID    string // "" when the manager does not name a main process
+}
+
+// live reads the manager once, with the main process id. It is the costlier
+// sibling of state, called only where a difference in the process matters.
+func (e svcEnv) live(ctx context.Context) svcLive {
+	switch e.GOOS {
+	case "darwin":
+		out, err := e.run(ctx, "launchctl", "print", e.domain()+"/"+svcLabel)
+		return svcLive{
+			Loaded: err == nil,
+			Active: err == nil && strings.Contains(string(out), "state = running"),
+			PID:    launchdMainPID(string(out)),
+		}
+	default:
+		_, enabledErr := e.run(ctx, "systemctl", "--user", "is-enabled", "--quiet", svcUnitName)
+		_, activeErr := e.run(ctx, "systemctl", "--user", "is-active", "--quiet", svcUnitName)
+		l := svcLive{Loaded: enabledErr == nil, Active: activeErr == nil}
+		if out, err := e.run(ctx, "systemctl", "--user", "show", "-p", "MainPID", svcUnitName); err == nil {
+			l.PID = systemdMainPID(string(out))
+		}
+		return l
+	}
+}
+
+// systemdMainPID pulls the MainPID out of `systemctl show -p MainPID`; "" means
+// the manager named none (a stopped unit gives MainPID=0).
+func systemdMainPID(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "MainPID="); ok {
+			if v = strings.TrimSpace(v); v != "" && v != "0" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// launchdMainPID pulls the `pid = N` line out of `launchctl print`; "" means the
+// job is not running.
+func launchdMainPID(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "pid = "); ok {
+			if v = strings.TrimSpace(v); v != "" && v != "0" {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 func (e svcEnv) managerErr(what string, out []byte, err error) error {
@@ -1374,7 +1466,7 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 
 	h, herr := e.waitHealthy(ctx, probe, token)
 	if herr != nil {
-		return fmt.Errorf("the service did not become healthy at http://%s/v1/health: %v%s", probe, herr, e.logHint(p))
+		return e.svcHealthError(p, probe, herr)
 	}
 	fmt.Fprintf(e.Out, "  health    ok         http://%s/v1/health%s\n", probe, buildDetail(h))
 	// Healthy is not enough: the answer has to come from the binary that was
@@ -1576,20 +1668,76 @@ func shortRev(r string) string {
 	return r
 }
 
+// waitHealthy polls /v1/health until it answers, until the service is known to
+// have stopped, or until the wait runs out (muster #731).
+//
+// The ordinary wait is HealthWait. If that expires while the manager still
+// reports the unit running, the service is treated as starting, not unhealthy,
+// and the wait is extended by HealthStartWait: a restart re-adopts its sessions
+// before it binds, which on a busy machine takes minutes, and rolling that back
+// would be wrong. A service that is not running fails at HealthWait, as it
+// always did.
+//
+// The extension only holds while that same process keeps running, so it is
+// re-read on every poll, not once. A service that stops after the wait was
+// extended fails then and there; one that `Restart=on-failure` brought back as a
+// new process (a different main process id) fails too, rather than being waited
+// on for the wrong service. When the extended bound runs out with the same
+// process still running, the failure says the service is still starting rather
+// than that it never became healthy. When the manager names no main process, the
+// running check alone decides, as before.
 func (e svcEnv) waitHealthy(ctx context.Context, addr, token string) (healthBuild, error) {
 	deadline := time.Now().Add(e.HealthWait)
 	var last error
+	extended := false
+	startPID := ""
 	for {
 		b, err := e.probeBuild(ctx, addr, token)
 		if err == nil {
 			return b, nil
 		}
 		last = err
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return healthBuild{}, last
+		}
+		now := time.Now()
+		switch {
+		case extended:
+			live := e.live(ctx)
+			if !(live.Loaded && live.Active) {
+				return healthBuild{}, last
+			}
+			if startPID != "" && live.PID != "" && live.PID != startPID {
+				return healthBuild{}, last
+			}
+			if now.After(deadline) {
+				return healthBuild{}, &errStillStarting{last: last}
+			}
+		case now.After(deadline):
+			if e.HealthStartWait > 0 {
+				if live := e.live(ctx); live.Loaded && live.Active {
+					startPID = live.PID
+					deadline = now.Add(e.HealthStartWait)
+					extended = true
+					continue
+				}
+			}
 			return healthBuild{}, last
 		}
 		time.Sleep(e.HealthPoll)
 	}
+}
+
+// svcHealthError renders a waitHealthy failure for whoever ran install. A
+// service that is alive but not answering becomes "still starting"; anything
+// else keeps the did-not-become-healthy wording. The release installer greps for
+// the former's phrase (svcStillStartingWords) to word its put-back honestly.
+func (e svcEnv) svcHealthError(p svcPaths, probe string, err error) error {
+	var still *errStillStarting
+	if errors.As(err, &still) {
+		return fmt.Errorf("%s at http://%s/v1/health: %v%s", svcStillStartingWords, probe, still.last, e.logHint(p))
+	}
+	return fmt.Errorf("the service did not become healthy at http://%s/v1/health: %v%s", probe, err, e.logHint(p))
 }
 
 // ---- restore -----------------------------------------------------------
@@ -1640,7 +1788,7 @@ func svcRestore(ctx context.Context, e svcEnv) error {
 	}
 	h, herr := e.waitHealthy(ctx, probe, readToken(p))
 	if herr != nil {
-		return fmt.Errorf("the service did not become healthy at http://%s/v1/health: %v%s", probe, herr, e.logHint(p))
+		return e.svcHealthError(p, probe, herr)
 	}
 	fmt.Fprintf(e.Out, "  health    ok         http://%s/v1/health%s\n", probe, buildDetail(h))
 	if rep.changes == 0 {
