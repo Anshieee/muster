@@ -396,18 +396,12 @@ func relaunchLineRefusal(rec *sessionRecord, now wireProtocol) error {
 }
 
 // checkRelaunchable is what a start of rec's session needs to be true before any
-// process exists: a posture this driver still enforces and a directory it made and
+// process exists: a sandbox this driver can still enforce, and a directory it made
 // that still holds the session's database. Shared by relaunch, which refuses on it,
 // and by parkedServerFor, which will not leave parked a session that could not be
-// started.
+// started. A pre-approved session with no sandbox is relaunchable: the `send` grant
+// was required when it was created (muster #655), and a revive asks for it again.
 func (d *Driver) checkRelaunchable(rec *sessionRecord) error {
-	if rec.PermissionMode != "" && rec.Sandbox == nil && !d.policyGrantsAllow(rec.spec()) {
-		// Cannot arise from a create this driver accepted, except one the operator's
-		// policy granted (muster #509) and has since withdrawn; a record edited by hand
-		// is refused rather than relaunched pre-approved with nothing confining it.
-		return fmt.Errorf("its record asks for permission mode %q without a sandbox, which this driver starts only where "+
-			"the machine's createPolicy grants it to the agent, and it does not (now)", rec.PermissionMode)
-	}
 	if rec.Sandbox != nil {
 		if sup, why := d.sandboxSupportNow(); sup == nil {
 			return &sandboxGoneError{why: why}

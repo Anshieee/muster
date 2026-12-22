@@ -883,8 +883,9 @@ func TestV2Wire_NoPluginPackageInAPreApprovedSession(t *testing.T) {
 
 	// The pre-approved session in the same project: the driver injects
 	// OPENCODE_DISABLE_PROJECT_CONFIG for the 2.x line (there is no --pure flag),
-	// so the plugin must not load. The policy grants this agent the unconfined start.
-	d, _ := v2LaunchDriver(t, bin, WithCreatePolicy(allowPolicy("trusted")))
+	// so the plugin must not load. A pre-approved session with no sandbox needs only
+	// the `send` grant at the service layer, not a rule here (muster #655).
+	d, _ := v2LaunchDriver(t, bin)
 	spec := fleet.SessionSpec{
 		Cwd:            fleet.AbsolutePath(project),
 		Name:           "pre-approved session",
