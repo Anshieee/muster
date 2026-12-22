@@ -274,17 +274,127 @@ func TestReadAccount(t *testing.T) {
 	}
 }
 
-func TestPlanName(t *testing.T) {
-	for _, tc := range []struct{ sub, org, want string }{
-		{"max", "", "max"},
-		{"", "claude_pro", "pro"},
-		{"", "claude_max", "max"},
-		{"", "enterprise", "enterprise"},
-		{"", "", ""},
-		{"  pro  ", "claude_max", "pro"},
+// TestReadAccountPlanWords is #732: the plan word is planDisplayName "Ultra"
+// first, then today's base word, then a Max-shaped rate-limit tier only when the
+// base word is "max". A team, enterprise or pro plan is never changed by a tier.
+func TestReadAccountPlanWords(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "store.json")
+	for _, tc := range []struct{ name, body, want string }{
+		{
+			"Ultra: planDisplayName wins over a max organization and its tier",
+			`{"oauthAccount":{"emailAddress":"a@example.com","planDisplayName":"Ultra",` +
+				`"organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_20x","userRateLimitTier":null}}`,
+			"ultra",
+		},
+		{
+			"Ultra in any case, trimmed",
+			`{"oauthAccount":{"emailAddress":"a@example.com","planDisplayName":"  uLtRa  "}}`,
+			"ultra",
+		},
+		{
+			"Max 5x from the organization tier",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_5x"}}`,
+			"max_5x",
+		},
+		{
+			"Max 20x from the organization tier",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_20x"}}`,
+			"max_20x",
+		},
+		{
+			"the user tier is read first when it is a non-empty string",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_max",` +
+				`"userRateLimitTier":"default_claude_max_5x","organizationRateLimitTier":"default_claude_max_20x"}}`,
+			"max_5x",
+		},
+		{
+			"a null user tier falls through to the organization tier",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_max",` +
+				`"userRateLimitTier":null,"organizationRateLimitTier":"default_claude_max_20x"}}`,
+			"max_20x",
+		},
+		{
+			"a base word of max with an unknown tier stays a bare max",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_max","organizationRateLimitTier":"default"}}`,
+			"max",
+		},
+		{
+			"a base word of max with no tier stays a bare max",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_max"}}`,
+			"max",
+		},
+		{
+			"pro",
+			`{"oauthAccount":{"emailAddress":"a@example.com","subscriptionType":"pro"}}`,
+			"pro",
+		},
+		{
+			"team",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_team"}}`,
+			"team",
+		},
+		{
+			"a team organization with a Max-shaped tier is still a team",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_team","organizationRateLimitTier":"default_claude_max_20x"}}`,
+			"team",
+		},
+		{
+			"an enterprise organization with a Max-shaped tier is still enterprise",
+			`{"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_enterprise","organizationRateLimitTier":"default_claude_max_20x"}}`,
+			"enterprise",
+		},
+		{
+			"a store with none of the new fields is unchanged",
+			`{"oauthAccount":{"emailAddress":"a@example.com","subscriptionType":"max"}}`,
+			"max",
+		},
 	} {
-		if got := planName(tc.sub, tc.org); got != tc.want {
-			t.Errorf("planName(%q, %q) = %q, want %q", tc.sub, tc.org, got, tc.want)
+		if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := ReadAccount(p)
+		if got.Email != "a@example.com" || got.Plan != tc.want {
+			t.Errorf("%s: account = %+v, want plan %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestPlanName(t *testing.T) {
+	for _, tc := range []struct{ display, sub, org, want string }{
+		{"", "max", "", "max"},
+		{"", "", "claude_pro", "pro"},
+		{"", "", "claude_max", "max"},
+		{"", "", "enterprise", "enterprise"},
+		{"", "", "", ""},
+		{"", "  pro  ", "claude_max", "pro"},
+		{"Ultra", "", "claude_max", "ultra"},
+		{"  ultra  ", "", "", "ultra"},
+		{"ULTRA", "max", "", "ultra"},
+		{"Max", "", "claude_max", "max"},
+		{"", "", "team", "team"},
+	} {
+		if got := planName(tc.display, tc.sub, tc.org); got != tc.want {
+			t.Errorf("planName(%q, %q, %q) = %q, want %q", tc.display, tc.sub, tc.org, got, tc.want)
+		}
+	}
+}
+
+func TestMaxTier(t *testing.T) {
+	for _, tc := range []struct{ base, user, org, want string }{
+		{"max", "", "default_claude_max_20x", "max_20x"},
+		{"max", "default_claude_max_5x", "default_claude_max_20x", "max_5x"},
+		{"max", "", "default_claude_max_5x", "max_5x"},
+		{"max", "  default_claude_max_20x  ", "", "max_20x"},
+		{"max", "", "", "max"},
+		{"max", "", "default", "max"},
+		{"max", "", "default_claude_pro", "max"},
+		{"pro", "", "default_claude_max_20x", "pro"},
+		{"team", "", "default_claude_max_20x", "team"},
+		{"enterprise", "", "default_claude_max_20x", "enterprise"},
+		{"ultra", "", "default_claude_max_20x", "ultra"},
+	} {
+		if got := maxTier(tc.base, tc.user, tc.org); got != tc.want {
+			t.Errorf("maxTier(%q, %q, %q) = %q, want %q", tc.base, tc.user, tc.org, got, tc.want)
 		}
 	}
 }

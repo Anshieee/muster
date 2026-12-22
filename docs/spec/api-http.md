@@ -487,7 +487,7 @@ RuntimeCredential {
 
 RuntimeCredentialAccount {
   email : string          // the signed-in account's email address; present on a row that names one
-  plan? : string          // "pro" | "max" | ... the engine's own plan name; open on read, absent when it names none
+  plan  : string | null   // "pro" | "max" | "ultra" | "max_5x" | "max_20x" | ... the engine's own plan name; open on read; null when it names none
 }
 
 PlanLimits {
@@ -564,7 +564,8 @@ PlanWindow {
   #632): a session keeps each account's figures under that account, so a login switch leaves
   the account that is gone its own row rather than merging the two. Each row names its account
   in `account: {email, plan}` — the email the engine's own account metadata holds and the plan
-  it reports (`plan` is absent when it names none) — and carries only that account's
+  it reports (`plan` is always present and null when it names none; a bare `max` means the engine
+  named no rate-limit tier) — and carries only that account's
   `planLimits`. The row of the sign-in that is current is always present, with
   `{available: false, reason}` when it has no figures of its own. For each window the newest
   reporting session's reading for that account wins, a window whose `resetsAt` has passed is

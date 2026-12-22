@@ -403,12 +403,69 @@ func writeAccountStore(t *testing.T, email, plan string) string {
 	return p
 }
 
+// writeAccountStoreJSON writes an engine account-metadata file verbatim, for a
+// store shape the simple helper above does not cover (#732).
+func writeAccountStoreJSON(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "store.json")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestStatusLine_TheRowNamesTheAccountTheEngineIsSignedInTo(t *testing.T) {
 	store := writeAccountStore(t, "a@example.com", "max")
 	d, _ := relayDriver(t, twoSessions(), testRelayExe, false, WithCredentialPath(store))
 	r := credentialRow(t, d)
 	if r.Account == nil || r.Account.Email != "a@example.com" || r.Account.Plan == nil || *r.Account.Plan != "max" {
 		t.Fatalf("account = %+v, want the engine store's account", r.Account)
+	}
+}
+
+// TestStatusLine_TheSignedInRowsPlanComesFromTheStoreAsReadNow is #732: the store
+// reads "ultra" for the account signed in now, while a saved reading of that same
+// account still says "max"; the row says "ultra", so an idle session's old word
+// does not hold the row back.
+func TestStatusLine_TheSignedInRowsPlanComesFromTheStoreAsReadNow(t *testing.T) {
+	store := writeAccountStoreJSON(t, `{"oauthAccount":{"emailAddress":"a@example.com","planDisplayName":"Ultra",`+
+		`"organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_20x","userRateLimitTier":null}}`)
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, true, WithCredentialPath(store))
+	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "a@example.com", Plan: "max"},
+		statusLineNow, statusline.Window{Window: "weekly", UsedPercent: 10, ResetsAt: statusLineNow.Add(time.Hour)})
+	r := credentialRow(t, d)
+	if r.Account == nil || r.Account.Email != "a@example.com" || r.Account.Plan == nil || *r.Account.Plan != "ultra" {
+		t.Fatalf("account = %+v, want ultra from the store as read now", r.Account)
+	}
+}
+
+// TestStatusLine_AnOtherAccountsRowTakesItsNewestReadingsPlan is #732: an account
+// that is not signed in now has two saved readings with different plans; the row
+// takes the newest one's plan, whichever session directory is read first.
+func TestStatusLine_AnOtherAccountsRowTakesItsNewestReadingsPlan(t *testing.T) {
+	store := writeAccountStore(t, "b@example.com", "pro")
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, true, WithCredentialPath(store))
+	root, _ := d.statusLineRoot()
+	// Put the older reading in whichever session directory sorts first, so the row
+	// taking its plan from directory order rather than fetchedAt would fail here.
+	first, second := "s1", "s2"
+	if statusLineDirFor(root, second) < statusLineDirFor(root, first) {
+		first, second = second, first
+	}
+	recordFiguresAs(t, d, first, credentialDefault, statusline.Account{Email: "a@example.com", Plan: "max"},
+		statusLineNow.Add(-time.Hour), statusline.Window{Window: "weekly", UsedPercent: 10, ResetsAt: statusLineNow.Add(time.Hour)})
+	recordFiguresAs(t, d, second, credentialDefault, statusline.Account{Email: "a@example.com", Plan: "max_20x"},
+		statusLineNow, statusline.Window{Window: "weekly", UsedPercent: 11, ResetsAt: statusLineNow.Add(time.Hour)})
+	rows := d.Credentials()
+	if len(rows) != 2 {
+		t.Fatalf("credentials = %+v, want a row for each of a and the signed-in b", rows)
+	}
+	a := rows[0]
+	if accountEmail(a) != "a@example.com" {
+		t.Fatalf("row order = %q, %q, want ordered by email", accountEmail(rows[0]), accountEmail(rows[1]))
+	}
+	if a.Account == nil || a.Account.Plan == nil || *a.Account.Plan != "max_20x" {
+		t.Fatalf("account a = %+v, want the newest reading's plan max_20x", a.Account)
 	}
 }
 
