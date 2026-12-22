@@ -122,6 +122,34 @@ correctness facts below are settled regardless: the agent list takes the directo
 force before the create, refuse a create whose answer holds a stored list, and clear the
 stored list on a relaunch — recorded on #697.
 
+**The 2.x line ships no outside-directory ask (muster #709).** 1.19.6 gives every agent
+`external_directory` `*` = `ask`. On 2.6.6 a server this driver did not configure gives
+`build`, and an agent that sets no permissions, no `external_directory` rule at all, so its
+`*` = `allow` applies — there is no default ask. Measured on 2.6.6 with the stub model
+provider, the `write` tool given an absolute path outside the session's directory and each
+start a fresh server created through the driver, 20 starts per arm:
+
+| session | file written | asked |
+|---|---|---|
+| ordinary, agent sets no outside rule | 20 of 20 | 0 |
+| ordinary, agent sets `external_directory` `*` = `ask` | 0 of 20 | 20 |
+| ordinary, agent sets `external_directory` `*` = `deny` | 0 of 20 | 0 |
+| pre-approved in a sandbox (the driver writes deny plus the opened roots) | 0 of 20 | 0 |
+
+A configured rule holds every time, so only the missing default is at fault. The driver
+therefore writes it: for a 2.x session that is **not** pre-approved, `external_directory`
+`*` = `ask` goes into the session's own configuration, ahead of the read roots (#509) and
+ahead of the readiness marker, so the runtime's last-match-wins order lets a named read root
+still be read and an agent's own `external_directory` rule still override the default. It is
+written only on the 2.x wire; the 1.x configuration is byte-for-byte what it was, which a
+unit test pins. Whether the runtime merges an agent's own rule *after* the session default
+(so the agent wins, as #697's arms assume) is the fact the gated arms `outside-default-ask`
+and `outside-override-allow` settle on a real 2.6.6. The accept note on #709 — that the 1.x
+default ask ships with `allow` for the runtime's own `tool-output` and temporary directories,
+which a `*` = `ask` from the configuration might win, re-parking a session that reads its own
+saved tool output — is not measured here and is left for a real 2.6.6 run; the driver writes
+no such directory, so if the runtime needs one it has to be added after the `*`.
+
 ## 3. The mapping
 
 *Routes.* Every 2.x route is under `/api/`, answers `{data: ...}` (a list also carries
