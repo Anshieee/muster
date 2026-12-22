@@ -30,6 +30,11 @@
 # step 5 failing reads "did not come up healthy" (it ran), and a put-back that fails carries its own last error line. When
 # both binaries stop at the doctor gate the running service was never touched, and the installer says nothing needs putting
 # back (muster #521).
+# A service that is alive under the manager but has not opened its port yet is a start still in progress, not a failure
+# (muster #731): a restart re-adopts its sessions before it binds. `muster service install` waits that out and, if it gives
+# up, says "the service is still starting" rather than "did not become healthy". The installer repeats that for the new
+# version and does not roll it back (the previous binary would only adopt the same sessions again), and a put-back in that
+# state is reported as installed and still starting, not as one it could not put back.
 # One failure of step 4 is not rolled back: `muster service install` exits 3 when it refused before it changed
 # anything (a unit of the operator's beside where the standard unit goes, a refused --adopt, no tmux). There is
 # nothing to undo, and the previous binary's own install could do harm (one older than that refusal writes the
@@ -211,6 +216,12 @@ why() {
 # phrase, and a test holds the two together). That is before the service was restarted, so the running one was not touched.
 doctor_refused() { grep -q 'doctor reported a failure' "$1" 2>/dev/null; }
 
+# still_starting <stderr file>: `service install` gave up on a service that is alive under the manager but has not opened
+# its port yet (a restart re-adopting its sessions, muster #731). cmd/muster/service.go says so in this phrase, and a test
+# holds the two together. Such a service did not die: rolling the new one back would only re-adopt the same sessions under
+# the older binary, and a put-back in this state is coming up, not broken.
+still_starting() { grep -q 'the service is still starting' "$1" 2>/dev/null; }
+
 echo "installing muster v$version ($target)"
 new_status=0
 # The output is kept so a failure can be reported with its reason, then shown as it was: stdout on stdout, stderr on stderr.
@@ -234,18 +245,33 @@ if [ "$new_status" = "$REFUSED_UNCHANGED" ]; then
 fi
 
 new_doctor=0
+new_starting=0
 if [ "$new_status" != 0 ]; then
   # `service install` itself failed: the new version never started. Say that, and why.
   doctor_refused "$tmp/new.err" && new_doctor=1
-  echo "muster install: v$version was not started: service install exited $new_status: $(why "$tmp/new.out" "$tmp/new.err")" >&2
+  if still_starting "$tmp/new.err"; then
+    new_starting=1
+    echo "muster install: v$version is installed and still starting: $(why "$tmp/new.out" "$tmp/new.err")" >&2
+  else
+    echo "muster install: v$version was not started: service install exited $new_status: $(why "$tmp/new.out" "$tmp/new.err")" >&2
+  fi
 else
   # The install finished and `service status` then failed: the new version started and is not healthy.
   echo "muster install: v$version did not come up healthy." >&2
+fi
+if [ "$new_starting" = 1 ]; then
+  # The new version is the installed one and is alive, still re-adopting; putting the older binary back would only start
+  # the same wait again. Leave it, and let the caller watch it come up (muster #731).
+  echo "muster install: not putting the previous version back: v$version is still coming up; run 'muster service status' when it has" >&2
+  exit 1
 fi
 if [ "$had_previous" = 1 ]; then
   echo "muster install: putting back $previous" >&2
   if "$tmp/previous" service install >"$tmp/prev.out" 2>"$tmp/prev.err"; then
     echo "muster install: $previous is installed and running again; v$version is not" >&2
+  elif still_starting "$tmp/prev.err"; then
+    # The put-back is alive and still re-adopting its sessions: it is coming up, not lost (muster #731).
+    echo "muster install: $previous is installed and still starting: $(why "$tmp/prev.out" "$tmp/prev.err"); run 'muster service status' when it has" >&2
   elif [ "$new_doctor" = 1 ] && doctor_refused "$tmp/prev.err" && "$tmp/previous" service status >/dev/null 2>&1; then
     # Both stopped at the same gate, before the restart: the service that was running was never stopped.
     echo "muster install: $previous stopped at the same doctor gate: $(why "$tmp/prev.out" "$tmp/prev.err")" >&2

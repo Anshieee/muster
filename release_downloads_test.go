@@ -616,6 +616,9 @@ service)
       exit 1; }
     mkdir -p "$HOME/.local/bin"
     cp "$0" "$HOME/.local/bin/muster.tmp" && mv "$HOME/.local/bin/muster.tmp" "$HOME/.local/bin/muster"
+    [ "$MODE" = install-still-starting ] && {
+      echo "muster service install: the service is still starting at http://127.0.0.1:9470/v1/health: connection refused" >&2
+      exit 1; }
     exit 0 ;;
   status)
     echo "status v$V" >> "$HOME/calls.log"
@@ -974,6 +977,61 @@ func TestInstallReportsADoctorRefusalAndThePutBacksOwnReason(t *testing.T) {
 			t.Errorf("first install refused at doctor (%d):\n%s", code, out)
 		}
 	})
+}
+
+// muster #731: a restart re-adopts its sessions before it binds, so a new version can be installed and alive while its
+// port is still shut. The installer must not roll that back: the older binary would only start the same wait again.
+func TestInstallDoesNotRollBackANewVersionThatIsStillStarting(t *testing.T) {
+	d := newDLInstall(t)
+	d.previous(t, "0.3.0")
+	site := serveRelease(t, "0.4.0", fakeMuster("0.4.0", "install-still-starting"), "", "")
+	out, code := d.run(t, map[string]string{"DL_URL": site.srv.URL}, "0.4.0")
+	if code != 1 {
+		t.Fatalf("a service that is still starting must exit 1, got %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "v0.4.0 is installed and still starting") {
+		t.Errorf("output must say the new version is installed and starting:\n%s", out)
+	}
+	for _, not := range []string{"putting back", "could not put the previous version back", "was not started"} {
+		if strings.Contains(out, not) {
+			t.Errorf("a service that is coming up must not be rolled back (%q):\n%s", not, out)
+		}
+	}
+	if v := d.installedVersion(t); v != "0.4.0" {
+		t.Errorf("the new version must stay installed, got %q:\n%s", v, out)
+	}
+	if got := d.log(t); got != "install v0.4.0" {
+		t.Errorf("the previous binary must not have run:\n%s", got)
+	}
+}
+
+// The other side of muster #731: a put-back that is alive and still re-adopting its sessions is installed and coming up,
+// not one the installer could not put back.
+func TestInstallReportsASlowPutBackAsStillStarting(t *testing.T) {
+	d := newDLInstall(t)
+	d.previousMode(t, "0.3.0", "install-still-starting")
+	site := serveRelease(t, "0.4.0", fakeMuster("0.4.0", "install-fails"), "", "")
+	out, code := d.run(t, map[string]string{"DL_URL": site.srv.URL}, "0.4.0")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", code, out)
+	}
+	if !strings.Contains(out, "v0.3.0") || !strings.Contains(out, "is installed and still starting") {
+		t.Errorf("the put-back must be reported as installed and still starting:\n%s", out)
+	}
+	if strings.Contains(out, "could not put the previous version back") {
+		t.Errorf("a put-back that is coming up is not one that could not be put back:\n%s", out)
+	}
+}
+
+// The installer recognises a still-starting service by the words `service install` ends with; hold them to service.go.
+func TestInstallerAndServiceInstallAgreeOnTheStillStartingWords(t *testing.T) {
+	const phrase = "the service is still starting"
+	if !strings.Contains(string(mustRead(t, "cmd/muster/service.go")), phrase) {
+		t.Errorf("cmd/muster/service.go no longer says %q: install.sh would stop telling a slow start from a dead one", phrase)
+	}
+	if !strings.Contains(string(mustRead(t, ".github/downloads/install.sh")), "grep -q '"+phrase+"'") {
+		t.Errorf("install.sh no longer matches %q", phrase)
+	}
 }
 
 // The installer recognises a doctor refusal by the words `service install` ends with; hold them to service.go.
