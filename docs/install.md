@@ -1203,10 +1203,11 @@ default `packageCache` for a confined one.
 {
   "createPolicy": [
     { "access": "sandboxed", "appliesTo": { "agents": ["untrusted-reviewer"] } },
-    { "access": "allow",     "appliesTo": { "runtimes": ["opencode"], "agents": ["researcher"] } },
+    { "access": "allow",     "appliesTo": { "agents": ["researcher"] } },
     { "appliesTo": { "agents": ["untrusted-reviewer"] },
       "sandbox": { "mode": "required", "writePaths": ["/srv/work"], "network": "closed" } },
-    { "sandbox": { "mode": "default", "readPaths": ["/srv/shared"] } }
+    { "appliesTo": { "runtimes": ["opencode"] },
+      "sandbox": { "mode": "default", "readPaths": ["/srv/shared"] } }
   ]
 }
 ```
@@ -1239,12 +1240,12 @@ session may do unattended in its `access`: `ask`, `allow` (unconfined) or `sandb
 - **It does not skip the grant.** A session that acts without asking (`allow` or `sandboxed`) needs
   `send` on top of `create` whoever chose that value. A rule is keyed on an agent name the *client*
   picks, so it must not hand a principal that may only start sessions a session that needs no permission.
-- **opencode runs `allow` with no sandbox only through this policy.** Its own rule is that it
-  pre-approves every tool only inside a boundary something other than the approval enforces, so a
-  create asking for `allow` is refused there unless a rule gives that agent `allow`; the driver checks
-  at the create and again at every relaunch, so a rule that has since been withdrawn does not leave a
-  parked session coming back unconfined. The terminal runtime has no such rule: `allow` is the
-  `send`-gated bypass it has always had.
+- **`allow` is the `send`-gated bypass on both runtimes.** A create that asks for `allow`, or one a rule
+  grants it, becomes a session that pre-approves every tool: the terminal runtime's bypass, and on the
+  opencode runtime the same posture, with no sandbox when the create names none. The grant requirement
+  above is the whole of the restriction — whoever chose the value, the principal needs `send` — and the
+  session's record keeps the posture, so a relaunch brings it back the same way. There is no separate
+  per-runtime rule any more (muster #655).
 
 #### `sandbox`: a default or a requirement for the sessions a machine starts
 
