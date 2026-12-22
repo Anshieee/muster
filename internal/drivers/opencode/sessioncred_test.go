@@ -6,11 +6,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/state"
 )
@@ -97,7 +99,14 @@ func TestCreate_DeliversTheSessionTokenFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat %q: %v", tokenPath, err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	// Owner-only, by the same oracle across platforms: the Unix 0600 mode here,
+	// and the file's access list on Windows, which has no POSIX mode bits to
+	// compare (a bare mode read there reports a value the platform does not set).
+	if runtime.GOOS == "windows" {
+		if r := privfs.Check(tokenPath); r.Verdict != privfs.OwnerOnly {
+			t.Fatalf("token file is %s (%s), want owner-only", r.Verdict, r.Detail)
+		}
+	} else if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("token file mode = %o, want 600", perm)
 	}
 	raw, err := os.ReadFile(tokenPath)
