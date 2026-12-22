@@ -35,10 +35,11 @@ import (
 //     server when one is running, else from one short-lived server of its own that
 //     answers nothing and is gone as soon as it has been asked (refreshCatalog).
 //
-// The file holds only ids, the runtime's own default per provider, and a time: no
-// credential, no path, no session. The provider policy is applied when the list is
-// built (Models), never when the file is written, so a policy narrowed across the
-// restart narrows what the stored list says.
+// The file holds only ids, the runtime's own default per provider, the
+// per-model effort values, input modalities and context sizes, and a time: no
+// credential, no path, no session. The provider policy is applied when the list
+// is built (Models), never when the file is written, so a policy narrowed across
+// the restart narrows what the stored list says.
 
 // catalogRecordVersion is the format of the stored catalog; a file with another is
 // not understood and reads as no catalog, never as an error.
@@ -55,6 +56,8 @@ type catalogRecord struct {
 	IDs      []string            `json:"ids"`
 	Defaults map[string]string   `json:"defaults,omitempty"`
 	Efforts  map[string][]string `json:"efforts,omitempty"`
+	Input    map[string][]string `json:"input,omitempty"`
+	Context  map[string]int      `json:"context,omitempty"`
 }
 
 // stateBase is the directory a state directory keeps everything of this driver's in.
@@ -128,8 +131,38 @@ func readCatalogFile(path string) (*catalogSnapshot, error) {
 			efforts[id] = append([]string(nil), vals...)
 		}
 	}
+	// Input modalities and context sizes are kept, like efforts, only for ids
+	// the file actually lists. An empty modality list or a non-positive size is
+	// dropped: it is not a value the runtime would have named, so keeping it
+	// would be a stored guess (muster #665).
+	var inputs map[string][]string
+	if len(rec.Input) > 0 {
+		inputs = make(map[string][]string, len(rec.Input))
+		for id, vals := range rec.Input {
+			if !seen[id] || len(vals) == 0 {
+				continue
+			}
+			inputs[id] = append([]string(nil), vals...)
+		}
+		if len(inputs) == 0 {
+			inputs = nil
+		}
+	}
+	var contexts map[string]int
+	if len(rec.Context) > 0 {
+		contexts = make(map[string]int, len(rec.Context))
+		for id, n := range rec.Context {
+			if !seen[id] || n <= 0 {
+				continue
+			}
+			contexts[id] = n
+		}
+		if len(contexts) == 0 {
+			contexts = nil
+		}
+	}
 	return &catalogSnapshot{
-		answer: catalogAnswer{ids: ids, defaults: defaults, efforts: efforts},
+		answer: catalogAnswer{ids: ids, defaults: defaults, efforts: efforts, inputs: inputs, contexts: contexts},
 		readAt: time.UnixMilli(rec.ReadAtMs).UTC(),
 		stored: true,
 	}, nil
@@ -143,6 +176,8 @@ func writeCatalogFile(path string, snap *catalogSnapshot) error {
 		IDs:      append([]string{}, snap.answer.ids...),
 		Defaults: snap.answer.defaults,
 		Efforts:  snap.answer.efforts,
+		Input:    snap.answer.inputs,
+		Context:  snap.answer.contexts,
 	}
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -221,10 +256,11 @@ func (d *Driver) holdsCatalogModels() bool {
 	return d.lastCatalog != nil && len(d.lastCatalog.answer.ids) > 0
 }
 
-// sameAnswer reports whether two answers list the same ids, defaults and effort
-// values.
+// sameAnswer reports whether two answers list the same ids, defaults, effort
+// values, input modalities and context sizes.
 func sameAnswer(a, b catalogAnswer) bool {
-	if len(a.ids) != len(b.ids) || len(a.defaults) != len(b.defaults) || len(a.efforts) != len(b.efforts) {
+	if len(a.ids) != len(b.ids) || len(a.defaults) != len(b.defaults) || len(a.efforts) != len(b.efforts) ||
+		len(a.inputs) != len(b.inputs) || len(a.contexts) != len(b.contexts) {
 		return false
 	}
 	for i := range a.ids {
@@ -246,6 +282,22 @@ func sameAnswer(a, b catalogAnswer) bool {
 			if vals[i] != other[i] {
 				return false
 			}
+		}
+	}
+	for id, vals := range a.inputs {
+		other, ok := b.inputs[id]
+		if !ok || len(vals) != len(other) {
+			return false
+		}
+		for i := range vals {
+			if vals[i] != other[i] {
+				return false
+			}
+		}
+	}
+	for id, n := range a.contexts {
+		if b.contexts[id] != n {
+			return false
 		}
 	}
 	return true

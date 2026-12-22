@@ -381,6 +381,10 @@ form can offer a picker instead of a free-text box. Every row has one:
             "ids": ["deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"],
             "efforts": { "deepseek/deepseek-flash": [],
                          "deepseek/deepseek-v4-pro": ["low", "high"] },
+            "input": { "deepseek/deepseek-flash": ["text"],
+                       "deepseek/deepseek-v4-pro": ["text", "image"] },
+            "context": { "deepseek/deepseek-flash": 128000,
+                         "deepseek/deepseek-v4-pro": 200000 },
             "default": null }
 ```
 
@@ -415,6 +419,24 @@ form can offer a picker instead of a free-text box. Every row has one:
   absent (a source other than `runtime`, or a read that carried none, such as
   the opencode 2.x catalogue), means the values are **not known**, and a create
   naming an effort on it proceeds unchecked.
+- `input` names, per model, the input modalities that model takes (#665) — the
+  kinds of attachment a task on it can carry, in the runtime's own spelling
+  (`text`, `image`, …), in a fixed order the driver imposes (the wire reports
+  them as an unordered object of booleans). A model **present** with a list takes
+  those; a modality missing from it is a modality the model does not take. A
+  model **absent** from `input`, or the whole field absent (a source other than
+  `runtime`, or a read that carried none, such as the opencode 2.x catalogue),
+  means the modalities are **not known** — never "takes no image". Whether an
+  absent entry means "not named here" or "this driver never reads the fact at all
+  is `reportsModelFacts` in `/v1/runtimes`.
+- `context` names, per model, the largest input that model takes, in tokens
+  (#665) — the model's own input budget (`limit.input`) where the runtime reports
+  one, else its whole window (`limit.context`). A model **present** with a
+  positive number takes an input at most that long. A model **absent** from
+  `context`, or the whole field absent (a source other than `runtime`, or a read
+  that carried none, such as the opencode 2.x catalogue), means the size is **not
+  known** — never "unbounded". As with `input`, `reportsModelFacts` in
+  `/v1/runtimes` says whether the driver reads it at all.
 - A peer's row carries the list the peer reported when its capabilities were last
   read, with the peer's own `readAt`. It is `none` while those are unreached or
   stale, and for a peer on an older build. No request is made to build any of it.

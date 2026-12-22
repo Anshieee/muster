@@ -345,6 +345,21 @@ type DriverCapabilities struct {
 	// temporarily unreachable machine can never report a bare false and
 	// become permanently incapable in a caller's cache (§4.3, D3).
 	ReportsAgent bool `json:"reportsAgent"`
+	// ReportsModelFacts reports whether the driver reads, for each model in the
+	// runtime's list, the input modalities it takes (RuntimeModels.Input) and
+	// the largest input it takes in tokens (RuntimeModels.Context), muster #665.
+	//
+	// It exists so an absent Input/Context entry is answerable: on a driver
+	// declaring this it means the runtime named none for that model, which is
+	// "not known" — never "takes no image" or "unbounded"; on one that does not
+	// it means the driver never reads the two facts at all, so their absence is
+	// expected and says nothing. Without it the two would be one
+	// indistinguishable absence, the same argument ObservesControlChannel and
+	// ObservesPermissionMode settled. Like every flag here it inherits
+	// `source: assumed` from an unreached peer, so a temporarily unreachable
+	// machine can never report a bare false and become permanently incapable in
+	// a caller's cache (§4.3, D3).
+	ReportsModelFacts bool `json:"reportsModelFacts"`
 	// ReportsRuntimeSurface reports whether this driver can say anything
 	// about a session's runtime-operated surface (Session.RuntimeSurface,
 	// muster #85).

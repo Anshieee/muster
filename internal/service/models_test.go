@@ -148,3 +148,61 @@ func TestRuntimesWire_ModelsShape(t *testing.T) {
 		t.Errorf("models = %s: readAt is present for a list nothing was read for", raw)
 	}
 }
+
+// muster #665: a client of GET /v1/runtimes reads, per model, the input
+// modalities it takes and the largest input it takes in tokens, and reads a
+// model the runtime named neither for as absent — never as "takes no image" or
+// "no limit".
+func TestRuntimesWire_ModelsCarryInputAndContext(t *testing.T) {
+	svc := New("test-machine")
+	readAt := time.Date(2026, 11, 4, 9, 0, 0, 0, time.UTC)
+	if err := svc.RegisterLocalDriver("rt-models", &modelsDriver{
+		Driver: stub.Driver{DeadlineMs: 200},
+		models: fleet.RuntimeModels{
+			Source: fleet.ModelsFromRuntime, ReadAt: &readAt,
+			IDs: []string{"deepseek/deepseek-v4-pro", "deepseek/deepseek-flash"},
+			Input: map[string][]string{
+				"deepseek/deepseek-v4-pro": {"text", "image"},
+				"deepseek/deepseek-flash":  {"text"},
+			},
+			Context: map[string]int{
+				"deepseek/deepseek-v4-pro": 200000,
+				"deepseek/deepseek-flash":  128000,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := newServer(svc, t)
+	req := authedRequest(t, http.MethodGet, srv.URL+"/v1/runtimes", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Items []struct {
+			Models struct {
+				IDs     []string            `json:"ids"`
+				Input   map[string][]string `json:"input"`
+				Context map[string]int      `json:"context"`
+			} `json:"models"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Items) != 1 {
+		t.Fatalf("items = %d, want 1", len(body.Items))
+	}
+	m := body.Items[0].Models
+	if got := m.Input["deepseek/deepseek-v4-pro"]; len(got) != 2 || got[0] != "text" || got[1] != "image" {
+		t.Errorf("input[deepseek/deepseek-v4-pro] = %v, want [text image]", got)
+	}
+	if got := m.Context["deepseek/deepseek-v4-pro"]; got != 200000 {
+		t.Errorf("context[deepseek/deepseek-v4-pro] = %d, want 200000", got)
+	}
+	if got := m.Context["deepseek/deepseek-flash"]; got != 128000 {
+		t.Errorf("context[deepseek/deepseek-flash] = %d, want 128000", got)
+	}
+}
