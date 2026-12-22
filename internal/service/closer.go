@@ -62,11 +62,11 @@ import (
 // knows — the activity it saw go by on the event plane, and the input it
 // accepted. A due session costs one single-session State read, and a session
 // that read as not closable is not read again until a backed-off time. The one
-// exception is a session whose turn end this service cannot read: no event lane
+// exception is a session whose turn end the service cannot read: no event lane
 // runs while nobody listens, so only the closer's own reading can show such a
 // session working, and it is read on every pass — a turn typed straight into
-// the terminal is never missed, and the clock still starts where quietStart
-// says. Nothing here ever lists the fleet.
+// the terminal that is running at any pass is seen, and the clock still starts
+// where quietStart says. Nothing here ever lists the fleet.
 //
 // # Reasons on the feed
 //
@@ -154,6 +154,17 @@ type activity struct {
 	// read is set once a reading of the session has been folded in: until then
 	// nothing is known about its turns, so it is read before it is judged due.
 	read bool
+	// turnEndRead says whether the closer's own latest reading carried a turn end
+	// (state.usage.lastTurn). It is set only from the closer's reading, never from
+	// an event frame, which need not carry usage (muster #705). A session whose
+	// latest reading had no turn end is read on every pass: no event lane runs
+	// while nobody listens, so only the closer's own reading can show it working.
+	turnEndRead bool
+	// turnEndGoneAt is the time of the first closer reading without a turn end
+	// after one that had it: the stretch before it was unobserved, so the quiet
+	// clock starts no earlier than here (muster #705). Zero while no such reading
+	// has happened, and cleared when a reading carries a turn end again.
+	turnEndGoneAt time.Time
 	// idleSince is the first moment after the last activity (input or work) that
 	// this service saw the session neither working nor `unknown`; zero until it
 	// has. See quietStart.
@@ -367,6 +378,8 @@ func (c *closerState) apply(a *activity, st fleet.SessionState, now time.Time) {
 //     the service saw the session working or starting.
 //  2. A known turn end that is not earlier than the last activity starts the
 //     clock. A session that reports its turns is read exactly so, restart or not.
+//     A turn end the closer's latest reading did not carry is not a fact it can
+//     read any more and is ignored (muster #705).
 //  3. Otherwise the clock starts at the first moment after the last activity
 //     that the service saw the session not working (`unknown` is not that);
 //     until it has, ok is false and nothing is closed.
@@ -375,23 +388,39 @@ func (c *closerState) apply(a *activity, st fleet.SessionState, now time.Time) {
 //     session — and not before the session has been seen not working.
 //  5. `unknown` is neither working nor quiet: it never starts the clock.
 func (a *activity) quietStart(cand closerCandidate) (start time.Time, ok bool) {
+	// A turn end the closer can no longer read must not start the clock: the
+	// session could be working with nobody looking (muster #705).
+	lastTurn := a.lastTurn
+	if !a.turnEndRead {
+		lastTurn = time.Time{}
+	}
 	lastActivity := latest(a.lastInput, a.lastWork)
 	if lastActivity.IsZero() {
-		if !a.lastTurn.IsZero() {
-			return a.lastTurn, true
+		if !lastTurn.IsZero() {
+			return a.clampQuiet(lastTurn), true
 		}
 		if a.idleSince.IsZero() {
 			return time.Time{}, false // only `unknown` so far: it never starts the clock
 		}
-		return latest(latest(cand.updatedAt, a.firstSeen), a.idleSince), true
+		return a.clampQuiet(latest(latest(cand.updatedAt, a.firstSeen), a.idleSince)), true
 	}
-	if !a.lastTurn.IsZero() && !a.lastTurn.Before(lastActivity) {
-		return a.lastTurn, true
+	if !lastTurn.IsZero() && !lastTurn.Before(lastActivity) {
+		return a.clampQuiet(lastTurn), true
 	}
 	if !a.idleSince.IsZero() {
-		return a.idleSince, true
+		return a.clampQuiet(a.idleSince), true
 	}
 	return time.Time{}, false
+}
+
+// clampQuiet raises a quiet start to the reading that lost the turn end: the
+// stretch before that reading was unobserved, so it cannot be read as quiet
+// (muster #705).
+func (a *activity) clampQuiet(t time.Time) time.Time {
+	if !a.turnEndGoneAt.IsZero() && t.Before(a.turnEndGoneAt) {
+		return a.turnEndGoneAt
+	}
+	return t
 }
 
 // noteInput records that this service accepted input for a session: new work,
@@ -565,12 +594,13 @@ func (s *Service) closerConsider(ctx context.Context, cand closerCandidate) {
 		c.mu.Unlock()
 		return
 	}
-	if !a.read || a.lastTurn.IsZero() {
-		// Nothing is known about its turns yet, or its turn end is not readable
-		// (muster #705). Either way only a reading can show the session working,
-		// and no event lane runs while nobody listens, so it is read every pass:
-		// a turn typed straight into the terminal between two passes is never
-		// missed. A session that reports its turn end keeps the due-gated cost.
+	if !a.read || !a.turnEndRead {
+		// Nothing is known about its turns yet, or the closer's own latest reading
+		// carried no turn end (muster #705). Either way only a reading can show the
+		// session working, and no event lane runs while nobody listens, so it is
+		// read every pass: a turn typed straight into the terminal that is running
+		// at a pass is seen. A session whose reading reports its turn end keeps the
+		// due-gated cost.
 	} else if start, ok := a.quietStart(cand); ok {
 		if now.Sub(start) < cand.idle {
 			c.mu.Unlock()
@@ -602,7 +632,9 @@ func (s *Service) closerRequest(cand closerCandidate) fleet.Request {
 
 // closerRead reads one session's state through its driver. A session that is
 // not resolvable here, or a read that fails, is not closable: absence of an
-// answer is never read as quiet.
+// answer is never read as quiet. A read that fails backs the session off and
+// restarts the quiet clock, so the time nobody looked is not counted as quiet
+// (muster #705).
 func (s *Service) closerRead(ctx context.Context, cand closerCandidate) (fleet.SessionState, bool) {
 	req := s.closerRequest(cand)
 	d, _, via, rerr := s.resolveSessionDriver(ctx, req, s.self, cand.id, cand.runtime, 0)
@@ -620,6 +652,9 @@ func (s *Service) closerRead(ctx context.Context, cand closerCandidate) (fleet.S
 	return st, true
 }
 
+// closerBackoff grows the wait before the closer reads a session again. The time
+// nobody looked must not count as quiet, so the quiet clock is restarted: the next
+// quiet reading starts it (muster #705).
 func (s *Service) closerBackoff(id string) {
 	c := s.closer
 	c.mu.Lock()
@@ -628,6 +663,7 @@ func (s *Service) closerBackoff(id string) {
 	if a == nil {
 		return
 	}
+	a.idleSince = time.Time{}
 	switch {
 	case a.backoff == 0:
 		a.backoff = c.tick
@@ -695,15 +731,29 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 	}
 	now := c.now()
 	c.apply(a, st, now)
+	// What the closer's own reading said about the turn end, this pass (muster
+	// #705). An event frame need not carry usage, so only this is trusted: a
+	// session whose latest reading had no turn end is read on every pass, and the
+	// reading that lost it is where its quiet clock starts.
+	if st.Usage != nil && st.Usage.LastTurn != nil {
+		a.turnEndRead = true
+		a.turnEndGoneAt = time.Time{}
+	} else {
+		if a.turnEndRead && a.turnEndGoneAt.IsZero() {
+			a.turnEndGoneAt = now
+		}
+		a.turnEndRead = false
+	}
 	// The reading may show a turn that ended after what the service had seen, or
 	// work: the clock follows quietStart's one rule.
 	quietSince, known := a.quietStart(cand)
 	snap := *a
-	// A session whose turn end this service cannot read is read again on the
-	// next pass, so a turn between two passes is never missed (muster #705). It
-	// gets no long retry, and a reading that shows it working does not back it
-	// off; a session that reports its turn end keeps today's timing and cost.
-	unreadable := a.lastTurn.IsZero()
+	// A session whose turn end the closer cannot read is read again on the next
+	// pass, so a turn typed straight into the terminal that is running at a pass
+	// is seen (muster #705). It gets no long retry at all: it is not backed off
+	// after a veto, a dry run or a failed close, only after a read that failed.
+	// A session that reports its turn end keeps today's timing and cost.
+	unreadable := !a.turnEndRead
 	mode := c.mode
 	if !known {
 		// Work seen, and no moment since it at which the session was seen not
@@ -730,7 +780,7 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 		cand.reason, cand.idle = CloseReasonIdleLease, cand.lease
 		if now.Sub(quietSince) < cand.idle {
 			c.mu.Lock()
-			if a := c.act[cand.id]; a != nil && !a.lastTurn.IsZero() {
+			if a := c.act[cand.id]; a != nil && a.turnEndRead {
 				a.retryAt = quietSince.Add(cand.idle)
 			}
 			c.mu.Unlock()
@@ -739,7 +789,11 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 		veto = s.closerVeto(cand, st, snap)
 	}
 	if veto != "" {
-		s.closerBackoff(cand.id)
+		// A veto must not end the read-on-every-pass promise: only a session whose
+		// turn end the closer can read is backed off (muster #705).
+		if !unreadable {
+			s.closerBackoff(cand.id)
+		}
 		return
 	}
 
@@ -750,7 +804,9 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 		}
 		c.would[cand.id] = CloserWouldClose{Session: cand.id, Reason: cand.reason, At: now}
 		c.mu.Unlock()
-		s.closerBackoff(cand.id)
+		if !unreadable {
+			s.closerBackoff(cand.id)
+		}
 		return
 	}
 
@@ -764,7 +820,9 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 		delete(c.notes, cand.id)
 		c.mu.Unlock()
 		log.Printf("muster: closer could not close session %q (%s): %v (#694)", cand.id, cand.reason, err)
-		s.closerBackoff(cand.id)
+		if !unreadable {
+			s.closerBackoff(cand.id)
+		}
 		return
 	}
 	c.mu.Lock()

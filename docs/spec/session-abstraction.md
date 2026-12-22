@@ -403,8 +403,9 @@ the moment the service first followed the session, and not before the session wa
 read its turn figures yet, therefore costs at most one more quiet period. Because a session whose turn end
 the service cannot read has no other way to be seen working — the event lane runs only while a client
 listens — the closer reads such a session on **every** pass, not only when it is due, so a turn typed
-straight into the terminal between two readings is never missed; a session that reports its turn end keeps
-the due-gated reading. At close time — a single-session read, never a listing — the closer
+straight into the terminal that is running at any reading is seen; a session that reports its turn end
+keeps the due-gated reading, and a reading that stops carrying a turn end an earlier one carried starts
+the clock there, because the stretch before it was unobserved. At close time — a single-session read, never a listing — the closer
 does **not** close a session that has a `keep` label (any value); input the service holds (`deferred`);
 a pending prompt or permission dialog, or unsent text in the composer; a turn in progress or a status
 it cannot read; or, for `done`, a last turn that ended — or work the service saw — more than 15 minutes after the label's time

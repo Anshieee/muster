@@ -921,3 +921,123 @@ func TestCloser_DirectTypingVetoWithoutAListener(t *testing.T) {
 		t.Fatalf("closed %v although someone typed after the done time", got)
 	}
 }
+
+// muster #705 rework, table row 1: no turn end is ever readable and nobody is
+// listening, and the person types straight into the terminal — unsent text from
+// +50m, submitted at +90m. The old code backed the session off after the first
+// veto, so it never saw the work; it closed at +96m. The closer now reads an
+// unreadable session on every pass and does not back it off, so it sees the turn
+// and stays open a full quiet period after the first quiet reading that follows it.
+func TestCloser_UnsentThenSubmittedTurnWithoutAListener(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelIdleClose: "60"})
+	// The driver's state never carries usage, and no event is ever published.
+	for d := time.Duration(0); d < 155*time.Minute; d += 30 * time.Second {
+		r.at(t0.Add(d))
+		st := quietState()
+		if d >= 50*time.Minute && d < 90*time.Minute {
+			st.WaitingOn = fleet.WaitingUnsentInput
+		}
+		if d >= 90*time.Minute && d <= 95*time.Minute {
+			st = workingState()
+		}
+		r.drv.set(id, st)
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed at +%v: %v", d, got)
+		}
+	}
+	// The turn was last seen working at +95m, so the first quiet reading after it
+	// is +95m30s and one full quiet period later is +155m30s.
+	r.at(t0.Add(155*time.Minute + 29*time.Second))
+	r.drv.set(id, quietState())
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed before a full quiet period after the turn: %v", got)
+	}
+	r.at(t0.Add(155*time.Minute + 30*time.Second))
+	r.drv.set(id, quietState())
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want closed one full quiet period after the turn", got)
+	}
+	ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}}})
+	if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != CloseReasonIdleLease {
+		t.Errorf("reason = %q, want idle-lease", p.Reason)
+	}
+}
+
+// muster #705 rework, table row 1 for `done`: the same unsent-then-submitted turn,
+// but the label is `done` with a one-hour window. The old code backed the session
+// off after the unsent-input veto, missed the turn and closed it soon after +95m.
+// The closer now keeps reading, sees the work more than 15 minutes after the done
+// time, and the direct-typing veto holds.
+func TestCloser_UnsentThenSubmittedDoneHoldsTheTypingVeto(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	r.svc.SetCloser(CloserConfig{Mode: CloserOn, DoneIdle: 60 * time.Minute, Tick: time.Minute})
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0)})
+	for d := time.Duration(0); d <= 155*time.Minute; d += 30 * time.Second {
+		r.at(t0.Add(d))
+		st := quietState()
+		if d >= 50*time.Minute && d < 90*time.Minute {
+			st.WaitingOn = fleet.WaitingUnsentInput
+		}
+		if d >= 90*time.Minute && d <= 95*time.Minute {
+			st = workingState()
+		}
+		r.drv.set(id, st)
+		r.pass()
+		if got := r.drv.closedIDs(); len(got) != 0 {
+			t.Fatalf("closed at +%v although the work was seen after done + 15m: %v", d, got)
+		}
+	}
+	r.at(t0.Add(10 * time.Hour))
+	r.pass()
+	if got := r.drv.closedIDs(); len(got) != 0 {
+		t.Fatalf("closed %v although someone typed after the done time", got)
+	}
+}
+
+// muster #705 rework, table row 2: the turn end is readable until +5m and not
+// after. The old code kept the old turn end in `lastTurn`, still called the
+// session readable, skipped it until due and then closed on the stale turn end at
+// +60m. The closer now decides from its own latest reading: the first reading
+// without a turn end is where the clock starts, and it reads on every pass from
+// then, so it closes a full quiet period after that reading, not on the old one.
+func TestCloser_TurnEndStopsBeingReadable(t *testing.T) {
+	r := newCloserRig(t, CloserOn)
+	t0 := r.now
+	id := r.session(map[string]string{fleet.LabelIdleClose: "60"})
+	for d := time.Duration(0); d <= 120*time.Minute; d += 30 * time.Second {
+		r.at(t0.Add(d))
+		var st fleet.SessionState
+		if d <= 5*time.Minute {
+			st = idleAt(t0) // a turn end is readable
+		} else {
+			st = quietState() // and then it is not
+		}
+		if d >= 10*time.Minute && d <= 58*time.Minute {
+			st = workingState()
+		}
+		r.drv.set(id, st)
+		r.pass()
+		if d < 120*time.Minute {
+			if got := r.drv.closedIDs(); len(got) != 0 {
+				t.Fatalf("closed at +%v: %v", d, got)
+			}
+		}
+	}
+	// The first reading without a turn end is at +60m, so one full quiet period
+	// later is +120m.
+	if got := r.drv.closedIDs(); len(got) != 1 {
+		t.Fatalf("closed = %v, want closed one full quiet period after the turn end stopped being readable", got)
+	}
+	ev := r.svc.annotateClosed(fleet.Event{Kind: fleet.EventSessionClosed,
+		Payload: fleet.SessionStatePayload{Ref: fleet.SessionRef{ID: id}}})
+	if p := ev.Payload.(fleet.SessionStatePayload); p.Reason != CloseReasonIdleLease {
+		t.Errorf("reason = %q, want idle-lease", p.Reason)
+	}
+}
