@@ -862,6 +862,19 @@ So on the 1.x line neither pre-approval nor its absence keeps a project's plugin
 out: an ordinary session runs it too, before any permission ask. The way to avoid
 it is to start the session in a project that has no such plugin.
 
+Before it answers, the runtime resolves and installs what a project's plugins
+need, so a **first** start in such a project can take longer than the driver's
+readiness budget (muster #722). When that budget runs out, the create's answer
+names the project's plugins as the likely reason and points here, instead of
+leaving a bare budget with nothing to act on. That hint is written only when the
+project really has a plugin the runtime loads: a file under `.opencode/plugin/`
+or `.opencode/plugins/`, or an entry under `plugin` in the project's own
+`opencode.json`/`opencode.jsonc`, in the working directory the session was
+created in. A start that is slow for any other reason keeps the plain budget
+message. A project on a machine whose runtime reaches its package registry
+quickly, or a second start once the first has warmed the cache, is unlikely to
+hit this at all.
+
 ### The runtime's file watcher is off
 
 The driver starts every opencode runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`

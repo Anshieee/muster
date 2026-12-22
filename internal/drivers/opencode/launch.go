@@ -383,6 +383,15 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	srv, err := startServerWire(ctx, wire, wantVersion, d.bin, string(spec.Cwd), user, d.buildEnvFor(wire, dir, extra), launch, args...)
 	if err != nil {
 		cleanup()
+		// muster #722: when the readiness wait is what ran out and this start
+		// loads the project's own plugins, name them in the answer — a first start
+		// in such a project can spend longer than the budget getting there, and a
+		// budget with no reason beside it sends the operator looking for the wrong
+		// thing. A start that failed some other way (a refusal, a dead runtime)
+		// carries no such step timeout and is left as it is.
+		if startLoadsProjectPlugins(bypass, wire) {
+			addReadinessPluginHint(err, string(spec.Cwd))
+		}
 		return nil, d.startFailure(err)
 	}
 	if spec.PermissionMode == fleet.PermissionModeBypass {

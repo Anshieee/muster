@@ -45,9 +45,19 @@ func outOfTimeMessage(err error, deadline time.Duration) string {
 			if deadline > step.Budget {
 				msg += fmt.Sprintf(" (the request's deadline of %s had not run out)", deadline)
 			}
-			return msg
+			return withStepHint(msg, step)
 		}
-		return fmt.Sprintf("no answer within %s (the deadline ran out during %s)", deadline, step.Step)
+		return withStepHint(fmt.Sprintf("no answer within %s (the deadline ran out during %s)", deadline, step.Step), step)
 	}
 	return "no answer within " + deadline.String()
+}
+
+// withStepHint appends a step's own fixed hint, when it has one (muster #722): a
+// sentence the driver wrote, never text from the wrapped error, that says what to
+// look at besides the budget named. An empty hint leaves the message as it was.
+func withStepHint(msg string, step *driver.StepTimeout) string {
+	if step.Hint == "" {
+		return msg
+	}
+	return msg + "; " + step.Hint
 }

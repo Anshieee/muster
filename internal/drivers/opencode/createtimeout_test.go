@@ -321,6 +321,67 @@ func TestCreate_ReadinessBudgetEndingIsNotARefusal(t *testing.T) {
 	})
 }
 
+// A create that ends with the readiness budget named in a project that has its
+// own plugin also names that plugin (muster #722): the budget alone would send
+// the operator looking for a request or a machine problem, when the project's
+// plugin is the reason the runtime was slow to answer. The stand-in runtime is
+// held at "not ready" and the project has one plugin file, so the failure is the
+// driver's own budget running out.
+func TestCreate_PluginProjectTimeoutNamesThePlugins(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := newIsolatedDriver(t)
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, ".fake-slow-ready"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pluginDir := filepath.Join(cwd, ".opencode", "plugin")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "probe.js"), []byte("export const Probe = async () => ({})\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	shortenReady(t, 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := d.Create(ctx, testReq, "k-plugin", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd)})
+	if kind := kindOfErr(err); kind != "" {
+		t.Fatalf("err = %v is a %s error; running out of time is not a refusal", err, kind)
+	}
+	st := stepTimeoutOf(t, err)
+	if st.Step != stepReady {
+		t.Fatalf("step = %q, want the readiness wait", st.Step)
+	}
+	if !strings.Contains(st.Hint, "probe.js") {
+		t.Errorf("Hint = %q, want it to name the project's plugin probe.js", st.Hint)
+	}
+	if !strings.Contains(st.Hint, "docs/install.md") {
+		t.Errorf("Hint = %q, want it to point at docs/install.md", st.Hint)
+	}
+}
+
+// A create that ends with the readiness budget named, in a project with no
+// plugins of its own, gains no hint: the sentence is for the case it is about,
+// never a claim about every slow start.
+func TestCreate_TimeoutWithoutProjectPluginsHasNoHint(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := newIsolatedDriver(t)
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, ".fake-slow-ready"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	shortenReady(t, 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := d.Create(ctx, testReq, "k-no-plugin", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd)})
+	st := stepTimeoutOf(t, err)
+	if st.Hint != "" {
+		t.Errorf("Hint = %q, want none for a project with no plugins", st.Hint)
+	}
+}
+
 // A deadline during the catalog settle is the deadline, and the step is named.
 func TestCreate_DeadlineEndingDuringTheSettleNamesTheStep(t *testing.T) {
 	f := newFakeServer(t)

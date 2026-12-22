@@ -25,18 +25,27 @@ type StepTimeout struct {
 	Budget time.Duration
 	// Err is the context error that ended the step.
 	Err error
+	// Hint is an optional fixed sentence a driver adds to say what to look at
+	// when the step ran out of time — a condition of the session's own project,
+	// say, that the caller cannot see from the step's name alone (muster #722).
+	// It is the driver's own words, never the wrapped error's text, and empty
+	// (the ordinary case) for a step with nothing more to say.
+	Hint string
 }
 
 // Error reads on its own, because a layer that folds the error into a longer
 // sentence (the park reason, a log line) has nothing else to say it with.
 func (e *StepTimeout) Error() string {
+	msg := e.Step + " was cut short"
 	if e.Budget > 0 {
-		return fmt.Sprintf("%s ran past its own budget of %s", e.Step, e.Budget)
+		msg = fmt.Sprintf("%s ran past its own budget of %s", e.Step, e.Budget)
+	} else if e.Err != nil {
+		msg = fmt.Sprintf("%s was cut short: %v", e.Step, e.Err)
 	}
-	if e.Err != nil {
-		return fmt.Sprintf("%s was cut short: %v", e.Step, e.Err)
+	if e.Hint != "" {
+		msg += "; " + e.Hint
 	}
-	return e.Step + " was cut short"
+	return msg
 }
 
 // Unwrap returns the context error, so errors.Is(err, context.DeadlineExceeded)
