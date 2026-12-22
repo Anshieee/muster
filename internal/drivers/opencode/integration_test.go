@@ -1295,7 +1295,7 @@ func TestIntegration_OperatorToolServerReachesAMatchingSessionAndNoOther(t *test
 
 	// A server the runtime cannot connect refuses the create, naming the status word.
 	bad, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()), WithSessionEnv(entries),
-		WithOperatorToolServers(setting("deadsrv", exe, "__stray-that-does-not-exist-and-exits")))
+		WithOperatorToolServers(setting("deadsrv", exe, "__exit")))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
