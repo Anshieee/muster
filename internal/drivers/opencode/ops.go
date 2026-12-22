@@ -43,9 +43,11 @@ import (
 // this substrate has an honest mechanism for. ContextRef is honoured (muster
 // #371): the file is read here, before anything starts, and its text rides on
 // every prompt as the runtime's system field (context.go). PermissionMode
-// "bypass" (muster #283) is honoured only together with a sandbox this driver
-// enforces, and refused `unsupported` otherwise (permission.go). Env is honoured
-// (muster #280) by building the session's environment; it is refused only in
+// "bypass" (muster #283) is honoured for a caller holding the `send` grant,
+// with or without a sandbox: the grant is the boundary, exactly as on the
+// terminal runtime (muster #655). Only shared mode still refuses it
+// (permission.go). Env is honoured (muster #280) by building the session's
+// environment; it is refused only in
 // shared mode, where one server serves every session and has no way to give
 // one a variable another does not see — and there IsolateEnvironment is
 // refused too. TrustCwd and
@@ -162,8 +164,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			}
 		}
 	}
-	// muster #283: bypass is honoured inside an enforced sandbox only. Checked
-	// after the sandbox refusal above so a host that cannot confine says so in
+	// muster #283: bypass is honoured for a caller holding the `send` grant,
+	// sandbox or not (muster #655). Checked after the sandbox refusal above so a
+	// create that named a sandbox this host cannot enforce is refused first, in
 	// the capability's own words.
 	if err := d.checkPermissionMode(spec); err != nil {
 		return fleet.Session{}, err

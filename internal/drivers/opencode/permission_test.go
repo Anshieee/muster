@@ -14,8 +14,9 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 )
 
-// muster #283: pre-approved tool permissions only inside an enforced sandbox,
-// and a parked permission ask reads as blocked.
+// muster #283: pre-approved tool permissions for a caller holding the `send`
+// grant, sandbox or not (muster #655), and a parked permission ask reads as
+// blocked.
 
 func stateOf(t *testing.T, d *Driver, id string) fleet.SessionState {
 	t.Helper()

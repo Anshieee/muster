@@ -153,7 +153,8 @@
 // runtime's permission-reply endpoint and refuses an answer meant for an ask that
 // has since been resolved. `permissionMode: "bypass"` stops asks from arising by
 // configuring the session's own runtime to approve its tools, and is honoured
-// only inside a sandbox this driver enforces. See permission.go.
+// for any caller holding the `send` grant, with or without a sandbox (muster
+// #655). See permission.go.
 //
 // # Events
 //
@@ -1212,7 +1213,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// of its own to report.
 		ObservesPermissionMode: d.shared == nil,
 		// muster #329: this runtime has no per-session permission-mode flag; it
-		// is given a posture (bypass, inside a sandbox) or none.
+		// is given a posture (bypass, held only by a caller with the `send`
+		// grant, sandbox or not — muster #655) or none.
 		CreatePermissionModes: []string{string(fleet.PermissionModeDefault), fleet.PermissionModeBypass},
 		// muster #285: tokens and cost are read from the runtime's own message
 		// record, summed over every step.
