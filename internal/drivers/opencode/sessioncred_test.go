@@ -195,3 +195,30 @@ func TestRelaunchKeepsTheSessionCredential(t *testing.T) {
 		t.Fatalf("the token looks up as %+v (ok=%v), want the relaunched session %s", id, ok, sess.ID)
 	}
 }
+
+// The catalog probe starts a runtime of its own to read the model list at
+// start-up (refreshCatalog), through the same startServerIn a create uses — but
+// it is not a create and must mint no session credential. Minting lives in
+// Create, never in startServerIn, so the probe cannot leave a token behind. The
+// control create below mints, which is what makes the zero above the probe's
+// doing and not a driver that never mints at all.
+func TestCatalogProbeMintsNothing(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	d, _ := newIsolatedDriver(t, WithSessionCredentials(s))
+	// The start-up read waits out the runtime's settle window; a test should not
+	// spend the default eight seconds on it.
+	d.catalogSettle, d.catalogPoll = 100*time.Millisecond, 5*time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	d.refreshCatalog(ctx)
+	if n := tokenFilesForTest(t, st); n != 0 {
+		t.Fatalf("token files = %d after the catalog probe, want 0: the probe is not a create and mints no credential", n)
+	}
+
+	// The control: a create on the same driver does mint.
+	mustCreate(t, d, "k1", fleet.SessionSpec{})
+	if n := tokenFilesForTest(t, st); n != 1 {
+		t.Fatalf("token files = %d after a create, want 1", n)
+	}
+}

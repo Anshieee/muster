@@ -552,7 +552,7 @@ func TestCreateAndRevive_RefuseTheReservedName(t *testing.T) {
 // always, send only with AllowLocalMutations, relay only with AllowPeerRelay.
 // Read is the positive control in both cases, so a refusal cannot be explained
 // away by the credential being rejected outright.
-func TestSessionCredential_SingleTokenModeIsBoundedByTheFlags(t *testing.T) {
+func TestSessionCredential_SingleTokenModeFollowsTheFlags(t *testing.T) {
 	// The operator's own token cannot create a session without
 	// AllowLocalMutations either, so the credential is minted the way a driver
 	// would mint it, straight against the store; only the SESSION's request is

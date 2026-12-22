@@ -15,6 +15,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/state"
 )
 
@@ -219,6 +220,127 @@ echo done > "$R/done"
 	}
 	if got.Sandbox == nil || got.Sandbox.Mechanism != sandbox.MechanismLinux || got.Sandbox.Network != fleet.SandboxNetworkClosed || len(got.Sandbox.Denies) != 3 {
 		t.Fatalf("state.sandbox = %+v", got.Sandbox)
+	}
+
+	if _, err := d.Close(ctx, testCaller, ref.SessionRef); err != nil {
+		t.Logf("close: %v", err) // the weak-guarantee refusal is not this test's subject
+	}
+}
+
+// muster #637, the real-substrate half on Linux, mirror image of the confinement
+// test above: the same REAL multiplexer, REAL launcher, REAL kernel, but now the
+// subject is a session's OWN credential. The fake-host tests prove the profile
+// grants the token path; this proves a confined process can actually read the one
+// file that is its own credential, through the real policy, and that what it read
+// is the token the service knows.
+//
+// It does NOT use WithBareExec: the mint is skipped when the driver runs bare
+// (muster #637, tmux.go), so a bare session would have no credential to read and
+// the test would prove nothing. The login-shell wrapper is what carries the
+// variable, which is exactly the delivery path being measured.
+func TestLiveLinuxSandboxedSessionReadsItsTokenFile(t *testing.T) {
+	if os.Getenv("FLEET_TMUX_INTEGRATION") != "1" {
+		t.Skip("set FLEET_TMUX_INTEGRATION=1 to run against a real multiplexer")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := sandbox.Launcher()
+	sandbox.SetLauncher(exe)
+	t.Cleanup(func() { sandbox.SetLauncher(prev) })
+	if sup, why := sandbox.HostSupport(); sup == nil {
+		msg := "this host cannot enforce a sandbox: " + why
+		if os.Getenv("MUSTER_SANDBOX_REQUIRE") == "1" {
+			t.Fatalf("%s, and MUSTER_SANDBOX_REQUIRE=1 says this lane must have one", msg)
+		}
+		t.Skip(msg)
+	}
+
+	base := t.TempDir()
+	if r, err := filepath.EvalSymlinks(base); err == nil {
+		base = r
+	}
+	binDir := filepath.Join(base, "agent", "bin")
+	work := filepath.Join(base, "work")
+	home := filepath.Join(base, "home")
+	cfg := filepath.Join(home, ".claude")
+	for _, d := range []string{binDir, work, cfg, filepath.Join(base, "state")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	wrapper, _ := privateMux(t)
+
+	// The stand-in agent answers the measurement, then reads the credential file
+	// it was handed and records what it saw. A confined read that fails records
+	// "denied", so a missing mechanism cannot pass as a delivered credential.
+	script := `#!/bin/sh
+case "$1" in
+  auth) echo '{"loggedIn": true, "authMethod": "stand-in"}'; exit 0 ;;
+esac
+R="$PWD/results"
+mkdir -p "$R"
+if ( cat "$MUSTER_SESSION_TOKEN_FILE" ) > "$R/token" 2>/dev/null; then echo ok > "$R/read"; else echo denied > "$R/read"; fi
+echo done > "$R/done"
+[ -n "$MUSTER_TEST_NO_SLEEP" ] || sleep 60
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := state.Open(filepath.Join(base, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, err := sessioncred.Open(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := New("testbox",
+		WithBinary(wrapper),
+		WithState(st),
+		WithRecordRoot(filepath.Join(cfg, agentProjectsDir)),
+		WithSandbox(SandboxOptions{Home: home}),
+		WithSessionCredentials(creds),
+	)
+	caps := d.Capabilities()
+	if caps.Sandbox == nil || caps.Sandbox.Mechanism != sandbox.MechanismLinux {
+		t.Fatalf("the host enforces the mechanism and the stand-in agent reports logged in, yet it is not declared: %+v / %q", caps.Sandbox, caps.SandboxUnavailable)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	ref, err := d.Create(ctx, testCaller, "live-linux-token-1", fleet.SessionSpec{
+		Machine: "testbox", Cwd: fleet.AbsolutePath(work), Name: "credentialed",
+		Sandbox: &fleet.SandboxSpec{Network: fleet.SandboxNetworkClosed}, RemoteControl: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	results := filepath.Join(work, "results")
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(results, "done")); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if b, err := os.ReadFile(filepath.Join(results, "read")); err != nil || strings.TrimSpace(string(b)) != "ok" {
+		t.Fatalf("the confined session could not read its token file: read = %q (%v)", b, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(results, "token"))
+	if err != nil {
+		t.Fatalf("the session recorded no token content: %v", err)
+	}
+	id, ok := creds.Lookup(strings.TrimSpace(string(raw)))
+	if !ok {
+		t.Fatal("the token the confined session read does not look up")
+	}
+	if id.Runtime != DefaultRuntime || id.ID != ref.ID {
+		t.Fatalf("the token reads as %+v, want %s/%s", id, DefaultRuntime, ref.ID)
 	}
 
 	if _, err := d.Close(ctx, testCaller, ref.SessionRef); err != nil {

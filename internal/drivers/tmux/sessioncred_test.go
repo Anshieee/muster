@@ -40,7 +40,7 @@ func TestEnvScriptDropsTheCredentialBeforeStaging(t *testing.T) {
 
 // The real script, run through a real shell, with the variable inherited: the
 // agent that starts must not see the inherited value at all.
-func TestEnvScriptInheritedCredentialNeverReachesTheAgent(t *testing.T) {
+func TestWrapperDropsAnInheritedTokenFile(t *testing.T) {
 	sh := shellForTest(t)
 	record := filepath.Join(t.TempDir(), "rec")
 
@@ -268,5 +268,160 @@ func TestWithCredentialGrant(t *testing.T) {
 	again := withCredentialGrant(got, path)
 	if !reflect.DeepEqual(again.ReadPaths, got.ReadPaths) {
 		t.Fatalf("adding the same path twice must not duplicate it: %v", again.ReadPaths)
+	}
+}
+
+// A replayed create mints nothing: a completed key's session is returned as it
+// is, and it already has the one token file its create made. Minting again would
+// leave a second file for a session that was never started.
+func TestCreate_ReplayMintsNothing(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	f := twoSessions()
+	d := New("testbox",
+		withExec(f.exec),
+		withNonce(func() string { return testNonce }),
+		WithState(st),
+		WithSessionCredentials(s),
+	)
+	spec := fleet.SessionSpec{Cwd: "/w", Name: "n"}
+	first, err := d.Create(context.Background(), testCaller, "replay-k", spec)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if n := tokenFilesForTest(t, st); n != 1 {
+		t.Fatalf("token files = %d, want 1 after the first create", n)
+	}
+	// #234: the replay is corroborated against what is actually running, so the
+	// first create's session must be listed live for the key to be replayed.
+	f.addSession(fakeSession{name: first.ID, paneID: "%" + first.ID, cwd: "/w", pid: 901,
+		created: 1785760000, title: "2_1_220"}, idleFixtureFor(first.ID))
+	second, err := d.Create(context.Background(), testCaller, "replay-k", spec)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("replay returned %q, want the recorded %q", second.ID, first.ID)
+	}
+	if n := tokenFilesForTest(t, st); n != 1 {
+		t.Fatalf("token files = %d, want 1: a replayed create must not mint a second credential", n)
+	}
+}
+
+// A duplicate requested name is resolved to a numbered one, and each credential
+// is bound to the name its own session actually carries — the earlier holder of
+// the requested name keeps its own, and the newcomer is not handed it.
+func TestCreate_DuplicateNameLeavesTheWinnersCredential(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	f := twoSessions()
+	d := New("testbox",
+		withExec(f.exec),
+		withNonce(func() string { return testNonce }),
+		WithState(st),
+		WithSessionCredentials(s),
+	)
+	spec := fleet.SessionSpec{Cwd: "/w", Name: "n"}
+	first, err := d.Create(context.Background(), testCaller, "k1", spec)
+	if err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	if first.ID != "n" {
+		t.Fatalf("first create resolved to %q, want %q", first.ID, "n")
+	}
+	// The requested name is taken now, so the next create must be numbered.
+	f.addSession(fakeSession{name: "n", paneID: "%n", cwd: "/w", pid: 901,
+		created: 1785760000, title: "2_1_220"}, idleFixtureFor("n"))
+	second, err := d.Create(context.Background(), testCaller, "k2", spec)
+	if err != nil {
+		t.Fatalf("second create: %v", err)
+	}
+	if second.ID != "n-2" {
+		t.Fatalf("a duplicate name resolved to %q, want %q", second.ID, "n-2")
+	}
+
+	owners := tokenOwners(t, st, s)
+	if len(owners) != 2 {
+		t.Fatalf("token owners = %v, want exactly the two sessions", owners)
+	}
+	for _, want := range []string{"n", "n-2"} {
+		if !containsString(owners, want) {
+			t.Errorf("no token file looks up as %q: %v", want, owners)
+		}
+	}
+}
+
+// tokenOwners returns the session id every token file under the store's token
+// directory looks up as, by reading each file's value.
+func tokenOwners(t *testing.T, st *state.Store, s *sessioncred.Store) []string {
+	t.Helper()
+	dir := filepath.Join(st.Dir(), "session-tokens")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("reading the token directory: %v", err)
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatalf("reading %s: %v", e.Name(), err)
+		}
+		id, ok := s.Lookup(strings.TrimSpace(string(raw)))
+		if !ok {
+			t.Fatalf("token file %s does not look up", e.Name())
+		}
+		out = append(out, id.ID)
+	}
+	return out
+}
+
+// A confined session can read its own token file: the path the create handed it
+// through the staged environment is granted in the generated profile, and the
+// grant is the file alone — never the whole directory beside it. No real sandbox
+// runs here; this is the profile text the launcher would apply.
+func TestCreate_SandboxMayReadTheTokenFile(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	e := newSandboxEnv(t, WithState(st), WithSessionCredentials(s))
+	sess, err := e.create("k1", "gamma", &fleet.SandboxSpec{})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// The session's own token path, from the staged environment it was handed.
+	envPath := filepath.Join(st.Dir(), "env", "spec-env-"+testNonce)
+	raw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("reading the staged environment: %v", err)
+	}
+	tokenPath := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		name, value, ok := strings.Cut(line, "=")
+		if ok && name == sessioncred.EnvName {
+			tokenPath = value
+		}
+	}
+	if tokenPath == "" {
+		t.Fatalf("the staged environment did not name %s", sessioncred.EnvName)
+	}
+
+	// The generated profile grants a read of exactly that path. The sandbox
+	// directory follows the driver's state store, which the extra WithState above
+	// replaced, so it is derived from st rather than the environment's own root.
+	layout := newSandboxLayout(filepath.Join(st.Dir(), "sandbox"), sess.ID)
+	b, err := os.ReadFile(layout.profile)
+	if err != nil {
+		t.Fatalf("reading the profile: %v", err)
+	}
+	prof := string(b)
+	if !containsString(profileReads(t, prof), tokenPath) {
+		t.Fatalf("the profile grants no read of the session's token file %q: %v", tokenPath, profileReads(t, prof))
+	}
+	if !strings.Contains(prof, `(subpath "`+tokenPath+`")`) {
+		t.Fatalf("the profile does not name the token file %q as a read subpath", tokenPath)
+	}
+	// And it is the file, not everything beside it.
+	if containsString(profileReads(t, prof), st.Dir()) {
+		t.Errorf("the profile grants the whole state directory %q, not just the token file", st.Dir())
 	}
 }
