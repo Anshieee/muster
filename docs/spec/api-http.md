@@ -1004,8 +1004,10 @@ holds the grant there. `{runtime}` is a runtime id this machine has (`GET /v1/ru
 |---|---|---|
 | `PUT` | `api-key` | Store the key; replaces a key linked before (this is also how one is rotated) |
 | `DELETE` | `api-key` | Remove a linked key |
-| `POST` | `subscription/login` | Start the subscription sign-in; answers the address and code to show a person |
-| `GET` | `subscription/login/{id}` | Where that attempt stands |
+| `POST` | `subscription/login` | Start the subscription sign-in; answers the address to show a person (and, for a device flow, the code) |
+| `GET` | `subscription/login` | The sign-in state with no attempt id: what this machine's sessions sign in as |
+| `GET` | `subscription/login/{id}` | Where one attempt stands |
+| `PUT` | `subscription/login/{id}` | Answer a pending attempt with the code the person was given |
 | `DELETE` | `subscription` | Forget the stored sign-in |
 
 **`PUT …/api-key`** takes `{"value": "<the key>"}` and nothing else, at most 8 KiB, and
@@ -1030,15 +1032,21 @@ keep the key they started with; the change reaches the next create.
   A declaration added after a key was linked shadows it: the view shows the operator's
   credential, and `DELETE` still removes the linked file.
 - A machine with no state directory, or a runtime this service did not start (shared
-  mode), or one that does not take credentials through the service (the terminal runtime),
-  answers `501 unsupported`.
+  mode), or one whose **API keys** the service cannot write — the terminal runtime, whose
+  keys and sign-out are a separate change (#628) — answers `501 unsupported`. The terminal
+  runtime's own subscription sign-in *is* served here and is the one credential write the
+  service does for it.
 
 **`DELETE …/api-key`** answers `{provider, kind, removed}` and is idempotent: nothing
 linked is `removed: false`, not an error. It removes a *linked* key only.
 
-**The subscription sign-in** (`openai` only; any other provider is `400 invalid`) is the
-`muster grant login` device flow as a start and a poll, because a person takes minutes to
-approve:
+**The subscription sign-in** is a start and a poll, because a person takes minutes to
+approve. Which providers it exists for is the runtime's: `openai` (the ChatGPT device
+flow, below) and the terminal runtime's own subscription, `anthropic` (#617). Any other
+provider is `400 invalid`; a provider the runtime's implementation does not offer these
+routes for is `501 unsupported`.
+
+**The device flow** (`openai`) is the `muster grant login` flow:
 
 ```
 POST …/subscription/login  →  200
@@ -1058,16 +1066,76 @@ token then, exactly as after `muster grant login`. `expired` is nobody approving
 attempt is kept, and a restart forgets a pending one: its id answers `404 not_found` and
 the client starts again. No answer here ever carries a token.
 
-**`DELETE …/subscription`** forgets the stored sign-in, answers `{provider, kind,
-removed}`, and is idempotent. Sessions already running keep the access token they hold
-until it lapses.
+**The terminal runtime's sign-in** (`anthropic`, #617) is the runtime's *own* sign-in run
+**in the sessions' own context**, because that is the only place the credential it stores
+is the credential its sessions use:
+
+```
+POST …/subscription/login  →  200
+{ "id": "…", "state": "pending", "needsCode": true, "url": "https://…/oauth/authorize?…", "expiresAt": "…" }
+
+PUT  …/subscription/login/{id}  →  200   {"code": "ABCD-1234#WXYZ-5678"}
+{ "id": "…", "state": "pending", "needsCode": true, "url": "…", "expiresAt": "…" }
+
+GET  …/subscription/login/{id}  →  200
+{ "id": "…", "state": "pending" | "proving" | "approved" | "expired" | "failed",
+  "needsCode"?, "url"?, "expiresAt"?, "authMethod"?, "account"?: {"email": "…", "plan"?}, "reason"?,
+  "proof"?: {"state": "passed" | "failed", "reason"?, "at"?} }
+
+GET  …/subscription/login  →  200
+{ "state": "signed-out" | "shadowed" | "proving" | "approved" | "failed",
+  "authMethod"?, "account"?, "proof"?, "reason"? }
+```
+
+There is **no `code` for the service to print**: the person opens `url`, approves, and
+copies the code the page shows back with `PUT`. `needsCode` says an attempt is waiting
+for that. The code is 1 to 1024 printable non-space characters with a `#` and text on
+both sides of the first one — anything else is `400 invalid` (the reason says to copy all
+of the code, the `#` included), nothing is delivered and the attempt is still `pending`.
+An unknown attempt id is `404 not_found`; one that is no longer `pending` is `409
+conflict`. The answer to a `PUT` is the attempt — still `pending` — and the client keeps
+polling.
+
+- **`POST` is refused before it starts anything.** A `409 conflict` names the reason: a
+  variable the sessions' environment (the operator's `sessionEnv`, or what the service
+  injects for this runtime) already carries that would shadow a subscription sign-in
+  (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`), or a sign-in
+  method the runtime already reports that is not this subscription. Nothing is started,
+  so there is no attempt to poll.
+- **The code is delivered into the attempt's own pane and nowhere else.** It is not on a
+  command line, never logged, echoed or readable back, and the owner-only staging file it
+  passes through is removed as soon as it is delivered. No response, error or audit line
+  carries it, and no pane text — which does contain the code, because the runtime echoes
+  what it reads — is ever returned or logged.
+- **`approved` needs two facts, not one.** The runtime's own status must report the
+  subscription — `claude.ai` over `firstParty`, read in the sessions' context — and a
+  throwaway run of the runtime's program must answer (`proof.state: "passed"`); the
+  account's email and plan come from that status read. `proving` is the attempt while that
+  run is in flight. Another method fails the attempt with a reason naming it, and
+  `shadowed` (below) carries that `authMethod`. A code the runtime rejects, and a sign-in
+  session that ends before the runtime reports anything, are `failed` too — the reason for a
+  rejected code says to start again for a new address. `expired` is 15 minutes. The scratch
+  session is ended in every case, and the service never runs the runtime's **sign-out**
+  program.
+- **The id-less `GET` never waits for a proof.** A live attempt is answered as it is;
+  otherwise a result younger than 5 minutes; otherwise `proving` while one shared refresh
+  runs, and the next read has that result. A refresh ends `signed-out` (nothing stored, and
+  no proof run), `shadowed` with the `authMethod` that shadows the subscription — the answer
+  on a machine that is signed in some other way, an operator-supplied token included: no
+  proof run and no account — or `approved` with account and proof, or `failed`.
+
+`DELETE …/subscription` forgets the stored sign-in and answers `{provider, kind, removed}`.
+It is idempotent, and it is **`501 unsupported` for the terminal runtime**: forgetting the
+session's sign-in is a separate change (#628), and `PUT`/`DELETE …/api-key` are refused the
+same way there. For `openai` it is unchanged, and sessions already running keep the access
+token they hold until it lapses.
 
 An attempt's code is what signs this machine in to whichever account approves it, so
 **reading an attempt needs the grant too**, not only starting one.
 
 **The audit line** for every request on these routes — permitted, refused for the grant,
 or refused by the driver — is
-`audit: actor=… verb=credentials route=… target=<machine>/<runtime> provider=… kind=… action=link|unlink|login-start|login-status|sign-out outcome=…`.
+`audit: actor=… verb=credentials route=… target=<machine>/<runtime> provider=… kind=… action=link|unlink|login-start|login-current|login-status|login-code|sign-out outcome=…`.
 It names what was done and to which provider and kind, and never a value, a code or an
 attempt id.
 

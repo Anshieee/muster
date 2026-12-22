@@ -160,7 +160,7 @@ every configured peer, exactly one hop — peers never recurse.
 | `GET` | `/v1/machine-list` | The owner-signed machine list this machine has in force, byte for byte | `read` | this machine only |
 | `PUT` | `/v1/machine-list` | Hand this machine a newer signed machine list; it is written and put in force live | `push-list` | this machine only |
 | `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/api-key` | Link (store, or rotate) · unlink a provider API key for a runtime; the value is passed once and never readable back | `credentials` | this machine only |
-| `POST` · `GET` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/subscription/login` · `…/login/{id}` · `…/subscription` | Start the ChatGPT sign-in (the address and code to show a person) · poll it · sign out | `credentials` | this machine only |
+| `POST` · `GET` · `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/subscription/login` · `…/login/{id}` · `…/subscription` | Start the subscription sign-in (the address, and the code for a device flow, to show a person) · the machine's state or one attempt · answer an attempt with the code the person was given · sign out | `credentials` | this machine only |
 | `GET` | `/v1/debug/pprof/` · `…/{name}` | Profile this service's own process (CPU, trace, heap, goroutines); off unless the machine's config switches it on | `debug` | this machine only |
 | `GET` | `/v1/metrics` | Per-route and per-loop latency, per caller, over the last hour and the last day — JSON, or Prometheus text with `?format=prometheus` | `read` | this machine only |
 
@@ -540,12 +540,19 @@ names it is refused whole). `PUT …/api-key` with `{"value": "…"}` stores an 
 in the service's state and supplies it to the next sessions; the response is the
 `credentials` row it now shows (`source: "linked"`), and **the value is never logged,
 echoed or readable back**. `DELETE …/api-key` unlinks it. `POST …/subscription/login`
-starts the device sign-in and answers `{id, state: "pending", url, code, expiresAt}` to
-show a person; `GET …/subscription/login/{id}` polls it (`pending`, `approved`,
-`expired`, `failed`); `DELETE …/subscription` signs out. A variable the operator declared
-in `sessionEnv` is refused with 409 (the config decides), and a provider the machine's
-policy does not permit with 400 (a credential makes a provider usable, never allowed).
-Local to the machine: never relayed. See `docs/spec/api-http.md` §3.1.3.
+starts the subscription sign-in and answers the address to show a person — with the code
+too for a device flow, and with `needsCode: true` and no code for the terminal runtime
+(#617), whose own sign-in runs in the **sessions' own context** so what it stores is what
+its sessions use; `PUT …/subscription/login/{id}` then carries the code the person was
+given back. `GET …/subscription/login/{id}` polls one attempt (`pending`, `proving`,
+`approved`, `expired`, `failed`), and `GET …/subscription/login` (no id) reads the
+machine's state (`signed-out`, `shadowed`, `proving`, `approved`, `failed`) without
+waiting for the throwaway proof run an approval needs. A code is never logged, echoed or
+readable back. `DELETE …/subscription` signs out. A variable the operator declared in
+`sessionEnv` is refused with 409 (the config decides), a provider the machine's policy
+does not permit with 400 (a credential makes a provider usable, never allowed), and a
+runtime whose keys or sign-out the service cannot write with 501. Local to the machine:
+never relayed. See `docs/spec/api-http.md` §3.1.3.
 
 A runtime the operator enabled is listed **even when it has no working driver**
 (#297). Its row has `status: "unavailable"`, a `cause` (`not-installed`,
