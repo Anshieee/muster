@@ -452,7 +452,10 @@ func (h *harness) p5() {
 }
 
 // p6 dry-runs each posture the suite uses. `enforceable: false` is reported,
-// not failed; a runtime that can enforce one is remembered for FX1.
+// not failed; a runtime that can enforce one is remembered for FX1 and for the
+// cross pass. The two memories are kept apart: `postureOK` (unattended only) is
+// what FX1 and the fixture cells consult, while `postureEnforceable` names each
+// posture a runtime accepts, which is what X2's unattended posture needs.
 func (h *harness) p6() {
 	for _, p := range kit.Postures {
 		resp, err := h.entry.Post(h.ctx, "/v1/posture/dry-run", map[string]any{"posture": p.Body})
@@ -475,7 +478,10 @@ func (h *harness) p6() {
 				mid = h.entryID
 			}
 			if row.Enforceable {
-				h.postureOK[key(mid, row.Runtime)] = true
+				h.postureEnforceable[key(mid, row.Runtime)+"/"+p.Name] = true
+				if p.Name == kit.PostureUnattended {
+					h.postureOK[key(mid, row.Runtime)] = true
+				}
 				continue
 			}
 			h.addFinding(kit.Finding{Check: "P6", Machine: mid, Runtime: row.Runtime,

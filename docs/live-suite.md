@@ -25,13 +25,16 @@ Two layers, both reported:
 - **Federation** (`F1`–`F10`) — the cases that drive those same verbs through a
   peer and read the peer's own listings, event stream and input-audit. See
   [Federation](#federation-full-only) below.
+- **Cross-runtime** (`X1`–`X7`) — the cases that ask the *same* thing of every
+  runtime on every machine, and that pass a message from one session to another.
+  See [Cross-runtime](#cross-runtime-full-only) below.
 
 Tiers:
 
 | Tier | Cells |
 |---|---|
 | `smoke` (default) | `L1` `L2` `L3` `L8` for each runtime on the entry machine and through each peer |
-| `full` | all of the lifecycle cells, plus `FX1` and the federation cells `F1`–`F10` |
+| `full` | all of the lifecycle cells, plus `FX1`, the federation cells `F1`–`F10`, and the cross-runtime cells `X1`–`X7` |
 
 ## Federation (full only)
 
@@ -65,6 +68,46 @@ and `MUSTER_E2E_<ID>_TOKEN_FILE`); without them a reverse cell is skipped with a
 reason, not failed. `F5` and `F10` read the peer's service directly and skip the
 same way. `F8` needs a listed peer the entry has actually marked down, which a
 healthy fleet does not have, so it normally skips.
+
+## Cross-runtime (full only)
+
+The federation pass proves the *link*; the cross-runtime pass proves the
+*runtimes agree*. Every runtime the service reports, on every machine, is asked
+the same question, and the answers are compared. `X1`, `X2` and `X7` run once per
+(target machine, runtime); `X3` is fleet-wide — one session per runtime, the
+same text to all of them at the same time; `X4`–`X6` are the session-to-session
+messaging grid and run once per sender, with a receiver on the same machine
+(`X4`) or another (`X5`, `X6`).
+
+| Case | What it proves |
+|---|---|
+| `X1` | The same agent spec — a name and an instruction to end every reply with `TAG-<nonce>` — is accepted by every runtime, and each reports the agent name and answers with the tag. A runtime whose capability says it cannot take an agent spec is skipped with that reason. |
+| `X2` | The same posture (`unattended`: confined files, open network) holds on every runtime: the state reports an open-network sandbox under the host's mechanism, the file probes agree — a write to the home directory denied, a write to the working directory allowed — and the network probe reaches a listener that the session's own machine can reach from outside the sandbox. The network stays open because a hosted runtime's own model call needs it; a closed network leaves the runtime unable to answer at all. |
+| `X3` | The same text through `/input` on every runtime at once: each replies with the nonce, and every receipt has the same *shape* — an `outcome`, and no field outside the documented set. Outcomes may differ (a performed or a deferred delivery, per `L3`), and the receipt's optional fields are omitted when empty, so the exact key set is noted in the report rather than asserted equal. |
+| `X4` | Session A on one machine is told to send `PING <nonce>` to session B; B's record holds it and B's input-audit names A as the sender. |
+| `X5` | As `X4` with A and B on different machines, the message crossing the peer. |
+| `X6` | The full grid: sender runtime × {no sandbox, sandbox network open} × a receiver on another machine. Each cell is delivered, or the refusal comes back with a reason. |
+| `X7` | Every runtime whose capability says it reports usage reports non-zero usage after a turn. |
+
+**Sender posture.** A session that runs a shell command to send its message
+(`curl` against the session's own credential, staged as
+`MUSTER_SESSION_TOKEN_FILE`) needs its network reachable, so the senders in
+`X4`–`X6` run `unattended` (confined files, open network). `X6`'s "no sandbox"
+column is the `bypass` permission mode.
+
+**Only `X6` accepts a refusal.** `X6` covers the #636 grid while that gap is
+open, so a refusal that carries a reason is accepted there (and the cell is
+excused by the ledger entry for #636). `X4` and `X5` do not: once both sessions
+are up and the sender holds its credential, a refusal is a failure. So is a
+sender that produced no reply, no HTTP status, or a refusal with no reason at
+all — a silent no-op is exactly what the case exists to catch. The skips that
+remain are real preconditions: session credentials off, no client to read the
+receiver's audit, or a runtime the fleet says cannot do the case.
+
+**Full-tier only.** `X1`–`X7` each cost a model call per runtime, and the
+messaging grid a second session per cell, which the smoke budget does not carry.
+A runtime that cannot take an agent spec or enforce the posture is skipped with
+the service's own reason, not failed.
 
 ## Prerequisites
 

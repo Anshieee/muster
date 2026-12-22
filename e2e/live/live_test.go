@@ -77,6 +77,16 @@ type harness struct {
 	credsKnown   map[string]bool             // key: machine/runtime, a credential list was read
 	credList     map[string][]kit.Credential // key: machine/runtime, the rows themselves
 	postureOK    map[string]bool             // key: machine/runtime, unattended posture enforceable
+	// postureEnforceable is keyed machine/runtime/posture-name: each named
+	// posture a runtime's dry run accepted. X2's unattended posture reads it;
+	// postureOK stays the unattended-only view FX1 uses.
+	postureEnforceable map[string]bool
+
+	// crossReceiptFields and crossReceiptRT are X3's cross-runtime receipt
+	// parity baseline: the top-level field names the first runtime answered
+	// /input with, and which runtime set them.
+	crossReceiptFields []string
+	crossReceiptRT     kit.RuntimeID
 
 	blockedMachine map[kit.MachineID]string // first reason a machine's cells are skipped
 	blockedCell    map[string]string        // key: machine/runtime, first reason a cell is skipped
@@ -185,6 +195,11 @@ func TestLive(t *testing.T) {
 	// fixtures: it creates sessions through a peer and reads a peer's event
 	// stream, so it only runs in the full tier.
 	h.runFederation()
+	// The cross pass is full-tier only (runCross guards on the tier): it asks
+	// the same thing of every runtime and pairs sessions for the messaging
+	// grid, which is more model calls than the smoke budget has room for. It
+	// runs after federation and before the fixtures.
+	h.runCross()
 	if h.cfg.Tier == tierFull {
 		h.runFixtures()
 	}
@@ -205,24 +220,25 @@ func newHarness(ctx context.Context, cfg *kit.Config) (*harness, error) {
 
 	client := kit.NewClient(cfg.URL, token, 0)
 	h := &harness{
-		ctx:         ctx,
-		cfg:         cfg,
-		home:        home,
-		token:       token,
-		entry:       client,
-		sessions:    kit.NewSessions(client, cfg.RunID),
-		runner:      &kit.Runner{Ledger: ledger, MaxAttempts: 3},
-		report:      &kit.Report{Schema: 1, RunID: cfg.RunID, Tier: cfg.Tier},
-		machines:    map[kit.MachineID]kit.MachineItem{},
-		machineCfg:  map[kit.MachineID]kit.MachineConfig{},
-		peerRuntime: map[kit.MachineID][]kit.RuntimeRow{},
-		osByMachine: map[kit.MachineID]string{},
-		peerGrants:  map[kit.MachineID]kit.GrantSet{},
-		models:      map[string]kit.ModelChoice{},
-		creds:       map[string]bool{},
-		credsKnown:  map[string]bool{},
-		credList:    map[string][]kit.Credential{},
-		postureOK:   map[string]bool{},
+		ctx:                ctx,
+		cfg:                cfg,
+		home:               home,
+		token:              token,
+		entry:              client,
+		sessions:           kit.NewSessions(client, cfg.RunID),
+		runner:             &kit.Runner{Ledger: ledger, MaxAttempts: 3},
+		report:             &kit.Report{Schema: 1, RunID: cfg.RunID, Tier: cfg.Tier},
+		machines:           map[kit.MachineID]kit.MachineItem{},
+		machineCfg:         map[kit.MachineID]kit.MachineConfig{},
+		peerRuntime:        map[kit.MachineID][]kit.RuntimeRow{},
+		osByMachine:        map[kit.MachineID]string{},
+		peerGrants:         map[kit.MachineID]kit.GrantSet{},
+		models:             map[string]kit.ModelChoice{},
+		creds:              map[string]bool{},
+		credsKnown:         map[string]bool{},
+		credList:           map[string][]kit.Credential{},
+		postureOK:          map[string]bool{},
+		postureEnforceable: map[string]bool{},
 
 		blockedMachine: map[kit.MachineID]string{},
 		blockedCell:    map[string]string{},
@@ -327,6 +343,23 @@ func (h *harness) skipEverything(reason string) {
 	}
 	for _, cell := range h.federationCells() {
 		h.skipFederation(cell, kit.Skip{Reason: reason}, kit.KindSkip)
+	}
+	// The cross pass runs only in the full tier; skipCrossPlan is a no-op
+	// otherwise, so smoke's report stays free of X rows.
+	for _, p := range h.crossPlans() {
+		h.skipCrossPlan(p, kit.Skip{Reason: reason}, kit.KindSkip)
+	}
+	// X3 is fleet-wide, not a per-runtime cell, so it is skipped separately:
+	// one row per runtime, and only in the full tier.
+	if h.cfg.Tier == tierFull {
+		for _, u := range h.newX3Units() {
+			h.record(&cellRun{cell: u.cell}, kit.CaseResult{
+				CaseID:     "X3",
+				Cell:       u.cell,
+				Verdict:    kit.Verdict{Kind: kit.KindSkip, Reason: reason},
+				SkipReason: reason,
+			})
+		}
 	}
 }
 

@@ -22,6 +22,12 @@ const (
 	// through a peer. It is a mode of its own so a ledger pattern can excuse
 	// one direction of a pair without touching the other.
 	ModeFederation Mode = "federation"
+	// ModeCross is the cross-runtime cases (#645): the same agentSpec,
+	// posture and input are asked of every runtime, and sessions send to one
+	// another on one machine and across the peer. It is a mode of its own so
+	// a ledger pattern can name one of its cases without touching the
+	// lifecycle or federation passes.
+	ModeCross Mode = "cross"
 )
 
 // Cell names one unit of work: a runtime on a machine, reached through an
