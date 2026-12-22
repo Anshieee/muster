@@ -18,6 +18,10 @@ const (
 	// ModeUnattended is a session allowed to run with nobody watching; it is
 	// the only posture #642 can enforce today, and #643 extends the set.
 	ModeUnattended Mode = "unattended"
+	// ModeFederation is the federation cases (#644): calls reach a session
+	// through a peer. It is a mode of its own so a ledger pattern can excuse
+	// one direction of a pair without touching the other.
+	ModeFederation Mode = "federation"
 )
 
 // Cell names one unit of work: a runtime on a machine, reached through an
