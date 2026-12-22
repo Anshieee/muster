@@ -21,8 +21,23 @@ import (
 
 // comingUp puts the rig's lane back into the state the first second after a
 // create leaves it in: prepared, not live, with the attach poll still running.
+//
+// It first waits for the session's real attach poll to end (#716). The poll
+// marks the lane live in applyAttach and only then clears `attaching` in its
+// deferred function, so a caller that comesUp straight after waitLive can race
+// that clear: comingUp sets attaching = true, the poll's defer then sets it
+// false, and awaitLaneUp reads a lane nobody is attaching and returns at once —
+// the built-in path carries the send the test meant to hold. Waiting for
+// `attaching` to read false makes the poll's own clear land before the state is
+// rebuilt, so nothing can undo it afterwards.
 func comingUp(r *modRig, id string) {
 	h := r.d.mods
+	waitFor(r.t, "the session's attach poll to end", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		rec := h.lanes[id]
+		return rec != nil && !rec.attaching
+	})
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	rec := h.lanes[id]
