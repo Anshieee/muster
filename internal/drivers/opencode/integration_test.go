@@ -638,6 +638,12 @@ func TestIntegration_TurnsReadsWhatARealRuntimeRecorded(t *testing.T) {
 			_, _ = io.WriteString(w, chunk(`{"role":"assistant","content":"FIRST-ROUND-TEXT"}`, "null")+
 				chunk(string(call), "null")+chunk(`{}`, `"tool_calls"`)+"data: [DONE]\n\n")
 		default:
+			// muster #707: hold the second round past the driver's first poll so the
+			// poll deterministically lands between the two assistant messages. Without
+			// it the runtime can write the second turn before the first poll, and a
+			// first poll that already carries both turns cannot show the cursor bug
+			// this test exists to catch. The driver polls every 500 ms.
+			time.Sleep(900 * time.Millisecond)
 			_, _ = io.WriteString(w, chunk(`{"role":"assistant","content":"SECOND-ROUND-TEXT"}`, "null")+
 				chunk(`{}`, `"stop"`)+"data: [DONE]\n\n")
 		}
@@ -684,13 +690,9 @@ func TestIntegration_TurnsReadsWhatARealRuntimeRecorded(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Turns: %v", err)
 			}
-			got.Turns = append(got.Turns, p.Turns...)
-			got.Next = p.Next
+			got, since = turnsPollOnce(got, p, since)
 			if len(got.Turns) >= want {
 				return got
-			}
-			if since != "" {
-				since = p.Next
 			}
 			time.Sleep(500 * time.Millisecond)
 		}

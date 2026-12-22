@@ -314,6 +314,13 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 			configOpts = append(configOpts, withReadRoots(string(k.Home)))
 		}
 	}
+	// muster #709: the 2.x line ships no default ask for a path outside the working
+	// directory, so an ordinary session that is not pre-approved has to carry its
+	// own. The 1.x line has one, so this is asked for on the 2.x wire only and its
+	// file is unchanged.
+	if wire == wire2 && !bypass {
+		configOpts = append(configOpts, withOutsideAskDefault())
+	}
 	if err := writeSessionConfig(dir, bypass, plan, d.providers, agents, instructionPaths, configOpts...); err != nil {
 		driver.NotePhase(ctx, phaseConfig, configuring)
 		cleanup()

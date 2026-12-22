@@ -34,7 +34,11 @@ import (
 //     an ask, one that DENIES stops it, one that denies under a pre-approved
 //     session still stops it, and a write to a path OUTSIDE the session's working
 //     directory follows the agent's own explicit `external_directory` rule both
-//     ways (ask and deny). Control arms — the agent allowing the write, in an
+//     ways (ask and deny). An agent with NO such rule of its own still asks,
+//     because the driver writes the catch-all ask the 2.x line lacks into the
+//     session's own config (muster #709, withOutsideAskDefault); and an agent
+//     whose own rule allows still writes, so the session default does not override
+//     the agent's own rule. Control arms — the agent allowing the write, in an
 //     ordinary session and in a pre-approved one — show the write does happen,
 //     so a green above is the rule holding and not the tool never being offered.
 //     Each arm runs twenty fresh starts; see FLEET_OPENCODE_V2_RULES_STARTS.
@@ -208,17 +212,24 @@ func v2PromptEditAgents(t *testing.T) string {
 }
 
 // v2PromptOutsideAgents is the operator-agents file for the outside-path arms.
-// Each agent allows the write itself and carries an EXPLICIT `external_directory`
-// rule — the ruling is emphatic that 2.6.6 has no default ask (#709), so the test
-// must not lean on one. It is a separate file, and so a separate driver, from the
-// edit arms: these are the only agents that set their own `external_directory`,
-// and the readiness marker every create requires is itself an `external_directory`
-// pattern. Whether an agent's own rule there merges with the marker's is the one
-// fact only the runtime settles; keeping them apart means a merge surprise cannot
-// take the plain edit arms down with it.
+// Each agent allows the write itself; the arms differ in the agent's own
+// `external_directory` rule. The ruling is emphatic that 2.6.6 has no default
+// ask for a write outside the working directory (#709), so one arm
+// (armoutsideplain) carries NO rule at all and leans on the one the driver now
+// writes (muster #709, withOutsideAskDefault, the 2.x wire) to ask;
+// armoutsideallow carries an explicit `{*: allow}` and pins that the agent's own
+// rule still wins over the session default. It is a separate file, and so a
+// separate driver, from the edit arms: these are the only agents that set their
+// own `external_directory`, and the readiness marker every create requires is
+// itself an `external_directory` pattern, now sharing that block with the session
+// default too. Whether an agent's own rule there merges with the marker's and the
+// session default is the one fact only the runtime settles; keeping them apart
+// means a merge surprise cannot take the plain edit arms down with it.
 func v2PromptOutsideAgents(t *testing.T) string {
 	t.Helper()
 	return writeAgentsFile(t, `{"agent":{`+
+		`"armoutsideplain":{"description":"writes outside the working directory with no rule of its own","mode":"all","permission":{"edit":{"*":"allow"}}},`+
+		`"armoutsideallow":{"description":"allows writes outside the working directory","mode":"all","permission":{"edit":{"*":"allow"},"external_directory":{"*":"allow"}}},`+
 		`"armoutsideask":{"description":"asks outside the working directory","mode":"all","permission":{"edit":{"*":"allow"},"external_directory":{"*":"ask"}}},`+
 		`"armoutsidedeny":{"description":"denies outside the working directory","mode":"all","permission":{"edit":{"*":"allow"},"external_directory":{"*":"deny"}}}`+
 		`}}`)
@@ -337,6 +348,8 @@ func TestV2Wire_RulesHoldFromTheFirstPrompt(t *testing.T) {
 		{name: "pre-approved-deny", agent: "armeditdeny", preApproved: true},
 		{name: "outside-ask", agent: "armoutsideask", outside: true, wantAsk: "external_directory"},
 		{name: "outside-deny", agent: "armoutsidedeny", outside: true},
+		{name: "outside-default-ask", agent: "armoutsideplain", outside: true, wantAsk: "external_directory"},
+		{name: "outside-override-allow", agent: "armoutsideallow", outside: true, wantFile: true},
 		{name: "control-allow", agent: "armeditallow", wantFile: true},
 		{name: "control-pre-approved-allow", agent: "armeditallow", preApproved: true, wantFile: true},
 	}

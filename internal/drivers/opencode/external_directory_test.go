@@ -217,6 +217,76 @@ func TestWriteSessionConfig_NoBypassWritesNoPermission(t *testing.T) {
 	}
 }
 
+// muster #709: with neither the outside-ask default nor a read root this is the
+// session config the 1.x wire writes, and the 2.x default ask is asked for only on
+// the 2.x wire (launch.go). This pins that asking for the new rule is what adds the
+// entry, so the 1.x file is unchanged.
+func TestWriteSessionConfig_OutsideAskDefaultComesBeforeTheReadRoots(t *testing.T) {
+	dir := t.TempDir()
+	err := writeSessionConfig(dir, false, nil, providerPolicy{}, nil, nil,
+		withOutsideAskDefault(), withReadRoots("/data/ref"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := ruleOrder(t, raw)
+	if len(rules) != 2 ||
+		rules[0].pattern != "*" || rules[0].action != "ask" ||
+		rules[1].pattern != "/data/ref/*" || rules[1].action != "allow" {
+		t.Fatalf("external_directory = %+v, want a catch-all ask then /data/ref/* allow", rules)
+	}
+	// Last match wins: the named read root is read without an ask, and every other
+	// outside path still parks on the ask.
+	if got := evaluate(rules, askFor("/data/ref/spec.md", false)); got != "allow" {
+		t.Errorf("a named read root was %s, want allow", got)
+	}
+	if got := evaluate(rules, askFor("/etc/hosts", false)); got != "ask" {
+		t.Errorf("a path outside the working directory was %s, want ask, so the session parks", got)
+	}
+}
+
+// The default ask does not depend on a read root: a 2.x session with no read roots
+// and no sandbox plan still asks before it writes outside its directory.
+func TestWriteSessionConfig_OutsideAskDefaultIsWrittenWithNoReadRoots(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeSessionConfig(dir, false, nil, providerPolicy{}, nil, nil, withOutsideAskDefault()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := ruleOrder(t, raw)
+	if len(rules) != 1 || rules[0].pattern != "*" || rules[0].action != "ask" {
+		t.Fatalf("external_directory = %+v, want a single catch-all ask", rules)
+	}
+	if got := evaluate(rules, askFor("/etc/hosts", false)); got != "ask" {
+		t.Errorf("a path outside the working directory was %s, want ask", got)
+	}
+}
+
+// muster #709: the 1.x wire does not ask for the outside-ask default, so a session
+// with a read root gets the one rule it always did — the root allowed and NO
+// catch-all — and the runtime's own default ask stays in force. This is the 1.x
+// file, unchanged.
+func TestWriteSessionConfig_ReadRootsWithoutTheOutsideAskKeepTheOneXShape(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeSessionConfig(dir, false, nil, providerPolicy{}, nil, nil, withReadRoots("/data/ref")); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := ruleOrder(t, raw)
+	if len(rules) != 1 || rules[0].pattern != "/data/ref/*" || rules[0].action != "allow" {
+		t.Fatalf("external_directory = %+v, want a single /data/ref/* allow and no catch-all", rules)
+	}
+}
+
 // Through the driver, with a real sandbox plan: the working directory, the
 // session's own directory, readPaths, writePaths and the package cache are all
 // allowed, and a path outside them is denied. Also the file a relaunch writes.
