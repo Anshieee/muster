@@ -62,13 +62,19 @@ func ruleOrder(t *testing.T, raw []byte) []externalDirectoryRule {
 // the shipped binary (v1.18.35): `*` matches any run of characters INCLUDING
 // path separators, `?` matches one character, everything else is literal, and
 // the LAST rule that matches decides. No match is an ask.
+//
+// The matcher turns backslashes into `/` in the rule AND in the asked path before
+// it compares them, so a rule written with Windows separators, e.g. `C:\ref/*`,
+// matches an ask for `C:/ref/*` (read from the shipped 1.19.6 binary).
 func evaluate(rules []externalDirectoryRule, pattern string) string {
 	action := "ask"
 	for _, r := range rules {
-		re := regexp.QuoteMeta(r.pattern)
+		rule := strings.ReplaceAll(r.pattern, `\`, `/`)
+		asked := strings.ReplaceAll(pattern, `\`, `/`)
+		re := regexp.QuoteMeta(rule)
 		re = strings.ReplaceAll(re, `\*`, `.*`)
 		re = strings.ReplaceAll(re, `\?`, `.`)
-		if regexp.MustCompile("(?s)^" + re + "$").MatchString(pattern) {
+		if regexp.MustCompile("(?s)^" + re + "$").MatchString(asked) {
 			action = r.action
 		}
 	}
@@ -76,12 +82,14 @@ func evaluate(rules []externalDirectoryRule, pattern string) string {
 }
 
 // askFor is the pattern the runtime asks about when a tool names path: the
-// parent directory, with `/*` appended (a directory is its own parent here).
+// parent directory, with `/*` appended (a directory is its own parent here). The
+// runtime turns backslashes into `/` before it asks, so the pattern always uses
+// `/` separators, whatever platform builds it.
 func askFor(path string, isDir bool) string {
 	if !isDir {
 		path = filepath.Dir(path)
 	}
-	return path + "/*"
+	return filepath.ToSlash(path) + "/*"
 }
 
 func TestExternalDirectoryRules_DenyFirstThenAllowTheSandboxsPaths(t *testing.T) {
@@ -178,6 +186,26 @@ func TestExternalDirectoryRules_OmitARootThatWouldMatchMoreThanItNames(t *testin
 	}
 	if got := evaluate(rules, "/anything/*"); got != "deny" {
 		t.Errorf("a root of / opened everything: %s", got)
+	}
+}
+
+// muster #709: the runtime turns backslashes into `/` before it matches, so a rule
+// the driver writes with Windows separators still matches the ask for the same path.
+// This case runs on every platform: it is the rule form, not a sandbox, that is
+// under test. The read-root rule is written for ordinary sessions everywhere, so a
+// Windows run of this is worth keeping rather than skipping.
+func TestExternalDirectoryRules_MatchAcrossSeparators(t *testing.T) {
+	rules := []externalDirectoryRule{{pattern: `C:\data\ref/*`, action: "allow"}}
+	if got := evaluate(rules, `C:/data/ref/*`); got != "allow" {
+		t.Errorf("an ask for C:/data/ref/* was %s, want allow: the runtime turns backslashes into / in the rule and the ask", got)
+	}
+	if got := evaluate(rules, `C:/data/other/*`); got != "ask" {
+		t.Errorf("an ask for C:/data/other/* was %s, want ask: it does not match C:\\data\\ref/*", got)
+	}
+	// The ask is built with / separators on every platform: the runtime asks with
+	// them, so a Windows run of askFor must not hand back a backslash.
+	if got := askFor("/data/ref/spec.md", false); strings.Contains(got, `\`) {
+		t.Errorf("askFor returned %q: the runtime asks with / separators, not backslashes", got)
 	}
 }
 
