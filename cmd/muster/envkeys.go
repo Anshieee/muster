@@ -1,5 +1,7 @@
 package main
 
+import "fmt"
+
 // envkeys.go is the one place this repository lists every environment variable
 // the muster binary reads: its name, the class of variable it is, and a
 // reference to the issue or release that makes it what it is (muster #675).
@@ -131,4 +133,31 @@ func envRefs(keys []envKey) []int {
 		}
 	}
 	return refs
+}
+
+// retiredKeyWarnings returns the start-up warning for every retired key the
+// environment still sets, in the table's order (muster #677). It walks envKeys,
+// so a key moved to envRetired warns from here without a second edit: every
+// future retirement gets the warning for free. A key set to the empty string is
+// not "set" and is silent, the same rule the doctor row uses.
+func retiredKeyWarnings(getenv func(string) string) []string {
+	var out []string
+	for _, k := range envKeys {
+		if k.Class != envRetired || getenv(k.Name) == "" {
+			continue
+		}
+		out = append(out, retiredKeyWarning(k))
+	}
+	return out
+}
+
+// retiredKeyWarning renders one set retired key's start-up line. It names the
+// key, the release that stopped reading it and the issue that retired it — never
+// its value, which may be a path or a credential.
+func retiredKeyWarning(k envKey) string {
+	line := fmt.Sprintf("muster: %s is set but ignored since %s", k.Name, k.Since)
+	if k.Issue != 0 {
+		line += fmt.Sprintf(" (#%d)", k.Issue)
+	}
+	return line + " — remove it from the unit"
 }
