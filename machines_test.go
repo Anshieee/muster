@@ -99,6 +99,46 @@ func TestRuntimeInfo_ModelsRoundTripAndOlderRowsDecode(t *testing.T) {
 	}
 }
 
+// muster #665: the block carries each model's input modalities and context size
+// where the runtime named them, under the wire names `input` and `context`, and
+// omits both when nothing was named, so a client that does not know them reads
+// the row it always did.
+func TestRuntimeModels_InputAndContextRoundTripAndOmitWhenAbsent(t *testing.T) {
+	at := time.Date(2026, 11, 4, 9, 0, 0, 0, time.UTC)
+	with := RuntimeModels{
+		Source: ModelsFromRuntime, ReadAt: &at, IDs: []string{"a/b", "a/c"},
+		Input:   map[string][]string{"a/b": {"text", "image"}},
+		Context: map[string]int{"a/b": 200000},
+	}
+	b, err := json.Marshal(with)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back RuntimeModels
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if mods := back.Input["a/b"]; len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
+		t.Errorf("input round trip = %v, want [text image]", back.Input)
+	}
+	if back.Context["a/b"] != 200000 {
+		t.Errorf("context round trip = %v, want 200000", back.Context)
+	}
+	if _, ok := back.Input["a/c"]; ok {
+		t.Errorf("input[%q] present, want absent — the runtime named none for it", "a/c")
+	}
+
+	// Nothing named: both keys are off the wire entirely, under their own names.
+	plain := RuntimeModels{Source: ModelsFromRuntime, ReadAt: &at, IDs: []string{"a/b"}}
+	b, err = json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(b); got != `{"source":"runtime","readAt":"2026-11-04T09:00:00Z","ids":["a/b"],"default":null}` {
+		t.Errorf("a list naming no modalities or sizes = %s, want no input/context key at all", got)
+	}
+}
+
 func TestRuntimeModels_NoneHasNoNullAndNormalizedFixesLooseValues(t *testing.T) {
 	b, err := json.Marshal(NoModels())
 	if err != nil {

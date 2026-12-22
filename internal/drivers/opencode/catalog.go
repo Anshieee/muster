@@ -29,13 +29,25 @@ type wireProviders struct {
 	Default map[string]string `json:"default"`
 }
 
-// wireModelEntry is the one field of a listed model this driver reads: its
+// wireModelEntry is the subset of a listed model this driver reads: its
 // reasoning-effort variants, whose keys are the effort values the model accepts
-// (muster #657). The variant configs themselves are not read — the create
-// carries the effort as the model's `variant` and the runtime decides. A model
-// with no variants takes none.
+// (muster #657), its capabilities (muster #665), and its token limit. The
+// variant configs themselves are not read — the create carries the effort as the
+// model's `variant` and the runtime decides. A model with no variants takes none.
 type wireModelEntry struct {
 	Variants map[string]json.RawMessage `json:"variants"`
+	// Capabilities is the runtime's capability object. Only its `input` object
+	// — a map of modality names to booleans, e.g.
+	// {"text":true,"image":true,"audio":false} — is read (muster #665): the names
+	// set true are the input kinds the model takes. An absent object, or one
+	// naming nothing true, is "the runtime named no input modalities for this
+	// model", never "takes no input".
+	Capabilities map[string]json.RawMessage `json:"capabilities"`
+	// Limit is the runtime's token-limit object. `input` — the largest input, in
+	// tokens — is read first, then `context` (muster #665); the first positive
+	// one is the size. An absent object, or neither key positive, is "the
+	// runtime named no size".
+	Limit map[string]json.RawMessage `json:"limit"`
 }
 
 // effortValues returns the effort values a model's variants name, sorted, or an
@@ -49,9 +61,82 @@ func effortValues(variants map[string]json.RawMessage) []string {
 	return out
 }
 
+// inputModalityOrder is the order input modalities are reported in (muster
+// #665). The runtime sends them as a JSON object of booleans, whose key order
+// Go does not preserve, so the driver imposes one: the kinds common to every
+// model first, then any other kind the runtime named true, sorted. A fixed
+// order keeps the list stable across reads and between the service and a peer.
+var inputModalityOrder = []string{"text", "image", "audio", "video", "pdf"}
+
+// inputModalities returns the input modalities a model takes, in a fixed order,
+// or nil when the runtime named none (muster #665). The runtime reports them
+// under the model's `capabilities` as an object of booleans
+// ({"input":{"text":true,"image":true,"audio":false,...}}); the driver lists the
+// kinds set true. An absent object, or one naming nothing true, is not a value a
+// runtime would mean — every model takes at least text — so it is read as "not
+// reported", never as "takes no input".
+func inputModalities(caps map[string]json.RawMessage) []string {
+	raw, ok := caps["input"]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var flags map[string]bool
+	if err := json.Unmarshal(raw, &flags); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(flags))
+	seen := make(map[string]bool, len(flags))
+	for _, name := range inputModalityOrder {
+		if flags[name] {
+			out = append(out, name)
+			seen[name] = true
+		}
+	}
+	var rest []string
+	for name, on := range flags {
+		if on && !seen[name] {
+			rest = append(rest, name)
+		}
+	}
+	sort.Strings(rest)
+	out = append(out, rest...)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// modelContext returns the largest input a model takes, in tokens, when the
+// runtime reports a positive one (muster #665). `limit.input` is preferred: it
+// is the model's own input budget, where `limit.context` is the whole window
+// shared by input and output, so where both are present `input` is the honest
+// figure. A value that is absent, not a number, or not positive is "not
+// reported": a max input of zero or less is not something a runtime would mean,
+// and reading it as a size would be a guess.
+func modelContext(limit map[string]json.RawMessage) (int, bool) {
+	if n, ok := positiveTokens(limit["input"]); ok {
+		return n, true
+	}
+	return positiveTokens(limit["context"])
+}
+
+// positiveTokens decodes raw as a token count, reporting false unless it is
+// present, a number, and positive.
+func positiveTokens(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // catalogAnswer is what one usable read of the runtime's catalog carried: every
 // "provider/model" id it listed, before any policy, the runtime's own default
-// model per provider, and the reasoning-effort values each listed model takes.
+// model per provider, the reasoning-effort values each listed model takes, its
+// input modalities, and the largest input it takes.
 type catalogAnswer struct {
 	ids      modelCatalog
 	defaults map[string]string
@@ -64,6 +149,22 @@ type catalogAnswer struct {
 	// tell" and carries the effort rather than refuse it (§5.7); a list absent
 	// in whole is nil, which is what a 2.x read always is.
 	efforts map[string][]string
+	// inputs maps a "provider/model" id to the input modalities the runtime
+	// named for it, in a fixed order the driver imposes (muster #665; see
+	// inputModalityOrder). A key present means the runtime named this model's
+	// modalities; a key absent means this read carried none for it — a 2.x read
+	// (ADR 575 measured no per-model metadata on 2.x; muster #710), or a model
+	// the runtime described without modalities. A client reads a key absent as
+	// "not known", never as "takes no image". A map absent in whole is nil,
+	// which is what a 2.x read is.
+	inputs map[string][]string
+	// contexts maps a "provider/model" id to the largest input the runtime named
+	// for it, in tokens (muster #665) — its `limit.input` where that is positive,
+	// else `limit.context`. A key present means the runtime named a positive
+	// size; a key absent means it named none, which a client must read as "not
+	// known", never as "unbounded" or "zero". A map absent in whole is nil, which
+	// is what a 2.x read is.
+	contexts map[string]int
 }
 
 // catalogSnapshot is the last usable answer this driver read, and when
@@ -237,6 +338,8 @@ func (d *Driver) fetchCatalog(ctx context.Context, srv *server) (ans catalogAnsw
 		return catalogAnswer{}, catalogUnknown, nil
 	}
 	ans.efforts = map[string][]string{}
+	ans.inputs = map[string][]string{}
+	ans.contexts = map[string]int{}
 	for _, p := range wire.Providers {
 		for id, entry := range p.Models {
 			full := p.ID + "/" + id
@@ -244,6 +347,16 @@ func (d *Driver) fetchCatalog(ctx context.Context, srv *server) (ans catalogAnsw
 			// Present even when empty: the runtime listed this model and named
 			// these effort values (none), which is a positive answer.
 			ans.efforts[full] = effortValues(entry.Variants)
+			// Input and context are present only where the runtime named them:
+			// an absent key is "nothing named for this model", which a client
+			// reads as "not known" rather than "takes no image"/"no limit"
+			// (muster #665).
+			if mods := inputModalities(entry.Capabilities); len(mods) > 0 {
+				ans.inputs[full] = mods
+			}
+			if n, ok := modelContext(entry.Limit); ok {
+				ans.contexts[full] = n
+			}
 		}
 	}
 	sort.Strings(ans.ids)
@@ -268,6 +381,18 @@ func (d *Driver) noteCatalog(ans catalogAnswer) {
 		snap.answer.efforts = make(map[string][]string, len(ans.efforts))
 		for id, vals := range ans.efforts {
 			snap.answer.efforts[id] = append([]string(nil), vals...)
+		}
+	}
+	if ans.inputs != nil {
+		snap.answer.inputs = make(map[string][]string, len(ans.inputs))
+		for id, vals := range ans.inputs {
+			snap.answer.inputs[id] = append([]string(nil), vals...)
+		}
+	}
+	if ans.contexts != nil {
+		snap.answer.contexts = make(map[string]int, len(ans.contexts))
+		for id, n := range ans.contexts {
+			snap.answer.contexts[id] = n
 		}
 	}
 	d.catMu.Lock()
@@ -318,6 +443,32 @@ func (d *Driver) Models() fleet.RuntimeModels {
 		}
 		if len(efforts) > 0 {
 			m.Efforts = efforts
+		}
+	}
+	// Input modalities and context sizes ride the same policy filter as the ids,
+	// so a client cannot be told about a model the policy drops: a key is
+	// reported only for a model that is in the list (muster #665). A map with no
+	// usable key at all is left nil, so the wire omits it.
+	if snap.answer.inputs != nil {
+		inputs := map[string][]string{}
+		for _, id := range ids {
+			if vals, ok := snap.answer.inputs[id]; ok {
+				inputs[id] = append([]string(nil), vals...)
+			}
+		}
+		if len(inputs) > 0 {
+			m.Input = inputs
+		}
+	}
+	if snap.answer.contexts != nil {
+		contexts := map[string]int{}
+		for _, id := range ids {
+			if n, ok := snap.answer.contexts[id]; ok {
+				contexts[id] = n
+			}
+		}
+		if len(contexts) > 0 {
+			m.Context = contexts
 		}
 	}
 	if def := snap.answer.soleDefault(ids); def != "" {

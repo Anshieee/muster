@@ -496,6 +496,20 @@ func cloneModels(m fleet.RuntimeModels) fleet.RuntimeModels {
 		}
 		out.Efforts = efforts
 	}
+	if m.Input != nil {
+		inputs := make(map[string][]string, len(m.Input))
+		for id, vals := range m.Input {
+			inputs[id] = append([]string(nil), vals...)
+		}
+		out.Input = inputs
+	}
+	if m.Context != nil {
+		contexts := make(map[string]int, len(m.Context))
+		for id, n := range m.Context {
+			contexts[id] = n
+		}
+		out.Context = contexts
+	}
 	return out.Normalized()
 }
 
