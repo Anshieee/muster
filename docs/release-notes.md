@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **An opencode prompt-free (`permissionMode: "bypass"`) session no longer needs a `sandbox`**
+  (muster #655): a caller whose keys hold `send` may start one unconfined, with no `createPolicy`
+  rule required — the grant is the boundary, exactly as on the terminal runtime. Its tools are
+  pre-approved and a path outside its working directory is not asked about. To keep it stricter,
+  name a `sandbox` on the create or add a `createPolicy` (`access`, `sandbox`) rule for the machine;
+  a `sandbox` the host cannot enforce is still refused, with that capability's own reason. See
+  `docs/spec/api-http.md` and `docs/install.md`.
+
 - **A proven turn can name the person in the delivered text** (muster #604). Where
   the host says more than one person holds sessions on a machine — a new optional
   `humanProof.people` file with `count` and a list of `{id, name}` — an `input`

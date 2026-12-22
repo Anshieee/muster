@@ -2228,8 +2228,11 @@ turn goes on — so a `bypass` session's own configuration answers it in advance
 every path the sandbox opens (the working directory, the session's own directory,
 `readPaths`, `writePaths`, the package cache and the read-only system roots) is
 allowed, and every other path is denied. A deny is an error the model reads and
-the turn continues; the session never reads `waiting_input` for it. Without
-`bypass` nothing changes, and an ask there still reads as blocked, below.
+the turn continues; the session never reads `waiting_input` for it. A `bypass`
+session with no sandbox is configured to allow every outside path as well, so it
+is not asked either: with no sandbox the `send`-gated grant is the boundary, as for
+the terminal runtime (muster #655). Without `bypass` nothing changes, and an ask
+there still reads as blocked, below.
 
 Which prompts a runtime answers is `capabilities.respond` in `/v1/runtimes`
 (#379): a prompt is answerable when its `kind` is in `kinds`, or when it has no
