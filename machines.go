@@ -483,6 +483,28 @@ type RuntimeModels struct {
 	// absent from the wire, when Source is not ModelsFromRuntime or the read
 	// carried no effort names at all (a 2.x read; see catalog.go).
 	Efforts map[string][]string `json:"efforts,omitempty"`
+	// Input maps each model id to the input modalities the runtime named for it
+	// — "text", "image", … (muster #665) — in the runtime's own spelling, in a
+	// fixed order the driver imposes (the runtime reports them as an unordered
+	// object of booleans), so a client can tell a model that takes images from
+	// one that does not before binding a task to it. A key present means the
+	// runtime named this model's modalities, so a modality missing from the list
+	// is "this model does not take it"; a key absent means the read carried no
+	// modality names for that model, which a client must treat as "not known",
+	// never as "takes no image". Nil, and absent from the wire, when Source is
+	// not ModelsFromRuntime or the read carried no modality names at all (a 2.x
+	// read; see catalog.go).
+	Input map[string][]string `json:"input,omitempty"`
+	// Context maps each model id to the largest input it takes, in tokens, where
+	// the runtime reports one (muster #665) — its own input budget where the
+	// runtime names one, else its whole window — so a client can tell a model
+	// that takes a long context from one that does not before binding a task to
+	// it. A key present means the runtime named a positive size for this model;
+	// a key absent means the read carried none, which a client must treat as
+	// "not known", never as "unbounded" or "zero". Nil, and absent from the
+	// wire, when Source is not ModelsFromRuntime or the read carried no sizes at
+	// all (a 2.x read; see catalog.go).
+	Context map[string]int `json:"context,omitempty"`
 }
 
 // NoModels is the answer for a runtime that cannot say which models it takes.
