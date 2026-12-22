@@ -45,3 +45,21 @@ func TestStepTimeoutSaysWhichBudgetRanOut(t *testing.T) {
 		t.Errorf("%q does not say which step was cut short", cut)
 	}
 }
+
+// A step's own hint rides on the sentence it produces (muster #722), and an
+// empty hint leaves the sentence as it always was.
+func TestStepTimeoutCarriesItsHint(t *testing.T) {
+	withHint := (&StepTimeout{
+		Step: "the wait for the thing", Budget: 10 * time.Second,
+		Err: context.DeadlineExceeded, Hint: "the project has plugins to load",
+	}).Error()
+	for _, want := range []string{"its own budget of 10s", "the project has plugins to load"} {
+		if !strings.Contains(withHint, want) {
+			t.Errorf("%q does not say %q", withHint, want)
+		}
+	}
+	withoutHint := (&StepTimeout{Step: "the wait for the thing", Budget: 10 * time.Second, Err: context.DeadlineExceeded}).Error()
+	if strings.Contains(withoutHint, ";") {
+		t.Errorf("%q gained a hint it does not have", withoutHint)
+	}
+}

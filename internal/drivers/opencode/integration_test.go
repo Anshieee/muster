@@ -927,6 +927,94 @@ func TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut(t *testing.T) {
 	}
 }
 
+// muster #722: an ordinary (not pre-approved) session in a project that has its
+// own plugin. The issue measured that on the supported 1.19.x runtime such a
+// session does not reliably become ready within the driver's budget; the create
+// must then say the project's plugins are the likely reason, rather than leave
+// the operator guessing. This test passes either outcome the issue accepts: the
+// session starts and its plugin runs (a runtime that became ready in time), or
+// the create fails with an answer that names the project's plugins. A refusal, or
+// a failure that does not name them, fails.
+//
+// It mirrors TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut, including its
+// local stand-in provider so no credential is spent: a start that succeeds and
+// runs the plugin needs a model the runtime can resolve, and the plugin loads with
+// the session.
+func TestIntegration_AnOrdinarySessionInAPluginProjectNamesThePlugins(t *testing.T) {
+	requireOpencodeIntegration(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunk := `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}`
+		done := `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+		_, _ = io.WriteString(w, "data: "+chunk+"\n\ndata: "+done+"\n\ndata: [DONE]\n\n")
+	}))
+	defer model.Close()
+
+	project := t.TempDir()
+	sentinel := filepath.Join(t.TempDir(), "loaded")
+	pluginDir := filepath.Join(project, ".opencode", "plugin")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("import { writeFileSync } from \"node:fs\"\nwriteFileSync(%q, \"loaded\")\nexport const Probe = async () => ({})\n", sentinel)
+	if err := os.WriteFile(filepath.Join(pluginDir, "probe.js"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "standin": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": %q, "apiKey": "not-a-real-key" },
+      "models": { "m": { "name": "M" } }
+    }
+  }
+}`, model.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(project, "opencode.json"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer d.Shutdown()
+	req := fleet.RequestFrom(fleet.Caller{Principal: "integration-test"})
+	sess, err := d.Create(ctx, req, "ordinary", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(project), Name: "ordinary", Model: "standin/m", Prompt: "USER-TEXT-ONE",
+	})
+	if err != nil {
+		// The accepted failure: the readiness budget ran out and the answer names
+		// the project's plugins.
+		if kind := kindOfErr(err); kind != "" {
+			t.Fatalf("Create = %v is a %s error; running out of time is not a refusal", err, kind)
+		}
+		var st *driver.StepTimeout
+		if !errors.As(err, &st) || st.Step != stepReady {
+			t.Fatalf("Create = %v, want a success or a readiness timeout naming the project's plugins", err)
+		}
+		if !strings.Contains(st.Hint, "probe.js") {
+			t.Fatalf("Create = %v: the readiness timeout does not name the project's plugin probe.js", err)
+		}
+		t.Logf("ordinary session did not become ready (muster #722); the answer's hint names the plugin: %s", st.Hint)
+		return
+	}
+	defer d.Close(ctx, req, sess.SessionRef)
+
+	deadline := time.Now().Add(45 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, e := os.Stat(sentinel); e == nil {
+			return // the plugin ran: the runtime became ready in time
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("the session started but its plugin never ran: neither outcome the issue accepts")
+}
+
 // muster #401: an unpinned create under model rules is judged against the model
 // the runtime would pick, which this driver learns from two reads of the
 // session's own server: GET /config (the merged configuration's `model`) and the
