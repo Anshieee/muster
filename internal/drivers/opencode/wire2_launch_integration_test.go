@@ -1168,7 +1168,7 @@ func TestV2Wire_ARemovedSignInIsGone(t *testing.T) {
 	srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
 		Cwd:  fleet.AbsolutePath(cwd),
 		Name: "removed sign-in",
-		Env:  v2OpenAIStubEnv(t, stub, false),
+		Env:  v2StubEnv(t, stub, false),
 	})
 	if err != nil {
 		t.Fatalf("startSessionServer: %v", err)
