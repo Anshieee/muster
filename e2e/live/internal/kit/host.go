@@ -1,0 +1,163 @@
+package kit
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+)
+
+// Host is the one seam for work on another machine. With no ssh destination it
+// acts on the machine the harness runs on; with one, every operation is a
+// shell-quoted command over ssh.
+type Host struct {
+	Machine MachineID
+	SSH     string
+}
+
+// NewHost returns a host for a machine, local when sshDest is empty.
+func NewHost(machine MachineID, sshDest string) *Host {
+	return &Host{Machine: machine, SSH: sshDest}
+}
+
+// Remote reports whether operations go over ssh.
+func (h *Host) Remote() bool { return h.SSH != "" }
+
+// ShellQuote quotes one argument for /bin/sh. It is the single function every
+// remote argument goes through, and it is tested.
+func ShellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// RemoveGuard refuses a directory this harness must not delete: a relative
+// path, a path with a `..` segment, or one that does not carry the run id as a
+// segment. The run id is the proof the path is one this run made.
+func RemoveGuard(path, runID string) error {
+	if path == "" {
+		return fmt.Errorf("refusing to remove an empty path")
+	}
+	clean := path
+	if !isAbs(path) {
+		return fmt.Errorf("refusing to remove %q: not absolute", path)
+	}
+	segs := strings.FieldsFunc(clean, func(r rune) bool { return r == '/' || r == '\\' })
+	for _, s := range segs {
+		if s == ".." {
+			return fmt.Errorf("refusing to remove %q: has a .. segment", path)
+		}
+	}
+	if runID == "" {
+		return fmt.Errorf("refusing to remove %q: no run id to check", path)
+	}
+	for _, s := range segs {
+		if s == runID {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing to remove %q: does not hold run id %q", path, runID)
+}
+
+func isAbs(p string) bool {
+	if len(p) == 0 {
+		return false
+	}
+	if p[0] == '/' || p[0] == '\\' {
+		return true
+	}
+	// Windows drive letter, for the cross-compile vet's sake.
+	return len(p) >= 2 && p[1] == ':'
+}
+
+// MkdirAll creates a directory tree on the host.
+func (h *Host) MkdirAll(path string) error {
+	if !h.Remote() {
+		return os.MkdirAll(path, 0o755)
+	}
+	_, err := h.ssh("mkdir -p " + ShellQuote(path))
+	return err
+}
+
+// RemoveAll deletes a directory tree on the host. It does not apply the
+// removal guard itself; callers guard first so a bad path is refused before
+// anything is touched.
+func (h *Host) RemoveAll(path string) error {
+	if !h.Remote() {
+		return os.RemoveAll(path)
+	}
+	_, err := h.ssh("rm -rf " + ShellQuote(path))
+	return err
+}
+
+// ReadFile reads a file on the host.
+func (h *Host) ReadFile(path string) ([]byte, error) {
+	if !h.Remote() {
+		return os.ReadFile(path)
+	}
+	return h.ssh("cat " + ShellQuote(path))
+}
+
+// Home asks the host for the home directory of the user it acts as, or "" when
+// it cannot be told. A remote base directory is resolved against it rather than
+// guessed, so a scratch path is never written under the wrong home.
+func (h *Host) Home() string {
+	if !h.Remote() {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		return home
+	}
+	out, err := h.ssh(`printf %s "$HOME"`)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// OS asks the host for its operating system in the suite's vocabulary
+// ("linux"/"darwin"), or "" when it cannot be told.
+func (h *Host) OS() string {
+	if !h.Remote() {
+		return runtime.GOOS
+	}
+	out, err := h.ssh("uname -s")
+	if err != nil {
+		return ""
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "Linux":
+		return "linux"
+	case "Darwin":
+		return "darwin"
+	default:
+		return ""
+	}
+}
+
+// ProcsUnder returns the processes whose working directory is under dir. On a
+// host with no probe it returns an error, so L10 reads "blind", never "empty".
+func (h *Host) ProcsUnder(dir string) ([]Proc, error) {
+	if !h.Remote() {
+		return (&ProcProbe{}).Under(dir)
+	}
+	out, err := h.ssh("lsof -a -d cwd -F pn 2>/dev/null || true")
+	if err != nil {
+		return nil, err
+	}
+	return ParseLsofCwd(out, dir), nil
+}
+
+// ssh runs a script on the remote host and returns stdout. ssh is given the
+// destination as one argument, so no shell on this side reinterprets it.
+func (h *Host) ssh(script string) ([]byte, error) {
+	cmd := exec.Command("ssh", h.SSH, script)
+	out, err := cmd.Output()
+	if err != nil {
+		return out, fmt.Errorf("ssh %s: %w", h.SSH, err)
+	}
+	return out, nil
+}
