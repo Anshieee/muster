@@ -189,19 +189,16 @@ func TestKeyRotate_PeersAreToldThenTheKeySwitches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Not t.TempDir(): the service holds its input-audit log open for its whole
-	// life and has no Close, and Windows cannot remove an open file, which would
-	// fail the test's cleanup rather than the test. The leftover is a few bytes
-	// in the OS temp directory.
-	stateDir, err := os.MkdirTemp("", "muster-rotate-state-*")
-	if err != nil {
-		t.Fatal(err)
-	}
+	stateDir := t.TempDir()
 	st, _ := state.Open(stateDir)
 	svc, err := service.NewWithState("owner", st)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Registered before the server's own cleanup, so it runs after it (cleanups
+	// run last-in-first-out): Close releases the input-audit log's file handle,
+	// which Windows needs before t.TempDir can remove the directory.
+	t.Cleanup(func() { svc.Close() })
 	if err := svc.RegisterLocalDriver("stub", &stub.Driver{}); err != nil {
 		t.Fatal(err)
 	}

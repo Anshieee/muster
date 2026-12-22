@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -424,21 +425,31 @@ func newService(self fleet.MachineId) *Service {
 
 // Close is the graceful end of a service: it makes the persisted cursor the
 // exact one, so the next start can resume a subscriber that was caught up
-// instead of announcing cursor_expired to it (#418, hub.seal). Call it once,
-// after the drivers have stopped publishing; nothing else needs it, and a
-// service that never reaches it is simply treated as one that crashed.
+// instead of announcing cursor_expired to it (#418, hub.seal), and releases the
+// input-audit log's file handle. Call it once, after the drivers have stopped
+// publishing; nothing else needs it, and a service that never reaches it is
+// simply treated as one that crashed.
 //
 // An error means the file still holds the larger ceiling it had: the next start
 // is crash-shaped and every subscriber resyncs, which is announced and
-// recoverable. It is returned so the caller can say so, not so it can retry.
+// recoverable. It is returned so the caller can say so, not so it can retry. A
+// failure to close the audit log is logged, not returned: the cursor error is
+// the one a caller acts on, and a handle that outlives Close is the OS's to
+// reclaim.
 func (s *Service) Close() error {
 	s.stopCloser()
 	s.stopHolds()
 	s.stopStrands()
-	if s.state == nil {
-		return nil
+	var err error
+	if s.state != nil {
+		err = s.events.seal()
 	}
-	return s.events.seal()
+	// Last, and on every path: the audit log must hold no open file once this
+	// returns, even when sealing the cursor failed and even with no state store.
+	if cerr := s.inputAudit.close(); cerr != nil {
+		log.Printf("muster: %v", cerr)
+	}
+	return err
 }
 
 // Events opens a subscription on this service's event plane (§7.3, §13).
