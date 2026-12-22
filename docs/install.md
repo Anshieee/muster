@@ -862,18 +862,29 @@ So on the 1.x line neither pre-approval nor its absence keeps a project's plugin
 out: an ordinary session runs it too, before any permission ask. The way to avoid
 it is to start the session in a project that has no such plugin.
 
-Before it answers, the runtime resolves and installs what a project's plugins
-need, so a **first** start in such a project can take longer than the driver's
-readiness budget (muster #722). When that budget runs out, the create's answer
-names the project's plugins as the likely reason and points here, instead of
-leaving a bare budget with nothing to act on. That hint is written only when the
-project really has a plugin the runtime loads: a file under `.opencode/plugin/`
-or `.opencode/plugins/`, or an entry under `plugin` in the project's own
-`opencode.json`/`opencode.jsonc`, in the working directory the session was
-created in. A start that is slow for any other reason keeps the plain budget
-message. A project on a machine whose runtime reaches its package registry
-quickly, or a second start once the first has warmed the cache, is unlikely to
-hit this at all.
+Before it answers, the runtime resolves and installs the packages a project's
+plugins need. On the runtime measured (1.19.6, Linux, a fresh home and
+configuration directory per run) the install's **npm audit** request never
+finished, while the packages themselves did arrive, so a start in such a project
+spent longer than the driver's readiness budget (muster #722). The driver starts a
+1.x session with `npm_config_audit=false` (`env.go`), which cured it: the session
+was ready in 5 to 9 s and the plugin ran, where it was not ready without it. The
+2.x line is not measured, so the default is not set there.
+
+The default is not an owned variable, so a machine's `sessionEnv` entry or a
+create's own `env` replaces it (set it to `true` to turn the audit back on). It is
+in the environment opencode exposes to a session's tool shell, so an `npm install`
+run inside a 1.x session skips its audit report unless that variable is overridden
+there.
+
+A registry that is slow, or a line the default is not set on, can still use up the
+budget. When the readiness budget runs out, the create's answer names the project's
+plugins as the likely reason and points here, instead of leaving a bare budget with
+nothing to act on. That hint is written only when the project really has a plugin
+the runtime loads: a file under `.opencode/plugin/` or `.opencode/plugins/`, or an
+entry under `plugin` in the project's own `opencode.json`/`opencode.jsonc`, in the
+working directory the session was created in. A start that is slow for any other
+reason keeps the plain budget message.
 
 ### The runtime's file watcher is off
 

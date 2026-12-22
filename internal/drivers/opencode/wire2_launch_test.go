@@ -69,3 +69,29 @@ func TestBuildEnvFor_EachLineGetsTheWatcherVariableItReads(t *testing.T) {
 		t.Errorf("1.x set %s = %q; the 2.x name has no effect on 1.x", twoX, got)
 	}
 }
+
+// muster #722: the plugin install's npm audit was measured on 1.19.6 only, so the
+// default is set on the 1.x line and the 2.x line keeps the runtime's own default
+// until 2.x is measured. Pinned here so leaving 2.x out is a decision, not an
+// oversight.
+func TestBuildEnvFor_AuditDefaultIsSetOnOneXAlone(t *testing.T) {
+	const name = "npm_config_audit"
+	if ownedName(name) {
+		t.Fatalf("%s is an owned name, so a caller could not replace it", name)
+	}
+	d, _ := newIsolatedDriver(t)
+	value := func(w wireProtocol, name string) string {
+		for _, kv := range d.buildEnvFor(w, t.TempDir(), nil) {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == envKey(name) {
+				return v
+			}
+		}
+		return "<unset>"
+	}
+	if got := value(wire1, name); got != "false" {
+		t.Errorf("1.x %s = %q, want false (muster #722)", name, got)
+	}
+	if got := value(wire2, name); got != "<unset>" {
+		t.Errorf("2.x %s = %q; the audit default is not measured on 2.x, so it must not be set", name, got)
+	}
+}

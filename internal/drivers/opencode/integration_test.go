@@ -1000,7 +1000,7 @@ func TestIntegration_AnOrdinarySessionInAPluginProjectNamesThePlugins(t *testing
 		if !strings.Contains(st.Hint, "probe.js") {
 			t.Fatalf("Create = %v: the readiness timeout does not name the project's plugin probe.js", err)
 		}
-		t.Logf("ordinary session did not become ready (muster #722) and the answer names the plugin: %v", err)
+		t.Logf("ordinary session did not become ready (muster #722); the answer's hint names the plugin: %s", st.Hint)
 		return
 	}
 	defer d.Close(ctx, req, sess.SessionRef)

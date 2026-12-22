@@ -154,7 +154,8 @@ func machoCPU(c macho.Cpu) string {
 // opencodeCompatEnv is the environment a compat session's server is given. It
 // mirrors the driver's buildEnv: the session-scoped directories, the system
 // PATH, and the variables that keep the runtime from reading a user's claude-code
-// config, freezing on a file watcher, or updating the very binary being checked.
+// config, freezing on a file watcher, waiting on a plugin install's npm audit, or
+// updating the very binary being checked.
 // The credential is appended by buildServeCmd, not here. Sorted, so the same
 // session always gets the same list.
 func opencodeCompatEnv(dir string, getenv func(string) string) []string {
@@ -163,6 +164,9 @@ func opencodeCompatEnv(dir string, getenv func(string) string) []string {
 	m["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
 	m["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
 	m["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] = "1"
+	// muster #722: a project's plugin install hangs on its npm audit on 1.19.6, so
+	// the compat check turns it off the same way a session's server does (env.go).
+	m["npm_config_audit"] = "false"
 	if lang := getenv("LANG"); lang != "" {
 		m["LANG"] = lang
 	}

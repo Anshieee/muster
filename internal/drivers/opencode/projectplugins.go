@@ -17,12 +17,16 @@ import (
 // An opencode session runs in the project the create names, and on the supported
 // runtime a session loads the plugins that project's own configuration names
 // (docs/install.md, "A session loads the plugins of the project it is started
-// in"). A first start in such a project can spend longer than the driver's
-// readiness budget getting there — the runtime resolves and installs what the
-// plugins need before it answers — so an ordinary session can end a create with
-// the readiness budget named. The message that names a budget should also name
-// the project's plugins, because that is the one thing about the failure the
-// caller can act on.
+// in"). Before it answers, the runtime resolves and installs the packages those
+// plugins need; on the runtime measured (1.19.6, Linux) the install's npm AUDIT
+// request never finished while the packages themselves did arrive, so a start in
+// such a project spent longer than the driver's readiness budget and an ordinary
+// session could end a create with the budget named (muster #722). The driver now
+// sets `npm_config_audit=false` for a 1.x session (env.go), which cured it — 5 of
+// 5 starts were ready in 5 to 9 s — so this file's hint is for the residue: a
+// registry that is slow, or a runtime this setting does not cure, can still use up
+// the budget. The message that names a budget should then name the project's
+// plugins, because that is the one thing about the failure the caller can act on.
 //
 // This file is a best-effort READ of the project, not a promise about it: the
 // plugin files are found the way the runtime finds them (a `plugin` or `plugins`
@@ -44,7 +48,7 @@ func readyTimeoutPluginHint(workdir string) string {
 	}
 	return "this session's project has plugins the runtime loads before it answers (" +
 		pluginNamesPhrase(names) +
-		"), and a first start in such a project can take longer than this budget to become ready; see docs/install.md"
+		"), and loading them can take longer than this budget to become ready; see docs/install.md"
 }
 
 // projectPluginNames is the project's plugin names, as a person would look for

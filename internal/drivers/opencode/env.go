@@ -54,6 +54,18 @@ import (
 //     or on 2.x (#575 repeats it before the variable is kept). The name is not
 //     an owned one: a sessionEnv entry or the create's env replaces it, e.g.
 //     with 0 to turn the watcher back on.
+//   - npm_config_audit=false (muster #722): before a session's server answers, the
+//     runtime resolves and installs the packages a project's plugins need, and on
+//     runtime 1.19.6 (Linux, a new home and configuration directory per run) the
+//     install's npm AUDIT request never finished while the packages themselves did
+//     arrive, so a start in a project with a plugin spent longer than the readiness
+//     budget. Turning only the audit off cured it: 5 of 5 starts were ready in 5.3
+//     to 9.3 s and the plugin ran, where 0 of 4 were ready without it. Measured on
+//     the 1.x line alone, so it is set there and not on 2.x until 2.x is measured.
+//     The name is not an owned one: a sessionEnv entry or the create's env replaces
+//     it, e.g. with true to turn the audit back on. The session's tool shell
+//     inherits it, so an `npm install` run there skips its audit report unless the
+//     variable is overridden.
 //   - this machine's sessionEnv entries that apply (#94), then the create's own
 //     `env`, which wins over a non-required entry.
 //   - OPENCODE_SERVER_USERNAME and OPENCODE_SERVER_PASSWORD, last: the session's
@@ -243,13 +255,16 @@ func (d *Driver) buildEnv(dir string, extra map[string]string) []string {
 	return d.buildEnvFor(wire1, dir, extra)
 }
 
-// buildEnvFor is buildEnv for a server on w (muster #696). The one thing the
-// protocol changes is the file-watcher variable (muster #682): 1.x takes
+// buildEnvFor is buildEnv for a server on w (muster #696). Two things follow from
+// the protocol. The file-watcher variable (muster #682): 1.x takes
 // OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER and 2.x takes
 // OPENCODE_DISABLE_FILEWATCHER — the older name has NO effect on 2.x
 // (docs/adr/575 §"the file watcher"), so setting the wrong one would leave the
-// watcher on and hang first turns exactly as before #682. Everything else a
-// session gets is the same on both lines.
+// watcher on and hang first turns exactly as before #682. And npm_config_audit
+// (muster #722): the install that a project's plugins trigger was measured on
+// 1.19.6 alone, so it is set on the 1.x line and the 2.x line keeps the runtime's
+// own default until 2.x is measured. Everything else a session gets is the same
+// on both lines.
 func (d *Driver) buildEnvFor(wire wireProtocol, dir string, extra map[string]string) []string {
 	path := append(append([]string(nil), d.runtimePath...), systemPath()...)
 	m := scopedEnv(dir)
@@ -259,6 +274,11 @@ func (d *Driver) buildEnvFor(wire wireProtocol, dir string, extra map[string]str
 		m["OPENCODE_DISABLE_FILEWATCHER"] = "1"
 	} else {
 		m["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] = "1"
+		// muster #722: the runtime's npm AUDIT request for a project's plugin
+		// install did not finish on 1.19.6, so the readiness wait ran out with the
+		// packages already in place; with the audit off a start was ready in 5 to
+		// 9 s. Replaced by `extra` below, like the file-watcher default.
+		m["npm_config_audit"] = "false"
 	}
 	if lang := os.Getenv("LANG"); lang != "" {
 		m["LANG"] = lang

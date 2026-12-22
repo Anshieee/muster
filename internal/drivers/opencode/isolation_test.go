@@ -145,7 +145,8 @@ func TestIsolation_ServiceEnvDoesNotReachSession(t *testing.T) {
 		"PATH": true, "LANG": true, "HOME": true, "TMPDIR": true,
 		"XDG_CONFIG_HOME": true, "XDG_DATA_HOME": true, "XDG_STATE_HOME": true, "XDG_CACHE_HOME": true,
 		"OPENCODE_DISABLE_CLAUDE_CODE": true, "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER": true, "OPENCODE_SERVER_USERNAME": true, "OPENCODE_SERVER_PASSWORD": true,
-		"LANE_KEY": true,
+		"npm_config_audit": true,
+		"LANE_KEY":         true,
 	}
 	for _, name := range platformSessionEnv {
 		allowed[name] = true
@@ -160,6 +161,9 @@ func TestIsolation_ServiceEnvDoesNotReachSession(t *testing.T) {
 	}
 	if vars["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"] != "1" {
 		t.Errorf("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER = %q, want 1", vars["OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER"])
+	}
+	if vars["npm_config_audit"] != "false" {
+		t.Errorf("npm_config_audit = %q, want false (muster #722)", vars["npm_config_audit"])
 	}
 	if vars["LANG"] != "C.UTF-8" {
 		t.Errorf("LANG = %q, want the service's value", vars["LANG"])
@@ -655,5 +659,30 @@ func TestBuildEnv_FileWatcherIsOffUnlessTheCallerSaysOtherwise(t *testing.T) {
 	}
 	if got := value(map[string]string{name: "0"}); got != "0" {
 		t.Errorf("%s with the caller's 0 = %q, want 0", name, got)
+	}
+}
+
+// muster #722: the runtime's npm audit of a project's plugin install does not
+// finish on 1.19.6, so a started runtime has the audit off; a sessionEnv entry or
+// the create's own value replaces the default, like the file watcher above.
+func TestBuildEnv_AuditIsOffUnlessTheCallerSaysOtherwise(t *testing.T) {
+	const name = "npm_config_audit"
+	if ownedName(name) {
+		t.Fatalf("%s is an owned name, so a caller could not replace it", name)
+	}
+	d, _ := newIsolatedDriver(t)
+	value := func(extra map[string]string) string {
+		for _, kv := range d.buildEnv(t.TempDir(), extra) {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == envKey(name) {
+				return v
+			}
+		}
+		return "<unset>"
+	}
+	if got := value(nil); got != "false" {
+		t.Errorf("default %s = %q, want false", name, got)
+	}
+	if got := value(map[string]string{name: "true"}); got != "true" {
+		t.Errorf("%s with the caller's true = %q, want true", name, got)
 	}
 }
