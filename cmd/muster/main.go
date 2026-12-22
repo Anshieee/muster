@@ -550,6 +550,16 @@ func main() {
 		}
 		sessionCreds = st
 		log.Print("muster: per-session credentials ON (#637) — each create mints a token scoped to listing and sending input, kept in the state directory; restart to turn it off")
+	} else if store != nil {
+		// muster #637: the feature is off, so no session may present a
+		// credential. A run that had it on leaves records and token files
+		// behind, and the sessions that hold them may still be alive: a restart
+		// with it off must end them, or a session from the previous run keeps
+		// reading the fleet as itself. Fatal on failure — starting anyway would
+		// leave credentials working that the operator just switched off.
+		if err := sessioncred.Purge(store); err != nil {
+			log.Fatalf("muster: %v", err)
+		}
 	}
 	// muster #554: say how the run before this one ended, then record how this one
 	// began; a clean stop completes the record below, with the signal that ended it.

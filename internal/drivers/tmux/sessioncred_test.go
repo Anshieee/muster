@@ -1,6 +1,9 @@
 package tmux
 
 import (
+	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +13,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/sessioncred"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // muster #637: the wrapper must drop an inherited credential variable BEFORE
@@ -71,6 +75,164 @@ func TestEnvScriptStagedCredentialWins(t *testing.T) {
 	}
 	if got := string(out); got != staged {
 		t.Fatalf("the agent saw %s=%q, want the staged %q", sessioncred.EnvName, got, staged)
+	}
+}
+
+// credentialStoreForTest returns a state directory and the session-credential
+// store over it, so a create can be watched through what it leaves on disk.
+func credentialStoreForTest(t *testing.T) (*state.Store, *sessioncred.Store) {
+	t.Helper()
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	s, err := sessioncred.Open(st)
+	if err != nil {
+		t.Fatalf("sessioncred.Open: %v", err)
+	}
+	return st, s
+}
+
+// tokenFilesForTest counts the token files under the state directory —
+// sessioncred's own layout, which a driver test reads to see what a create kept
+// or removed.
+func tokenFilesForTest(t *testing.T, st *state.Store) int {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(st.Dir(), "session-tokens"))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0
+		}
+		t.Fatalf("reading the token directory: %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			n++
+		}
+	}
+	return n
+}
+
+// The create's terminal step is the one step that can leave an unknown outcome:
+// the multiplexer's answer never arrived because the call was killed, so the
+// session may still have started. The credential must be SETTLED, not deleted —
+// a token a live session may be holding must not vanish, and a later listing (or
+// a retrying create) decides. Before this, the create tested the error for a
+// context cause, but a killed command surfaces as "signal: killed", so it
+// deleted the credential of a session that was still running.
+func TestCreate_UnknownStartOutcomeKeepsTheCredential(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	f := twoSessions()
+	f.failCreate = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	d := New("testbox",
+		withExec(func(c context.Context, name string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "new-session" {
+				// The caller went away while the multiplexer was starting the
+				// session: the outcome is unknown, not a failure.
+				cancel()
+			}
+			return f.exec(c, name, args...)
+		}),
+		withNonce(func() string { return testNonce }),
+		WithSessionCredentials(s),
+	)
+	if _, err := d.Create(ctx, testCaller, "k", fleet.SessionSpec{Cwd: "/w", Name: "n"}); err == nil {
+		t.Fatal("Create returned nil for a start whose answer never arrived")
+	}
+	if n := tokenFilesForTest(t, st); n != 1 {
+		t.Fatalf("token files = %d, want 1: the credential of an unknown outcome must be kept", n)
+	}
+}
+
+// A create that fails demonstrably — the multiplexer answered, and the answer was
+// an error with the caller still there — leaves no credential behind.
+// A successful create hands the session the OWNER-ONLY PATH of its token file
+// through the staged environment, and nothing else: the path names a file, and
+// the value in that file is the session's credential. The caller's own spec.Env
+// is never touched, so the session's identity is not overwritten by delivery.
+func TestCreate_DeliversTheSessionTokenFile(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	f := twoSessions()
+	d := New("testbox",
+		withExec(f.exec),
+		withNonce(func() string { return testNonce }),
+		WithState(st),
+		WithSessionCredentials(s),
+	)
+	spec := fleet.SessionSpec{Cwd: "/w", Name: "n"}
+	sess, err := d.Create(context.Background(), testCaller, "k", spec)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if n := tokenFilesForTest(t, st); n != 1 {
+		t.Fatalf("token files = %d, want 1 after a successful start", n)
+	}
+
+	// The staged file the session's wrapper reads: the create writes it under
+	// the state directory, named after the nonce the test pins.
+	envPath := filepath.Join(st.Dir(), "env", "spec-env-"+testNonce)
+	raw, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("reading the staged environment: %v", err)
+	}
+	tokenPath := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		name, value, ok := strings.Cut(line, "=")
+		if ok && name == sessioncred.EnvName {
+			tokenPath = value
+		}
+	}
+	if tokenPath == "" {
+		t.Fatalf("the staged environment did not name %s: %q", sessioncred.EnvName, string(raw))
+	}
+	if want := filepath.Join(st.Dir(), "session-tokens"); !strings.HasPrefix(tokenPath, want+string(filepath.Separator)) {
+		t.Fatalf("%s = %q, want a path under %q", sessioncred.EnvName, tokenPath, want)
+	}
+
+	// What the session reads from that path is its own credential: the token
+	// looks up as this session, and the file is owner-only.
+	info, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("stat %q: %v", tokenPath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("token file mode = %o, want 600", perm)
+	}
+	tok, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("reading the token file: %v", err)
+	}
+	id, ok := s.Lookup(strings.TrimSpace(string(tok)))
+	if !ok {
+		t.Fatal("the token in the delivered file does not look up")
+	}
+	if id.Runtime != DefaultRuntime || id.ID != sess.ID {
+		t.Fatalf("the token looks up as %+v, want %s/%s", id, DefaultRuntime, sess.ID)
+	}
+
+	// Delivery is through the file, not the spec: the caller's env is untouched.
+	if v, ok := spec.Env[sessioncred.EnvName]; ok {
+		t.Fatalf("the create put %s=%q into the caller's spec.Env", sessioncred.EnvName, v)
+	}
+}
+
+func TestCreate_FailedStartLeavesNoCredential(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	f := twoSessions()
+	f.failCreate = true
+	d := New("testbox",
+		withExec(f.exec),
+		withNonce(func() string { return testNonce }),
+		WithSessionCredentials(s),
+	)
+	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Cwd: "/w", Name: "n"}); err == nil {
+		t.Fatal("Create returned nil for a failed start")
+	}
+	if n := tokenFilesForTest(t, st); n != 0 {
+		t.Fatalf("token files = %d, want 0 for a clear failure", n)
 	}
 }
 

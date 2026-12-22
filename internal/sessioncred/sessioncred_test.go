@@ -185,6 +185,70 @@ func TestEndRemovesTokenAndFile(t *testing.T) {
 	}
 }
 
+func TestEndRemovesEveryMatchAtAnID(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	rt := fleet.RuntimeId("tmux")
+
+	// Two settled records at the same id, adjacent in the slice. Removing one
+	// while ranging over the slice shifts the other into the space just read,
+	// so a loop that removes as it goes steps over the second and leaves it
+	// holding a token for a session that is gone.
+	first := settled(t, s, rt, "foo", nil, time.Now().Add(-2*time.Second))
+	second := settled(t, s, rt, "foo", nil, time.Now().Add(-time.Second))
+	other := settled(t, s, rt, "bar", nil, time.Now().Add(-time.Second))
+
+	s.End(rt, "foo", time.Now())
+
+	mustNotLookup(t, s, first.token)
+	mustNotLookup(t, s, second.token)
+	mustLookup(t, s, other.token)
+}
+
+func TestRenameEndsEveryOtherHolderAtTheDestination(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	rt := fleet.RuntimeId("tmux")
+	l := time.Now()
+
+	// Moving foo to bar ends the earlier holders of bar. Two of them are
+	// adjacent in the slice, and both must go.
+	moved := settled(t, s, rt, "foo", nil, l.Add(-time.Minute))
+	barA := settled(t, s, rt, "bar", nil, l.Add(-time.Minute))
+	barB := settled(t, s, rt, "bar", nil, l.Add(-time.Minute))
+
+	s.Rename(rt, "foo", "bar", l)
+
+	if id := mustLookup(t, s, moved.token); id.ID != "bar" {
+		t.Fatalf("moved Lookup = %+v, want bar", id)
+	}
+	mustNotLookup(t, s, barA.token)
+	mustNotLookup(t, s, barB.token)
+}
+
+func TestBindReportsAFailedSave(t *testing.T) {
+	s, _, dir := newTestStore(t)
+	p, err := s.Mint("tmux")
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+
+	// Block the state document with a directory where the file goes: the
+	// atomic rename cannot replace it, so the write fails.
+	if err := os.Mkdir(filepath.Join(dir, stateName+".json"), 0o700); err != nil {
+		t.Fatalf("blocking the state document: %v", err)
+	}
+	if err := p.Bind("alpha"); err == nil {
+		t.Fatal("Bind returned nil for a write that could not land")
+	}
+	// The record must not survive in memory either: a credential this process
+	// accepts but a restart forgets is worse than a failed create.
+	mustNotLookup(t, s, p.token)
+	// The file is still the caller's to clear, and Drop does that.
+	p.Drop()
+	if _, err := os.Stat(p.Path()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("token file still present after Drop: %v", err)
+	}
+}
+
 func TestDropAfterKeepIsANoOp(t *testing.T) {
 	s, _, _ := newTestStore(t)
 	p, err := s.Mint("tmux")
@@ -462,13 +526,20 @@ func TestRetain(t *testing.T) {
 		mustLookup(t, s, p.token)
 	})
 
-	t.Run("renamed after the listing", func(t *testing.T) {
+	t.Run("renamed after the listing: stays", func(t *testing.T) {
 		s, _, _ := newTestStore(t)
-		l := time.Now()
-		start := l.Add(-time.Hour)
-		p := settled(t, s, rt, "a", &start, l.Add(-time.Second))
-		s.Rename(rt, "a", "b", l.Add(time.Second))
-		s.Retain(rt, nil, l)
+		listedAt := time.Now()
+		start := listedAt.Add(-time.Hour)
+		// The rename reads its time before the driver renames, so at predates
+		// the listing's snapshot; the bookkeeping runs after the snapshot is
+		// taken. A record stamped at the earlier at would look older than the
+		// listing and be moved back to the old id.
+		at := listedAt.Add(-time.Second)
+		p := settled(t, s, rt, "a", &start, listedAt.Add(-time.Minute))
+		s.Rename(rt, "a", "b", at)
+		// The listing still names a: it read the runtime before the rename
+		// landed.
+		s.Retain(rt, []fleet.Session{{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &start}}, listedAt)
 		if id := mustLookup(t, s, p.token); id.ID != "b" {
 			t.Fatalf("Lookup = %+v, want left at b", id)
 		}

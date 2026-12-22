@@ -41,8 +41,11 @@
 //  3. End(rt, id, at) ends settled records at (rt, id) whose claim time is not
 //     after at.
 //  4. Rename(rt, from, to, at) moves settled records at from whose claim time is
-//     not after at, and sets their claim time. Only when it moved one does it
-//     also end the other settled records at to claimed no later than at.
+//     not after at. at chooses WHICH records move; it is read before the driver
+//     renames, so the claim time is set to the time of this bookkeeping instead —
+//     later than at — or a listing that runs inside that window would move the
+//     record back to the old id. Only when it moved one does it also end the
+//     other settled records at to claimed no later than at.
 //  5. Retain looks only at settled records claimed no later than listedAt:
 //     first, over all of them: an id live with a different start time is ended;
 //     an id live whose record has no start time is backfilled from the row. Then
@@ -265,6 +268,10 @@ func (p *Pending) Path() string {
 // Bind persists a new record for this credential at (rt, id). It touches no
 // other record: an earlier holder of the id keeps its record until Keep proves
 // which one the multiplexer accepted.
+//
+// A write that fails leaves no record behind — an in-memory record a restart
+// forgets would accept a credential that is gone the next time the service
+// starts — and the error is returned so the create can fail as unreachable.
 func (p *Pending) Bind(id string) error {
 	if p == nil || p.store == nil || p.done {
 		return nil
@@ -283,7 +290,10 @@ func (p *Pending) Bind(id string) error {
 	defer p.store.mu.Unlock()
 	p.store.recs = append(p.store.recs, r)
 	p.rec = r
-	p.store.saveLocked()
+	if err := p.store.saveLocked(); err != nil {
+		p.store.removeRecordLocked(r)
+		return fmt.Errorf("sessioncred: saving a record: %w", err)
+	}
 	return nil
 }
 
@@ -397,9 +407,14 @@ func (s *Store) End(rt fleet.RuntimeId, id string, at time.Time) {
 	s.saveLocked()
 }
 
-// Rename moves settled records at from to to, when their claim time is not after
-// at, and sets their claim time. Only when it moved one does it end the other
-// settled records at to claimed no later than at.
+// Rename moves settled records at from to to, choosing them by their claim time
+// against at. Only when it moved one does it end the other settled records at to
+// claimed no later than at.
+//
+// The claim time is set to the time of this bookkeeping, not to at: at is read
+// before the driver renames, and a listing that runs between the rename and this
+// bookkeeping compares claim times against its own start, so a record stamped at
+// the earlier at would look older than the listing and be moved back to from.
 func (s *Store) Rename(rt fleet.RuntimeId, from, to string, at time.Time) {
 	if s == nil || from == to {
 		return
@@ -415,11 +430,17 @@ func (s *Store) Rename(rt fleet.RuntimeId, from, to string, at time.Time) {
 			continue
 		}
 		r.ID = to
-		r.ClaimedAt = at
-		r.UpdatedAt = at
 		moved[r] = struct{}{}
 	}
 	if len(moved) > 0 {
+		now := time.Now()
+		for r := range moved {
+			r.ClaimedAt = now
+			r.UpdatedAt = now
+		}
+		// Collect before removing: removeRecordLocked shifts the slice, so
+		// removing while ranging would skip the record after a match.
+		var doomed []*record
 		for _, r := range s.recs {
 			if _, ok := moved[r]; ok {
 				continue
@@ -430,6 +451,9 @@ func (s *Store) Rename(rt fleet.RuntimeId, from, to string, at time.Time) {
 			if r.ClaimedAt.After(at) {
 				continue
 			}
+			doomed = append(doomed, r)
+		}
+		for _, r := range doomed {
 			s.removeRecordLocked(r)
 		}
 	}
@@ -557,7 +581,12 @@ func (s *Store) Retain(rt fleet.RuntimeId, live []fleet.Session, listedAt time.T
 
 // endLocked ends every settled record at (rt, id) except `except` whose claim
 // time is not after at. Callers hold s.mu.
+//
+// The matches are collected before any is removed: removeRecordLocked shifts
+// the slice, so removing while ranging would step over the record after a match
+// and leave it holding a token for a session that is gone.
 func (s *Store) endLocked(rt fleet.RuntimeId, id string, at time.Time, except *record) {
+	var doomed []*record
 	for _, r := range s.recs {
 		if r == except || r.open || r.Runtime != rt || r.ID != id {
 			continue
@@ -565,6 +594,9 @@ func (s *Store) endLocked(rt fleet.RuntimeId, id string, at time.Time, except *r
 		if r.ClaimedAt.After(at) {
 			continue
 		}
+		doomed = append(doomed, r)
+	}
+	for _, r := range doomed {
 		s.removeRecordLocked(r)
 	}
 }
@@ -593,14 +625,16 @@ func (s *Store) removeRecordLocked(r *record) {
 	}
 }
 
-// saveLocked writes the whole document. A failed write is not fatal to the
-// request that caused it: the records are in force for this process either way,
-// and the next successful write carries them.
-func (s *Store) saveLocked() {
+// saveLocked writes the whole document and reports a failure. Callers that
+// cannot surface an error ignore it — the records are in force for this process
+// either way, and the next successful write carries them. Bind is the exception:
+// it must fail the create, because a credential a restart forgets would be
+// accepted now and be gone the next time the service starts. Callers hold s.mu.
+func (s *Store) saveLocked() error {
 	if s.st == nil {
-		return
+		return nil
 	}
-	_ = s.st.Save(stateName, pendingDoc(s.recs))
+	return s.st.Save(stateName, pendingDoc(s.recs))
 }
 
 func newToken() (string, error) {

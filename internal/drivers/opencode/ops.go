@@ -243,7 +243,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if d.sessionCreds != nil && d.shared == nil {
 		p, err := d.sessionCreds.Mint(d.runtime)
 		if err != nil {
-			return fleet.Session{}, fmt.Errorf("create: minting a session credential: %w", err)
+			// muster #637: no credential could be made, so this create cannot
+			// promise the session one. Retryable, not a refusal.
+			return fleet.Session{}, &fleet.Error{
+				Kind:      fleet.ErrorUnreachable,
+				Message:   "create: minting a session credential: " + err.Error(),
+				Machine:   d.machine,
+				Retryable: true,
+			}
 		}
 		credential = p
 		defer p.Drop()
@@ -311,8 +318,16 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// to it now, before the record that names this session is written.
 	if credential != nil {
 		if err := credential.Bind(sess.ID); err != nil {
+			// Bind removed its own record on a failed write; Drop clears the
+			// token file.
+			credential.Drop()
 			d.discardServer(srv)
-			return fleet.Session{}, fmt.Errorf("create: binding a session credential: %w", err)
+			return fleet.Session{}, &fleet.Error{
+				Kind:      fleet.ErrorUnreachable,
+				Message:   "create: binding a session credential: " + err.Error(),
+				Machine:   d.machine,
+				Retryable: true,
+			}
 		}
 	}
 	startedAt := time.UnixMilli(sess.Time.Created)

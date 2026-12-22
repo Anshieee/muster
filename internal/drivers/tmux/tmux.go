@@ -5838,12 +5838,27 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		p, err := d.sessionCreds.Mint(d.runtime)
 		if err != nil {
 			_ = d.idem.release(key)
-			return fleet.Session{}, fmt.Errorf("create: minting a session credential: %w", err)
+			// muster #637: the credential could not be made, so this create
+			// cannot be trusted to have one. That is the service's to retry,
+			// not a refusal — unreachable, not invalid.
+			return fleet.Session{}, &fleet.Error{
+				Kind:      fleet.ErrorUnreachable,
+				Message:   "create: minting a session credential: " + err.Error(),
+				Machine:   d.machine,
+				Retryable: true,
+			}
 		}
 		if err := p.Bind(name); err != nil {
+			// Bind removed its own record on a failed write; Drop clears the
+			// token file it was still holding.
 			p.Drop()
 			_ = d.idem.release(key)
-			return fleet.Session{}, fmt.Errorf("create: binding a session credential: %w", err)
+			return fleet.Session{}, &fleet.Error{
+				Kind:      fleet.ErrorUnreachable,
+				Message:   "create: binding a session credential: " + err.Error(),
+				Machine:   d.machine,
+				Retryable: true,
+			}
 		}
 		credential = p
 		defer p.Drop()
@@ -6009,7 +6024,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// removing it, so a later listing or a retrying create decides, rather
 		// than to delete a token a live session may be holding. A clear
 		// failure leaves the deferred Drop to remove it.
-		if credential != nil && (errors.Is(newSessionErr, context.DeadlineExceeded) || errors.Is(newSessionErr, context.Canceled)) {
+		//
+		// The test is on the context, not on the error: a command killed
+		// because its context ended surfaces as "signal: killed", which is
+		// neither context.DeadlineExceeded nor context.Canceled.
+		if credential != nil && ctx.Err() != nil {
 			credential.Leave()
 		}
 		return fleet.Session{}, fmt.Errorf("create: %w", newSessionErr)

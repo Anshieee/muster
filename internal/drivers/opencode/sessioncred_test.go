@@ -3,11 +3,16 @@ package opencode
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/sessioncred"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // muster #637: a caller may never name the session-credential variable, whether
@@ -33,5 +38,151 @@ func TestCreate_RefusesTheReservedCredentialVariable(t *testing.T) {
 	}
 	if !strings.Contains(fe.Message, sessioncred.EnvName) {
 		t.Errorf("message %q must name the reserved variable", fe.Message)
+	}
+}
+
+// credentialStoreForTest returns sessioncred's own store over a fresh directory,
+// and that directory, so a create can be watched through what it leaves on disk.
+func credentialStoreForTest(t *testing.T) (*state.Store, *sessioncred.Store) {
+	t.Helper()
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	s, err := sessioncred.Open(st)
+	if err != nil {
+		t.Fatalf("sessioncred.Open: %v", err)
+	}
+	return st, s
+}
+
+// tokenFilesForTest counts the token files under a state directory — sessioncred's
+// own layout, which a driver test reads to see what a create kept or removed.
+func tokenFilesForTest(t *testing.T, st *state.Store) int {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(st.Dir(), "session-tokens"))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0
+		}
+		t.Fatalf("reading the token directory: %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			n++
+		}
+	}
+	return n
+}
+
+// A successful create hands the session's OWN PROCESS the owner-only PATH of its
+// token file through the environment, and nothing else: the path names a file, and
+// the file's value is the session's own credential. The process really is started
+// here, so what is asserted is what the operating system handed the child.
+func TestCreate_DeliversTheSessionTokenFile(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	d, _ := newIsolatedDriver(t, WithSessionCredentials(s))
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+
+	vars := inside(t, d, sess.ID).vars()
+	tokenPath := vars[sessioncred.EnvName]
+	if tokenPath == "" {
+		t.Fatalf("the session's process has no %s in its environment", sessioncred.EnvName)
+	}
+	if want := filepath.Join(st.Dir(), "session-tokens"); !strings.HasPrefix(tokenPath, want+string(filepath.Separator)) {
+		t.Fatalf("%s = %q, want a path under %q", sessioncred.EnvName, tokenPath, want)
+	}
+	info, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("stat %q: %v", tokenPath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("token file mode = %o, want 600", perm)
+	}
+	raw, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("reading the token file: %v", err)
+	}
+	id, ok := s.Lookup(strings.TrimSpace(string(raw)))
+	if !ok {
+		t.Fatal("the token in the delivered file does not look up")
+	}
+	if id.Runtime != DefaultRuntime || id.ID != sess.ID {
+		t.Fatalf("the token looks up as %+v, want %s/%s", id, DefaultRuntime, sess.ID)
+	}
+}
+
+// A create that fails demonstrably — the runtime answered, with the caller still
+// there — leaves no credential behind: the token file the mint wrote is gone, so
+// nothing on disk claims a session that was never started.
+func TestCreate_FailedStartLeavesNoCredential(t *testing.T) {
+	st, s := credentialStoreForTest(t)
+	d, _ := newIsolatedDriver(t, WithSessionCredentials(s))
+	cwd := t.TempDir()
+	// The stand-in refuses the create when this marker sits in the session's own
+	// working directory (fakeopencode_test.go).
+	if err := os.WriteFile(filepath.Join(cwd, ".fake-fail-create"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := d.Create(ctx, testReq, "k1", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd)}); err == nil {
+		t.Fatal("Create returned nil for a failed start")
+	}
+	if n := tokenFilesForTest(t, st); n != 0 {
+		t.Fatalf("token files = %d, want 0 for a clear failure", n)
+	}
+}
+
+// A relaunched session keeps the credential it was created with: the store still
+// holds a record for its id, so the process started in its place is handed the SAME
+// token file — across a service restart, which is exactly when nothing else of the
+// create survives.
+func TestRelaunchKeepsTheSessionCredential(t *testing.T) {
+	dir := t.TempDir()
+	st1, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := sessioncred.Open(st1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1 := newStateDriver(t, dir, WithSessionCredentials(s1))
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Name: "survivor"})
+	tokenPath := inside(t, d1, sess.ID).vars()[sessioncred.EnvName]
+	if tokenPath == "" {
+		t.Fatalf("the created session has no %s", sessioncred.EnvName)
+	}
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The restart reloads the credential store from the same directory.
+	st2, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := sessioncred.Open(st2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2 := newStateDriver(t, dir, WithSessionCredentials(s2))
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	if _, ok := listed(t, d2)[sess.ID]; !ok {
+		t.Fatalf("the session is not listed after the restart")
+	}
+	after := inside(t, d2, sess.ID).vars()
+	if got := after[sessioncred.EnvName]; got != tokenPath {
+		t.Fatalf("a relaunched session's %s = %q, want the created file %q", sessioncred.EnvName, got, tokenPath)
+	}
+	raw, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("the token file did not survive the restart: %v", err)
+	}
+	id, ok := s2.Lookup(strings.TrimSpace(string(raw)))
+	if !ok || id.ID != sess.ID {
+		t.Fatalf("the token looks up as %+v (ok=%v), want the relaunched session %s", id, ok, sess.ID)
 	}
 }
