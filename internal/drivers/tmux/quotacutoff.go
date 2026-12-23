@@ -114,19 +114,53 @@ func (d *Driver) endCutOff(id string, at time.Time) {
 	d.saveQuotaLocked()
 }
 
-// moveCutOffLocked carries a session's cut-off across a rename. Caller holds
-// d.mu.
+// quotaRaiser names the one session whose notice gave an undated block its time
+// (#715). Only that session's own record may move the time back: another
+// session's record dates another refusal. The zero value is nobody.
+type quotaRaiser struct {
+	id string
+	// created is the session's process start, so a later session holding the
+	// same id is not the raiser (§5.4), as for quotaCutOff.created.
+	created time.Time
+}
+
+// raiserOf is the quotaRaiser that names s.
+func raiserOf(s fleet.Session) quotaRaiser {
+	r := quotaRaiser{id: s.ID}
+	if s.StartedAt != nil {
+		r.created = *s.StartedAt
+	}
+	return r
+}
+
+// is reports whether both name the same session process. Nobody is never the
+// same as anything, nobody included.
+func (r quotaRaiser) is(o quotaRaiser) bool {
+	return r.id != "" && r.id == o.id && r.created.Equal(o.created)
+}
+
+// moveCutOffLocked carries what is remembered under a session's id across a
+// rename: its cut-off, and its claim on any block its notice raised (#715).
+// Caller holds d.mu.
 func (d *Driver) moveCutOffLocked(from, to string) {
-	c, ok := d.cutOffs[from]
-	if !ok {
-		return
+	moved := false
+	for _, a := range d.quotas {
+		if a.raisedBy.id != "" && a.raisedBy.id == from {
+			a.raisedBy.id = to
+			moved = true
+		}
 	}
-	delete(d.cutOffs, from)
-	if d.cutOffs == nil {
-		d.cutOffs = map[string]*quotaCutOff{}
+	if c, ok := d.cutOffs[from]; ok {
+		delete(d.cutOffs, from)
+		if d.cutOffs == nil {
+			d.cutOffs = map[string]*quotaCutOff{}
+		}
+		d.cutOffs[to] = c
+		moved = true
 	}
-	d.cutOffs[to] = c
-	d.saveQuotaLocked()
+	if moved {
+		d.saveQuotaLocked()
+	}
 }
 
 // clearCutOffLocked forgets id's cut-off. Caller holds d.mu.
