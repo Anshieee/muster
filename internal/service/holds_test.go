@@ -118,6 +118,7 @@ func holdsRig(t *testing.T, st *state.Store, d *holdSession) (*Service, *httptes
 	if err := svc.RegisterLocalDriver("stub", d); err != nil {
 		t.Fatal(err)
 	}
+	svc.StartHolds()
 	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: []Principal{
 		{Name: "agent", Token: "agent-token", Grants: []Grant{GrantSend, GrantRead}},
 		{Name: "other", Token: "other-token", Grants: []Grant{GrantSend, GrantRead}},

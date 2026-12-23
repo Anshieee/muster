@@ -552,7 +552,7 @@ func main() {
 			log.Fatalf("muster: %v", err)
 		}
 		sessionCreds = st
-		log.Print("muster: per-session credentials ON (#637) — each create mints a token scoped to listing and sending input, kept in the state directory; restart to turn it off")
+		log.Print("muster: per-session credentials ON (#637) — each create mints a token scoped to listing, sending input and answering, kept in the state directory; restart to turn it off")
 	} else if store != nil {
 		// muster #637: the feature is off, so no session may present a
 		// credential. A run that had it on leaves records and token files
@@ -1294,15 +1294,7 @@ func main() {
 	// live set and the reconcile must not compare the world against what its own
 	// clients just wrote (F30). And a call that would change a session is refused,
 	// retryably, until the result is applied (service.SetReconciling).
-	_, reconciles := localDriver.(interface {
-		Reconcile(context.Context) (tmux.Reconciliation, error)
-	})
-	if reconciles {
-		if b, ok := localDriver.(interface{ BeginReconcile() }); ok {
-			b.BeginReconcile()
-		}
-		svc.SetReconciling(true)
-	}
+	reconciles := takeBaseline(svc, localDriver)
 
 	// Bind narrowly by default (§6.1: "Default to loopback. Exposure
 	// beyond it is explicit configuration, never a side effect of

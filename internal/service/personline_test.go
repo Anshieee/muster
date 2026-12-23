@@ -197,7 +197,7 @@ func TestHold_ReplaysThePersonLine(t *testing.T) {
 // proof's person id, never the display name.
 func TestHolds_DuplicateKeepsTwoPeopleApart(t *testing.T) {
 	hs := newHoldStore()
-	hs.add(holdRecord{Session: "s1", Principal: "p", SHA256: "abc", Person: "Ada", Audit: InputRecord{Person: "id-ada"}})
+	hs.add(holdRecord{Session: "s1", Principal: "p", SHA256: "abc", Person: "Ada", Audit: InputRecord{Person: "id-ada"}}, time.Time{})
 
 	for _, tc := range []struct {
 		name, person, personID string
@@ -208,16 +208,16 @@ func TestHolds_DuplicateKeepsTwoPeopleApart(t *testing.T) {
 		{"another person's text", "Grace", "id-grace", false},
 		{"a person whose id walked in nameless", "Ada", "", false},
 	} {
-		if _, ok := hs.duplicate("s1", "p", "abc", "", tc.person, tc.personID); ok != tc.want {
+		if _, ok := hs.duplicate("s1", "p", "abc", "", tc.person, tc.personID, "", ""); ok != tc.want {
 			t.Errorf("%s: matched = %v, want %v", tc.name, ok, tc.want)
 		}
 	}
 	// The idempotency-key branch is the caller's own contract and is unchanged.
-	if _, ok := hs.duplicate("s1", "p", "different", "k1", "", ""); ok {
+	if _, ok := hs.duplicate("s1", "p", "different", "k1", "", "", "", ""); ok {
 		t.Error("a key that was never used matched")
 	}
-	hs.add(holdRecord{Session: "s1", Principal: "p", SHA256: "def", Key: "k1"})
-	if _, ok := hs.duplicate("s1", "p", "different", "k1", "", ""); !ok {
+	hs.add(holdRecord{Session: "s1", Principal: "p", SHA256: "def", Key: "k1"}, time.Time{})
+	if _, ok := hs.duplicate("s1", "p", "different", "k1", "", "", "", ""); !ok {
 		t.Error("the same idempotency key from the same principal no longer matches")
 	}
 }
@@ -238,6 +238,7 @@ func provenHoldRigOn(t *testing.T, st *state.Store, d *holdSession, keys, pp str
 	if err := svc.RegisterLocalDriver("stub", d); err != nil {
 		t.Fatal(err)
 	}
+	svc.StartHolds()
 	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: []Principal{
 		{Name: "viewer", Token: "viewer-token", Grants: []Grant{GrantSend}},
 		{Name: "auditor", Token: "auditor-token", Grants: []Grant{GrantRead}},

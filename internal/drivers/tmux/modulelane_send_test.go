@@ -479,7 +479,7 @@ func TestModuleSend_LedgerLateConfirmAnswersQueued(t *testing.T) {
 	if r.sends() != 1 || r.pastes() != 0 {
 		t.Errorf("module sends = %d, pastes = %d", r.sends(), r.pastes())
 	}
-	if _, held := r.d.unconfirmedFor(id, deliveryKey("eventually arrives", agentFrom, "")); held {
+	if _, held := r.d.unconfirmedFor(id, deliveryKey("eventually arrives", agentFrom, "", "")); held {
 		t.Error("the ledger entry outlived the message's arrival")
 	}
 }

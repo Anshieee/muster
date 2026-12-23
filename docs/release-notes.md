@@ -18,6 +18,17 @@ every entry sits under the release that actually carries it.
   cannot be used, sessions start as before. A new `doctor` row, `runtime.slice`, says
   which of these holds. See `docs/install.md`.
 
+- **A session is answered by request number, and can list, send and reply over MCP**
+  (muster #638): `POST /v1/mcp` and `POST …/requests/{request}/input` are new, and a
+  session's own credential may reach them (the second only for a request it
+  received). A message that expects an answer opens `[from #<number>: …]`, so
+  anything that parses `[from: ` must accept that too. A sender's name in that line
+  loses every bracket except round ones. On the `opencode` runtime a labelled message
+  now opens with the same first line; it had none. A held send follows its session
+  through a rename made through this API. A send whose session id is longer than
+  512 bytes is now refused with `400`. See `docs/api.md` and
+  `docs/adr/638-a-session-is-answered-by-request-number.md`.
+
 - **A create that fails or times out no longer touches another session's files** (muster #717,
   terminal runtime). The service now holds a session's name for the whole create, so two creates
   that ask for one name at the same time both succeed, the second as `<name>-2`; before, the second
