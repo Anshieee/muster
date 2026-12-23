@@ -6,6 +6,9 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // The 2.x configuration, catalog and tool-server translation table (muster
@@ -110,6 +113,15 @@ func wire2LocationRequest(method, path string, body any) (string, any) {
 // hid the configured one). `providers` is unioned across documents; every other
 // key takes the last document that names it.
 //
+// `policies` is the exception, and the one this driver reads back out (muster
+// #710): measured on 2.6.6, the HIGHER-precedence document wins a provider's
+// rule, not the last one, and within one document the LAST matching rule wins
+// (`deny *` then `allow stub` allows stub). So the documents' `policies` are
+// flattened in reverse precedence order — lowest first — which makes a plain
+// last-match-wins read of the flat list agree with the runtime (a denied
+// provider is one no route ever lists, and the catalogue wait must not wait for
+// it). Every other key keeps the last-document-wins merge.
+//
 // The 2.x `model` is an object `{providerID, model}`; the 1.x shape the caller
 // decodes is the `provider/model` string, so it is rewritten here, in the seam.
 // A body that is not such a list is handed back untouched, so the caller reads it
@@ -122,6 +134,9 @@ func wire2ConfigRoute(path string, raw []byte) ([]byte, error) {
 		return body, nil
 	}
 	merged := map[string]json.RawMessage{}
+	// policyDocs holds each document's policies in the list's own precedence
+	// order (highest first); they are flattened reversed at the end.
+	var policyDocs [][]wire2PolicyEntry
 	found := false
 	for _, e := range list {
 		var typ string
@@ -139,8 +154,14 @@ func wire2ConfigRoute(path string, raw []byte) ([]byte, error) {
 			continue
 		}
 		for k, v := range fields {
-			if k == "providers" {
+			switch k {
+			case "providers":
 				merged[k] = wire2MergeProviders(merged[k], v)
+				continue
+			case "policies":
+				if ps := wire2PolicyEntries(v); len(ps) > 0 {
+					policyDocs = append(policyDocs, ps)
+				}
 				continue
 			}
 			merged[k] = v
@@ -148,6 +169,13 @@ func wire2ConfigRoute(path string, raw []byte) ([]byte, error) {
 	}
 	if !found {
 		return []byte("{}"), nil
+	}
+	if len(policyDocs) > 0 {
+		flat := make([]wire2PolicyEntry, 0, len(policyDocs))
+		for i := len(policyDocs) - 1; i >= 0; i-- {
+			flat = append(flat, policyDocs[i]...)
+		}
+		merged["policies"], _ = json.Marshal(flat)
 	}
 	if m, ok := merged["model"]; ok {
 		if s, ok := wire2ModelRef(m); ok {
@@ -250,17 +278,254 @@ func wire2ProvidersObject(raw json.RawMessage) map[string]json.RawMessage {
 	return out
 }
 
+// wire2VariantState is what a 2.x catalog source said about one variant's
+// `settings` (muster #710). The runtime applies a variant's effect from its
+// `settings`, not from the variant's id: a variant whose `settings` is present
+// and empty applies nothing, so a create must not count it as a reachable
+// effort even though the runtime lists it (measured on 2.6.6: a `turbo` variant
+// with `"settings":{}` is accepted at create and sends no reasoning effort).
+type wire2VariantState int
+
+const (
+	// wire2VariantUnknown: the source named the variant but no `settings` key at
+	// all — it did not say whether the variant applies anything, so the create
+	// keeps it (§5.7).
+	wire2VariantUnknown wire2VariantState = iota
+	// wire2VariantEmpty: `settings` is present and empty — the variant applies
+	// nothing, so it is not a value the model takes.
+	wire2VariantEmpty
+	// wire2VariantSet: `settings` is present and carries at least one key —
+	// whatever its name, the variant applies something, so the effort reaches
+	// the provider.
+	wire2VariantSet
+)
+
+// wire2ModelFacts is what one 2.x catalog source said about a single model
+// (muster #710): the reasoning-effort variants it names, what it said about each
+// one's `settings`, and whether the source named any variants at all.
+//
+// named distinguishes the two absences the 1.x catalog does not have to tell
+// apart, because on 2.x the runtime invents a variant set when the operator
+// declares none (measured on 2.6.6): a model the source listed with NO
+// `variants` key is named=false — the source did not say, and the runtime may
+// auto-generate a set at run time — which the create reads as "could not tell"
+// and carries the effort rather than refuse it (§5.7). named=true with an empty
+// list is a positive "the source named variants and there are none", so the
+// model takes no effort.
+type wire2ModelFacts struct {
+	states map[string]wire2VariantState
+	named  bool
+}
+
+// wire2ProviderFacts is a 2.x catalog source's provider id to the facts of each
+// model it lists.
+type wire2ProviderFacts map[string]map[string]wire2ModelFacts
+
+// takes returns the effort values the model accepts: the variants it named whose
+// `settings` say the variant applies something. A named variant with no
+// `settings` key is kept — the source did not say, so the create carries it
+// (§5.7) — but a variant whose `settings` is present and empty is dropped, so a
+// pinned effort the runtime would silently drop is refused at create instead
+// (muster #710).
+func (f wire2ModelFacts) takes() []string {
+	out := make([]string, 0, len(f.states))
+	for id, st := range f.states {
+		if st != wire2VariantEmpty {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// wire2Variants reads a 2.x model's `variants` as the effort values it names and
+// what each says about its settings. Measured on 2.6.6: an array of
+// `{id, settings}` — the runtime normalises the operator's object form into this
+// — e.g. `[{"id":"high","settings":{"reasoningEffort":"high"}}]`, where the `id`
+// is the effort value and `settings` is the effect the variant applies. An
+// object keyed by id (the operator's own spelling) is accepted defensively, its
+// value read as the settings. named is false when the value is absent or is
+// neither shape: the source did not say, which is never "takes none" (the
+// runtime auto-generates a set when none is declared).
+func wire2Variants(raw json.RawMessage) (states map[string]wire2VariantState, named bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var arr []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		out := map[string]wire2VariantState{}
+		for _, e := range arr {
+			if id, ok := wire2String(e["id"]); ok && id != "" {
+				settings, present := e["settings"]
+				out[id] = wire2SettingsState(settings, present)
+			}
+		}
+		return out, true
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		out := map[string]wire2VariantState{}
+		for id, settings := range obj {
+			out[id] = wire2SettingsState(settings, true)
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// wire2SettingsState classifies one variant's `settings`. present is whether the
+// key was there at all: an absent key is wire2VariantUnknown ("did not say",
+// kept). A present `settings` this driver can read as an object is empty (the
+// variant applies nothing) or set (it applies something); a present value in any
+// other shape did not say, so it is kept as unknown too. The key's name is never
+// read: another provider may spell its effort differently, so any non-empty
+// `settings` counts (muster #710).
+func wire2SettingsState(raw json.RawMessage, present bool) wire2VariantState {
+	if !present {
+		return wire2VariantUnknown
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return wire2VariantUnknown
+	}
+	if len(obj) == 0 {
+		return wire2VariantEmpty
+	}
+	return wire2VariantSet
+}
+
+// wire2ModelFactsFromEntry reads one model entry's effort facts from its
+// `variants`. An entry this driver cannot read as an object names no variants
+// (named=false), which is "did not say".
+func wire2ModelFactsFromEntry(raw json.RawMessage) wire2ModelFacts {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return wire2ModelFacts{}
+	}
+	states, named := wire2Variants(obj["variants"])
+	return wire2ModelFacts{states: states, named: named}
+}
+
+// wire2MergeFacts unions two sources' facts for one model: the model is named
+// when either source named variants, and each variant is the stronger of what
+// the two said. A variant one source knows is empty stays empty even if another
+// named it with settings (muster #710): the known-empty answer is the one that
+// would make a create accept an effort that never reaches the provider, so the
+// union must not undo it. Otherwise a named variant is kept (set beats unknown).
+func wire2MergeFacts(have, add wire2ModelFacts) wire2ModelFacts {
+	if !add.named {
+		return have
+	}
+	have.named = true
+	if have.states == nil {
+		have.states = map[string]wire2VariantState{}
+	}
+	for id, st := range add.states {
+		have.states[id] = wire2MergeVariantState(have.states[id], st)
+	}
+	return have
+}
+
+// wire2MergeVariantState is the union of what two sources said about one variant:
+// a known-empty answer wins over anything else (the create must refuse an effort
+// one source knows applies nothing), otherwise a set answer wins over an unknown
+// one. An absent id reads as the zero value, wire2VariantUnknown, which is the
+// "did not say" a fresh source adds.
+func wire2MergeVariantState(a, b wire2VariantState) wire2VariantState {
+	switch {
+	case a == wire2VariantEmpty || b == wire2VariantEmpty:
+		return wire2VariantEmpty
+	case a == wire2VariantSet || b == wire2VariantSet:
+		return wire2VariantSet
+	default:
+		return wire2VariantUnknown
+	}
+}
+
 // wire2ConfigDocument is the subset of a 2.x configuration document's `info`
-// this driver reads: the providers the configuration defines.
+// this driver reads: the providers the configuration defines and the provider
+// rules (`policies`) that say which of them the runtime will use.
 type wire2ConfigDocument struct {
 	Providers json.RawMessage `json:"providers"`
+	// Policies is the flattened policy list wire2ConfigRoute emits (see there):
+	// the documents' rules in evaluation order, so a plain last-match-wins read
+	// is what the runtime does.
+	Policies json.RawMessage `json:"policies"`
+}
+
+// wire2PolicyEntry is one 2.x configuration `policies` entry (muster #710).
+// Measured on 2.6.6, `disabled_providers`, `enabled_providers` and the driver's
+// own provider policy all arrive as `{action:"provider.use", effect, resource}`,
+// where `resource` is a provider id or `*` and `effect` is `allow` or `deny`.
+type wire2PolicyEntry struct {
+	Action   string `json:"action"`
+	Effect   string `json:"effect"`
+	Resource string `json:"resource"`
+}
+
+// wire2PolicyEntries reads a `policies` value as its entries. A value this
+// driver cannot read as such an array yields none: an unreadable rule is not a
+// rule, so it decides nothing (the catalogue wait then falls to the per-server
+// window, which pays at most once — muster #710).
+func wire2PolicyEntries(raw json.RawMessage) []wire2PolicyEntry {
+	if len(raw) == 0 {
+		return nil
+	}
+	var arr []wire2PolicyEntry
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil
+	}
+	return arr
+}
+
+// wire2ConfigPolicies reads the `policies` wire2ConfigRoute flattened into the
+// configuration document (wire2ConfigRoute), in evaluation order. A document
+// that cannot be read yields none, which denies nothing.
+func wire2ConfigPolicies(doc []byte) []wire2PolicyEntry {
+	if len(doc) == 0 {
+		return nil
+	}
+	var d wire2ConfigDocument
+	if err := json.Unmarshal(doc, &d); err != nil {
+		return nil
+	}
+	return wire2PolicyEntries(d.Policies)
+}
+
+// wire2ProviderDenied reports whether the configuration's policies deny using
+// provider, by the runtime's own rule (measured on 2.6.6, muster #710): a
+// `provider.use` entry whose `resource` is the provider or `*` matches, and the
+// LAST match wins (`deny *` then `allow stub` allows stub). An entry this driver
+// cannot read — another `action`, an `effect` it does not know — does not match,
+// so it denies nothing; a provider no entry names is not denied.
+func wire2ProviderDenied(policies []wire2PolicyEntry, provider string) bool {
+	denied := false
+	for _, p := range policies {
+		if p.Action != "provider.use" {
+			continue
+		}
+		if p.Resource != provider && p.Resource != "*" {
+			continue
+		}
+		switch p.Effect {
+		case "deny":
+			denied = true
+		case "allow":
+			denied = false
+		}
+	}
+	return denied
 }
 
 // wire2ConfigProviders reads the `providers` a 2.x configuration document names,
-// as provider id to the set of model ids it lists. ok is false when the document
-// is not an object this driver can read (so the source is unknown, never empty);
-// a document that names no providers is (nil, true).
-func wire2ConfigProviders(doc []byte) (map[string]map[string]bool, bool) {
+// as provider id to the facts of each model id it lists. ok is false when the
+// document is not an object this driver can read (so the source is unknown,
+// never empty); a document that names no providers is (nil, true).
+//
+// muster #710: the document is where 2.x carries a model's declared reasoning
+// efforts (`variants`) at first read, before any turn has loaded the provider —
+// the only source available to a create on a fresh server.
+func wire2ConfigProviders(doc []byte) (wire2ProviderFacts, bool) {
 	if len(doc) == 0 {
 		return nil, false
 	}
@@ -300,13 +565,16 @@ func wire2MCPRoute(path string, raw []byte) ([]byte, error) {
 }
 
 // wire2ProviderSet reads a 2.x list of providers as provider id to its model
-// ids. Two spellings are accepted, because the non-empty shape was not measured
-// (ADR 575 recorded only that `/api/provider` returned `[]` for a configured
-// provider): an array of `{id, models}` entries, and an object keyed by provider
-// id whose value is `{models}` or a bare list of models. ok is false when
-// neither parses, which the caller reads as this source being unknown.
-func wire2ProviderSet(raw []byte) (map[string]map[string]bool, bool) {
-	out := map[string]map[string]bool{}
+// facts. Two spellings are accepted, because the non-empty shape was not measured
+// when the model ids were all that was read (ADR 575 recorded only that
+// `/api/provider` returned `[]` for a configured provider): an array of
+// `{id, models}` entries (the measured `/api/provider` shape, whose entries carry
+// no `models` — a provider known with no models), and an object keyed by provider
+// id whose value is `{models}` or a bare list of models (the measured
+// `/api/config` document shape). ok is false when neither parses, which the
+// caller reads as this source being unknown.
+func wire2ProviderSet(raw []byte) (wire2ProviderFacts, bool) {
+	out := wire2ProviderFacts{}
 	if len(raw) == 0 {
 		return out, true
 	}
@@ -341,19 +609,18 @@ func wire2ProviderSet(raw []byte) (map[string]map[string]bool, bool) {
 	return out, true
 }
 
-// wire2ModelSet reads a provider's models as a set of model ids. It accepts the
-// same spellings wireProviders does on 1.x (an object keyed by model id) and,
-// defensively, an array of ids or of `{id}` objects — the 2.x shape was not
-// measured down to this level.
-func wire2ModelSet(raw json.RawMessage) map[string]bool {
-	out := map[string]bool{}
+// wire2ModelSet reads a provider's models as model id to its effort facts. It
+// accepts the same spellings wireProviders does on 1.x (an object keyed by model
+// id) and, defensively, an array of ids or of `{id}` objects.
+func wire2ModelSet(raw json.RawMessage) map[string]wire2ModelFacts {
+	out := map[string]wire2ModelFacts{}
 	if len(raw) == 0 {
 		return out
 	}
 	var byID map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &byID); err == nil {
-		for id := range byID {
-			out[id] = true
+		for id, entry := range byID {
+			out[id] = wire2ModelFactsFromEntry(entry)
 		}
 		return out
 	}
@@ -363,30 +630,30 @@ func wire2ModelSet(raw json.RawMessage) map[string]bool {
 	}
 	for _, e := range ids {
 		if id, ok := wire2String(e); ok && id != "" {
-			out[id] = true
+			out[id] = wire2ModelFacts{}
 			continue
 		}
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(e, &obj); err == nil {
 			if id, ok := wire2String(obj["id"]); ok && id != "" {
-				out[id] = true
+				out[id] = wire2ModelFactsFromEntry(e)
 			}
 		}
 	}
 	return out
 }
 
-// wire2ModelList reads the 2.x `/api/model` answer as provider id to model ids.
-// Measured only as `[]`; a non-empty shape is read defensively from an element
-// that names the provider (providerID, or a provider/model single string), and a
-// body that yields no providers is returned as unknown so it can never turn a
-// listing into a false "empty".
-func wire2ModelList(raw []byte) (map[string]map[string]bool, bool) {
+// wire2ModelList reads the 2.x `/api/model` answer as provider id to its model
+// facts. Measured on 2.6.6 as an array of model entries carrying `providerID`,
+// `id` and `variants`; an element that names the provider (providerID, or a
+// provider/model single string) is read, and a body that yields no providers is
+// returned as unknown so it can never turn a listing into a false "empty".
+func wire2ModelList(raw []byte) (wire2ProviderFacts, bool) {
 	var arr []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &arr); err != nil {
 		return nil, false
 	}
-	out := map[string]map[string]bool{}
+	out := wire2ProviderFacts{}
 	for _, e := range arr {
 		provider, id := "", ""
 		if p, ok := wire2String(e["providerID"]); ok {
@@ -411,9 +678,10 @@ func wire2ModelList(raw []byte) (map[string]map[string]bool, bool) {
 			continue
 		}
 		if out[provider] == nil {
-			out[provider] = map[string]bool{}
+			out[provider] = map[string]wire2ModelFacts{}
 		}
-		out[provider][id] = true
+		states, named := wire2Variants(e["variants"])
+		out[provider][id] = wire2MergeFacts(out[provider][id], wire2ModelFacts{states: states, named: named})
 	}
 	return out, true
 }
@@ -442,32 +710,97 @@ func wire2String(raw json.RawMessage) (string, bool) {
 // The configured document is read through the `/config` seam route (the same one
 // readConfiguredModel uses); the provider and model routes are the raw 2.x
 // routes, read directly because they have no 1.x spelling.
+//
+// muster #710: right after readiness the provider and model routes answer from
+// the model list built into the binary, before this start's configuration is
+// loaded into them — the same window muster #384 handles for the start-up read.
+// A read taken in that window names the configured provider's models with no
+// variants (or not at all), so a create would judge a pinned effort against a
+// catalog the runtime has not finished building and report it unchecked. So the
+// read is repeated until every provider the configuration document names AND
+// does not deny is listed by a route, or wire2WarmupSettle ends. A provider the
+// configuration's own `policies` deny is never listed by 2.6.6, so it is not
+// waited for: waiting on it would always run to the window (muster #710). The
+// last answer is returned either way, so a runtime that never lists a configured
+// provider still gets a create, not a hang.
+//
+// The wait is paid at most once per server: once wire2WarmupSettle has run out
+// on a server whose routes still do not list a configured, non-denied provider,
+// that server is marked (server.warmupSpent) and every later read returns after
+// one read. A policy entry this driver cannot read denies nothing, so it falls
+// to this window — and a window paid once, not on every read.
 func (d *Driver) fetchCatalogWire2(ctx context.Context, srv *server) (catalogAnswer, catalogRead, error) {
-	providers := map[string]map[string]bool{}
+	window := time.NewTimer(wire2WarmupSettle)
+	defer window.Stop()
+	tick := time.NewTicker(readyPollInterval)
+	defer tick.Stop()
+	for {
+		ans, read, warming, err := d.readCatalogWire2(ctx, srv)
+		if err != nil || !warming || srv.warmupSpent.Load() {
+			return ans, read, err
+		}
+		select {
+		case <-ctx.Done():
+			return ans, read, &driver.StepTimeout{Step: stepCatalog, Err: ctx.Err()}
+		case <-window.C:
+			srv.warmupSpent.Store(true)
+			return ans, read, nil
+		case <-tick.C:
+		}
+	}
+}
+
+// wire2WarmupSettle bounds the re-read fetchCatalogWire2 does while the provider
+// and model routes are still answering from the model list built into the binary
+// (muster #710). The warm-up is short — measured ~200–300 ms on a driver-started
+// 2.6.6 server — so this is generous enough to cover a loaded host while keeping
+// a create that names a provider the runtime never lists from waiting long. It
+// is paid at most once per server (server.warmupSpent), and never for a provider
+// the configuration's `policies` deny, which no route lists. A variable so a
+// test can shorten it.
+var wire2WarmupSettle = 3 * time.Second
+
+// readCatalogWire2 is one read of the three sources fetchCatalogWire2 merges. It
+// also reports warming: true when the configuration document names a provider
+// that neither the provider nor the model route listed AND the configuration's
+// own `policies` do not deny — the signature of a server answering from the list
+// built into the binary before its configuration is loaded (muster #384, #710). A
+// provider the policies deny is never listed, so it does not count as warming. A
+// read that could not be taken at all reports warming false, so an unreachable
+// server is handed up rather than polled.
+func (d *Driver) readCatalogWire2(ctx context.Context, srv *server) (catalogAnswer, catalogRead, bool, error) {
+	providers := wire2ProviderFacts{}
 	unknown := false
 
 	// The configuration document: where 2.x names a provider the configuration
 	// defines (ADR 575; readConfiguredModel reads the same document's `model`).
 	var doc json.RawMessage
+	var configured wire2ProviderFacts
 	if err := d.do(ctx, srv, "GET", "/config", nil, &doc); err != nil {
 		if isUnreachable(err) {
-			return catalogAnswer{}, catalogUnknown, err
+			return catalogAnswer{}, catalogUnknown, false, err
 		}
 		unknown = true
 	} else if ps, ok := wire2ConfigProviders(doc); ok {
+		configured = ps
 		mergeProviders(providers, ps)
 	} else {
 		unknown = true
 	}
 
+	// listed is every provider a route named, separate from the configuration
+	// document's: warming compares the document against it.
+	listed := wire2ProviderFacts{}
+
 	// The provider route: every provider the runtime itself lists.
 	var provRaw json.RawMessage
 	if err := d.do(ctx, srv, "GET", "/api/provider", nil, &provRaw); err != nil {
 		if isUnreachable(err) {
-			return catalogAnswer{}, catalogUnknown, err
+			return catalogAnswer{}, catalogUnknown, false, err
 		}
 		unknown = true
 	} else if ps, ok := wire2ProviderSet(provRaw); ok {
+		mergeProviders(listed, ps)
 		mergeProviders(providers, ps)
 	} else {
 		unknown = true
@@ -477,27 +810,45 @@ func (d *Driver) fetchCatalogWire2(ctx context.Context, srv *server) (catalogAns
 	var modelRaw json.RawMessage
 	if err := d.do(ctx, srv, "GET", "/api/model", nil, &modelRaw); err != nil {
 		if isUnreachable(err) {
-			return catalogAnswer{}, catalogUnknown, err
+			return catalogAnswer{}, catalogUnknown, false, err
 		}
 		unknown = true
 	} else if ps, ok := wire2ModelList(modelRaw); ok {
+		mergeProviders(listed, ps)
 		mergeProviders(providers, ps)
 	} else {
 		unknown = true
 	}
 
 	ans, read := catalogFromProviders(providers, unknown)
-	return ans, read, nil
+	// A configured provider the runtime's policy denies is never listed by a
+	// route, so waiting for it would always run to the window (muster #710): the
+	// configuration document's own rules say which those are, and a denied one
+	// is not a warm-up still to finish.
+	policies := wire2ConfigPolicies(doc)
+	warming := false
+	for p := range configured {
+		if _, ok := listed[p]; ok {
+			continue
+		}
+		if wire2ProviderDenied(policies, p) {
+			continue
+		}
+		warming = true
+		break
+	}
+	return ans, read, warming, nil
 }
 
-// mergeProviders adds each provider and model of src into dst.
-func mergeProviders(dst, src map[string]map[string]bool) {
+// mergeProviders adds each provider and model of src into dst, unioning the
+// effort facts of a model both sources name.
+func mergeProviders(dst, src wire2ProviderFacts) {
 	for provider, models := range src {
 		if dst[provider] == nil {
-			dst[provider] = map[string]bool{}
+			dst[provider] = map[string]wire2ModelFacts{}
 		}
-		for id := range models {
-			dst[provider][id] = true
+		for id, f := range models {
+			dst[provider][id] = wire2MergeFacts(dst[provider][id], f)
 		}
 	}
 }
@@ -508,19 +859,34 @@ func mergeProviders(dst, src map[string]map[string]bool) {
 // catalogUnknown (fail-open, "could not tell"), and every source read and empty
 // means catalogEmpty (a positive "no provider here is usable").
 //
+// A model whose source named its efforts contributes an entry to efforts, so a
+// create can judge a pinned effort against it (muster #710); a model no source
+// named efforts for contributes no key, which checkEffort reads as "could not
+// tell" and carries rather than refuse (§5.7). The map is nil when no source
+// named any, so a 2.x read of a catalog with no declared variants is still the
+// nil map a create treats as unknown.
+//
 // The defaults stay empty on 2.x: ADR 575 did not measure where a 2.x server
 // reports a provider's own default model, so this driver does not name one. An
 // unpinned create under a policy that allows only some models is then refused
 // (checkUnpinnedDefault), which is the repo's fail-closed posture for that
 // policy — pin a model, and it is judged against this catalog.
-func catalogFromProviders(providers map[string]map[string]bool, unknown bool) (catalogAnswer, catalogRead) {
+func catalogFromProviders(providers wire2ProviderFacts, unknown bool) (catalogAnswer, catalogRead) {
 	var ans catalogAnswer
+	efforts := map[string][]string{}
 	for provider, models := range providers {
-		for id := range models {
-			ans.ids = append(ans.ids, provider+"/"+id)
+		for id, f := range models {
+			full := provider + "/" + id
+			ans.ids = append(ans.ids, full)
+			if f.named {
+				efforts[full] = f.takes()
+			}
 		}
 	}
 	sort.Strings(ans.ids)
+	if len(efforts) > 0 {
+		ans.efforts = efforts
+	}
 	switch {
 	case len(ans.ids) > 0:
 		return ans, catalogListed

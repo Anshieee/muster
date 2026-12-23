@@ -5,6 +5,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // muster #698: this part's clauses against a REAL 2.x server. The prompt path
@@ -62,12 +64,15 @@ type v2RecModel struct {
 
 // v2RecRequest is one request the runtime made to the model, kept for the
 // assertions: the joined system messages, every message joined, the last user
-// text (the marker carrier) and whether a tool result was present.
+// text (the marker carrier), whether a tool result was present, and the
+// top-level `reasoning_effort` the provider was given (muster #710) — empty when
+// the request carried none, which is the control the effort test reads against.
 type v2RecRequest struct {
-	system  string
-	all     string
-	last    string
-	toolRes bool
+	system    string
+	all       string
+	last      string
+	toolRes   bool
+	reasoning string
 }
 
 func newV2RecModel(t *testing.T) *v2RecModel {
@@ -113,8 +118,8 @@ func (m *v2RecModel) waitFor(t *testing.T, limit time.Duration, what string, ok 
 func (m *v2RecModel) dump() string {
 	var b strings.Builder
 	for i, req := range m.snapshot() {
-		fmt.Fprintf(&b, "#%d tool_result=%v\n  system: %s\n  all: %s\n",
-			i, req.toolRes, truncate([]byte(req.system), 400), truncate([]byte(req.all), 600))
+		fmt.Fprintf(&b, "#%d tool_result=%v reasoning_effort=%q\n  system: %s\n  all: %s\n",
+			i, req.toolRes, req.reasoning, truncate([]byte(req.system), 400), truncate([]byte(req.all), 600))
 	}
 	return b.String()
 }
@@ -125,6 +130,9 @@ func (m *v2RecModel) handle(w http.ResponseWriter, req *http.Request) {
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
+		// muster #710: the effort the runtime applied, top-level beside model and
+		// messages. Absent or JSON null both land as "" — either way, no effort.
+		ReasoningEffort string `json:"reasoning_effort"`
 	}
 	_ = json.NewDecoder(req.Body).Decode(&body)
 	var system, all, last string
@@ -141,7 +149,7 @@ func (m *v2RecModel) handle(w http.ResponseWriter, req *http.Request) {
 			last = text
 		}
 	}
-	m.note(v2RecRequest{system: system, all: all, last: last, toolRes: hasToolResult})
+	m.note(v2RecRequest{system: system, all: all, last: last, toolRes: hasToolResult, reasoning: body.ReasoningEffort})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	fl, _ := w.(http.Flusher)
@@ -227,17 +235,66 @@ func v2RecText(raw json.RawMessage) string {
 
 // v2RecEnv is the environment a driver-started 2.x session needs for the recorder
 // to be its model provider. It mirrors v2StubEnv but points at the recorder (the
-// stub's own Server cannot be reassigned without leaking its listener).
+// stub's own Server cannot be reassigned without leaking its listener). The model
+// declares no effort variants.
 func v2RecEnv(t *testing.T, rec *v2RecModel) map[string]string {
 	t.Helper()
+	return v2RecEnvVariants(t, rec, nil)
+}
+
+// v2RecEnvVariants is v2RecEnv with the model's reasoning-effort variants
+// declared (muster #710). A nil map leaves the key out entirely — the shape that
+// makes the runtime auto-generate a set — while an empty map declares the model
+// takes none. Each variant's effect comes from its `settings.reasoningEffort`,
+// not its id, so the effort test declares e.g. {"high": {"reasoningEffort": "high"}}.
+func v2RecEnvVariants(t *testing.T, rec *v2RecModel, variants map[string]any) map[string]string {
+	t.Helper()
+	model := map[string]any{"name": "m", "tool_call": true,
+		"limit": map[string]any{"context": 100000, "output": 4000}}
+	if variants != nil {
+		model["variants"] = variants
+	}
 	cfg := map[string]any{
 		"provider": map[string]any{"stub": map[string]any{
 			"npm": "@ai-sdk/openai-compatible", "name": "stub",
 			"options": map[string]any{"baseURL": rec.URL + "/v1", "apiKey": "x"},
-			"models": map[string]any{"m": map[string]any{"name": "m", "tool_call": true,
-				"limit": map[string]any{"context": 100000, "output": 4000}}},
+			"models":  map[string]any{"m": model},
 		}},
 		"model": "stub/m", "small_model": "stub/m",
+	}
+	raw, _ := json.Marshal(cfg)
+	return map[string]string{
+		"OPENCODE_CONFIG_CONTENT":     string(raw),
+		"OPENCODE_DISABLE_AUTOUPDATE": "1",
+	}
+}
+
+// v2RecEnvTwoProviders is v2RecEnvVariants with a SECOND provider configured
+// (both point at the recorder; only `stub` is ever sent a prompt), plus any
+// extra configuration keys such as `disabled_providers` (muster #710). It is the
+// shape that made a create wait the whole warm-up window: the runtime never
+// lists the provider its policy switches off, so a read that waits for "every
+// configured provider" waits for one that will never appear.
+func v2RecEnvTwoProviders(t *testing.T, rec *v2RecModel, extra map[string]any) map[string]string {
+	t.Helper()
+	model := map[string]any{"name": "m", "tool_call": true,
+		"limit": map[string]any{"context": 100000, "output": 4000}}
+	provider := func(name, modelID string, m map[string]any) map[string]any {
+		return map[string]any{
+			"npm": "@ai-sdk/openai-compatible", "name": name,
+			"options": map[string]any{"baseURL": rec.URL + "/v1", "apiKey": "x"},
+			"models":  map[string]any{modelID: m},
+		}
+	}
+	cfg := map[string]any{
+		"provider": map[string]any{
+			"stub":  provider("stub", "m", model),
+			"other": provider("other", "n", map[string]any{"name": "n"}),
+		},
+		"model": "stub/m", "small_model": "stub/m",
+	}
+	for k, v := range extra {
+		cfg[k] = v
 	}
 	raw, _ := json.Marshal(cfg)
 	return map[string]string{
@@ -588,11 +645,244 @@ func TestV2Wire_DeleteThenReadIsNotFound(t *testing.T) {
 	}
 }
 
-// ---- what these five cover, and what they do not ------------------------------
+// ---- 6. the create-body effort reaches the provider ---------------------------
+
+// TestV2Wire_EffortReachesTheProvider is the measurement clause #710 owns, run
+// against a REAL 2.6.6 server with the recorder as its model provider. Every arm
+// goes through the driver's OWN Create — the body Create builds, not one this
+// test hand-writes — so what is proved is the driver's path, not a re-typed
+// route: an effort pinned at create (sent as the model's `variant`) is applied by
+// the runtime to the provider's OWN request — read from the body the provider was
+// sent, not the server's echo — on the OPENING prompt AND on a later send, and
+// the effort pin resolves from the turn's own record.
 //
-// The five above are the plan's five for this part. Everything they rest on was
-// measured on 2.6.6 with a server the driver started and a stub that records what
-// the model is sent:
+// The rows are the whole accepted-set table #710 measured, each one a Create:
+//
+//   - declared high,low accepts high;
+//   - declared high refuses xhigh (`unsupported`), naming high;
+//   - none declared accepts an auto-generated high (the runtime's own
+//     low|medium|high);
+//   - none declared refuses bogus (`unsupported`), naming the generated set;
+//   - a variant declared with EMPTY settings is refused: it applies nothing, so
+//     the model is not said to take it (finding 1 — an empty-settings variant used
+//     to be accepted and reported honoured while the provider was sent no effort).
+//
+// The control arm is the SAME configuration with no effort pinned: its opening
+// AND its later turn must reach the provider with no `reasoning_effort` at all,
+// so a green above is the effort's doing and not a runtime that always sends one.
+func TestV2Wire_EffortReachesTheProvider(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+	defer cancel()
+
+	highLow := map[string]any{
+		"high": map[string]any{"reasoningEffort": "high"},
+		"low":  map[string]any{"reasoningEffort": "low"},
+	}
+	high := map[string]any{"high": map[string]any{"reasoningEffort": "high"}}
+	emptyTurbo := map[string]any{"turbo": map[string]any{}}
+
+	rows := []struct {
+		name     string
+		variants map[string]any
+		effort   string
+		refused  bool
+	}{
+		{"declared high,low accepts high", highLow, "high", false},
+		{"declared high refuses xhigh", high, "xhigh", true},
+		{"none declared accepts an auto-generated high", nil, "high", false},
+		{"none declared refuses bogus", nil, "bogus", true},
+		{"an empty-settings variant is refused", emptyTurbo, "turbo", true},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			rec := newV2RecModel(t)
+			d, _ := v2LaunchDriver(t, bin)
+			cwd := t.TempDir()
+			spec := fleet.SessionSpec{
+				Cwd:    fleet.AbsolutePath(cwd),
+				Name:   "effort reaches the provider",
+				Model:  "stub/m",
+				Effort: row.effort,
+				Prompt: "EFFORT-OPENING",
+				Env:    v2RecEnvVariants(t, rec, row.variants),
+			}
+			key := "effort-" + row.name
+
+			sess, err := d.Create(ctx, testReq, key, spec)
+			if row.refused {
+				var fe *fleet.Error
+				if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+					t.Fatalf("Create with effort %q over variants %v: err = %v, want an unsupported refusal", row.effort, row.variants, err)
+				}
+				if got := rec.snapshot(); len(got) != 0 {
+					t.Errorf("the refused create still reached the provider with %d request(s):\n%s", len(got), rec.dump())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Create with effort %q over variants %v: %v", row.effort, row.variants, err)
+			}
+			info, ok := d.wasSeen(sess.ID)
+			if !ok {
+				t.Fatalf("session %s is not known to the driver", sess.ID)
+			}
+			v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+
+			// The opening prompt's own request, from the body the provider was sent.
+			rec.waitFor(t, 60*time.Second, "the opening prompt with reasoning_effort "+row.effort, func(r v2RecRequest) bool {
+				return strings.Contains(r.last, "EFFORT-OPENING") && r.reasoning == row.effort
+			})
+
+			// A later send takes the effort the session was created with.
+			if _, err := d.Send(ctx, testReq, fleet.SessionRef{ID: sess.ID}, "EFFORT-LATER", driver.SendOptions{Submit: true}); err != nil {
+				t.Fatalf("Send the later prompt: %v", err)
+			}
+			v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+			later := rec.waitFor(t, 60*time.Second, "the later send with reasoning_effort "+row.effort, func(r v2RecRequest) bool {
+				return strings.Contains(r.last, "EFFORT-LATER") && r.reasoning == row.effort
+			})
+			if later.reasoning != row.effort {
+				t.Errorf("the later send's request carried reasoning_effort %q, want %q", later.reasoning, row.effort)
+			}
+
+			// The effort pin resolves from the turn's own record: replay the create
+			// under the same key, as effort_test.go does.
+			again, err := d.Create(ctx, testReq, key, spec)
+			if err != nil {
+				t.Fatalf("replayed Create: %v", err)
+			}
+			if again.ID != sess.ID {
+				t.Errorf("replay returned session %q, want %q", again.ID, sess.ID)
+			}
+			if again.Pins == nil || again.Pins.Effort == nil {
+				t.Fatalf("replayed Pins = %+v, want an Effort entry", again.Pins)
+			}
+			p := again.Pins.Effort
+			if p.Honoured == nil || !*p.Honoured {
+				t.Fatalf("effort pin = %+v, want honoured (the runtime's record names variant %q)", p, row.effort)
+			}
+			if p.Applied != row.effort {
+				t.Errorf("effort pin applied %q, want %q", p.Applied, row.effort)
+			}
+		})
+	}
+
+	// The control: the same config with NO effort pinned must reach the provider
+	// with no reasoning_effort, on the opening prompt and on a later send.
+	t.Run("control", func(t *testing.T) {
+		rec := newV2RecModel(t)
+		d, _ := v2LaunchDriver(t, bin)
+		cwd := t.TempDir()
+		spec := fleet.SessionSpec{
+			Cwd:    fleet.AbsolutePath(cwd),
+			Name:   "effort control",
+			Model:  "stub/m",
+			Prompt: "EFFORT-OPENING",
+			Env:    v2RecEnvVariants(t, rec, highLow),
+		}
+		sess, err := d.Create(ctx, testReq, "effort-control", spec)
+		if err != nil {
+			t.Fatalf("Create with no effort pinned: %v", err)
+		}
+		info, ok := d.wasSeen(sess.ID)
+		if !ok {
+			t.Fatalf("session %s is not known to the driver", sess.ID)
+		}
+		v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+		opening := rec.waitFor(t, 60*time.Second, "the control opening prompt", func(r v2RecRequest) bool {
+			return strings.Contains(r.last, "EFFORT-OPENING")
+		})
+		if opening.reasoning != "" {
+			t.Errorf("the control's opening turn (no effort pinned) sent reasoning_effort %q to the provider, want none", opening.reasoning)
+		}
+		if _, err := d.Send(ctx, testReq, fleet.SessionRef{ID: sess.ID}, "EFFORT-LATER", driver.SendOptions{Submit: true}); err != nil {
+			t.Fatalf("Send the control's later prompt: %v", err)
+		}
+		v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+		later := rec.waitFor(t, 60*time.Second, "the control later send", func(r v2RecRequest) bool {
+			return strings.Contains(r.last, "EFFORT-LATER")
+		})
+		if later.reasoning != "" {
+			t.Errorf("the control's later send (no effort pinned) sent reasoning_effort %q to the provider, want none", later.reasoning)
+		}
+	})
+}
+
+// ---- 7. a switched-off provider does not delay the create --------------------
+
+// TestV2Wire_DeniedProviderDoesNotDelayCreate is the rework's two slow rows
+// (muster #710), through the driver's own Create against a REAL 2.6.6: a
+// configuration with two providers, one switched off, used to make every create
+// wait the whole warm-up window (measured 3.95 s / 3.96 s), because the runtime
+// never lists a provider its policy denies and the read waited for it anyway.
+//
+// The assertion is NOT on the total time — a loaded host is slow — but on the
+// catalogue read: it must not have used up the server's warm-up window, which is
+// what happens when a configured, non-denied provider is still missing. The
+// create still has to work, so the opening prompt is waited for too.
+func TestV2Wire_DeniedProviderDoesNotDelayCreate(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	rows := []struct {
+		name string
+		env  func(t *testing.T, rec *v2RecModel) map[string]string
+		opts []Option
+	}{
+		{
+			name: "one provider in disabled_providers",
+			env: func(t *testing.T, rec *v2RecModel) map[string]string {
+				return v2RecEnvTwoProviders(t, rec, map[string]any{"disabled_providers": []string{"other"}})
+			},
+		},
+		{
+			name: "service started with WithProviders(stub)",
+			env:  func(t *testing.T, rec *v2RecModel) map[string]string { return v2RecEnvTwoProviders(t, rec, nil) },
+			opts: []Option{WithProviders([]string{"stub"})},
+		},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			rec := newV2RecModel(t)
+			d, _ := v2LaunchDriver(t, bin, row.opts...)
+			cwd := t.TempDir()
+			spec := fleet.SessionSpec{
+				Cwd:    fleet.AbsolutePath(cwd),
+				Name:   "denied provider does not delay create",
+				Model:  "stub/m",
+				Prompt: "DENIED-PROVIDER",
+				Env:    row.env(t, rec),
+			}
+
+			start := time.Now()
+			sess, err := d.Create(ctx, testReq, "denied-"+row.name, spec)
+			if err != nil {
+				t.Fatalf("Create with one provider switched off: %v", err)
+			}
+			info, ok := d.wasSeen(sess.ID)
+			if !ok {
+				t.Fatalf("session %s is not known to the driver", sess.ID)
+			}
+			if info.srv.warmupSpent.Load() {
+				t.Errorf("the catalogue read used up its window: the create took %s waiting for a switched-off provider", time.Since(start))
+			}
+			v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+			rec.waitFor(t, 60*time.Second, "the opening prompt of a create with a provider switched off", func(r v2RecRequest) bool {
+				return strings.Contains(r.last, "DENIED-PROVIDER")
+			})
+		})
+	}
+}
+
+// ---- what these cover, and what they do not -----------------------------------
+//
+// The first five are the plan's five for this part; the sixth is muster #710's
+// measurement. Everything they rest on was measured on 2.6.6 with a server the
+// driver started and a stub that records what the model is sent:
 //
 //   - Agent and context reach the model's system message, the context wrapped as
 //     `<context key="context">…</context>` (test 1).
@@ -603,6 +893,9 @@ func TestV2Wire_DeleteThenReadIsNotFound(t *testing.T) {
 //   - The interrupt's response is the recorded fixture's 200 `{"interrupted":true}`
 //     (test 4).
 //   - A deleted session reads back 404 (test 5).
+//   - A create-body effort (`model.variant`) reaches the provider's own request as
+//     `reasoning_effort`, on the opening prompt and a later send, while the same
+//     config with no effort pinned sends none (test 6, muster #710).
 //
 // Not covered here: the measurement above had further rows — a prompt carrying a
 // different context, repeating the same context, and a no-context prompt sent

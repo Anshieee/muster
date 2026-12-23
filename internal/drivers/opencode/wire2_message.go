@@ -384,6 +384,13 @@ func wire2AssistantMessage(m map[string]any, results []*wire2ChildResult, index 
 		if v, ok := mod["providerID"]; ok {
 			info["providerID"] = v
 		}
+		// muster #710: 2.x records the variant a turn ran with under the model, as
+		// `model.variant` — the same fact 1.x puts at the top level as `variant`
+		// (measured on 2.6.6). It is what the effort pin resolves from, so dropping
+		// it would leave the pin unresolved on 2.x forever.
+		if v, ok := mod["variant"]; ok {
+			info["variant"] = v
+		}
 	}
 	if e, ok := m["error"]; ok && e != nil {
 		info["error"] = wire2AssistantError(e)

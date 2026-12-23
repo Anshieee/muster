@@ -255,6 +255,33 @@ func TestWire2Message_AssistantInfoAndParts(t *testing.T) {
 	}
 }
 
+// muster #710: 2.x records the variant a turn ran with under the model
+// (`model.variant`), where 1.x puts it at the top level. The driver maps it to
+// the message's `variant` — the only record an effort pin can resolve from on
+// 2.x — and a model that names none leaves it empty, which reads as "no
+// evidence", not "no effort".
+func TestWire2Message_ModelVariantBecomesTheMessageVariant(t *testing.T) {
+	withVariant := wire2Assistant("msg_a", []any{map[string]any{"type": "text", "text": "hi"}})
+	withVariant["model"] = map[string]any{"id": "m", "providerID": "stub", "variant": "high"}
+	msgs := wire2List(t, "/session/ses_1/message", []any{
+		withVariant,
+		wire2Assistant("msg_b", []any{map[string]any{"type": "text", "text": "hi"}}),
+	})
+	if len(msgs) != 2 {
+		t.Fatalf("messages = %d, want 2", len(msgs))
+	}
+	byID := map[string]string{}
+	for _, m := range msgs {
+		byID[m.Info.ID] = m.Info.Variant
+	}
+	if byID["msg_a"] != "high" {
+		t.Errorf("the message whose model names variant \"high\" read as %q, want \"high\"", byID["msg_a"])
+	}
+	if byID["msg_b"] != "" {
+		t.Errorf("a message whose model names no variant read as %q, want \"\"", byID["msg_b"])
+	}
+}
+
 // A user message's text is its one part.
 func TestWire2Message_UserTextIsOnePart(t *testing.T) {
 	raws := wire2RawList(t, "/session/ses_1/message", []any{wire2User("msg_u", "hello there")})

@@ -360,9 +360,19 @@ list** means the runtime listed that model and named no effort for it, so it
 takes none; a key **absent** means the read did not carry effort names for that
 model, which a client must treat as **"not known"**, never as "takes none". The
 field is omitted entirely when the source is not `runtime`, or when the read
-carried no effort names at all (a 2.x read, whose variant shape is not read; see
-`docs/adr/575-opencode-2x-wire.md`), so a client that does not know the field
-reads the same row it always did.
+carried no effort names at all, so a client that does not know the field reads
+the same row it always did. On 2.x the read does carry them (muster #710): a
+model's declared variants from `GET /api/config`'s configuration document, and
+the full accepted set from `GET /api/model`, which on a driver-started 2.6.6
+server answers from the model list built into the binary right after readiness
+and only picks up the configured provider's models a moment later (within ~10 ms
+of readiness on an idle host, up to ~450 ms under load), so the driver re-reads
+until the routes name the configured provider — before any session exists, not
+once a turn has loaded the provider. A provider the configuration's own
+`policies` deny is never listed, so the re-read does not wait for it (and the
+wait is paid at most once per server). A variant whose `settings` is present and
+empty applies nothing, so the driver leaves it out of the values the model is
+said to take (see `docs/adr/575-opencode-2x-wire.md`).
 
 **`input` is the input modalities each listed model takes** (muster #665), in the
 runtime's own spelling, in a fixed order the driver imposes (the runtime reports
@@ -1897,11 +1907,13 @@ effort alongside the model and, when its catalog names the effort values a model
 accepts, refuses `unsupported` an effort the model does not take — naming the
 values it does — and refuses `invalid` an effort with no model at all. Where the
 catalog could not be read the effort is carried unchecked, as every model hint
-is. On such a runtime the effort is chosen per message, so the driver carries it
-on every prompt and the effort pin resolves from the turn's own record of the
-variant it ran with — staying unresolved only where the create could not check
-the effort against the model's listed values, since the runtime will record a
-variant it cannot run.
+is. The effort pin resolves from the turn's own record of the variant it ran
+with — staying unresolved only where the create could not check the effort
+against the model's listed values, since the runtime will record a variant it
+cannot run. On 1.x the effort is chosen per message, so the driver carries it on
+every prompt; on 2.x it is carried in the create body as the model's `variant`
+and stored as session state, so a later send takes the effort the session was
+created with (muster #710).
 
 **A 201 for a create that requested remote control is not proof a
 runtime-hosted surface exists yet** — the runtime registers it, if it does at

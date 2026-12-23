@@ -188,7 +188,7 @@ unwrapped.
 | `GET /question` | `GET /api/form`, `GET /api/session/{id}/form` | a question is a form with `metadata.kind:"question"` and fields `q0…` with `options` and `custom`. No other form kind was seen |
 | `POST /question/{id}/reply` | `POST /api/session/{sid}/form/{fid}/reply {answer:{q0:"A"}}` → `204` | |
 | reject a question | `DELETE /api/session/{sid}/form/{fid}?message=` → `204` | the tool ends `failed` with that message |
-| `GET /config/providers` | **none that lists a provider the configuration defines** | `GET /api/provider` entries carry `id` and no `models`; `GET /api/model` entries carry `id`, `modelID`, `providerID`. Right after start both answered only `opencode`; once a turn loaded the configured provider, both listed it too (`/api/provider` still with no `models`). `GET /api/config` returns it under `info.providers` from the first read. The catalog needs its own source, not a route swap. Because none of these carries a model's reasoning-effort variants, a 2.x catalog read names no effort values, so the models block's `efforts` is omitted there and a client reads it as "not known" (muster #657) |
+| `GET /config/providers` | **none that lists a provider the configuration defines** | `GET /api/provider` entries carry `id` and no `models`; `GET /api/model` entries carry `id`, `modelID`, `providerID`. On a driver-started server neither route carries the configured provider from the first read: right after `/api/info` answers they answer from the model list built into the binary (the runtime's own `opencode` provider), and the configured provider's entries (`/api/provider` still with no `models`) appear a moment later — on an idle host within ~10 ms of readiness, but under load still the built-in list up to ~450 ms after readiness (measured on 2.6.6, muster #710), not once a turn loads the provider. `GET /api/config` returns the configured provider under `info.providers` from the first read, so a reader can tell the two apart; a reader of the two routes must settle until they name the configured provider before judging a model or an effort (muster #384, #710) — except a provider the configuration's own `policies` deny, which no route ever lists and so must not be waited for. The `policies` the configuration resolves (`disabled_providers`, `enabled_providers` and the driver's own provider policy) arrive as `{action:"provider.use", effect:"allow"|"deny", resource:"<providerID>"|"*"}` entries, one list per document: the HIGHER-precedence document wins a provider's rule, and within one document the LAST matching rule wins, so `deny *` then `allow stub` allows stub (measured on 2.6.6, muster #710). The catalog needs its own source, not a route swap (muster #657). A model's reasoning-effort variants ARE carried, from two places (muster #710): `GET /api/config`'s `info.providers.<providerID>.models.<modelID>.variants` is an ARRAY of `{id, settings}` and names the DECLARED variants from the first read — the operator's object form is normalised to this array, and the key is absent when none are declared — while `GET /api/model` carries the full accepted set once the route has picked up the configuration, a moment after readiness and still before any session exists — measured on 2.6.6, not once a turn has loaded the provider (the declared set, or the runtime's own auto-generated `low|medium|high` when none were declared). Each variant's effect is whatever its `settings` say, not its id: a variant whose `settings` is empty applies nothing, so a variant id in the record is necessary but not sufficient proof the effort reached the provider |
 | `GET /config`, `GET /agent`, `GET /mcp` | `GET /api/config`, `GET /api/agent`, `GET /api/mcp` | directory is `?location[directory]=`; a bare `?location=<dir>` is `400 Expected object at ["location"]`. `/api/config` is a list of `{type:"directory"}` and several `{type:"document", info}` entries in precedence order (the service's own file, the project's `opencode.json`, the inline configuration); the document's `model` is an object `{providerID, model}`, and `/api/mcp` is an array of `{name, status:{status, error?}}`. Each `/api/agent` element is `{id, name, mode, hidden, description, system, model:{id, providerID}, request:{body, headers, settings}}`: the prompt is `system` and the temperature is `request.body.temperature`, not top-level `prompt`/`temperature` fields |
 | `GET /event` | `GET /api/event` (SSE, `: heartbeat` lines) | see below |
 | `auth.json` rewritten by the driver | **ignored after the first read** | see *Sign-in* |
@@ -408,6 +408,48 @@ name, uri}`) becomes a `state.attachments` entry, which is what the media read
 **A child that failed** reports a `metadata.state` other than `completed`, and the call
 reads as a failed (`error`) tool carrying the child's body as its result, not as a
 completed one.
+
+## Reasoning effort on 2.x (muster #710)
+
+On 1.x a reasoning effort rides as a top-level `variant` on every prompt. On 2.x it rides
+in the CREATE body only, as the model's `variant` (`{model:{providerID,id,variant}}`); the
+prompt route carries no variant, so a later send takes the effort the session was created
+with. Measured on 2.6.6, a session created with `model.variant:"high"` makes the runtime
+send a top-level `reasoning_effort:"high"` in the request to the provider — the provider's
+OWN body, not the server's echo — on the opening prompt AND on a later send; a create that
+pins no effort sends none (`TestV2Wire_EffortReachesTheProvider`).
+
+What decides the applied effort is the variant's `settings`, not the variant's id: a
+variant named `turbo` whose settings say `reasoningEffort:"high"` applies `high`, and a
+declared variant whose settings are empty applies none even though the record still names
+it. The driver does not require the key to be spelled `reasoningEffort` — any non-empty
+`settings` object counts as applying something; only a `settings` object that is present
+and empty is dropped. So a variant id in the record is necessary but not sufficient proof
+the effort reached the provider.
+
+The accepted set: with variants declared, it is EXACTLY the declared ids — a create asking
+for an undeclared one still answers 200, but the turn then fails with a
+`provider.no-route` (`"Variant unavailable for <provider>/<model>: <id>"`) and no provider
+request is made. With none declared, the runtime auto-generates `low|medium|high` and
+accepts those. The driver reads the declared variants from `GET /api/config`
+(`info.providers.<providerID>.models.<modelID>.variants`, an array of `{id, settings}`,
+present from the first read) and the full set from `GET /api/model`. On a
+driver-started 2.6.6 server that route is NOT complete at the first read — right after
+readiness it answers from the model list built into the binary, and the configured
+provider's models with their variants appear a moment later (within ~10 ms of readiness
+on an idle host, but under load still the built-in list up to ~450 ms after readiness;
+muster #710, the mapping row above) — so the driver re-reads until the routes name the
+configured provider, rather than judging the first answer. A provider the configuration's
+own `policies` deny is never listed, so the re-read does not wait for it; and the wait is
+paid at most once per server, so a rule the driver cannot read cannot hold every later
+read for the whole window. So a create can refuse an effort the model does not
+take before it starts, rather than leaving the runtime to fail the turn.
+
+The pin's evidence on 2.x: the assistant message record carries
+`model:{id, providerID, variant}` — the variant the turn ran with — which is what resolves
+the effort pin. The driver maps that `model.variant` to the message's variant; the runtime
+echoes the variant it was handed, so the same empty-settings caveat above applies to what
+the pin may read as honoured.
 
 ## The freeze is not fixed by 2.x
 
