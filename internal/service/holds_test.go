@@ -458,11 +458,11 @@ func TestDone_AReleasedHoldClearsIt(t *testing.T) {
 	before := eventCount(svc, fleet.EventSessionLabels)
 
 	d.setUnsent(false)
-	holdWait(t, "the release to clear done", func() bool {
-		if _, ok := svc.labels.get("stub", "s1", &started)[fleet.LabelDone]; ok {
-			return false
-		}
-		return len(d.got()) == 1
+	// Wait on the EVENT, not the label store (muster #683 rework): the release
+	// goroutine clears the store, then relabels history, then publishes, so a
+	// wait on the store can return before the publish and count zero events.
+	holdWait(t, "the release's clear event", func() bool {
+		return eventCount(svc, fleet.EventSessionLabels) > before
 	})
 
 	if _, ok := svc.labels.get("stub", "s1", &started)[fleet.LabelDone]; ok {
@@ -470,6 +470,9 @@ func TestDone_AReleasedHoldClearsIt(t *testing.T) {
 	}
 	if after := eventCount(svc, fleet.EventSessionLabels); after != before+1 {
 		t.Errorf("session.labels events = %d, want %d (one clear)", after, before+1)
+	}
+	if got := d.got(); len(got) != 1 {
+		t.Errorf("delivered %v, want the held text exactly once", got)
 	}
 
 	var clear *fleet.SessionLabelsPayload
