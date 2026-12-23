@@ -158,10 +158,22 @@ AgentSpec {
   name          : string             // what the session reports as its agent; need not exist beforehand; lower-case letters, digits, hyphens, at most 64
   description?  : string             // one line
   prompt?       : string             // the system prompt; at most 64 KiB
-  instructions? : string[]           // shared rules layered after the prompt, in order; at most 32, each at most 64 KiB, the whole at most 256 KiB
+  instructions? : string[]           // shared rules layered after the prompt, in order; at most 32, each at most 64 KiB, the whole (with every command prompt) at most 256 KiB
   knowledge?    : AgentKnowledge     // the agent's memory home
   model?        : string             // a hint like the top-level `model`, validated where the driver validates models
   access?       : "ask" | "allow" | "sandboxed"   // how much the session may do unattended; absent = the runtime's ordinary posture
+  mcpServers?   : string[]           // NAMES of tool servers the machine's operator configured, that the session must have (muster #631); at most 32
+  commands?     : AgentCommand[]     // reusable instructions, run by sending `/<name>` as ordinary input (muster #631); at most 32
+  plugins?      : string[]           // NAMES of plugins the machine's operator allowed, that the session loads (muster #631); at most 8
+}
+AgentCommand {
+  name   : string                    // lower-case letters, digits, hyphens, at most 64; used once
+  prompt : string                    // the instruction; not blank, at most 64 KiB, no control characters but line breaks and tabs
+}
+AgentSpecParts {
+  commands   : boolean               // this runtime translates `commands`
+  mcpServers : boolean               // … and `mcpServers`
+  plugins    : boolean               // … and `plugins`
 }
 AgentKnowledge {
   index : AbsolutePath               // read live from the file at create, never a copy kept across sessions; at most 256 KiB; must be inside `home`
@@ -176,8 +188,31 @@ system prompt and instruction layers and never as command-line text (§5.3). A d
 translate every part of a definition refuses the create `unsupported` with reason
 `agent-spec-unsupported` — `supportsAgentSpec` (§4.3) says so in advance, so a client falls back to
 `agent` by name on a driver without it — and never starts a session that follows less of the
-definition than was sent (§5.6). The same refusal comes from a relay to a peer that predates the
+definition than was sent (§5.6). A definition that names a plugin is the exception to the reason and
+the fall-back (below). The same refusal comes from a relay to a peer that predates the
 field.
+
+**A definition names tool servers and plugins; it never defines one** (muster #631). Only the
+machine's operator configures a tool server or allows a plugin. A definition picks from them by name,
+so sending one never gives a caller the power to start a process of its own. Server and plugin names
+are 1-64 letters, digits, `-` and `_`; a repeat in any of the three lists is refused. Naming a tool
+server adds a requirement and no server: which servers a session gets is still the operator's
+selector, and a name whose server does not apply to the session (or that the operator has not
+configured) refuses the start `invalid`, saying which. Commands are text the definition carries. A
+runtime says which of the three parts it translates in `agentSpecParts` (§4.3), and a create using a
+part that is not declared `true` is refused `unsupported`, naming the part, with reason
+`agent-spec-unsupported` when the definition names no plugin. Names are judged against the operator's current settings at the create **and at every
+relaunch**: a server or plugin removed since then stops the relaunch, which keeps the session.
+
+**A named plugin is there or the session is not** (muster #631). A plugin has a say over every tool
+call, so a definition names one to be bound by it, and each of these refuses the start `unsupported`:
+a pre-approved session (`access` `allow` or `sandboxed`, an unattended posture); a runtime line that
+loads none; a sandbox that allows loopback only; a file that cannot be read; a file the session
+itself could replace; a plugin that did not report it loaded. **No refusal of a definition that names
+a plugin carries the reason `agent-spec-unsupported`** — these, a part a runtime does not translate,
+a runtime or a peer that translates no definition at all — and none advises leaving something out, so
+a client does not answer one by starting the session without its plugin. A relay of such a definition
+asks the peer what it translates on every create rather than trusting a cached answer.
 
 `agentSpec` and `agent` together are refused `invalid`, as are `agentSpec.model` together with the
 top-level `model`, and `agentSpec.access` together with `permissionMode`, `posture`, `sandbox`,
@@ -2654,7 +2689,8 @@ DriverCapabilities {
   validatesModel  : boolean   // checks `model` against the runtime's own list at create and refuses an unknown id `invalid` (§4.3, muster #287)
   remoteControl?  : { toggle: boolean, off: boolean }   // can turn a RUNNING session's remote control on (and off); absent = cannot (muster #269)
   switch?         : { model?: { values: string[] }, effort?: { values: string[] } }   // can switch a RUNNING session's model / effort to one of these values (closed set); a field absent = cannot; whole block absent = neither (muster #526)
-  supportsAgentSpec?: boolean // translates a portable agent definition (§2.1 `agentSpec`, muster #509) into its runtime's form for one session; absent = NOT DECLARED (an older peer, or one not reached), never "cannot"; a create carrying one to a runtime that has not declared true is refused `unsupported`, reason `agent-spec-unsupported`
+  supportsAgentSpec?: boolean // translates a portable agent definition (§2.1 `agentSpec`, muster #509) into its runtime's form for one session; absent = NOT DECLARED (an older peer, or one not reached), never "cannot"; a create carrying one to a runtime that has not declared true is refused `unsupported`, reason `agent-spec-unsupported` (none where the definition names a plugin, §2.1)
+  agentSpecParts? : AgentSpecParts   // which optional parts of a definition are translated (§2.1, muster #631); absent = NOT DECLARED; a create using a part not declared true is refused `unsupported`, reason `agent-spec-unsupported` (none where the definition names a plugin)
   readsTurns?     : boolean   // GET …/turns reads this runtime's assistant turns (§5.8, muster #258, #369); absent = NOT DECLARED (an older peer, or one not reached), never "cannot"; false = every call is `unsupported` (muster #379)
   readsRecord?    : boolean   // GET …/record reads this runtime's record (§2.16, muster #441); absent = NOT DECLARED, never "cannot"; false = every call is `unsupported`; true does not say this machine serves the route — an operator's switch answers `unsupported` with reason `record-off`
   recordFormat?   : number    // the RecordPage `format` this runtime's record is read in (§2.16, muster #444); present exactly when `readsRecord` is true; absent = NOT DECLARED (an older peer, one not reached, or a runtime that cannot read a record), never a format of 0
@@ -3003,7 +3039,12 @@ table above, **absent meaning "as its runtime says"**.
 - **`supportsAgentSpec`**: see §2.1 `agentSpec`. Declared yes: the driver translates a portable agent
   definition into its runtime's own form for one session, and a create carrying one is not refused for
   want of it. Declared no: every such create is refused `unsupported`, reason `agent-spec-unsupported`,
-  and the client falls back to `agent` by name. Absent is not declared, which is not "cannot" (muster #509).
+  and the client falls back to `agent` by name; a definition that names a plugin is refused with no
+  reason and is not fallen back from (§2.1). Absent is not declared, which is not "cannot" (muster #509).
+- **`agentSpecParts`** (muster #631): see §2.1. It is per part because a runtime may carry commands and
+  tool server names and load no plugin. Unlike the other declarations, **absent refuses**: a create
+  that uses a part is served or relayed only where that part is declared `true`, because a build that
+  predates the parts ignores the field and would start a session without it.
 
 **`deliversToInbox` was removed (muster #600).** The field was always `false`
 since the peer-message route was retired (muster #599). A reader that still

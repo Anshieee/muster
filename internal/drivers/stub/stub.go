@@ -49,6 +49,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		ReadsRecord:          fleet.Declared(false),
 		ReportsConversation:  fleet.Declared(false),
 		SupportsAgentSpec:    fleet.Declared(false),
+		AgentSpecParts:       &fleet.AgentSpecParts{}, // muster #631
 		Respond:              &fleet.RespondSupport{},
 		PermissionModeChange: &fleet.PermissionModeChangeSupport{},
 		DeadlineMs:           deadline,

@@ -769,3 +769,26 @@ func TestRespond_UnknownSessionIsNoSuchSession(t *testing.T) {
 		t.Errorf("err = %v, want ErrNoSuchSession", err)
 	}
 }
+
+// muster #631: the `plugin` key is there only for a session that named one; without
+// one the file is byte for byte what it was.
+func TestWriteSessionConfig_WithoutPluginsIsUnchanged(t *testing.T) {
+	read := func(opts ...configOption) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := writeSessionConfig(dir, false, nil, providerPolicy{}, nil, nil, opts...); err != nil {
+			t.Fatal(err)
+		}
+		return readText(t, filepath.Join(dir, permissionConfigRel))
+	}
+	plain := read()
+	if got := read(withPlugins(nil)); got != plain {
+		t.Errorf("an empty plugin list changed the file:\n%s\nwas:\n%s", got, plain)
+	}
+	if strings.Contains(plain, `"plugin"`) {
+		t.Errorf("a session that named no plugin has the key:\n%s", plain)
+	}
+	if got := read(withPlugins([]string{"file:///x/01.js"})); !strings.Contains(got, `"plugin": [`) || !strings.Contains(got, "file:///x/01.js") {
+		t.Errorf("the named plugin is not listed:\n%s", got)
+	}
+}

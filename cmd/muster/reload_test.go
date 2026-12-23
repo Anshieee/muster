@@ -458,6 +458,23 @@ func TestReload_AChangeOfTheOpencodeToolServersIsRestartOnly(t *testing.T) {
 	}
 }
 
+// muster #631: the plugin setting is handed to the driver at start too.
+func TestReload_AChangeOfTheOpencodePluginsIsRestartOnly(t *testing.T) {
+	r := newReloadRig(t, rlDoc(rlPrincipal("old", "tok-old", "read")))
+	doc := rlDoc(rlPrincipal("old", "tok-old", "read"), rlPrincipal("new", "tok-new", "read"))
+	doc["opencode"] = map[string]any{"plugins": map[string]any{"guard": filepath.Join(t.TempDir(), "guard.js")}}
+	putCfg(t, r.path, doc)
+	r.rl.check("test")
+
+	row := checkReloadStatus(r.dir, r.path)
+	if row.Status != statusWarn || !strings.Contains(row.Detail, "opencode") || !strings.Contains(row.Detail, "only a restart applies") {
+		t.Fatalf("doctor row = %+v, want a warn refusing the change until a restart", row)
+	}
+	if code, _ := r.get("/v1/health", "tok-new"); code != 401 {
+		t.Errorf("a principal from the refused file = %d, want 401: nothing from the edit applies", code)
+	}
+}
+
 // muster #396: WHICH file holds the operator's opencode agents is read at start; a
 // reload that changes it is refused whole, like any other restart-only setting.
 // What the file holds is read per create and needs no reload at all.

@@ -331,3 +331,40 @@ func TestAgentSpec_ASandboxRequestGainsThePluginDirectoryAndTheHome(t *testing.T
 		t.Errorf("a second grant added the paths again: %+v", again)
 	}
 }
+
+// muster #631: this runtime translates none of a definition's optional parts, says
+// so, and refuses a create that uses one before any session is started.
+func TestAgentSpec_TheOptionalPartsAreDeclaredAbsentAndRefused(t *testing.T) {
+	f := twoSessions()
+	d, _ := specDriver(t, f)
+	got := d.Capabilities().AgentSpecParts
+	if got == nil || *got != (fleet.AgentSpecParts{}) {
+		t.Fatalf("agentSpecParts = %+v, want every part declared false", got)
+	}
+	for name, mutate := range map[string]func(*fleet.AgentSpec){
+		"agentSpec.mcpServers": func(a *fleet.AgentSpec) { a.McpServers = []string{"cards"} },
+		"agentSpec.commands":   func(a *fleet.AgentSpec) { a.Commands = []fleet.AgentCommand{{Name: "r", Prompt: "p"}} },
+		"agentSpec.plugins":    func(a *fleet.AgentSpec) { a.Plugins = []string{"guard"} },
+	} {
+		def := fleet.AgentSpec{Name: "researcher"}
+		mutate(&def)
+		_, err := d.Create(context.Background(), testCaller, "k-"+name, fleet.SessionSpec{Name: "n", Cwd: "/work/x", AgentSpec: &def})
+		reason := fleet.ReasonAgentSpecUnsupported
+		if name == "agentSpec.plugins" {
+			reason = "" // no falling back to a session without the plugin (muster #631)
+		}
+		var fe *fleet.Error
+		if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != reason || !strings.Contains(fe.Message, name) {
+			t.Errorf("%s: err = %v, want unsupported naming it, reason %q", name, err, reason)
+		}
+	}
+	// A driver that translates no definition at all says the same of a plugin.
+	err := (&Driver{}).checkAgentSpec(fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{Name: "r", Plugins: []string{"guard"}}})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != "" || strings.Contains(fe.Message, "instead") {
+		t.Errorf("no definitions here: err = %v, want no reason and no other way offered", err)
+	}
+	if newSessionArgv(f) != nil {
+		t.Error("a refused create started a session")
+	}
+}

@@ -787,6 +787,29 @@ func TestLoadConfigReadsOpencodeToolServers(t *testing.T) {
 	}
 }
 
+// muster #631: opencode.plugins stays raw and compact like opencode.mcp.
+func TestLoadConfigReadsOpencodePlugins(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"principals": [{"name": "op", "token": "tok"}],
+  "opencode": {"plugins": {
+      "guard": "/etc/fleet/guard.js"
+  }}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(cfg.operatorPlugins()), `{"guard":"/etc/fleet/guard.js"}`; got != want {
+		t.Errorf("operatorPlugins() = %s, want the setting compacted: %s", got, want)
+	}
+	var none *fileConfig
+	if got := none.operatorPlugins(); len(got) != 0 {
+		t.Errorf("operatorPlugins() on no config file = %s, want none", got)
+	}
+}
+
 func TestValidateEffortsConfig(t *testing.T) {
 	if err := validateEffortsConfig(nil); err != nil {
 		t.Fatalf("no efforts: %v", err)
