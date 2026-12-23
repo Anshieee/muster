@@ -63,8 +63,9 @@ record of that finding.
    is dropped only when the driver says it replayed the key and handed nothing
    over. A create's proof is judged with `verb: "create"` and targets the
    `Idempotency-Key`, before the driver answers, so a valid proof sent with what
-   turns out to be a replay is spent. A
-   replay never completes or changes a record: it only drops its own. So a create
+   turns out to be a replay is spent. On the
+   owning machine a replay never completes or changes a record: it only drops its
+   own (the entry machine of a relayed create differs, below). So a create
    that failed or timed out after possible delivery keeps its record, with its
    text hash and its own judged proof, outcome `error` or `unknown`, and no
    session id, also when a retry later replays the session. That is all the
@@ -77,7 +78,12 @@ record of that finding.
    is spent"; it rests on memory the service does not keep across a restart. A relayed create is recorded on the
    owning machine, and on the entry machine only once, on success: a relayed
    create the peer refused, and a key whose memory has lapsed on the peer, leave
-   no entry-machine record — the limit of "both ends" on this path. The create
+   no entry-machine record — the limit of "both ends" on this path.
+   On the entry machine of a relayed create the replay mark does not travel. If
+   that machine has no record for the key yet, a replayed answer is recorded
+   there against the returned session, although this call delivered nothing and
+   the session may have received other text. Such a record never says
+   `via: "proof"`; ask the owning machine what was delivered. The create
    side lives in `internal/service/createaudit.go`.
 
 ## Choices the issue left open, taken here

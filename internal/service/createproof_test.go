@@ -1843,3 +1843,21 @@ func TestCreateAudit_OneDecisionIsLentOnce(t *testing.T) {
 		t.Errorf("second delivery = %+v, want its own refusal", r)
 	}
 }
+
+// One person, one proof, sent twice, overlapping: the second send delivers and
+// the first is answered as a replay. The replay settling first must not take the
+// decision away from the send that delivered.
+func TestCreateAudit_AReplayDoesNotCancelADecisionAlreadyHeld(t *testing.T) {
+	st := newInputAuditStore()
+	at, hash := time.Now(), textSHA256("t")
+	base := InputRecord{Machine: "owner", SHA256: hash}
+	a := st.claimCreate("owner", "k", hash, "h", at, base, func() proofDecision { return proofDecision{Valid: true} })
+	b := st.claimCreate("owner", "k", hash, "h", at, base, func() proofDecision {
+		return proofDecision{Refused: humanproof.CodeReplayed}
+	})
+	st.settleCreate(a, "s1", inputOutcomePending, true)
+	st.settleCreate(b, "s1", inputOutcomePending, false)
+	if len(st.recs) != 1 || st.recs[0].Via != inputViaProof || st.recs[0].ProofRefused != "" {
+		t.Errorf("records = %+v, want the one delivery, proven", st.recs)
+	}
+}

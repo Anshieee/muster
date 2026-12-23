@@ -231,10 +231,9 @@ type inputAuditStore struct {
 	f    auditLogFile
 	recs []*InputRecord // oldest first
 	byID map[string]*InputRecord
-	// openCreate maps a create key's record id to the hash of the proof header
-	// its first create carried (muster #743); createaudit.go says when an entry
-	// exists. In memory only. A record that leaves the log takes its entry.
-	openCreate  map[string]string
+	// openCreate maps a create key's record id to what is remembered of its
+	// first create (muster #743); createaudit.go says when an entry exists. In memory only. A record that leaves the log takes its entry.
+	openCreate  map[string]*openCreate
 	retention   time.Duration
 	coveredFrom time.Time
 	lastCompact time.Time
@@ -247,7 +246,7 @@ func newInputAuditStore() *inputAuditStore {
 	now := time.Now()
 	return &inputAuditStore{
 		byID:        map[string]*InputRecord{},
-		openCreate:  map[string]string{},
+		openCreate:  map[string]*openCreate{},
 		retention:   DefaultInputAuditRetention,
 		coveredFrom: now,
 		lastCompact: now,

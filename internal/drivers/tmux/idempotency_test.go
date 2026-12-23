@@ -99,6 +99,9 @@ func TestInterruptedCreateAdoptsWhatItStarted(t *testing.T) {
 	if ref.ID != "alpha💬" {
 		t.Errorf("ref = %+v, want the session the interrupted create started", ref)
 	}
+	if !ref.Replayed {
+		t.Error("an adopted session was not started by this call: it must be marked Replayed (muster #743)")
+	}
 	if countCalls(f, "new-session") != before {
 		t.Error("adopted nothing and started a duplicate instead")
 	}

@@ -48,7 +48,9 @@ import (
 // in place of that answer, and only when all of this holds: it carries the same
 // proof header and text, the key has not been seen to have a session since the
 // first create (openCreate, in memory, so never across a restart), and the retry
-// itself delivers. It cannot lend a proof: nobody without the exact header gets
+// itself delivers with no earlier delivery seen. A replay stops later claims from
+// being offered the decision, but does not take it from a retry already in the
+// driver: that one may be the very call whose delivery was replayed. It cannot lend a proof: nobody without the exact header gets
 // the decision, a call that hands nothing over keeps none of it, and an expired
 // header is answered "expired", not "replayed". Until the driver answers, the
 // record reads as the verifier judged it.
@@ -58,9 +60,20 @@ import (
 type createClaim struct {
 	id    string // this call's own pending record
 	keyID string // createRecordID(machine, key)
+	// open is the key's openCreate entry as this claim found or made it (nil
+	// when there was none). It outlives the map entry.
+	open *openCreate
 	// first is set for an exact repeat whose proof was answered "replayed": what
 	// its record becomes if the call turns out to deliver.
 	first *InputRecord
+}
+
+// openCreate is what is remembered of a key's first create while its decision
+// may still be taken by an exact repeat.
+type openCreate struct {
+	header string // hash of the proof header the first create carried
+	// delivered is set once a claim holding this entry is seen to deliver.
+	delivered bool
 }
 
 // createRecord assembles a create's record from the facts this machine knows,
@@ -110,13 +123,14 @@ func (a *inputAuditStore) claimCreate(machine fleet.MachineId, key, hash, header
 	}
 
 	d := judge()
-	header, open := a.openCreate[c.keyID]
-	if open && header == headerHash && prev.SHA256 == hash && d.Refused == humanproof.CodeReplayed {
+	c.open = a.openCreate[c.keyID]
+	if c.open != nil && c.open.header == headerHash && prev.SHA256 == hash && d.Refused == humanproof.CodeReplayed {
 		first := stamp(decisionFromRecord(*prev))
 		c.first = &first
 	}
 	if !known {
-		a.openCreate[c.keyID] = headerHash
+		c.open = &openCreate{header: headerHash}
+		a.openCreate[c.keyID] = c.open
 	}
 	rec := stamp(d)
 	a.adoptLocked(rec)
@@ -130,9 +144,8 @@ func (a *inputAuditStore) claimCreate(machine fleet.MachineId, key, hash, header
 func (a *inputAuditStore) settleCreate(c createClaim, session, outcome string, replayed bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, open := a.openCreate[c.keyID]
 	if replayed || session != "" {
-		// The key has a session now: its first decision is taken no more.
+		// The key has a session now: its first decision is offered no more.
 		delete(a.openCreate, c.keyID)
 	}
 	if replayed {
@@ -143,8 +156,11 @@ func (a *inputAuditStore) settleCreate(c createClaim, session, outcome string, r
 	if !ok {
 		return // pruned or capped while in flight; nothing to complete
 	}
-	if c.first != nil && open && session != "" {
-		*r = *c.first
+	if session != "" && c.open != nil {
+		if c.first != nil && !c.open.delivered {
+			*r = *c.first
+		}
+		c.open.delivered = true
 	}
 	r.Session, r.Outcome = session, outcome
 	a.appendLocked(*r, false, a.now())

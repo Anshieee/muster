@@ -1005,7 +1005,8 @@ request's `Idempotency-Key`, not a session. A create's record is written before
 its prompt is handed to the driver and completed with the new session's id once
 the driver answers, so a create that fails after the handover still leaves an
 `error` record — the same two-phase rule an `input` follows. An
-`Idempotency-Key` replay hands nothing over: it leaves no record of its own and
+`Idempotency-Key` replay hands nothing over: it leaves no record of its own (the
+entry machine of a relayed create differs, see `direction` below) and
 never completes or changes an earlier one. So a create that failed or timed out
 after it may have delivered keeps its record — the text's hash, its own judged
 proof, outcome `error` or `unknown`, **no session id** — even when a retry later
@@ -1062,6 +1063,11 @@ service, and not once the header has expired.
   machine it entered for the original principal. A relayed **create** is thinner
   on the entry machine: its record is written once, on success, so a relayed
   create the peer refused leaves none there (see the create case above).
+  On the entry machine of a relayed create the replay mark does not travel. If
+  that machine has no record for the key yet, a replayed answer is recorded
+  there against the returned session, although this call delivered nothing and
+  the session may have received other text. Such a record never says
+  `via: "proof"`; ask the owning machine what was delivered.
 - **`holdId`** (#588) is on the record of a call answered `deferred`, and on the
   record the service writes when it releases that hold (`direction: "released"`,
   with the outcome the delivery got), so a held send reads `deferred` → `queued`.
@@ -1090,7 +1096,8 @@ mid-delivery leaves an `unknown` record rather than none. A create that carried 
 (the key's first create under an id derived from its `Idempotency-Key`), and completed with the new
 session's id and the prompt's own delivery (muster #743) — so a create that fails
 after the handover still leaves an `error` record; a replay of a spent key adds
-no record. The session is
+no record (except on the entry machine of a relayed create, see `direction` in
+the read below). The session is
 recorded under the id the caller used; a query uses the same id.
 
 ### `GET /v1/machines/{machine}/sessions/{id}/turns`
@@ -1481,7 +1488,9 @@ fails after the handover still leaves an `error` record. A proof for `input` is
 refused on a create and the
 reverse — the two verbs never stand in for each other. Across a relay the header
 is forwarded unchanged and the machine that will own the session judges it. An
-`Idempotency-Key` replay leaves no record and changes none. A proof is judged
+`Idempotency-Key` replay leaves no record and changes none on the owning machine
+(the entry machine of a relayed create differs, see the input audit's
+`direction`). A proof is judged
 before the driver is asked, so a replay does not undo that: an exact retry with
 the same header spends nothing new, while a different valid proof sent with a
 replay is spent. One

@@ -1558,7 +1558,8 @@ controls any label in the text.
   a create whose prompt never reached a driver still leaves a record (`error` if
   the driver failed after the attempt, `unknown` if the process died). A replay
   of a spent key hands nothing over, leaves no new record and never completes or
-  changes an earlier one (§3.3). A create refused for its own shape (a
+  changes an earlier one (§3.3; the entry machine of a relayed create differs,
+  see below). A create refused for its own shape (a
   missing `Idempotency-Key`, a prompt over the cap, an unresolvable runtime)
   never reaches a driver and leaves none.
 - **A relayed create is thinner than a relayed `input`.** On the entry machine
@@ -1567,6 +1568,11 @@ controls any label in the text.
   lapsed on the peer and started a new session gets no second one. The owning
   machine writes the one that follows the delivery. This is the limit of "both
   ends" on the create path; the `input` path records both ends as above.
+  On the entry machine of a relayed create the replay mark does not travel. If
+  that machine has no record for the key yet, a replayed answer is recorded
+  there against the returned session, although this call delivered nothing and
+  the session may have received other text. Such a record never says
+  `via: "proof"`; ask the owning machine what was delivered.
 - `coveredFrom` is the earliest instant the record is complete for. An empty
   answer to a window that begins before it is **not** an absence proof. It moves
   forward with retention, with a record cap, and with any write the service
@@ -1763,7 +1769,8 @@ at the `201` (`pending` on the terminal runtime, `unknown` on `opencode`; not
 updated when the prompt later settles), so a create that fails after the
 handover still leaves an `error` record. A replay of a spent `Idempotency-Key`
 hands nothing over: its own pending record is dropped, and **no earlier record
-is completed or changed**. A create that failed or timed out after possible
+is completed or changed** (on the owning machine; for the entry machine of a
+relayed create see §3.2, *Input audit*). A create that failed or timed out after possible
 delivery therefore keeps its record (text hash, its own judged proof, outcome
 `error` or `unknown`, **no session id**), also when an exact retry later replays
 the session. The reason: a replay says which session the key has, not which
