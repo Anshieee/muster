@@ -94,12 +94,24 @@ and restarts the service when it exits.
   rest of the opencode settings), and the locale (`LANG`,
   `LC_*`) decides what a session's tools can print. Add them to the unit by hand
   and every later run, an update included, writes them back; without this an update
-  would turn the runtime off. Every `FLEET_*` name and `LANG` / `LC_*` is kept, and
+  would turn the runtime off. Every `FLEET_*` name and `LANG` / `LC_*` is kept —
+  except a `retired` key, below — and
   nothing else is, except `PATH` on macOS (next item): a variable of any other name
   is not carried. `FLEET_STATE_DIR`
   and `FLEET_CONFIG` are the layout's: a different value in the unit is reset, and
-  the run says so. The run prints the names it kept (never the values), and
-  `muster service status` lists the same names in an `env` row.
+  the run says so.
+  The run prints one `kept` line per variable it carried, naming it — never its
+  value — and, for a `FLEET_*` name, the class it belongs to in the binary's key
+  table: `ordinary` for an ordinary setting, `escape-hatch` for a temporary
+  workaround, `retired` for a key the binary no longer reads. A `LANG` / `LC_*`
+  name is not a `FLEET_*` key and prints as a bare name with no class. An
+  `escape-hatch` line also names the issue the workaround tracks and, once the fix
+  has landed, the release that fixed it, so a key kept from an old unit says it is
+  no longer needed. A name the table does not know prints `(unknown)` with a
+  warning to check the spelling. A `retired` key is the one thing not kept: the
+  binary reads it no more, so the run drops it from the unit it writes and says
+  which key it dropped instead, in a `dropped` line. `muster service status` lists
+  the same kept names in an `env` row.
 - **macOS: the unit's `PATH` stays, and has a default (muster #483).** launchd gives
   a job `/usr/bin:/bin:/usr/sbin:/sbin` and nothing else, so a tool a session or a
   delivery module looks up on `PATH` (anything under `~/.local/bin`, where the

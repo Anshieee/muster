@@ -38,6 +38,22 @@ const (
 	envRetired
 )
 
+// label is the class as a reader of `service install`'s carried-key report sees
+// it (muster #676): the words the issue and docs/install.md use. A name no row
+// carries is not one of these; the caller reports it as "unknown".
+func (c envClass) label() string {
+	switch c {
+	case envLayout:
+		return "layout"
+	case envEscape:
+		return "escape-hatch"
+	case envRetired:
+		return "retired"
+	default:
+		return "ordinary"
+	}
+}
+
 // envKey is one variable in the table. Values are never carried here: a note is
 // a paste-safe description, and the row that reads this prints a value only for
 // an escape hatch (envEscape), which is the only class the issue says may hold
