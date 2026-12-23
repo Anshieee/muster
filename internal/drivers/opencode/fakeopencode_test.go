@@ -11,9 +11,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -278,6 +280,53 @@ func fakeSessionMCP() (names []string) {
 	return names
 }
 
+// fakeSessionPlugins is the stand-in for the runtime loading the `plugin` entries
+// of the session's own opencode.json (muster #631): for each listed loader it does
+// the one thing the driver can see of a load, which is write the receipt the loader
+// names. A test plants .fake-plugins in the session's working directory to stand in
+// for a plugin that did not load ("silent") or a receipt left by another start
+// ("stale").
+func fakeSessionPlugins() {
+	raw, err := os.ReadFile(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json"))
+	if err != nil {
+		return
+	}
+	var cfg struct {
+		Plugin []string `json:"plugin"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return
+	}
+	mode, _ := os.ReadFile(".fake-plugins")
+	receiptLine := regexp.MustCompile(`writeFileSync\(("(?:[^"\\]|\\.)*"), ("(?:[^"\\]|\\.)*"),`)
+	for _, spec := range cfg.Plugin {
+		u, err := url.Parse(spec)
+		if err != nil {
+			continue
+		}
+		path := u.Path
+		if runtime.GOOS == "windows" {
+			path = strings.TrimPrefix(path, "/")
+		}
+		loader, err := os.ReadFile(filepath.FromSlash(path))
+		if err != nil {
+			continue
+		}
+		m := receiptLine.FindSubmatch(loader)
+		if m == nil || string(mode) == "silent" {
+			continue
+		}
+		var receipt, nonce string
+		if json.Unmarshal(m[1], &receipt) != nil || json.Unmarshal(m[2], &nonce) != nil {
+			continue
+		}
+		if string(mode) == "stale" {
+			nonce = "0000000000000000"
+		}
+		_ = os.WriteFile(receipt, []byte(nonce), 0o600)
+	}
+}
+
 // fakeInstructionUnreadable is what the stand-in records for an instruction path
 // it could not read.
 const fakeInstructionUnreadable = "<unreadable instruction file>"
@@ -387,6 +436,7 @@ func runFakeOpencode(args []string) {
 			}
 			writeJSON(w, session)
 		case path == "/agent" && r.Method == http.MethodGet && agentsListed:
+			fakeSessionPlugins()
 			// Only for a session whose own configuration defines agents (muster
 			// #396); every other stand-in session answers 404, which is "could not
 			// tell" to the driver, as it always did.

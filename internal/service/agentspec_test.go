@@ -107,6 +107,11 @@ func TestAgentSpecCreate_ARuntimeThatCannotTranslateRefusesWithTheReason(t *test
 	if code != http.StatusNotImplemented || e.Kind != fleet.ErrorUnsupported || e.Reason != fleet.ReasonAgentSpecUnsupported || e.Retryable {
 		t.Fatalf("%d %s; want 501 unsupported, reason agent-spec-unsupported, not retryable", code, raw)
 	}
+	// muster #631: with a plugin named there is nothing to fall back to.
+	code, e, raw = specCreate(t, srv, "k-none-guarded", "none", specBody+`,"plugins":["guard"]}`)
+	if code != http.StatusNotImplemented || e.Kind != fleet.ErrorUnsupported || e.Reason != "" || strings.Contains(e.Message, "instead") {
+		t.Fatalf("%d %s; want 501 unsupported with no reason and no other way offered", code, raw)
+	}
 	if len(none.specs) != 0 {
 		t.Fatal("the driver was asked to create after the refusal")
 	}
@@ -356,5 +361,77 @@ func TestAgentSpecCreate_ARelayedCreateIsNotLoweredHere(t *testing.T) {
 		if _, has := got[0][k]; has {
 			t.Errorf("this machine lowered the access into %q on a session the peer runs: %v", k, got[0])
 		}
+	}
+}
+
+// muster #631: each optional part is declared on its own. A runtime that takes a
+// definition and not one of its parts refuses the create naming that part, before
+// the driver is asked for anything.
+func TestAgentSpecCreate_AnUndeclaredPartIsRefusedNamingIt(t *testing.T) {
+	conf, _, _, srv := agentSpecServer(t, nil, nil)
+	parts := map[string]string{
+		"agentSpec.mcpServers": `"mcpServers":["cards"]`,
+		"agentSpec.commands":   `"commands":[{"name":"review","prompt":"review it"}]`,
+		"agentSpec.plugins":    `"plugins":["guard"]`,
+	}
+	i := 0
+	for name, part := range parts {
+		i++
+		code, e, raw := specCreate(t, srv, "k-part-"+string(rune('a'+i)), "confined", specBody+`,`+part+`}`)
+		// A plugin refused must not tell the client to go on without it.
+		reason, offered := fleet.ReasonAgentSpecUnsupported, true
+		if name == "agentSpec.plugins" {
+			reason, offered = "", false
+		}
+		if code != http.StatusNotImplemented || e.Kind != fleet.ErrorUnsupported || e.Reason != reason ||
+			!strings.Contains(e.Message, name) || strings.Contains(e.Message, "without it (#631)") != offered || e.Retryable {
+			t.Errorf("%s: %d %s; want 501 unsupported naming the part, reason %q", name, code, raw, reason)
+		}
+	}
+	// Another part refused, on a definition that also names a plugin: the same.
+	code, e, raw := specCreate(t, srv, "k-part-both", "confined", specBody+`,"commands":[{"name":"r","prompt":"p"}],"plugins":["guard"]}`)
+	if code != http.StatusNotImplemented || e.Reason != "" || strings.Contains(e.Message, "send the definition") {
+		t.Errorf("commands and a plugin: %d %s; want no reason", code, raw)
+	}
+	if len(conf.specs) != 0 {
+		t.Fatal("the driver was asked to create after the refusal")
+	}
+}
+
+// partsDriver is a runtime that declares some of the optional parts.
+type partsDriver struct {
+	specDriver
+	parts fleet.AgentSpecParts
+}
+
+func (d *partsDriver) Capabilities() fleet.DriverCapabilities {
+	c := d.specDriver.Capabilities()
+	c.AgentSpecParts = &d.parts
+	return c
+}
+
+// muster #631: a declared part travels to the driver as it was sent.
+func TestAgentSpecCreate_ADeclaredPartReachesTheDriver(t *testing.T) {
+	svc := New("testbox")
+	d := &partsDriver{specDriver: specDriver{confinedDriver{carryDriverImpl{Driver: stub.Driver{DeadlineMs: 1000}}}},
+		parts: fleet.AgentSpecParts{Commands: true, McpServers: true}}
+	if err := svc.RegisterLocalDriver("parts", d); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewMux(svc, Config{Token: testToken, AllowLocalMutations: true}))
+	t.Cleanup(srv.Close)
+
+	code, _, raw := specCreate(t, srv, "k-parts", "parts",
+		specBody+`,"mcpServers":["cards"],"commands":[{"name":"review","prompt":"review it"}]}`)
+	if code != http.StatusCreated {
+		t.Fatalf("%d %s", code, raw)
+	}
+	got := d.specs[0].AgentSpec
+	if got == nil || len(got.McpServers) != 1 || len(got.Commands) != 1 || got.Commands[0].Prompt != "review it" {
+		t.Fatalf("the parts did not reach the driver: %+v", got)
+	}
+	code, e, raw := specCreate(t, srv, "k-parts-2", "parts", specBody+`,"plugins":["guard"]}`)
+	if code != http.StatusNotImplemented || !strings.Contains(e.Message, "agentSpec.plugins") {
+		t.Fatalf("%d %s; want the undeclared part refused", code, raw)
 	}
 }

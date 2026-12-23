@@ -1800,7 +1800,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 	}
 	if spec.AgentSpec != nil {
-		if err := d.requireAgentSpec(ctx, req, spec.Runtime); err != nil {
+		if err := d.requireAgentSpec(ctx, req, spec.Runtime, *spec.AgentSpec); err != nil {
 			return fleet.Session{}, err
 		}
 	}

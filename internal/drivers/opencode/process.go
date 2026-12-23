@@ -258,6 +258,10 @@ type server struct {
 	// was configured with (muster #466), which the status check after the runtime is up
 	// asks about. Written once, before the server is tracked, and read-only after.
 	toolServers []string
+	// plugins is what must have loaded before this session is answered (muster
+	// #631), nil when its definition names none. Written once, before the server is
+	// tracked, and read-only after.
+	plugins *pluginCheck
 	// logs is the tail of the process's own log (muster #284); nil in shared
 	// mode, where the server is not this driver's to read. Every method on it
 	// tolerates nil.

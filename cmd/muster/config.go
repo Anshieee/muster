@@ -515,10 +515,13 @@ func parseConfig(path string, raw []byte) (*fileConfig, error) {
 	}
 	// The tool-server setting is compared as written by a reload (restartOnly), so a
 	// reformatted file must not read as a change that needs a restart (muster #466).
-	if c.Opencode != nil && len(c.Opencode.MCP) > 0 {
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, c.Opencode.MCP); err == nil {
-			c.Opencode.MCP = compact.Bytes()
+	// The plugin setting (muster #631) is compared the same way.
+	if c.Opencode != nil {
+		for _, raw := range []*json.RawMessage{&c.Opencode.MCP, &c.Opencode.Plugins} {
+			var compact bytes.Buffer
+			if len(*raw) > 0 && json.Compact(&compact, *raw) == nil {
+				*raw = compact.Bytes()
+			}
 		}
 	}
 	return &c, nil
@@ -594,6 +597,11 @@ type opencodeConfig struct {
 	// at start, a change needs a restart. It never holds a credential: a server takes
 	// one as `{env:NAME}` from this machine's sessionEnv.
 	MCP json.RawMessage `json:"mcp,omitempty"`
+	// Plugins is the operator's plugin files (muster #631): an object of absolute
+	// paths keyed by name. A session is given one only when its agent definition
+	// names it. Raw for the same reason as MCP (ParseOperatorPlugins); fixed at
+	// start, a change needs a restart, and each file is read at every session start.
+	Plugins json.RawMessage `json:"plugins,omitempty"`
 }
 
 // operatorAgentsFile is the path of the operator's opencode agent file, or "" when
@@ -622,6 +630,15 @@ func (c *fileConfig) operatorToolServers() json.RawMessage {
 		return nil
 	}
 	return c.Opencode.MCP
+}
+
+// operatorPlugins is the operator's opencode plugin setting as written, or nil
+// when none is configured. Safe on a nil receiver (no config file at all).
+func (c *fileConfig) operatorPlugins() json.RawMessage {
+	if c == nil || c.Opencode == nil {
+		return nil
+	}
+	return c.Opencode.Plugins
 }
 
 // declaredModels is the operator's model list for runtime, or nil when none is

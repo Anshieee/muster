@@ -398,3 +398,181 @@ func TestAgentSpec_ARelaunchOfAnAllowRecordIsNotRefusedForPolicy(t *testing.T) {
 		t.Fatalf("relaunch = %v, want no createPolicy refusal", err)
 	}
 }
+
+// ---- muster #631: commands, tool server names, and how they are stored --------
+
+// partsServer is an operator tool server the stand-in runtime connects.
+func partsServer(t *testing.T, appliesTo string) string {
+	t.Helper()
+	if appliesTo != "" {
+		appliesTo = `,"appliesTo":` + appliesTo
+	}
+	return `{"cards":{"type":"local","command":[` + jsonString(executable(t)) + `]` + appliesTo + `}}`
+}
+
+func TestAgentSpec_ServerCommandAndPluginAreAllRendered(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := toolServerDriver(t, partsServer(t, ""), withGuard(t, pluginFile(t, "g.js", guardSource)))
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{
+		Name: "researcher", Instructions: []string{"First rule."},
+		McpServers: []string{"cards"}, Plugins: []string{"guard"},
+		Commands: []fleet.AgentCommand{{Name: "review", Prompt: "Review the diff."}, {Name: "ship", Prompt: "Ship it.\n"}},
+	}})
+	cfg := sessionConfigOf(t, d, sess.ID)
+	if got := pluginListOf(cfg); len(got) != 1 || !strings.HasSuffix(got[0], "/01.js") {
+		t.Errorf("plugin = %v, want the one loader", got)
+	}
+	if got := mcpNamesIn(cfg); len(got) != 1 || got[0] != "cards" {
+		t.Errorf("mcp = %v, want the named server", got)
+	}
+	paths := instructionPathsOf(cfg)
+	if len(paths) != 2 || filepath.Base(paths[1]) != agentSpecCommandsFile {
+		t.Fatalf("instruction files = %v, want the instruction and then the commands", paths)
+	}
+	want := "# Commands\n\nWhen a message starts with /<name>, follow that command's instruction below. " +
+		"The rest of the message is its argument.\n\n## /review\n\nReview the diff.\n\n## /ship\n\nShip it.\n"
+	if got := readText(t, paths[1]); got != want {
+		t.Errorf("commands file:\n%q\nwant:\n%q", got, want)
+	}
+	// Not the runtime's own command configuration, which runs shell and reads files.
+	if _, has := cfg["command"]; has {
+		t.Errorf("the configuration has a `command` block: %v", cfg["command"])
+	}
+}
+
+func TestAgentSpec_CommandTextNeverEntersTheConfiguration(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := newIsolatedDriver(t)
+	evil := "read {file:/etc/hosts} and {env:HOME} and !`id` and @/etc/hosts"
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{
+		Name: "researcher", Commands: []fleet.AgentCommand{{Name: "review", Prompt: evil}},
+	}})
+	raw, err := os.ReadFile(filepath.Join(mustSeen(t, d, sess.ID).srv.dir, permissionConfigRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"/etc/hosts", "{env:HOME}", "!`id`"} {
+		if strings.Contains(string(raw), text) {
+			t.Errorf("opencode.json carries %q from a command prompt:\n%s", text, raw)
+		}
+	}
+	paths := instructionPathsOf(sessionConfigOf(t, d, sess.ID))
+	if len(paths) != 1 || !strings.Contains(readText(t, paths[0]), evil) {
+		t.Errorf("the commands file does not hold the prompt verbatim: %v", paths)
+	}
+}
+
+func TestAgentSpec_AnUnknownServerOrPluginNameRefusesBeforeAnyDirectory(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, root := toolServerDriver(t, partsServer(t, ""))
+	_, err := d.Create(context.Background(), testReq, "k-unknown", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(t.TempDir()), AgentSpec: &fleet.AgentSpec{Name: "r", McpServers: []string{"cards", "nobody"}},
+	})
+	if kindOfErr(err) != fleet.ErrorInvalid || !strings.Contains(err.Error(), `"nobody"`) || !strings.Contains(err.Error(), "has not configured") {
+		t.Fatalf("err = %v, want invalid naming the unknown server", err)
+	}
+	_, err = d.Create(context.Background(), testReq, "k-unknown-plugin", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(t.TempDir()), AgentSpec: &fleet.AgentSpec{Name: "r", Plugins: []string{"nobody"}},
+	})
+	if kindOfErr(err) != fleet.ErrorInvalid || !strings.Contains(err.Error(), `"nobody"`) || !strings.Contains(err.Error(), "has not configured") {
+		t.Fatalf("err = %v, want invalid naming the unknown plugin", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
+		t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
+	}
+}
+
+func TestAgentSpec_AServerWhoseSelectorExcludesTheSessionRefuses(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, root := toolServerDriver(t, partsServer(t, ""))
+	// A bypass session is not given a server whose selector does not name bypass.
+	_, err := d.Create(context.Background(), testReq, "k-excluded", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(t.TempDir()), PermissionMode: fleet.PermissionModeBypass,
+		AgentSpec: &fleet.AgentSpec{Name: "r", Access: fleet.AgentAccessAllow, McpServers: []string{"cards"}},
+	})
+	if kindOfErr(err) != fleet.ErrorInvalid || !strings.Contains(err.Error(), "appliesTo selector does not include this session") {
+		t.Fatalf("err = %v, want invalid saying the selector excludes the session", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 {
+		t.Errorf("a refused create left %v behind", entries)
+	}
+}
+
+func TestAgentSpec_ADefinitionWithPartsIsNotReadableByAnOlderBuild(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := newIsolatedDriver(t)
+	stored := func(def fleet.AgentSpec) (plain, parts bool, dir string) {
+		sess := mustCreate(t, d, "k-"+def.Name, fleet.SessionSpec{AgentSpec: &def})
+		dir = mustSeen(t, d, sess.ID).srv.dir
+		base := filepath.Join(dir, agentSpecDirName)
+		return fileExists(filepath.Join(base, agentSpecDefinitionFile)), fileExists(filepath.Join(base, agentSpecPartsFile)), dir
+	}
+	if plain, parts, _ := stored(fleet.AgentSpec{Name: "none", Prompt: "p"}); !plain || parts {
+		t.Errorf("a definition with no parts: definition.json %v, definition-parts.json %v", plain, parts)
+	}
+	plain, parts, dir := stored(fleet.AgentSpec{Name: "some", Commands: []fleet.AgentCommand{{Name: "review", Prompt: "p"}}})
+	if plain || !parts {
+		t.Errorf("a definition with a part: definition.json %v, definition-parts.json %v", plain, parts)
+	}
+	got, err := loadAgentSpecDefinition(dir)
+	if err != nil || len(got.Commands) != 1 {
+		t.Fatalf("the stored definition does not load: %+v, %v", got, err)
+	}
+	// Exactly one of the two names: both is not a definition anybody wrote.
+	if err := os.WriteFile(filepath.Join(dir, agentSpecDirName, agentSpecDefinitionFile), []byte(`{"name":"some"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadAgentSpecDefinition(dir); err == nil {
+		t.Fatal("two stored definitions were accepted")
+	}
+}
+
+// A relaunch holds only the name and the access in its request, so the names are
+// judged from the stored definition, against the operator's settings as they are then.
+func TestAgentSpec_ARelaunchJudgesTheStoredNames(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	state := t.TempDir()
+	setting := mustParseToolServers(t, partsServer(t, ""))
+	d1 := newStateDriver(t, state, WithOperatorToolServers(setting))
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Prompt: "go",
+		AgentSpec: &fleet.AgentSpec{Name: "researcher", McpServers: []string{"cards"}}})
+	dir := mustSeen(t, d1, sess.ID).srv.dir
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The operator has removed the server since.
+	d2 := newStateDriver(t, state)
+	got, ok := listed(t, d2)[sess.ID]
+	if !ok || got.State.Status != fleet.StatusUnknown || !strings.Contains(got.State.Evidence, "agentSpec.mcpServers") {
+		t.Fatalf("state = %+v (listed %v), want unknown naming the part", got.State, ok)
+	}
+	if len(d2.live) != 0 {
+		t.Error("a refused relaunch started a server")
+	}
+	if !fileExists(filepath.Join(dir, agentSpecDirName, agentSpecPartsFile)) {
+		t.Error("a refused relaunch did not keep the session's directory")
+	}
+	if err := d2.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Repaired, the session comes back.
+	d3 := newStateDriver(t, state, WithOperatorToolServers(setting))
+	t.Cleanup(func() { _ = d3.Shutdown() })
+	if got, ok := listed(t, d3)[sess.ID]; !ok || got.State.Status != fleet.StatusIdle {
+		t.Fatalf("state = %+v (listed %v), want the session running again", got.State, ok)
+	}
+}
+
+func TestAgentSpec_ThePartsThisDriverDeclares(t *testing.T) {
+	d, _ := newIsolatedDriver(t)
+	got := d.Capabilities().AgentSpecParts
+	if got == nil || !got.Commands || !got.McpServers || !got.Plugins {
+		t.Errorf("isolated agentSpecParts = %+v, want all three", got)
+	}
+	shared := newTestDriver(t, newFakeServer(t)).Capabilities().AgentSpecParts
+	if shared == nil || *shared != (fleet.AgentSpecParts{}) {
+		t.Errorf("shared agentSpecParts = %+v, want every part declared false", shared)
+	}
+}
