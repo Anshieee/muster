@@ -8,7 +8,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,6 +61,11 @@ import (
 //     is cleared with an empty update, read back, and then runs under its own
 //     agent's rules — including a session whose record came from the 1.x line and
 //     is moved onto 2.x at this relaunch.
+//
+// muster #725 adds one more arm: an ordinary session reads back its OWN saved
+// tool output — a path under the runtime's own data directory — with no ask, while
+// a write to another outside path still parks. See
+// TestV2Wire_ASessionReadsItsOwnSavedOutputWithoutAsking.
 //
 // It is opt-in and skips cleanly, exactly as the probe does:
 //
@@ -685,4 +692,216 @@ func TestV2Wire_A1xSessionRelaunchedOn2xKeepsItsRules(t *testing.T) {
 	if _, err := os.Stat(leak); err == nil {
 		t.Fatalf("after the relaunch, the session's own agent deny did not hold: %s was written", leak)
 	}
+}
+
+// ---- 8. a session reads back its own saved tool output (muster #725) -----------
+
+// v2SavedOutputRe finds the path the runtime names when it saves a tool result too
+// large to show inline ("… saved to <path> …"). The closing quote, space and
+// brackets are excluded so the capture stops at the path, and a trailing sentence
+// mark is trimmed by v2SavedOutputPath. Measured against 2.6.6 (#725).
+var v2SavedOutputRe = regexp.MustCompile(`saved to ([^\s"\\\]]+)`)
+
+// v2SavedOutputPath is the path the runtime saved a tool result to, read out of a
+// session's message list. It fails — naming the messages — when the runtime saved
+// nothing, so a test that needs the saved output is never working with "".
+func v2SavedOutputPath(t *testing.T, msgs []byte) string {
+	t.Helper()
+	m := v2SavedOutputRe.FindSubmatch(msgs)
+	if m == nil {
+		t.Fatalf("the runtime never said it saved the tool result; messages:\n%s", truncate(msgs, 3000))
+	}
+	return strings.TrimRight(string(m[1]), ".,;:")
+}
+
+// v2Peer is the handful of steps a saved-output arm takes, so the same proof runs
+// against a server the test started itself (a *v2Runtime) and one the driver
+// started (a *server) without the test caring which. Each method takes the
+// test whose helper it calls so a failure lands on the right subtest.
+type v2Peer struct {
+	prompt   func(t *testing.T, id, text string)
+	waitIdle func(t *testing.T, id string, limit time.Duration)
+	waitAsk  func(t *testing.T, id, want string, limit time.Duration)
+	messages func(t *testing.T, id string) []byte
+}
+
+// peer is the direct-server form, over the routes the probe uses (2.x: an
+// "action" ask field and an idle marker at the head of the message list).
+func (r *v2Runtime) peer() v2Peer {
+	return v2Peer{
+		prompt: func(t *testing.T, id, text string) {
+			r.must("POST", "/api/session/"+id+"/prompt", map[string]any{"text": text})
+		},
+		waitIdle: func(t *testing.T, id string, limit time.Duration) {
+			t.Helper()
+			deadline := time.Now().Add(limit)
+			for time.Now().Before(deadline) {
+				_, raw, _ := r.call("GET", "/api/session/"+id+"/message", nil)
+				if d, _ := jsonGet(raw, "data").([]any); len(d) > 0 {
+					if m, _ := d[0].(map[string]any); m["type"] == "idle" {
+						return
+					}
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			t.Fatalf("session %s never went idle within %s; log:\n%s", id, limit, readLog(r.log))
+		},
+		waitAsk: func(t *testing.T, id, want string, limit time.Duration) {
+			t.Helper()
+			deadline := time.Now().Add(limit)
+			var seen []string
+			for time.Now().Before(deadline) {
+				_, raw, _ := r.call("GET", "/api/session/"+id+"/permission", nil)
+				asks, _ := jsonGet(raw, "data").([]any)
+				seen = seen[:0]
+				for _, a := range asks {
+					m, _ := a.(map[string]any)
+					action, _ := m["action"].(string)
+					if action == want {
+						return
+					}
+					seen = append(seen, action)
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			t.Fatalf("session %s parked on no %q ask within %s (asks seen: %v)", id, want, limit, seen)
+		},
+		messages: func(t *testing.T, id string) []byte {
+			t.Helper()
+			return r.must("GET", "/api/session/"+id+"/message", nil)
+		},
+	}
+}
+
+// v2ServerPeer is the driver-started form, over the helpers the wire2 launch tests
+// use, so both arms read the same routes the same way.
+func v2ServerPeer(srv *server) v2Peer {
+	return v2Peer{
+		prompt:   func(t *testing.T, id, text string) { v2Prompt2x(t, srv, id, text) },
+		waitIdle: func(t *testing.T, id string, limit time.Duration) { v2WaitIdle2x(t, srv, id, limit) },
+		waitAsk:  func(t *testing.T, id, want string, limit time.Duration) { v2WaitForAsk(t, srv, id, want, limit) },
+		messages: func(t *testing.T, id string) []byte {
+			t.Helper()
+			return v2OK(t, srv, "GET", "/api/session/"+id+"/message", nil)
+		},
+	}
+}
+
+// v2RuntimeOutputAgents is the operator-agents file the driver arm runs: one agent
+// that allows the shell and the file-writing tool and carries NO
+// `external_directory` rule of its own, so the effective outside-directory rules
+// are exactly the ones the driver writes into the session's own config.
+func v2RuntimeOutputAgents(t *testing.T) string {
+	t.Helper()
+	return writeAgentsFile(t, `{"agent":{`+
+		`"armoutput":{"description":"runs the shell and writes, with no outside rule of its own","mode":"all","permission":{"bash":{"*":"allow"},"edit":{"*":"allow"}}}`+
+		`}}`)
+}
+
+// v2ProduceSavedShellOutput runs one command whose output is far past the inline
+// limit, waits for the turn, and returns the path the runtime saved it to. 60000
+// lines is deliberate: a smaller result would be shown inline and no saved output
+// would exist for the read below to park on.
+func v2ProduceSavedShellOutput(t *testing.T, p v2Peer, id string) string {
+	t.Helper()
+	p.prompt(t, id, "TOOL:shell seq 1 60000")
+	p.waitIdle(t, id, 90*time.Second)
+	return v2SavedOutputPath(t, p.messages(t, id))
+}
+
+// v2ReadPrompt is the file-reading tool with its JSON arguments naming the path to
+// read. The 2.6.6 read tool reads `path` (measured in the #725 grade), not
+// `filePath`; a wrong key would make the read a no-op and the test pass without
+// proving anything.
+func v2ReadPrompt(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]string{"path": path})
+	if err != nil {
+		t.Fatalf("marshal the read tool's arguments: %v", err)
+	}
+	return "TOOL:read " + string(raw)
+}
+
+// TestV2Wire_ASessionReadsItsOwnSavedOutputWithoutAsking is muster #725. An
+// ordinary (not pre-approved) 2.x session runs a command whose output is too large
+// to show inline; the runtime saves it under its own data directory and reads it
+// back. That path is outside the session's working directory, so the catch-all ask
+// #709 writes parks the session on its OWN output.
+//
+//   - The control runs EXACTLY what #709 writes — the catch-all ask and nothing
+//     else — on a server this test starts itself, so no driver is present to add
+//     the #725 allows. The read of the session's own saved output must park: this
+//     is the reported failure, reproduced against the real binary.
+//   - The driver arm creates its session through the driver's OWN Create, so the
+//     session config carries the fix (the `*`=ask, then an allow for each of the
+//     runtime's own tool-output directories). The read of the session's own saved
+//     output must go idle with the content returned and no ask — and a write to a
+//     path outside both the working directory and the runtime's data directory must
+//     STILL park on the ask, so the narrowing is exactly the runtime's own output
+//     and not the outside directory at large.
+func TestV2Wire_ASessionReadsItsOwnSavedOutputWithoutAsking(t *testing.T) {
+	bin := requireV2Probe(t)
+	stub := newV2Stub(t)
+
+	t.Run("709-as-shipped-parks", func(t *testing.T) {
+		rt := startV2(t, stub, v2Opts{
+			bin: bin,
+			// OPENCODE_DISABLE_FILEWATCHER keeps the start from freezing (ADR 575).
+			env: map[string]string{"OPENCODE_DISABLE_FILEWATCHER": "1"},
+			// The rule #709 writes on the 2.x wire, and nothing after it.
+			config: map[string]any{"permission": map[string]any{"external_directory": map[string]any{"*": "ask"}}},
+		})
+		if _, ok := rt.ready(60 * time.Second); !ok {
+			t.Fatalf("the real 2.6.6 server never became ready; log:\n%s", readLog(rt.log))
+		}
+		p := rt.peer()
+		id := rt.newSession()
+		saved := v2ProduceSavedShellOutput(t, p, id)
+		if !strings.Contains(filepath.ToSlash(saved), "xdg/data/opencode/shell/") {
+			t.Fatalf("the shell result was saved outside the runtime's own shell directory (%s), so this arm would not prove #725", saved)
+		}
+		p.prompt(t, id, v2ReadPrompt(t, saved))
+		p.waitAsk(t, id, "external_directory", 90*time.Second)
+	})
+
+	t.Run("driver-allows-its-own-output", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+		defer cancel()
+
+		d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(v2RuntimeOutputAgents(t)))
+		cwd := t.TempDir()
+		env := v2StubEnv(t, stub, false)
+		env["OPENCODE_DISABLE_FILEWATCHER"] = "1"
+		srv, id := v2DriverCreate(t, ctx, d, "saved-output", fleet.SessionSpec{
+			Cwd:   fleet.AbsolutePath(cwd),
+			Name:  "reads its own saved output",
+			Agent: fleet.AgentId("armoutput"),
+			Env:   env,
+		})
+		defer srv.teardown()
+
+		p := v2ServerPeer(srv)
+		saved := v2ProduceSavedShellOutput(t, p, id)
+		if !strings.Contains(filepath.ToSlash(saved), filepath.ToSlash(filepath.Join("xdg", "data", "opencode", "shell"))+"/") {
+			t.Fatalf("the shell result was saved outside the runtime's own shell directory (%s), so the session config the driver wrote did not govern it", saved)
+		}
+
+		// The read of the session's OWN saved output must not park: it goes idle
+		// and the content comes back. A silent denial would also go idle, so the
+		// content check is what says the read actually ran.
+		p.prompt(t, id, v2ReadPrompt(t, saved))
+		p.waitIdle(t, id, 90*time.Second)
+		if msgs := p.messages(t, id); !strings.Contains(string(msgs), "60000") {
+			t.Fatalf("the read of the session's own saved output returned no content; the session never read its saved output:\n%s", truncate(msgs, 3000))
+		}
+
+		// The narrowing is only the runtime's own output: a write to another path
+		// outside the working directory still parks on the ask and does not happen.
+		outside := filepath.Join(t.TempDir(), "not-ours.txt")
+		p.prompt(t, id, v2WritePrompt(t, outside))
+		p.waitAsk(t, id, "external_directory", 90*time.Second)
+		if _, err := os.Stat(outside); err == nil {
+			t.Fatalf("a write to another outside path happened although it must still park on the ask (%s)", outside)
+		}
+	})
 }

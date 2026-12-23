@@ -138,17 +138,31 @@ start a fresh server created through the driver, 20 starts per arm:
 
 A configured rule holds every time, so only the missing default is at fault. The driver
 therefore writes it: for a 2.x session that is **not** pre-approved, `external_directory`
-`*` = `ask` goes into the session's own configuration, ahead of the read roots (#509) and
-ahead of the readiness marker, so the runtime's last-match-wins order lets a named read root
-still be read and an agent's own `external_directory` rule still override the default. It is
-written only on the 2.x wire; the 1.x configuration is byte-for-byte what it was, which a
-unit test pins. Whether the runtime merges an agent's own rule *after* the session default
+`*` = `ask` goes into the session's own configuration, then an `allow` for each of the
+runtime's own output directories (below, muster #725), then the read roots (#509), then the
+readiness marker, so the runtime's last-match-wins order lets the runtime read its own
+output and a named read root still be read, and an agent's own `external_directory` rule
+still override the default. It is written only on the 2.x wire; the 1.x configuration is
+byte-for-byte what it was, which a unit test pins. Whether the runtime merges an agent's
+own rule *after* the session default
 (so the agent wins, as #697's arms assume) is the fact the gated arms `outside-default-ask`
 and `outside-override-allow` settle on a real 2.6.6. The accept note on #709 — that the 1.x
 default ask ships with `allow` for the runtime's own `tool-output` and temporary directories,
 which a `*` = `ask` from the configuration might win, re-parking a session that reads its own
-saved tool output — is not measured here and is left for a real 2.6.6 run; the driver writes
-no such directory, so if the runtime needs one it has to be added after the `*`.
+saved tool output — is measured on 2.6.6 (muster #725). A shell command whose output is too
+large to show inline is saved under `<dir>/xdg/data/opencode/shell/<hash>/sh_<id>.out`; a read
+of it names a path outside the session's working directory, and under the `*` = `ask` alone the
+read parks on the ask (reproduced against a real 2.6.6). Writing `*` = `ask` and then an
+`allow` for `<dir>/xdg/data/opencode/shell/*` before the readiness marker leaves the read
+unparked while a read of any other outside path still asks. The temporary directory is **not**
+where the runtime puts tool output on this line: a read under `<dir>/tmp` still parks, and the
+runtime itself created only a loader file there. `tool-output` is allow-listed beside `shell`
+because the runtime names it as the other store, but no run exercised it — a large `read`
+produced no saved output, the result stayed inline — so its allow is written but unverified.
+The allow covers the two output directories and **not** the data directory that holds them:
+the session's credentials and its conversation database stay behind the ask, which a unit test
+pins. The gated test `TestV2Wire_ASessionReadsItsOwnSavedOutputWithoutAsking` covers both the
+parking control and the unparked read.
 
 ## 3. The mapping
 

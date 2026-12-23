@@ -245,10 +245,10 @@ func TestWriteSessionConfig_NoBypassWritesNoPermission(t *testing.T) {
 	}
 }
 
-// muster #709: with neither the outside-ask default nor a read root this is the
-// session config the 1.x wire writes, and the 2.x default ask is asked for only on
-// the 2.x wire (launch.go). This pins that asking for the new rule is what adds the
-// entry, so the 1.x file is unchanged.
+// muster #709, #725: with the outside-ask default the session config carries the
+// catch-all ask, then an allow for each of the runtime's own tool-output
+// directories (muster #725), and only then a named read root. This pins that order,
+// which the last-match-wins runtime depends on.
 func TestWriteSessionConfig_OutsideAskDefaultComesBeforeTheReadRoots(t *testing.T) {
 	dir := t.TempDir()
 	err := writeSessionConfig(dir, false, nil, providerPolicy{}, nil, nil,
@@ -261,13 +261,13 @@ func TestWriteSessionConfig_OutsideAskDefaultComesBeforeTheReadRoots(t *testing.
 		t.Fatal(err)
 	}
 	rules := ruleOrder(t, raw)
-	if len(rules) != 2 ||
-		rules[0].pattern != "*" || rules[0].action != "ask" ||
-		rules[1].pattern != "/data/ref/*" || rules[1].action != "allow" {
-		t.Fatalf("external_directory = %+v, want a catch-all ask then /data/ref/* allow", rules)
+	want := append([]externalDirectoryRule{{pattern: "*", action: "ask"}}, runtimeOutputRules(dir)...)
+	want = append(want, externalDirectoryRule{pattern: "/data/ref/*", action: "allow"})
+	if !rulesEqual(rules, want) {
+		t.Fatalf("external_directory = %+v, want %+v", rules, want)
 	}
-	// Last match wins: the named read root is read without an ask, and every other
-	// outside path still parks on the ask.
+	// Last match wins: the named read root and the runtime's own output is used
+	// without an ask, and every other outside path still parks on the ask.
 	if got := evaluate(rules, askFor("/data/ref/spec.md", false)); got != "allow" {
 		t.Errorf("a named read root was %s, want allow", got)
 	}
@@ -277,7 +277,8 @@ func TestWriteSessionConfig_OutsideAskDefaultComesBeforeTheReadRoots(t *testing.
 }
 
 // The default ask does not depend on a read root: a 2.x session with no read roots
-// and no sandbox plan still asks before it writes outside its directory.
+// and no sandbox plan still asks before it writes outside its directory, and still
+// allows the runtime's own tool-output directories.
 func TestWriteSessionConfig_OutsideAskDefaultIsWrittenWithNoReadRoots(t *testing.T) {
 	dir := t.TempDir()
 	if err := writeSessionConfig(dir, false, nil, providerPolicy{}, nil, nil, withOutsideAskDefault()); err != nil {
@@ -288,12 +289,78 @@ func TestWriteSessionConfig_OutsideAskDefaultIsWrittenWithNoReadRoots(t *testing
 		t.Fatal(err)
 	}
 	rules := ruleOrder(t, raw)
-	if len(rules) != 1 || rules[0].pattern != "*" || rules[0].action != "ask" {
-		t.Fatalf("external_directory = %+v, want a single catch-all ask", rules)
+	want := append([]externalDirectoryRule{{pattern: "*", action: "ask"}}, runtimeOutputRules(dir)...)
+	if !rulesEqual(rules, want) {
+		t.Fatalf("external_directory = %+v, want %+v", rules, want)
 	}
 	if got := evaluate(rules, askFor("/etc/hosts", false)); got != "ask" {
 		t.Errorf("a path outside the working directory was %s, want ask", got)
 	}
+}
+
+// muster #725: the allow is exactly the runtime's own tool-output directories and
+// not the data directory above them, which also holds the session's credentials and
+// its conversation database. Reading back a saved tool result must not park, and the
+// credentials and the database must still ask.
+func TestWriteSessionConfig_RuntimeOutputIsAllowedButTheDataDirectoryStaysClosed(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeSessionConfig(dir, false, nil, providerPolicy{}, nil, nil, withOutsideAskDefault()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := ruleOrder(t, raw)
+
+	data := filepath.Join(dir, runtimeDataRel)
+	for _, name := range []string{"shell", "tool-output"} {
+		saved := filepath.Join(data, name, "abc", "out.txt")
+		if got := evaluate(rules, askFor(saved, false)); got != "allow" {
+			t.Errorf("the runtime's own saved output under %s was %s, want allow: the session would park on its own result", name, got)
+		}
+	}
+	// The two are separate rules, not one wide allow of the data directory: a file
+	// directly under it and its known private files still ask.
+	for name, path := range map[string]string{
+		"the conversation database":                     filepath.Join(data, "opencode.db"),
+		"the credentials":                               filepath.Join(data, "auth.json"),
+		"a directory of its own beside the output dirs": filepath.Join(data, "storage", "x"),
+		"the data directory itself":                     filepath.Join(data, "opencode.json"),
+	} {
+		if got := evaluate(rules, askFor(path, false)); got != "ask" {
+			t.Errorf("%s (%s) was %s, want ask: the data directory is not opened, only the two output directories", name, path, got)
+		}
+	}
+	// The session's own temporary directory is not the runtime's output home on the
+	// 2.x line (muster #725, docs/adr/575): no rule names it, so a path under it asks.
+	if got := evaluate(rules, askFor(filepath.Join(dir, "tmp", "scratch.txt"), false)); got != "ask" {
+		t.Errorf("a path under the session's tmp dir was %s, want ask: the runtime's tool output moved out of tmp", got)
+	}
+}
+
+// runtimeOutputRules is the allows writeSessionConfig writes for the runtime's own
+// tool-output directories under dir, in order.
+func runtimeOutputRules(dir string) []externalDirectoryRule {
+	var out []externalDirectoryRule
+	for _, sub := range runtimeOutputSubdirs {
+		out = append(out, externalDirectoryRule{
+			pattern: filepath.Join(dir, runtimeDataRel, sub) + "/*", action: "allow",
+		})
+	}
+	return out
+}
+
+func rulesEqual(a, b []externalDirectoryRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // muster #709: the 1.x wire does not ask for the outside-ask default, so a session
