@@ -213,6 +213,13 @@ type server struct {
 	// Empty on the 1.x line, which has no configuration window to close, and on a
 	// shared server. Read by afterStart.
 	wireToken string
+	// warmupSpent is set once a 2.x catalogue read has waited out
+	// wire2WarmupSettle on this server and still did not find a configured,
+	// non-denied provider listed by a route (muster #710). A policy entry the
+	// driver could not read denies nothing, so such a provider can leave the
+	// routes permanently short; the wait is paid once, then every later read
+	// returns after one read rather than 3 s again. Zero value false.
+	warmupSpent atomic.Bool
 	// password is this server's own credential. Generated per process, held
 	// only in memory, and handed to the child through its environment — never
 	// argv, never a file this driver writes (the provider ruling on #55).

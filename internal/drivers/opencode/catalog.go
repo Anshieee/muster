@@ -592,8 +592,8 @@ func (d *Driver) checkProviders(ctx context.Context, srv *server, model, effort 
 // named, keyed by "provider/model".
 //
 // An empty effort is no pin. A model absent from efforts is one the read
-// carried no effort names for — a 2.x read, or one this driver could not parse
-// down to the variants — so nothing is refused: absence of evidence is not
+// carried no effort names for — one this driver could not parse down to the
+// variants — so nothing is refused: absence of evidence is not
 // evidence of absence (§5.7), and the create carries the effort and reports the
 // pin unresolved, exactly as it does for a model it could not judge. A model
 // present with an empty list is one the runtime listed and named no effort for,

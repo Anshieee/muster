@@ -656,6 +656,197 @@ func TestWire2Config_GivesUpWarmingAtTheWindow(t *testing.T) {
 	}
 }
 
+// muster #710: a configured provider the configuration's own `policies` deny is
+// never listed by a route on 2.6.6, so waiting for it would always run to the
+// window — every create, with or without an effort pinned. A direct `deny` of
+// the provider is a decision not to wait: the read must return at once.
+func TestWire2Config_DeniedProviderIsNotWaitedFor(t *testing.T) {
+	old := wire2WarmupSettle
+	wire2WarmupSettle = 300 * time.Millisecond
+	t.Cleanup(func() { wire2WarmupSettle = old })
+
+	var mu sync.Mutex
+	providerReads := 0
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			// The service's own file first (highest precedence), then the inline
+			// configuration that defines the provider.
+			w.Write([]byte(`{"data":[` +
+				`{"type":"document","info":{"policies":[{"action":"provider.use","effect":"deny","resource":"stub"}]}},` +
+				`{"type":"document","info":{"providers":{"stub":{"models":{"m":{}}}}}}]}`))
+		case "/api/provider":
+			mu.Lock()
+			providerReads++
+			mu.Unlock()
+			w.Write([]byte(`{"data":[{"id":"opencode"}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	start := time.Now()
+	ans := catalogAnswerFor(t, d, srv)
+	elapsed := time.Since(start)
+	if !wire2Has(ans.ids, "stub/m") {
+		t.Fatalf("ids = %v, want the configured stub/m from the document", ans.ids)
+	}
+	if elapsed >= wire2WarmupSettle {
+		t.Errorf("the read took %s, want no wait for a denied provider (window %s)", elapsed, wire2WarmupSettle)
+	}
+	mu.Lock()
+	reads := providerReads
+	mu.Unlock()
+	if reads != 1 {
+		t.Errorf("the provider route was read %d time(s), want 1: a denied provider is never listed, so nothing waits", reads)
+	}
+}
+
+// muster #710: an allow list is written as "deny everything, then allow these",
+// so a provider the configuration defines but does not allow is denied by the
+// `deny *` and must not be waited for either.
+func TestWire2Config_DeniedByWildcardIsNotWaitedFor(t *testing.T) {
+	old := wire2WarmupSettle
+	wire2WarmupSettle = 300 * time.Millisecond
+	t.Cleanup(func() { wire2WarmupSettle = old })
+
+	var mu sync.Mutex
+	providerReads := 0
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[` +
+				`{"type":"document","info":{"policies":[{"action":"provider.use","effect":"deny","resource":"*"},{"action":"provider.use","effect":"allow","resource":"other"}]}},` +
+				`{"type":"document","info":{"providers":{"stub":{"models":{"m":{}}}}}}]}`))
+		case "/api/provider":
+			mu.Lock()
+			providerReads++
+			mu.Unlock()
+			w.Write([]byte(`{"data":[{"id":"opencode"}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	start := time.Now()
+	_ = catalogAnswerFor(t, d, srv)
+	elapsed := time.Since(start)
+	if elapsed >= wire2WarmupSettle {
+		t.Errorf("the read took %s, want no wait for a provider denied by `*` (window %s)", elapsed, wire2WarmupSettle)
+	}
+	mu.Lock()
+	reads := providerReads
+	mu.Unlock()
+	if reads != 1 {
+		t.Errorf("the provider route was read %d time(s), want 1: `deny *` denies stub, so nothing waits", reads)
+	}
+}
+
+// muster #710: an ALLOWED provider that is merely late is still waited for —
+// that is what fixed the unstable "none declared" rows. The policy allows it and
+// the routes name it on the second read, so the settled set must be read.
+func TestWire2Config_AllowedLateProviderIsStillWaitedFor(t *testing.T) {
+	old := wire2WarmupSettle
+	wire2WarmupSettle = time.Second
+	t.Cleanup(func() { wire2WarmupSettle = old })
+
+	var mu sync.Mutex
+	providerReads := 0
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[` +
+				`{"type":"document","info":{"policies":[{"action":"provider.use","effect":"deny","resource":"*"},{"action":"provider.use","effect":"allow","resource":"stub"}]}},` +
+				`{"type":"document","info":{"providers":{"stub":{"models":{"m":{"variants":[{"id":"high","settings":{"reasoningEffort":"high"}}]}}}}}}]}`))
+		case "/api/provider":
+			mu.Lock()
+			providerReads++
+			warm := providerReads == 1
+			mu.Unlock()
+			if warm {
+				w.Write([]byte(`{"data":[{"id":"opencode"}]}`))
+				return
+			}
+			w.Write([]byte(`{"data":[{"id":"stub"}]}`))
+		case "/api/model":
+			mu.Lock()
+			warm := providerReads == 1
+			mu.Unlock()
+			if warm {
+				w.Write([]byte(`{"data":[{"providerID":"opencode","id":"big-pickle"}]}`))
+				return
+			}
+			w.Write([]byte(`{"data":[{"providerID":"stub","id":"m","variants":[{"id":"high","settings":{"reasoningEffort":"high"}}]}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if got := strings.Join(ans.efforts["stub/m"], ","); got != "high" {
+		t.Fatalf("efforts[stub/m] = %q, want the settled high; the allowed provider was not waited for", got)
+	}
+	mu.Lock()
+	reads := providerReads
+	mu.Unlock()
+	if reads < 2 {
+		t.Errorf("the provider route was read %d time(s), want the read repeated until it named the allowed provider", reads)
+	}
+}
+
+// muster #710: a policy entry the driver cannot read denies nothing, so such a
+// provider can leave the routes permanently short and the read waits the window
+// out. That wait is paid at most once per server: a second read on a server
+// whose window is spent returns after one read, not another 3 s.
+func TestWire2Config_SecondReadAfterTheWindowDoesNotWait(t *testing.T) {
+	old := wire2WarmupSettle
+	wire2WarmupSettle = 200 * time.Millisecond
+	t.Cleanup(func() { wire2WarmupSettle = old })
+
+	var mu sync.Mutex
+	providerReads := 0
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			// An effect this driver does not know denies nothing.
+			w.Write([]byte(`{"data":[` +
+				`{"type":"document","info":{"policies":[{"action":"provider.use","effect":"maybe","resource":"stub"}]}},` +
+				`{"type":"document","info":{"providers":{"stub":{"models":{"m":{}}}}}}]}`))
+		case "/api/provider":
+			mu.Lock()
+			providerReads++
+			mu.Unlock()
+			w.Write([]byte(`{"data":[{"id":"opencode"}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	// The first read waits the window out, because the rule denies nothing.
+	start := time.Now()
+	_ = catalogAnswerFor(t, d, srv)
+	if elapsed := time.Since(start); elapsed < wire2WarmupSettle {
+		t.Fatalf("the first read returned in %s, want it to wait the window (%s)", elapsed, wire2WarmupSettle)
+	}
+
+	// The second read does not wait again.
+	mu.Lock()
+	before := providerReads
+	mu.Unlock()
+	start = time.Now()
+	_ = catalogAnswerFor(t, d, srv)
+	elapsed := time.Since(start)
+	mu.Lock()
+	during := providerReads - before
+	mu.Unlock()
+	if elapsed >= wire2WarmupSettle {
+		t.Errorf("the second read took %s, want no wait once the window is spent (window %s)", elapsed, wire2WarmupSettle)
+	}
+	if during != 1 {
+		t.Errorf("the second read read the provider route %d time(s), want 1", during)
+	}
+}
+
 func wire2Has(hay []string, needle string) bool {
 	for _, s := range hay {
 		if s == needle {

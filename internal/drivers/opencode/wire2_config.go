@@ -113,6 +113,15 @@ func wire2LocationRequest(method, path string, body any) (string, any) {
 // hid the configured one). `providers` is unioned across documents; every other
 // key takes the last document that names it.
 //
+// `policies` is the exception, and the one this driver reads back out (muster
+// #710): measured on 2.6.6, the HIGHER-precedence document wins a provider's
+// rule, not the last one, and within one document the LAST matching rule wins
+// (`deny *` then `allow stub` allows stub). So the documents' `policies` are
+// flattened in reverse precedence order — lowest first — which makes a plain
+// last-match-wins read of the flat list agree with the runtime (a denied
+// provider is one no route ever lists, and the catalogue wait must not wait for
+// it). Every other key keeps the last-document-wins merge.
+//
 // The 2.x `model` is an object `{providerID, model}`; the 1.x shape the caller
 // decodes is the `provider/model` string, so it is rewritten here, in the seam.
 // A body that is not such a list is handed back untouched, so the caller reads it
@@ -125,6 +134,9 @@ func wire2ConfigRoute(path string, raw []byte) ([]byte, error) {
 		return body, nil
 	}
 	merged := map[string]json.RawMessage{}
+	// policyDocs holds each document's policies in the list's own precedence
+	// order (highest first); they are flattened reversed at the end.
+	var policyDocs [][]wire2PolicyEntry
 	found := false
 	for _, e := range list {
 		var typ string
@@ -142,8 +154,14 @@ func wire2ConfigRoute(path string, raw []byte) ([]byte, error) {
 			continue
 		}
 		for k, v := range fields {
-			if k == "providers" {
+			switch k {
+			case "providers":
 				merged[k] = wire2MergeProviders(merged[k], v)
+				continue
+			case "policies":
+				if ps := wire2PolicyEntries(v); len(ps) > 0 {
+					policyDocs = append(policyDocs, ps)
+				}
 				continue
 			}
 			merged[k] = v
@@ -151,6 +169,13 @@ func wire2ConfigRoute(path string, raw []byte) ([]byte, error) {
 	}
 	if !found {
 		return []byte("{}"), nil
+	}
+	if len(policyDocs) > 0 {
+		flat := make([]wire2PolicyEntry, 0, len(policyDocs))
+		for i := len(policyDocs) - 1; i >= 0; i-- {
+			flat = append(flat, policyDocs[i]...)
+		}
+		merged["policies"], _ = json.Marshal(flat)
 	}
 	if m, ok := merged["model"]; ok {
 		if s, ok := wire2ModelRef(m); ok {
@@ -418,9 +443,78 @@ func wire2MergeVariantState(a, b wire2VariantState) wire2VariantState {
 }
 
 // wire2ConfigDocument is the subset of a 2.x configuration document's `info`
-// this driver reads: the providers the configuration defines.
+// this driver reads: the providers the configuration defines and the provider
+// rules (`policies`) that say which of them the runtime will use.
 type wire2ConfigDocument struct {
 	Providers json.RawMessage `json:"providers"`
+	// Policies is the flattened policy list wire2ConfigRoute emits (see there):
+	// the documents' rules in evaluation order, so a plain last-match-wins read
+	// is what the runtime does.
+	Policies json.RawMessage `json:"policies"`
+}
+
+// wire2PolicyEntry is one 2.x configuration `policies` entry (muster #710).
+// Measured on 2.6.6, `disabled_providers`, `enabled_providers` and the driver's
+// own provider policy all arrive as `{action:"provider.use", effect, resource}`,
+// where `resource` is a provider id or `*` and `effect` is `allow` or `deny`.
+type wire2PolicyEntry struct {
+	Action   string `json:"action"`
+	Effect   string `json:"effect"`
+	Resource string `json:"resource"`
+}
+
+// wire2PolicyEntries reads a `policies` value as its entries. A value this
+// driver cannot read as such an array yields none: an unreadable rule is not a
+// rule, so it decides nothing (the catalogue wait then falls to the per-server
+// window, which pays at most once — muster #710).
+func wire2PolicyEntries(raw json.RawMessage) []wire2PolicyEntry {
+	if len(raw) == 0 {
+		return nil
+	}
+	var arr []wire2PolicyEntry
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil
+	}
+	return arr
+}
+
+// wire2ConfigPolicies reads the `policies` wire2ConfigRoute flattened into the
+// configuration document (wire2ConfigRoute), in evaluation order. A document
+// that cannot be read yields none, which denies nothing.
+func wire2ConfigPolicies(doc []byte) []wire2PolicyEntry {
+	if len(doc) == 0 {
+		return nil
+	}
+	var d wire2ConfigDocument
+	if err := json.Unmarshal(doc, &d); err != nil {
+		return nil
+	}
+	return wire2PolicyEntries(d.Policies)
+}
+
+// wire2ProviderDenied reports whether the configuration's policies deny using
+// provider, by the runtime's own rule (measured on 2.6.6, muster #710): a
+// `provider.use` entry whose `resource` is the provider or `*` matches, and the
+// LAST match wins (`deny *` then `allow stub` allows stub). An entry this driver
+// cannot read — another `action`, an `effect` it does not know — does not match,
+// so it denies nothing; a provider no entry names is not denied.
+func wire2ProviderDenied(policies []wire2PolicyEntry, provider string) bool {
+	denied := false
+	for _, p := range policies {
+		if p.Action != "provider.use" {
+			continue
+		}
+		if p.Resource != provider && p.Resource != "*" {
+			continue
+		}
+		switch p.Effect {
+		case "deny":
+			denied = true
+		case "allow":
+			denied = false
+		}
+	}
+	return denied
 }
 
 // wire2ConfigProviders reads the `providers` a 2.x configuration document names,
@@ -623,10 +717,18 @@ func wire2String(raw json.RawMessage) (string, bool) {
 // A read taken in that window names the configured provider's models with no
 // variants (or not at all), so a create would judge a pinned effort against a
 // catalog the runtime has not finished building and report it unchecked. So the
-// read is repeated until every provider the configuration document names is
-// listed by a route, or wire2WarmupSettle ends. The last answer is returned
-// either way, so a runtime that never lists a configured provider still gets a
-// create, not a hang.
+// read is repeated until every provider the configuration document names AND
+// does not deny is listed by a route, or wire2WarmupSettle ends. A provider the
+// configuration's own `policies` deny is never listed by 2.6.6, so it is not
+// waited for: waiting on it would always run to the window (muster #710). The
+// last answer is returned either way, so a runtime that never lists a configured
+// provider still gets a create, not a hang.
+//
+// The wait is paid at most once per server: once wire2WarmupSettle has run out
+// on a server whose routes still do not list a configured, non-denied provider,
+// that server is marked (server.warmupSpent) and every later read returns after
+// one read. A policy entry this driver cannot read denies nothing, so it falls
+// to this window — and a window paid once, not on every read.
 func (d *Driver) fetchCatalogWire2(ctx context.Context, srv *server) (catalogAnswer, catalogRead, error) {
 	window := time.NewTimer(wire2WarmupSettle)
 	defer window.Stop()
@@ -634,13 +736,14 @@ func (d *Driver) fetchCatalogWire2(ctx context.Context, srv *server) (catalogAns
 	defer tick.Stop()
 	for {
 		ans, read, warming, err := d.readCatalogWire2(ctx, srv)
-		if err != nil || !warming {
+		if err != nil || !warming || srv.warmupSpent.Load() {
 			return ans, read, err
 		}
 		select {
 		case <-ctx.Done():
 			return ans, read, &driver.StepTimeout{Step: stepCatalog, Err: ctx.Err()}
 		case <-window.C:
+			srv.warmupSpent.Store(true)
 			return ans, read, nil
 		case <-tick.C:
 		}
@@ -651,16 +754,20 @@ func (d *Driver) fetchCatalogWire2(ctx context.Context, srv *server) (catalogAns
 // and model routes are still answering from the model list built into the binary
 // (muster #710). The warm-up is short — measured ~200–300 ms on a driver-started
 // 2.6.6 server — so this is generous enough to cover a loaded host while keeping
-// a create that names a provider the runtime never lists from waiting long. A
-// variable so a test can shorten it.
+// a create that names a provider the runtime never lists from waiting long. It
+// is paid at most once per server (server.warmupSpent), and never for a provider
+// the configuration's `policies` deny, which no route lists. A variable so a
+// test can shorten it.
 var wire2WarmupSettle = 3 * time.Second
 
 // readCatalogWire2 is one read of the three sources fetchCatalogWire2 merges. It
 // also reports warming: true when the configuration document names a provider
-// that neither the provider nor the model route listed — the signature of a
-// server answering from the list built into the binary before its configuration
-// is loaded (muster #384, #710). A read that could not be taken at all reports
-// warming false, so an unreachable server is handed up rather than polled.
+// that neither the provider nor the model route listed AND the configuration's
+// own `policies` do not deny — the signature of a server answering from the list
+// built into the binary before its configuration is loaded (muster #384, #710). A
+// provider the policies deny is never listed, so it does not count as warming. A
+// read that could not be taken at all reports warming false, so an unreachable
+// server is handed up rather than polled.
 func (d *Driver) readCatalogWire2(ctx context.Context, srv *server) (catalogAnswer, catalogRead, bool, error) {
 	providers := wire2ProviderFacts{}
 	unknown := false
@@ -714,12 +821,21 @@ func (d *Driver) readCatalogWire2(ctx context.Context, srv *server) (catalogAnsw
 	}
 
 	ans, read := catalogFromProviders(providers, unknown)
+	// A configured provider the runtime's policy denies is never listed by a
+	// route, so waiting for it would always run to the window (muster #710): the
+	// configuration document's own rules say which those are, and a denied one
+	// is not a warm-up still to finish.
+	policies := wire2ConfigPolicies(doc)
 	warming := false
 	for p := range configured {
-		if _, ok := listed[p]; !ok {
-			warming = true
-			break
+		if _, ok := listed[p]; ok {
+			continue
 		}
+		if wire2ProviderDenied(policies, p) {
+			continue
+		}
+		warming = true
+		break
 	}
 	return ans, read, warming, nil
 }

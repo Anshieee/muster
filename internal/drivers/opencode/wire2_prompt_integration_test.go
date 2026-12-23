@@ -269,6 +269,40 @@ func v2RecEnvVariants(t *testing.T, rec *v2RecModel, variants map[string]any) ma
 	}
 }
 
+// v2RecEnvTwoProviders is v2RecEnvVariants with a SECOND provider configured
+// (both point at the recorder; only `stub` is ever sent a prompt), plus any
+// extra configuration keys such as `disabled_providers` (muster #710). It is the
+// shape that made a create wait the whole warm-up window: the runtime never
+// lists the provider its policy switches off, so a read that waits for "every
+// configured provider" waits for one that will never appear.
+func v2RecEnvTwoProviders(t *testing.T, rec *v2RecModel, extra map[string]any) map[string]string {
+	t.Helper()
+	model := map[string]any{"name": "m", "tool_call": true,
+		"limit": map[string]any{"context": 100000, "output": 4000}}
+	provider := func(name, modelID string, m map[string]any) map[string]any {
+		return map[string]any{
+			"npm": "@ai-sdk/openai-compatible", "name": name,
+			"options": map[string]any{"baseURL": rec.URL + "/v1", "apiKey": "x"},
+			"models":  map[string]any{modelID: m},
+		}
+	}
+	cfg := map[string]any{
+		"provider": map[string]any{
+			"stub":  provider("stub", "m", model),
+			"other": provider("other", "n", map[string]any{"name": "n"}),
+		},
+		"model": "stub/m", "small_model": "stub/m",
+	}
+	for k, v := range extra {
+		cfg[k] = v
+	}
+	raw, _ := json.Marshal(cfg)
+	return map[string]string{
+		"OPENCODE_CONFIG_CONTENT":     string(raw),
+		"OPENCODE_DISABLE_AUTOUPDATE": "1",
+	}
+}
+
 // ---- raw-call helpers over an already-started runtime -------------------------
 
 // v2PromptServer is the raw-call view of a directly-started runtime: the helpers
@@ -774,6 +808,74 @@ func TestV2Wire_EffortReachesTheProvider(t *testing.T) {
 			t.Errorf("the control's later send (no effort pinned) sent reasoning_effort %q to the provider, want none", later.reasoning)
 		}
 	})
+}
+
+// ---- 7. a switched-off provider does not delay the create --------------------
+
+// TestV2Wire_DeniedProviderDoesNotDelayCreate is the rework's two slow rows
+// (muster #710), through the driver's own Create against a REAL 2.6.6: a
+// configuration with two providers, one switched off, used to make every create
+// wait the whole warm-up window (measured 3.95 s / 3.96 s), because the runtime
+// never lists a provider its policy denies and the read waited for it anyway.
+//
+// The assertion is NOT on the total time — a loaded host is slow — but on the
+// catalogue read: it must not have used up the server's warm-up window, which is
+// what happens when a configured, non-denied provider is still missing. The
+// create still has to work, so the opening prompt is waited for too.
+func TestV2Wire_DeniedProviderDoesNotDelayCreate(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	rows := []struct {
+		name string
+		env  func(t *testing.T, rec *v2RecModel) map[string]string
+		opts []Option
+	}{
+		{
+			name: "one provider in disabled_providers",
+			env: func(t *testing.T, rec *v2RecModel) map[string]string {
+				return v2RecEnvTwoProviders(t, rec, map[string]any{"disabled_providers": []string{"other"}})
+			},
+		},
+		{
+			name: "service started with WithProviders(stub)",
+			env:  func(t *testing.T, rec *v2RecModel) map[string]string { return v2RecEnvTwoProviders(t, rec, nil) },
+			opts: []Option{WithProviders([]string{"stub"})},
+		},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			rec := newV2RecModel(t)
+			d, _ := v2LaunchDriver(t, bin, row.opts...)
+			cwd := t.TempDir()
+			spec := fleet.SessionSpec{
+				Cwd:    fleet.AbsolutePath(cwd),
+				Name:   "denied provider does not delay create",
+				Model:  "stub/m",
+				Prompt: "DENIED-PROVIDER",
+				Env:    row.env(t, rec),
+			}
+
+			start := time.Now()
+			sess, err := d.Create(ctx, testReq, "denied-"+row.name, spec)
+			if err != nil {
+				t.Fatalf("Create with one provider switched off: %v", err)
+			}
+			info, ok := d.wasSeen(sess.ID)
+			if !ok {
+				t.Fatalf("session %s is not known to the driver", sess.ID)
+			}
+			if info.srv.warmupSpent.Load() {
+				t.Errorf("the catalogue read used up its window: the create took %s waiting for a switched-off provider", time.Since(start))
+			}
+			v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+			rec.waitFor(t, 60*time.Second, "the opening prompt of a create with a provider switched off", func(r v2RecRequest) bool {
+				return strings.Contains(r.last, "DENIED-PROVIDER")
+			})
+		})
+	}
 }
 
 // ---- what these cover, and what they do not -----------------------------------

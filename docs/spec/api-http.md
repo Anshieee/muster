@@ -368,7 +368,9 @@ server answers from the model list built into the binary right after readiness
 and only picks up the configured provider's models a moment later (within ~10 ms
 of readiness on an idle host, up to ~450 ms under load), so the driver re-reads
 until the routes name the configured provider — before any session exists, not
-once a turn has loaded the provider. A variant whose `settings` is present and
+once a turn has loaded the provider. A provider the configuration's own
+`policies` deny is never listed, so the re-read does not wait for it (and the
+wait is paid at most once per server). A variant whose `settings` is present and
 empty applies nothing, so the driver leaves it out of the values the model is
 said to take (see `docs/adr/575-opencode-2x-wire.md`).
 
