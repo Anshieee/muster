@@ -10,6 +10,29 @@ import (
 	"github.com/futurelastic/muster/internal/service"
 )
 
+// takeBaseline does what has to happen before the first request is accepted and
+// before the service lists this machine's sessions on its own: a reconciling
+// driver reads the baseline it will compare against and holds its records, and
+// the window that refuses changes opens. Only then are stored holds released,
+// because releasing one lists the runtime. It reports whether there is a
+// reconcile to run; without one, holds are released at once.
+func takeBaseline(svc interface {
+	SetReconciling(bool)
+	StartHolds()
+}, localDriver driver.Driver) bool {
+	_, reconciles := localDriver.(interface {
+		Reconcile(context.Context) (tmux.Reconciliation, error)
+	})
+	if reconciles {
+		if b, ok := localDriver.(interface{ BeginReconcile() }); ok {
+			b.BeginReconcile()
+		}
+		svc.SetReconciling(true)
+	}
+	svc.StartHolds()
+	return reconciles
+}
+
 // finishStartup is the part of startup that runs after the listeners are open
 // (muster #508), in the order it always ran: the reconcile (§12), the delivery
 // lanes its result decides, the modules, and the sweep that records sessions that

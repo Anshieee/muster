@@ -4207,6 +4207,11 @@ peer) go first, answered ones before the rest.
 checks, listing only that session's runtime, that the session it was sent to is
 still there: renamed, the hold moves with it; closed or replaced by another
 under the same name, the hold ends `ended`; not verifiable right now, it waits.
+The session's own row, with the start time on record, is verification enough even
+when the rest of the listing could not be read; only a session that is not in the
+listing needs a complete one. The same holds for the session a reply goes to.
+After a restart, no listing is made for this check until the startup reconcile
+has finished.
 With session credentials switched off the check cannot be made, and the text is
 delivered by name without a number.
 

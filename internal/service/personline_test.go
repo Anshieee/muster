@@ -238,6 +238,7 @@ func provenHoldRigOn(t *testing.T, st *state.Store, d *holdSession, keys, pp str
 	if err := svc.RegisterLocalDriver("stub", d); err != nil {
 		t.Fatal(err)
 	}
+	svc.StartHolds()
 	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: []Principal{
 		{Name: "viewer", Token: "viewer-token", Grants: []Grant{GrantSend}},
 		{Name: "auditor", Token: "auditor-token", Grants: []Grant{GrantRead}},

@@ -44,6 +44,19 @@ type chatDriver struct {
 	// hears of it.
 	onSend   func(id string)
 	onRename func()
+
+	// lists counts the listings. partial makes one answer incomplete, as an
+	// unread screen or a slow server does, and unlisted leaves that one row
+	// out of it.
+	lists    atomic.Int64
+	partial  bool
+	unlisted string
+}
+
+func (d *chatDriver) setPartial(partial bool, unlisted string) {
+	d.labelDriver.mu.Lock()
+	defer d.labelDriver.mu.Unlock()
+	d.partial, d.unlisted = partial, unlisted
 }
 
 func (d *chatDriver) Rename(ctx context.Context, req fleet.Request, ref fleet.SessionRef, to string) (fleet.RenameAck, error) {
@@ -102,14 +115,21 @@ func (d *chatDriver) got(id string) []chatSend {
 }
 
 func (d *chatDriver) List(context.Context, fleet.Request, driver.ListFilter) (fleet.Collection[fleet.Session], error) {
+	d.lists.Add(1)
 	d.labelDriver.mu.Lock()
 	defer d.labelDriver.mu.Unlock()
 	var items []fleet.Session
-	for _, s := range d.sessions {
-		items = append(items, s)
+	for id, s := range d.sessions {
+		if !d.partial || id != d.unlisted {
+			items = append(items, s)
+		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
-	return fleet.NewCollection(items, []fleet.SourceStatus{{Machine: d.machine, Status: fleet.SourceOK, ObservedAt: time.Now()}})
+	source := fleet.SourceStatus{Machine: d.machine, Status: fleet.SourceOK, ObservedAt: time.Now()}
+	if d.partial {
+		source.Status, source.Error = fleet.SourceDegraded, "one screen was not captured"
+	}
+	return fleet.NewCollection(items, []fleet.SourceStatus{source})
 }
 
 // put seeds a session, started at its own time.
@@ -141,6 +161,8 @@ type chatMachine struct {
 	mux    atomic.Pointer[http.ServeMux]
 	peer   *chatMachine
 	signer *peerkey.Signer
+	// holdsLater leaves the release loop for the test to start.
+	holdsLater bool
 	// wrap, when set, sits in front of the mux: a test uses it to alter, lose or
 	// record what a peer is sent.
 	wrap atomic.Pointer[func(http.ResponseWriter, *http.Request, http.Handler)]
@@ -191,6 +213,9 @@ func (m *chatMachine) start(t *testing.T) {
 	}
 	if err := svc.RegisterPeerDriver(m.peer.name, remote.New(m.peer.name, m.peer.srv.URL, opts...)); err != nil {
 		t.Fatal(err)
+	}
+	if !m.holdsLater {
+		svc.StartHolds()
 	}
 	m.svc, m.store = svc, store
 	m.mux.Store(NewMux(svc, m.cfg))

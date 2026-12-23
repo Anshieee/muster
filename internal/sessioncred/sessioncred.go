@@ -418,6 +418,29 @@ func (s *Store) Resolve(handle string) (Identity, bool) {
 	return Identity{}, false
 }
 
+// Shows reports whether rows hold the very session a handle names: a row under
+// the record's id with the record's start time. Such a row is proof that the
+// session is open whatever else the listing is missing. A record with no start
+// time is shown by no row.
+func (s *Store) Shows(handle string, rows []fleet.Session) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.recs {
+		if r.File != handle || r.StartedAt == nil {
+			continue
+		}
+		for _, row := range rows {
+			if row.ID == r.ID && row.StartedAt != nil && row.StartedAt.Equal(*r.StartedAt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // HasStartTime reports whether a handle's record holds its session's start time,
 // which is what lets a later listing follow it through a rename made outside this
 // service and end it when another session takes its id. A complete listing fills

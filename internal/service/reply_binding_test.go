@@ -295,3 +295,88 @@ func TestRequest_TheCapDropsTheSameSendersFirst(t *testing.T) {
 		t.Fatalf("records = %d", len(rs.in))
 	}
 }
+
+// A listing that is not complete still proves the session whose own row it has.
+func TestReply_AnIncompleteListingThatHasTheSessionIsEnough(t *testing.T) {
+	setup := func(t *testing.T) (*chatMachine, string) {
+		one, _ := chatPair(t, false)
+		one.manualHolds()
+		alice := one.join(t, "alice")
+		bob := one.join(t, "bob")
+		one.d.setMode("bob", "busy")
+		if a := one.send(t, alice, one, "bob", "ping"); a.Outcome != fleet.OutcomeDeferred {
+			t.Fatalf("send = %+v", a)
+		}
+		one.d.setMode("bob", "")
+		return one, bob
+	}
+
+	t.Run("the row is there", func(t *testing.T) {
+		one, bob := setup(t)
+		one.d.setPartial(true, "")
+		one.svc.releaseHolds()
+		if got := one.d.got("bob"); len(got) != 1 {
+			t.Fatalf("the hold did not go through: %+v", got)
+		}
+		if a := one.replyTool(t, bob, 1, "pong"); a.isError || a.Outcome != fleet.OutcomeQueued {
+			t.Fatalf("reply = %+v", a)
+		}
+	})
+
+	t.Run("the hold's row is missing", func(t *testing.T) {
+		one, _ := setup(t)
+		one.d.setPartial(true, "bob")
+		one.svc.releaseHolds()
+		if got := one.d.got("bob"); len(got) != 0 || !one.svc.holds.openFor("bob") {
+			t.Fatalf("the hold did not wait: %+v", got)
+		}
+		one.d.setPartial(false, "")
+		one.svc.releaseHolds()
+		if got := one.d.got("bob"); len(got) != 1 {
+			t.Fatalf("got = %+v", got)
+		}
+	})
+
+	t.Run("the sender's row is missing", func(t *testing.T) {
+		one, bob := setup(t)
+		one.svc.releaseHolds()
+		one.d.setPartial(true, "alice")
+		if a := one.replyTool(t, bob, 1, "pong"); !a.isError || a.Kind != fleet.ErrorUnreachable {
+			t.Fatalf("reply = %+v", a)
+		}
+	})
+}
+
+func TestHolds_NothingIsListedBeforeTheStartupBaseline(t *testing.T) {
+	one, _ := chatPair(t, false)
+	alice := one.join(t, "alice")
+	one.join(t, "bob")
+	one.d.setMode("bob", "busy")
+	if a := one.send(t, alice, one, "bob", "ping"); a.Outcome != fleet.OutcomeDeferred {
+		t.Fatalf("send = %+v", a)
+	}
+	one.holdsLater = true
+	one.restart(t)
+	before := one.d.lists.Load()
+	one.d.setMode("bob", "")
+
+	running := func() bool {
+		one.svc.holds.mu.Lock()
+		defer one.svc.holds.mu.Unlock()
+		return one.svc.holds.running
+	}
+	// Finishing a restored stranded send wakes the loop on its own.
+	one.svc.kickHolds()
+	if running() {
+		t.Fatal("the release loop started before the baseline")
+	}
+	// The baseline is held and the window open: the loop runs and still waits.
+	one.svc.SetReconciling(true)
+	one.svc.StartHolds()
+	one.svc.releaseHolds()
+	if n := one.d.lists.Load() - before; n != 0 || len(one.d.got("bob")) != 0 {
+		t.Fatalf("%d listings, %d messages before the reconcile finished", n, len(one.d.got("bob")))
+	}
+	one.svc.SetReconciling(false)
+	eventually(t, "the stored hold to arrive", func() bool { return len(one.d.got("bob")) == 1 })
+}

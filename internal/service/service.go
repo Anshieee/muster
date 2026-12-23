@@ -364,9 +364,8 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 		svc.finishHold(h, fleet.HoldReleased, fleet.OutcomeUnknown,
 			"the service stopped while this text was being delivered; it may have reached the session and is not sent again")
 	}
-	if len(svc.holds.recs) > 0 {
-		svc.kickHolds()
-	}
+	// The rest wait for StartHolds.
+	svc.holds.restored = len(svc.holds.recs) > 0
 
 	var seq eventSequence
 	found, err := st.Load("events", &seq)
@@ -879,16 +878,20 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 }
 
 // reconcileRuntime lists one local runtime, which ends or moves the credential
-// records of its sessions that are gone or renamed. It reports whether that
-// listing was complete: only then does it say anything about a session that is
-// not in it. Another runtime that cannot list has no say here.
-func (s *Service) reconcileRuntime(ctx context.Context, req fleet.Request, runtime fleet.RuntimeId, deadline time.Duration) bool {
-	if !s.hasLocalDriver(runtime) {
-		return false
+// records of its sessions that are gone or renamed. It returns the rows it got,
+// and whether the listing was complete: only then does it say anything about a
+// session that is not among them. Another runtime that cannot list has no say
+// here. Nothing is listed, and nothing is known, while the startup reconcile is
+// still running.
+func (s *Service) reconcileRuntime(ctx context.Context, req fleet.Request, runtime fleet.RuntimeId, deadline time.Duration) (rows []fleet.Session, complete bool) {
+	if reconciling, _ := s.Reconciling(); reconciling || !s.hasLocalDriver(runtime) {
+		return nil, false
 	}
-	_, ok, err := s.listNarrowed(ctx, req, runtime, ScopeLocal, driver.ListFilter{}, deadline)
-	reconciling, _ := s.Reconciling()
-	return err == nil && ok && !reconciling
+	col, ok, err := s.listNarrowed(ctx, req, runtime, ScopeLocal, driver.ListFilter{}, deadline)
+	if err != nil {
+		return nil, false
+	}
+	return col.Items(), ok
 }
 
 // hasLocalDriver reports whether runtime has registered; "" asks for any.

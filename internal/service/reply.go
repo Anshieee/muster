@@ -273,8 +273,11 @@ type senderAddress struct {
 // resolveSender turns a handle into the session it names now. It first lists
 // the one runtime that session belongs to, which ends the records of sessions
 // that are gone or replaced, so a name a new session took never receives what
-// was meant for the old one. A listing that could not be completed proves
-// nothing, and is answered retryable rather than "closed".
+// was meant for the old one. The session's own row, with the start time on its
+// record, is proof that it is open even when the listing is not complete: one
+// unread screen elsewhere says nothing about it. Without that row, a listing that
+// could not be completed proves nothing, and is answered retryable rather than
+// "closed".
 func (svc *Service) resolveSender(ctx context.Context, req fleet.Request, handle string, deadline time.Duration) (senderAddress, *fleet.Error) {
 	closed := &fleet.Error{Kind: fleet.ErrorNotFound, Machine: svc.Self(), Reason: fleet.ReasonSenderClosed,
 		Message: "that session has closed: the reply was not delivered to any session"}
@@ -283,12 +286,13 @@ func (svc *Service) resolveSender(ctx context.Context, req fleet.Request, handle
 	if !ok {
 		return senderAddress{}, closed
 	}
-	if !svc.reconcileRuntime(ctx, req, id.Runtime, deadline) {
-		return senderAddress{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: svc.Self(), Retryable: true,
-			Message: "this machine could not verify that the sending session is still open: send the reply again"}
-	}
+	rows, complete := svc.reconcileRuntime(ctx, req, id.Runtime, deadline)
 	if id, ok = creds.Resolve(handle); !ok {
 		return senderAddress{}, closed
+	}
+	if !complete && !creds.Shows(handle, rows) {
+		return senderAddress{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: svc.Self(), Retryable: true,
+			Message: "this machine could not verify that the sending session is still open: send the reply again"}
 	}
 	return senderAddress{Runtime: id.Runtime, ID: id.ID}, nil
 }

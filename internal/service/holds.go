@@ -118,7 +118,10 @@ type holdStore struct {
 	poll    time.Duration
 	running bool
 	closed  bool
-	wake    chan struct{}
+	// restored is set while holds loaded from a previous run wait for
+	// StartHolds: nothing may start the loop before then.
+	restored bool
+	wake     chan struct{}
 	// done is closed when the current holdLoop goroutine returns. Close waits
 	// on it so no state write is still in flight when the caller removes or
 	// reopens the state directory.
@@ -470,7 +473,7 @@ func (hs *holdStore) cancel(id string) (rec holdRecord, found, busy bool) {
 func (s *Service) kickHolds() {
 	hs := s.holds
 	hs.mu.Lock()
-	if hs.closed {
+	if hs.closed || hs.restored {
 		hs.mu.Unlock()
 		return
 	}
@@ -486,6 +489,22 @@ func (s *Service) kickHolds() {
 	hs.done = make(chan struct{})
 	hs.mu.Unlock()
 	go s.holdLoop()
+}
+
+// StartHolds starts releasing the holds a previous run stored. Until it is
+// called nothing releases them, whatever else wakes the loop: a release lists
+// the runtime, and a listing made before the startup reconcile has its baseline
+// records the live set over what the reconcile has to compare against (muster
+// #547). So the caller says when, once that baseline is held and the window is
+// open (SetReconciling).
+func (s *Service) StartHolds() {
+	s.holds.mu.Lock()
+	s.holds.restored = false
+	stored := len(s.holds.recs)
+	s.holds.mu.Unlock()
+	if stored > 0 {
+		s.kickHolds()
+	}
 }
 
 // stopHolds ends the release loop and waits for it to return, so Close is a
@@ -580,9 +599,8 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 	machine := s.self
 	ctx := context.Background()
 	req := fleet.Request{Caller: fleet.Caller{Principal: h.Principal}}
-	// The loop starts with the stored holds, before anything has registered. Wait
-	// for the runtime: until then its sessions cannot be read, and the credential
-	// store may not be attached yet, which is not the same as switched off.
+	// A runtime can register late, when it is retried in the background. Until it
+	// has, its sessions cannot be read.
 	if !s.hasLocalDriver(h.Runtime) {
 		return false
 	}
