@@ -11,11 +11,12 @@ import (
 	"time"
 )
 
-// muster #667: the runtime.opencode.version row reads the version `opencode
-// --version` reports and judges it against the one range the driver supports.
-// The version text is handed in, never the machine's own binary; the range
+// muster #667, #704: the runtime.opencode.version row reads the version
+// `opencode --version` reports and judges it against the supported set the driver
+// names. The version text is handed in, never the machine's own binary; the set
 // comes from the driver (opencode.JudgeRuntimeVersion), so this row and the
-// running service cannot disagree.
+// running service cannot disagree. muster #704 admits exactly 2.6.6, so the row
+// passes for it and still fails for its neighbours on the 2.x line.
 func TestCheckOpencodeVersion(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -36,7 +37,8 @@ func TestCheckOpencodeVersion(t *testing.T) {
 		{"not enabled is left to the runtime row", false, exe, say("fake-opencode 1.19.6", nil), statusSkip, "not enabled"},
 		{"no opencode to ask is left to the runtime row", true, missing, say("fake-opencode 1.19.6", nil), statusSkip, "runtime.opencode row"},
 		{"a supported version passes", true, exe, say("fake-opencode 1.19.6", nil), statusPass, "1.19.6"},
-		{"a 2.x line fails and names both", true, exe, say("fake-opencode 2.6.6", nil), statusFail, "2.6.6"},
+		{"the admitted 2.x build passes", true, exe, say("fake-opencode 2.6.6", nil), statusPass, "2.6.6"},
+		{"a 2.x line outside the set fails and names the set", true, exe, say("fake-opencode 2.6.5", nil), statusFail, "2.6.5"},
 		{"an unparseable line is unknown, not a failure", true, exe, say("stand-in 1.0", nil), statusUnknown, "not recognised"},
 		{"a binary that will not answer is unknown", true, exe, say("", errors.New("exit status 1")), statusUnknown, "could not run"},
 	} {
@@ -55,9 +57,9 @@ func TestCheckOpencodeVersion(t *testing.T) {
 				t.Errorf("summary = %q, want it to contain %q", row.Summary, tc.summary)
 			}
 			if tc.want == statusFail {
-				for _, want := range []string{"1.19.4", "2.0.0"} {
+				for _, want := range []string{"1.19.4", "2.0.0", "2.6.6"} {
 					if !strings.Contains(row.Summary, want) {
-						t.Errorf("a failure must name the range; summary = %q, want %q", row.Summary, want)
+						t.Errorf("a failure must name the supported set; summary = %q, want %q", row.Summary, want)
 					}
 				}
 				if strings.Contains(row.Summary, exe) || strings.Contains(row.Detail, exe) {
@@ -97,13 +99,13 @@ func TestDoctorRunsTheOpencodeVersionRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := doctorOpencodeVersion
-	doctorOpencodeVersion = func(context.Context, string) (string, error) { return "fake-opencode 2.6.6", nil }
+	doctorOpencodeVersion = func(context.Context, string) (string, error) { return "fake-opencode 2.6.5", nil }
 	defer func() { doctorOpencodeVersion = old }()
 
 	vars := map[string]string{"FLEET_RUNTIME_OPENCODE": "1", "FLEET_OPENCODE_BIN": exe, "FLEET_STATE_DIR": t.TempDir()}
 	rows := runChecks(context.Background(), testDoctorEnv(vars))
 	if r := rowByID(t, rows, "runtime.opencode.version"); r.Status != statusFail {
-		t.Fatalf("2.6.6: status = %s, want fail", r.Status)
+		t.Fatalf("2.6.5: status = %s, want fail", r.Status)
 	}
 
 	env := testDoctorEnv(vars)

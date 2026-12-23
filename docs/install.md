@@ -832,11 +832,15 @@ Three places say what is actually in force:
 
 ### Which opencode runtime version to install
 
-The supported runtime is **opencode 1.19.6**, the version the gated integration
-test (`FLEET_OPENCODE_INTEGRATION=1`) is run against. The minimum is the first
-1.19.x release built on Bun 1.4.2 or later (1.19.4, by the upstream release notes;
-1.19.6 embeds Bun 1.4.4, read from its official builds). Releases of the 1.18 line
-are built on an older Bun and are not supported for long-lived sessions.
+The supported runtimes are **opencode 1.19.6** and **opencode 2.6.6**, one per
+line, the versions the gated integration test (`FLEET_OPENCODE_INTEGRATION=1`)
+is run against (muster #704). On the 1.x line the minimum is the first 1.19.x
+release built on Bun 1.4.2 or later (1.19.4, by the upstream release notes;
+1.19.6 embeds Bun 1.4.4, read from its official builds); releases of the 1.18
+line are built on an older Bun and are not supported for long-lived sessions. On
+the 2.x line exactly one build, 2.6.6, is supported: a 2.x version nobody measured
+must not ride in on a neighbour's evidence, so 2.6.6 is an exact version and not
+the head of a range (ADR 575).
 
 Why the floor is a Bun version and not a feature: on the older Bun, a `node:http`
 response never emits `close` when its client drops. The runtime frees an event
@@ -845,20 +849,27 @@ restart, a network cut) leaves a stream that never ends, and its per-subscriber
 queue grows without bound until the process is restarted. Those streams add up to
 the resident-memory growth of a long session. Bun 1.4 also fixed allocator
 retention after very large strings. Any runtime built on Bun 1.4.2 or later has
-both fixes; the 2.x line adds a bounded per-subscriber queue and is the target
-after 1.19.6 (muster #561).
+both fixes; the 2.x line adds a bounded per-subscriber queue and is supported
+from 2.6.6 on (muster #561, #704).
 
-The driver **enforces** that range since muster #667: a runtime below 1.19.4 or on
-the 2.x line is refused by name. `GET /v1/runtimes` lists it as `unavailable` with
-cause `unsupported-version` and a reason naming the version found and the range
-supported, a create or revive on it is refused before any side effect, and the
-`runtime.opencode.version` row of `muster doctor` shows the same verdict. The
-verdict is keyed to the binary file itself, so replacing it with a supported build
-clears the refusal without a restart, and an already-running engine and its
-adoption are untouched. The one place the range lives is the driver's
+The driver **enforces** that set since muster #667: a runtime below 1.19.4, or on
+the 2.x line other than exactly 2.6.6, is refused by name. `GET /v1/runtimes`
+lists it as `unavailable` with cause `unsupported-version` and a reason naming the
+version found and the set supported, a create or revive on it is refused before
+any side effect, and the `runtime.opencode.version` row of `muster doctor` shows
+the same verdict. The verdict is keyed to the binary file itself, so replacing it
+with a supported build clears the refusal without a restart, and an already-running
+engine and its adoption are untouched. The one place the set lives is the driver's
 `supportedRuntime`; a binary that reports no version this service can read is not
 refused on that account, so a stand-in that does not answer `--version` cleanly is
 never mistaken for an unsupported build.
+
+**Moving a session from the 1.x line to 2.x is one way** (muster #704): a session
+recorded on the 1.x line is relaunched on 2.x the first time the machine's runtime
+is 2.6.6, which is the upgrade this support exists for, but a session recorded on
+the 2.x line is refused on a 1.x runtime and does not move back (its record, and
+the wire it holds, are not read by 1.19.x). Both directions are refused before any
+process exists, and each names the line the record holds and the line installed.
 
 The statements elsewhere in this page that name opencode 1.18 (how an operator
 agent merges with a project agent, how the instruction files combine) were

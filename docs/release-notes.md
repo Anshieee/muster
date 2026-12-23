@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **opencode 2.6.6 is now a supported runtime** (muster #704). The driver admits
+  exactly one build of the 2.x line, **2.6.6**, on the strength of the full gated
+  integration suite run on both lines; every other 2.x build is refused by name,
+  and the 1.x floor is unchanged at 1.19.4. A machine holding 2.6.6 starts its
+  sessions on the 2.x wire, and a session recorded on 1.x is relaunched onto 2.x
+  the first time. **Moving a session to 2.x is one way**: a 2.x session is refused
+  on a 1.x runtime and does not move back. See `docs/install.md` and ADR 575.
+
 - **An opencode prompt-free (`permissionMode: "bypass"`) session no longer needs a `sandbox`**
   (muster #655): a caller whose keys hold `send` may start one unconfined, with no `createPolicy`
   rule required — the grant is the boundary, exactly as on the terminal runtime. Its tools are

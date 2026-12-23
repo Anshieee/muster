@@ -1248,7 +1248,12 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// per-model metadata (ADR 575), so the driver does not claim it there —
 		// an absent input/context on a wire the driver cannot describe would be
 		// indistinguishable from one it never reads.
-		ReportsModelFacts: d.sharedWire != wire2,
+		//
+		// Which wire this driver is on is a fact about the runtime it will run
+		// (muster #704): a driver whose binary is the admitted 2.x build itself
+		// must report false, not the 1.x default. wireForCapabilities reads that
+		// from the gate's last verdict without running the binary.
+		ReportsModelFacts: d.wireForCapabilities() != wire2,
 		// muster #379, declared (never derived): see DriverCapabilities.
 		//
 		// turns: GET …/turns reads the runtime's own message record (#369).
