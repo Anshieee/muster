@@ -654,6 +654,14 @@ with `reason: "agent-spec-unsupported"`, and absent means not declared (an older
 reached). Both local runtimes declare `true` where they can (the terminal runtime needs a state
 directory and its default command builder; opencode not in shared mode).
 
+**`agentSpecParts`** (#631) says which of a definition's optional parts that runtime translates:
+`{"commands": bool, "mcpServers": bool, "plugins": bool}`. A create that uses a part declared `false`
+is `501` with `reason: "agent-spec-unsupported"`, naming the part, before anything is started.
+**Absent means a build that predates the parts**, and such a build does not refuse a part: it ignores
+the field and starts the session without it. So send a part only where it is declared `true`.
+`opencode` (not in shared mode) declares `commands` and `mcpServers`; the terminal runtime declares all
+three `false`; no runtime translates `plugins` yet.
+
 The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
 `keys`). `opencode` declares `readsTurns`, `readsRecord` and `reportsConversation` yes, `respond`
@@ -1637,6 +1645,19 @@ and model the person picks:
   is `true`. Naming a home is the same trust as `sandbox.readPaths`, `sandbox.writePaths` and
   `contextRef`.
 - **`model`** is a hint like `model`, checked where the runtime checks models; send one of the two.
+- **`mcpServers`** (#631) **names** tool servers this machine's operator has configured
+  (`opencode.mcp`, docs/install.md); it cannot define one. A name is a requirement: the session starts
+  only if it is one of the servers the operator's `appliesTo` selector gives it, else `400` saying
+  whether the name is not configured or the selector does not include this session. It grants nothing
+  the selector does not, and a server the selector gives a session is there whether or not it is named.
+  At most 32 names (letters, digits, `-` and `_`, 1 to 64), none twice.
+- **`commands`** (#631) are `{"name": …, "prompt": …}`: text the agent follows when a message starts
+  with `/<name>`; the rest of the message is its argument. The name has the same shape as a server's.
+  The prompts become one instruction file, never the runtime's own command configuration, so nothing in
+  them is expanded or run. **`/<name>` is ordinary input on the opencode runtime**: the leading-slash
+  refusal described elsewhere on this page is the terminal runtime's. At most 32 commands, 64 KiB each;
+  the prompts count toward the definition's 256 KiB.
+- **`plugins`** (#631) names runtime plugins. No runtime translates it yet (`agentSpecParts`).
 - **`access`** is how much the session may do unattended: `ask` (the runtime's ordinary posture),
   `allow` (acts without asking, **unconfined**) or `sandboxed` (acts without asking, inside the
   operating-system sandbox). `allow` and `sandboxed` need `send` on top of `create`. They are lowered

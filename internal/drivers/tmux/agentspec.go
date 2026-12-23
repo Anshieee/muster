@@ -138,8 +138,22 @@ func (d *Driver) checkAgentSpec(spec fleet.SessionSpec) error {
 	if err := a.Validate(); err != nil {
 		return invalid("%s", err.Error())
 	}
+	// muster #631: this runtime translates none of the optional parts.
+	if missing := terminalAgentSpecParts().Missing(*a); len(missing) > 0 {
+		return &fleet.Error{
+			Kind:   fleet.ErrorUnsupported,
+			Reason: fleet.ReasonAgentSpecUnsupported,
+			Message: "create: this driver does not translate " + strings.Join(missing, ", ") +
+				"; send the definition without it (#631)",
+			Machine: d.machine,
+		}
+	}
 	return nil
 }
+
+// terminalAgentSpecParts is what this driver declares about the optional parts of
+// a definition (muster #631): a declared "no" to each.
+func terminalAgentSpecParts() *fleet.AgentSpecParts { return &fleet.AgentSpecParts{} }
 
 // agentSpecPrep is what one create's definition becomes.
 type agentSpecPrep struct {

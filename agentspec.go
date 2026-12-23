@@ -55,6 +55,15 @@ const (
 	// create. An index larger than this is refused, not truncated: a session that
 	// silently read half of its memory index would look informed and not be.
 	AgentKnowledgeMaxIndexBytes = 256 << 10
+	// AgentSpecMaxMCPServers bounds the number of tool servers a definition names
+	// (muster #631).
+	AgentSpecMaxMCPServers = 32
+	// AgentSpecMaxCommands bounds the number of commands a definition carries. Each
+	// command's prompt is bounded like the definition's own prompt and counts toward
+	// AgentSpecMaxTotalBytes.
+	AgentSpecMaxCommands = 32
+	// AgentSpecMaxPlugins bounds the number of plugins a definition names.
+	AgentSpecMaxPlugins = 8
 )
 
 // agentNamePattern is what an agent name may be. It is the intersection of what
@@ -62,6 +71,11 @@ const (
 // command-line value: lower-case letters, digits and hyphens, not starting or
 // ending with a hyphen, and no namespace separator.
 var agentNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$`)
+
+// agentPartNamePattern is what the name of a tool server or a plugin an operator
+// configured may be, so what a definition may name (muster #631). It is the
+// pattern an operator's tool server is held to.
+var agentPartNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // AgentSpec is a portable agent definition a create carries (muster #509).
 //
@@ -89,6 +103,15 @@ var agentNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$`
 // advance — and never starts a session that follows less of the definition than
 // the client sent.
 //
+// # Commands, tool servers and plugins (muster #631)
+//
+// A definition carries the TEXT of its commands, and only the NAMES of its tool
+// servers and plugins. A server or a plugin is something the machine's operator
+// configured; a definition can pick it and can never define one, so sending a
+// definition never gives a caller the power to start a process of its own. A name
+// the operator has not configured, or a server that does not apply to the session,
+// refuses the create.
+//
 // # What it is not
 //
 // It is not secret storage: the text is rendered into files on the machine and
@@ -115,6 +138,25 @@ type AgentSpec struct {
 	// ordinary posture. A machine's operator policy may set or raise it per agent
 	// name, and then wins over this value.
 	Access AgentAccess `json:"access,omitempty"`
+	// McpServers are names of tool servers this machine's operator configured, that
+	// the session must have (muster #631). Naming one adds a requirement and never a
+	// server: which servers a session gets is still the operator's selector.
+	McpServers []string `json:"mcpServers,omitempty"`
+	// Commands are reusable instructions the session can be asked to follow by
+	// sending `/<name>` as ordinary input (muster #631).
+	Commands []AgentCommand `json:"commands,omitempty"`
+	// Plugins are names of plugins this machine's operator allowed, that the session
+	// loads (muster #631).
+	Plugins []string `json:"plugins,omitempty"`
+}
+
+// AgentCommand is one command a definition carries (muster #631).
+type AgentCommand struct {
+	// Name is what a caller types after the slash. Lower-case letters, digits and
+	// hyphens, like an agent name.
+	Name string `json:"name"`
+	// Prompt is the instruction followed when a message starts with `/<name>`.
+	Prompt string `json:"prompt"`
 }
 
 // AgentKnowledge is an agent's memory home, given as absolute paths by the client
@@ -172,8 +214,19 @@ func (a AgentSpec) Validate() error {
 		}
 		total += len(ins)
 	}
+	commandBytes, err := checkAgentCommands(a.Commands)
+	if err != nil {
+		return err
+	}
+	total += commandBytes
 	if total > AgentSpecMaxTotalBytes {
-		return fmt.Errorf("agentSpec description, prompt and instructions total %d bytes; the limit is %d", total, AgentSpecMaxTotalBytes)
+		return fmt.Errorf("agentSpec description, prompt, instructions and command prompts total %d bytes; the limit is %d", total, AgentSpecMaxTotalBytes)
+	}
+	if err := checkAgentPartNames("agentSpec.mcpServers", a.McpServers, AgentSpecMaxMCPServers); err != nil {
+		return err
+	}
+	if err := checkAgentPartNames("agentSpec.plugins", a.Plugins, AgentSpecMaxPlugins); err != nil {
+		return err
 	}
 	if err := checkModelHint(a.Model); err != nil {
 		return err
@@ -206,6 +259,57 @@ func (k AgentKnowledge) validate() error {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("agentSpec.knowledge.index %q must be a file inside agentSpec.knowledge.home %q",
 			string(k.Index), string(k.Home))
+	}
+	return nil
+}
+
+// checkAgentCommands checks a definition's commands and returns the bytes of their
+// prompts, which count toward AgentSpecMaxTotalBytes. A repeated name is refused:
+// commands are a list and not an object precisely so that a repeat is seen.
+func checkAgentCommands(commands []AgentCommand) (int, error) {
+	if len(commands) > AgentSpecMaxCommands {
+		return 0, fmt.Errorf("agentSpec.commands has %d entries; the limit is %d", len(commands), AgentSpecMaxCommands)
+	}
+	total := 0
+	seen := make(map[string]bool, len(commands))
+	for i, c := range commands {
+		field := fmt.Sprintf("agentSpec.commands[%d]", i)
+		if !agentNamePattern.MatchString(c.Name) {
+			return 0, fmt.Errorf("%s.name %q must be 1-%d lower-case letters, digits or hyphens, "+
+				"not starting or ending with a hyphen", field, c.Name, AgentSpecMaxNameLen)
+		}
+		if seen[c.Name] {
+			return 0, fmt.Errorf("%s.name %q is used twice", field, c.Name)
+		}
+		seen[c.Name] = true
+		if strings.TrimSpace(c.Prompt) == "" {
+			return 0, fmt.Errorf("%s.prompt is empty", field)
+		}
+		if len(c.Prompt) > AgentSpecMaxPromptBytes {
+			return 0, fmt.Errorf("%s.prompt is %d bytes; the limit is %d", field, len(c.Prompt), AgentSpecMaxPromptBytes)
+		}
+		if err := checkNoControl(field+".prompt", c.Prompt, true); err != nil {
+			return 0, err
+		}
+		total += len(c.Prompt)
+	}
+	return total, nil
+}
+
+// checkAgentPartNames checks a list of names of operator-configured things.
+func checkAgentPartNames(field string, names []string, limit int) error {
+	if len(names) > limit {
+		return fmt.Errorf("%s has %d entries; the limit is %d", field, len(names), limit)
+	}
+	seen := make(map[string]bool, len(names))
+	for i, n := range names {
+		if !agentPartNamePattern.MatchString(n) {
+			return fmt.Errorf("%s[%d] %q must be 1-64 letters, digits, - or _", field, i, n)
+		}
+		if seen[n] {
+			return fmt.Errorf("%s[%d] %q is named twice", field, i, n)
+		}
+		seen[n] = true
 	}
 	return nil
 }

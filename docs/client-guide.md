@@ -167,6 +167,10 @@ on the host; on a declared `false`, or on a `501` with `reason: "agent-spec-unsu
 naming an agent the runtime already has with `agent`. Absent is *not declared*: do not conclude the
 runtime cannot, and do not send a definition to a peer you have not read it from.
 
+**Before sending a definition's `mcpServers`, `commands` or `plugins` (#631), read `agentSpecParts`**
+and send only a part declared `true`. A build that predates the parts ignores those fields on a create
+and starts the session without them, so here absent means *do not send it*.
+
 **A viewer that lets a person type into a session reads four more**, and they
 behave differently from the booleans above: each is **absent when the runtime did
 not declare it**, and absent is *not* `false`. `readsTurns` (does `…/turns`

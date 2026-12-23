@@ -180,3 +180,82 @@ func TestCreateRefusesWhenThePeerCannotBeAskedWhetherItTranslates(t *testing.T) 
 		t.Fatal("a definition was sent to a peer that could not confirm it translates one")
 	}
 }
+
+// muster #631: a peer that translates definitions and predates a part is never sent
+// a create that uses it: it would answer 201 and start a session without it.
+func TestCreateRefusesAPartThePeerDoesNotDeclare(t *testing.T) {
+	withParts := *defSpec
+	withParts.McpServers = []string{"cards"}
+	withParts.Commands = []fleet.AgentCommand{{Name: "review", Prompt: "review it"}}
+	withParts.Plugins = []string{"guard"}
+
+	rows := []struct {
+		name  string
+		parts *fleet.AgentSpecParts
+		want  []string
+	}{
+		{"an older peer that never heard of the parts", nil, []string{"agentSpec.commands", "agentSpec.mcpServers", "agentSpec.plugins"}},
+		{"a runtime with no plugins", &fleet.AgentSpecParts{Commands: true, McpServers: true}, []string{"agentSpec.plugins"}},
+		{"every part", &fleet.AgentSpecParts{Commands: true, McpServers: true, Plugins: true}, nil},
+	}
+	for _, c := range rows {
+		t.Run(c.name, func(t *testing.T) {
+			var creates atomic.Int32
+			var mu sync.Mutex
+			var body string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/v1/runtimes":
+					_ = json.NewEncoder(w).Encode(peerRuntimesBody(availableRuntime("opencode",
+						fleet.DriverCapabilities{DeadlineMs: 5000, SupportsAgentSpec: tru(), AgentSpecParts: c.parts}, nil)))
+				case r.URL.Path == "/v1/health":
+					_ = json.NewEncoder(w).Encode(map[string]any{"build": fleet.Build{}, "maxInputBytes": 1024})
+				case r.Method == http.MethodPost:
+					creates.Add(1)
+					raw, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					body = string(raw)
+					mu.Unlock()
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(fleet.Session{SessionRef: fleet.SessionRef{Machine: "peerbox", ID: "s1"},
+						State: fleet.ObservedState(fleet.StatusIdle, "fixture", nil)})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			d := New("peerbox", srv.URL)
+			_, err := d.Create(context.Background(), caller, "k1", fleet.SessionSpec{Runtime: "opencode", Cwd: "/work", AgentSpec: &withParts})
+			if c.want == nil {
+				if err != nil || creates.Load() != 1 {
+					t.Fatalf("err = %v, creates = %d; want the create sent", err, creates.Load())
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				for _, field := range []string{`"mcpServers":["cards"]`, `"plugins":["guard"]`, `"commands":[{"name":"review","prompt":"review it"}]`} {
+					if !strings.Contains(body, field) {
+						t.Errorf("the create body lacks %s: %s", field, body)
+					}
+				}
+				return
+			}
+			var fe *fleet.Error
+			if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != fleet.ReasonAgentSpecUnsupported {
+				t.Fatalf("err = %v, want unsupported with reason agent-spec-unsupported", err)
+			}
+			for _, part := range c.want {
+				if !strings.Contains(fe.Message, part) {
+					t.Errorf("the refusal does not name %s: %s", part, fe.Message)
+				}
+			}
+			if creates.Load() != 0 {
+				t.Fatalf("the refused create reached the peer %d time(s)", creates.Load())
+			}
+			// The definition without its parts still goes.
+			if _, err := d.Create(context.Background(), caller, "k2", fleet.SessionSpec{Runtime: "opencode", Cwd: "/work", AgentSpec: defSpec}); err != nil {
+				t.Fatalf("a definition with no parts was refused: %v", err)
+			}
+		})
+	}
+}

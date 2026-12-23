@@ -331,3 +331,30 @@ func TestAgentSpec_ASandboxRequestGainsThePluginDirectoryAndTheHome(t *testing.T
 		t.Errorf("a second grant added the paths again: %+v", again)
 	}
 }
+
+// muster #631: this runtime translates none of a definition's optional parts, says
+// so, and refuses a create that uses one before any session is started.
+func TestAgentSpec_TheOptionalPartsAreDeclaredAbsentAndRefused(t *testing.T) {
+	f := twoSessions()
+	d, _ := specDriver(t, f)
+	got := d.Capabilities().AgentSpecParts
+	if got == nil || *got != (fleet.AgentSpecParts{}) {
+		t.Fatalf("agentSpecParts = %+v, want every part declared false", got)
+	}
+	for name, mutate := range map[string]func(*fleet.AgentSpec){
+		"agentSpec.mcpServers": func(a *fleet.AgentSpec) { a.McpServers = []string{"cards"} },
+		"agentSpec.commands":   func(a *fleet.AgentSpec) { a.Commands = []fleet.AgentCommand{{Name: "r", Prompt: "p"}} },
+		"agentSpec.plugins":    func(a *fleet.AgentSpec) { a.Plugins = []string{"guard"} },
+	} {
+		def := fleet.AgentSpec{Name: "researcher"}
+		mutate(&def)
+		_, err := d.Create(context.Background(), testCaller, "k-"+name, fleet.SessionSpec{Name: "n", Cwd: "/work/x", AgentSpec: &def})
+		var fe *fleet.Error
+		if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != fleet.ReasonAgentSpecUnsupported || !strings.Contains(fe.Message, name) {
+			t.Errorf("%s: err = %v, want agent-spec-unsupported naming it", name, err)
+		}
+	}
+	if newSessionArgv(f) != nil {
+		t.Error("a refused create started a session")
+	}
+}

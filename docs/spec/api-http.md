@@ -219,6 +219,9 @@ GET /v1/runtimes
                                        "readsRecord": true,            did not declare them: NOT DECLARED,
                                        "recordFormat": 1,              never "cannot" (#379, #441, #444);
                                        "supportsAgentSpec": true,      ← absent = NOT DECLARED too (#509)
+                                       "agentSpecParts": { "commands": true,    ← which parts of a definition are
+                                                           "mcpServers": true,     translated; absent = none may be
+                                                           "plugins": false },     used (#631)
                                        "reportsConversation": true,    recordFormat is present exactly when
                                                                        readsRecord is true
                                        "revives": true,             ← POST …/revive can bring back a session a
@@ -1715,7 +1718,9 @@ Idempotency-Key: <caller-supplied, required>
 { "runtime": "...", "cwd": "/abs/path", "agent": "...", "model": "...",
   "agentSpec": {"name": "...", "prompt": "...", "instructions": ["..."],
                 "knowledge": {"index": "/abs/m/MEMORY.md", "home": "/abs/m"},
-                "model": "...", "access": "ask"},   ← instead of `agent` (#509)
+                "model": "...", "access": "ask",    ← instead of `agent` (#509)
+                "mcpServers": ["name"], "plugins": ["name"],        ← names the operator configured (#631)
+                "commands": [{"name": "...", "prompt": "..."}]},
   "effort": "...", "name": "...", "marker": "...", "remoteControl": true,
   "prompt": "...", "contextRef": "/abs/path", "trustCwd": false,
   "env": {"NAME": "value"}, "isolateEnvironment": true, "isolateConfiguration": true,
@@ -2127,6 +2132,15 @@ that runs the session applies its own operator policy to `access` (`createPolicy
 wins) and lowers it onto `permissionMode` and an unattended `posture` — `allow` and `sandboxed` need the
 `send` grant whoever chose them — so a host that cannot enforce the result refuses with the reason
 that field already gives (`posture-unenforceable`) and never weakens it.
+
+**`mcpServers`, `commands` and `plugins`** (muster #631; session-abstraction.md §2.1) are the optional
+parts of a definition. A runtime declares each it translates in `capabilities.agentSpecParts`, and a
+create using a part it does not declare `true` is refused `unsupported`, reason
+`agent-spec-unsupported`, naming the part, before any side effect; a relay to a peer is refused the
+same way and nothing is sent. Server and plugin names refer to what the serving machine's operator
+configured: an unknown one is refused `invalid`, as is a tool server whose selector does not include
+the session. A client calling a build that predates the parts must read `agentSpecParts` first: that
+build ignores the fields and starts a session without them.
 
 **A machine's operator may give `sandbox` a default or require it** (muster #438). The `createPolicy` of
 the machine's configuration (docs/install.md) may carry a `sandbox` rule — `mode` `default` or `required`,

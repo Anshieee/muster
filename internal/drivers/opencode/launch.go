@@ -189,6 +189,14 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	if err != nil {
 		return nil, err
 	}
+	// muster #631: the names are judged here, against the definition this start
+	// read and never against spec.AgentSpec, which at a relaunch holds only the name
+	// and the access. No directory or process exists yet.
+	if agentDef != nil {
+		if err := d.checkNamedToolServers(agentDef.def, toolServers); err != nil {
+			return nil, err
+		}
+	}
 	d.mu.RLock()
 	closed := d.closed
 	d.mu.RUnlock()

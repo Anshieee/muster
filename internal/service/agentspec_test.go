@@ -358,3 +358,65 @@ func TestAgentSpecCreate_ARelayedCreateIsNotLoweredHere(t *testing.T) {
 		}
 	}
 }
+
+// muster #631: each optional part is declared on its own. A runtime that takes a
+// definition and not one of its parts refuses the create naming that part, before
+// the driver is asked for anything.
+func TestAgentSpecCreate_AnUndeclaredPartIsRefusedNamingIt(t *testing.T) {
+	conf, _, _, srv := agentSpecServer(t, nil, nil)
+	parts := map[string]string{
+		"agentSpec.mcpServers": `"mcpServers":["cards"]`,
+		"agentSpec.commands":   `"commands":[{"name":"review","prompt":"review it"}]`,
+		"agentSpec.plugins":    `"plugins":["guard"]`,
+	}
+	i := 0
+	for name, part := range parts {
+		i++
+		code, e, raw := specCreate(t, srv, "k-part-"+string(rune('a'+i)), "confined", specBody+`,`+part+`}`)
+		if code != http.StatusNotImplemented || e.Kind != fleet.ErrorUnsupported || e.Reason != fleet.ReasonAgentSpecUnsupported ||
+			!strings.Contains(e.Message, name) || e.Retryable {
+			t.Errorf("%s: %d %s; want 501 agent-spec-unsupported naming the part", name, code, raw)
+		}
+	}
+	if len(conf.specs) != 0 {
+		t.Fatal("the driver was asked to create after the refusal")
+	}
+}
+
+// partsDriver is a runtime that declares some of the optional parts.
+type partsDriver struct {
+	specDriver
+	parts fleet.AgentSpecParts
+}
+
+func (d *partsDriver) Capabilities() fleet.DriverCapabilities {
+	c := d.specDriver.Capabilities()
+	c.AgentSpecParts = &d.parts
+	return c
+}
+
+// muster #631: a declared part travels to the driver as it was sent.
+func TestAgentSpecCreate_ADeclaredPartReachesTheDriver(t *testing.T) {
+	svc := New("testbox")
+	d := &partsDriver{specDriver: specDriver{confinedDriver{carryDriverImpl{Driver: stub.Driver{DeadlineMs: 1000}}}},
+		parts: fleet.AgentSpecParts{Commands: true, McpServers: true}}
+	if err := svc.RegisterLocalDriver("parts", d); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewMux(svc, Config{Token: testToken, AllowLocalMutations: true}))
+	t.Cleanup(srv.Close)
+
+	code, _, raw := specCreate(t, srv, "k-parts", "parts",
+		specBody+`,"mcpServers":["cards"],"commands":[{"name":"review","prompt":"review it"}]}`)
+	if code != http.StatusCreated {
+		t.Fatalf("%d %s", code, raw)
+	}
+	got := d.specs[0].AgentSpec
+	if got == nil || len(got.McpServers) != 1 || len(got.Commands) != 1 || got.Commands[0].Prompt != "review it" {
+		t.Fatalf("the parts did not reach the driver: %+v", got)
+	}
+	code, e, raw := specCreate(t, srv, "k-parts-2", "parts", specBody+`,"plugins":["guard"]}`)
+	if code != http.StatusNotImplemented || !strings.Contains(e.Message, "agentSpec.plugins") {
+		t.Fatalf("%d %s; want the undeclared part refused", code, raw)
+	}
+}

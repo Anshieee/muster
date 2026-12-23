@@ -1080,6 +1080,12 @@ server, and only here: **a create still cannot** (`mcpConfig` stays refused on t
 runtime, because starting a session that also starts tool servers is a larger
 authority than starting a session).
 
+- **A definition may require one by name** (#631). An `agentSpec.mcpServers` entry does not add a
+  server or widen a selector: the create is refused unless the named server is defined here and its
+  `appliesTo` includes the session. A client sends the same names to every machine, so keep the names
+  you want clients to rely on the same everywhere. A relaunch is judged the same way against the file as
+  it then stands: remove a server and a parked session that names it is listed with the reason until it
+  is put back.
 - **Which sessions get it.** `appliesTo` has the shape of a
   [`sessionEnv`](session-identity.md) entry's (`runtimes`, `agents`, `markers`: a
   session matches when its runtime is listed and it names one of the agents or

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/createpolicy"
@@ -98,6 +99,17 @@ func (s *Service) applyAgentSpec(r *http.Request, machine fleet.MachineId, runti
 			Reason: fleet.ReasonAgentSpecUnsupported,
 			Message: fmt.Sprintf("create: runtime %q cannot translate an agentSpec into its own form; "+
 				"name an agent it already knows with `agent` instead (#509)", string(runtime)),
+			Machine: machine,
+		}
+	}
+	// muster #631: each optional part is declared on its own, and one the runtime
+	// does not declare refuses the create rather than being dropped.
+	if missing := caps.AgentSpecParts.Missing(*spec); len(missing) > 0 {
+		return &fleet.Error{
+			Kind:   fleet.ErrorUnsupported,
+			Reason: fleet.ReasonAgentSpecUnsupported,
+			Message: fmt.Sprintf("create: runtime %q does not translate %s here; send the definition without it (#631)",
+				string(runtime), strings.Join(missing, ", ")),
 			Machine: machine,
 		}
 	}
