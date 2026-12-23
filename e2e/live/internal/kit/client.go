@@ -182,10 +182,14 @@ func (r *Response) AsStatusError() error {
 const ErrorUnauthorized = "unauthorized"
 
 // errorEnvelope is the service's error body, `{"error":{"kind":…,"message":…}}`.
+// `reason` is a stable code that further classifies some kinds (muster #268,
+// #438): it is NOT the message, so a case that reads it must not use the
+// message reader.
 type errorEnvelope struct {
 	Error struct {
 		Kind    string `json:"kind"`
 		Message string `json:"message"`
+		Reason  string `json:"reason"`
 	} `json:"error"`
 }
 
@@ -217,6 +221,19 @@ func ErrorReason(body []byte) string {
 		s = s[:200] + "…"
 	}
 	return s
+}
+
+// ErrorReasonCode reads the error `reason` code out of a body, or "" when the
+// body is not the service's envelope or carries no reason. It is deliberately a
+// different reader from ErrorReason, which returns the human message: a case
+// that wants to tell a `sandbox-required` refusal from any other 400 must read
+// the code, never the sentence.
+func ErrorReasonCode(body []byte) string {
+	var env errorEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		return ""
+	}
+	return env.Error.Reason
 }
 
 // GrantRefusal classifies an answer that could be a refused grant. It returns

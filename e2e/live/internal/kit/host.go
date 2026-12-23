@@ -1,10 +1,12 @@
 package kit
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"runtime"
 	"strings"
 	"time"
@@ -124,6 +126,46 @@ func (h *Host) Exists(path string) (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(string(out)) == "yes", nil
+}
+
+// WriteFile writes data to a file on the host, creating its parent directory
+// first, with the given permission bits. The bytes go over ssh as base64, so a
+// script or a JSON file with quotes, `$`, backticks or a newline survives
+// unmangled; the local path writes the bytes directly.
+func (h *Host) WriteFile(path string, data []byte, perm os.FileMode) error {
+	if !h.Remote() {
+		if err := os.MkdirAll(filepathDir(path), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(path, data, perm)
+	}
+	enc := base64.StdEncoding.EncodeToString(data)
+	script := "mkdir -p " + ShellQuote(filepathDir(path)) +
+		" && printf %s " + ShellQuote(enc) + " | base64 -d > " + ShellQuote(path) +
+		" && chmod " + ShellQuote(fmt.Sprintf("%03o", perm)) + " " + ShellQuote(path)
+	_, err := h.ssh(script)
+	return err
+}
+
+// GitInit makes dir a git repository (the S10 probe runs `git status` in the
+// session directory, which needs one). It is quiet on success.
+func (h *Host) GitInit(dir string) error {
+	if !h.Remote() {
+		cmd := exec.Command("git", "init", "-q", dir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git init: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	_, err := h.ssh("git init -q " + ShellQuote(dir))
+	return err
+}
+
+// filepathDir is the parent directory of a path, in the host's own slash
+// convention. It uses path, not filepath, because the path is always absolute
+// on the host and the harness may be running on another OS.
+func filepathDir(p string) string {
+	return path.Dir(p)
 }
 
 // Fetch requests rawURL over HTTP on the host, outside any sandbox, and reports

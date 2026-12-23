@@ -11,9 +11,12 @@ const (
 	// ModeNone is a cell that does not vary by prompt posture: the lifecycle
 	// cases (L1-L10) are none.
 	ModeNone Mode = "none"
-	// ModeOpen is a posture with prompts allowed.
+	// ModeOpen is a confined session whose network is open: the control that
+	// tells a closed network's effect apart from the sandbox's own. (The name
+	// is the network posture, not a prompt posture.)
 	ModeOpen Mode = "open"
-	// ModeClosed is a posture that refuses prompts.
+	// ModeClosed is a confined session whose network is closed: the column
+	// where a reach out must fail.
 	ModeClosed Mode = "closed"
 	// ModeUnattended is a session allowed to run with nobody watching; it is
 	// the only posture #642 can enforce today, and #643 extends the set.

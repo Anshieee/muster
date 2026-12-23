@@ -452,10 +452,14 @@ func (h *harness) p5() {
 }
 
 // p6 dry-runs each posture the suite uses. `enforceable: false` is reported,
-// not failed; a runtime that can enforce one is remembered for FX1 and for the
-// cross pass. The two memories are kept apart: `postureOK` (unattended only) is
-// what FX1 and the fixture cells consult, while `postureEnforceable` names each
-// posture a runtime accepts, which is what X2's unattended posture needs.
+// not failed; every enumerated row's answer is remembered for the passes that
+// consult it. The two memories are kept apart: `postureOK` (unattended *and*
+// enforceable) is what FX1 and the fixture cells read as truthiness, while
+// `postureEnforceable` records each posture's answer for every row it was read
+// from. A row's presence in `postureEnforceable` therefore distinguishes a
+// known "not enforceable" from a runtime the dry run never named, which is what
+// S14's skip needs; X2 and the sandbox rows read the same map truthily, so
+// storing false changes nothing for them.
 func (h *harness) p6() {
 	for _, p := range kit.Postures {
 		resp, err := h.entry.Post(h.ctx, "/v1/posture/dry-run", map[string]any{"posture": p.Body})
@@ -477,8 +481,8 @@ func (h *harness) p6() {
 			if mid == "" {
 				mid = h.entryID
 			}
+			h.postureEnforceable[key(mid, row.Runtime)+"/"+p.Name] = row.Enforceable
 			if row.Enforceable {
-				h.postureEnforceable[key(mid, row.Runtime)+"/"+p.Name] = true
 				if p.Name == kit.PostureUnattended {
 					h.postureOK[key(mid, row.Runtime)] = true
 				}

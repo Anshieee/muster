@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -34,6 +35,7 @@ const (
 	machineURL   = "_URL"
 	machineSSH   = "_SSH"
 	machineOS    = "_OS"
+	machineADDR  = "_ADDR"
 )
 
 // MachineConfig is the per-machine configuration a run may carry. Every field
@@ -47,6 +49,11 @@ type MachineConfig struct {
 	TokenFile string // the credential for that machine's own service
 	SSH       string // an ssh destination for remote work
 	OS        string // "linux" or "darwin", else empty (asked for where possible)
+	// Addr is the routable host:port a listener on this machine binds, for S6's
+	// cross-machine request. It is set from `MUSTER_E2E_<ID>_ADDR`; when absent
+	// a caller falls back to the host of URL resolved to an IP, and otherwise
+	// the row skips. It is a secret and never reaches the report.
+	Addr string
 }
 
 // Config is everything the harness was told. It is read once and needs no
@@ -157,6 +164,8 @@ func LoadConfig(environ []string, now time.Time) (*Config, error) {
 			mc.SSH = value
 		case machineOS:
 			mc.OS = value
+		case machineADDR:
+			mc.Addr = value
 		}
 		cfg.machines[id] = mc
 	}
@@ -188,7 +197,7 @@ func NormalizeID(id string) string {
 // `_TOKEN_FILE` is not read as `_FILE`.
 func splitMachineKey(key string) (id, suffix string, ok bool) {
 	rest := strings.TrimPrefix(key, envPrefix)
-	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS} {
+	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS, machineADDR} {
 		if strings.HasSuffix(rest, s) {
 			id = strings.TrimSuffix(rest, s)
 			if id != "" {
@@ -210,6 +219,41 @@ func (c *Config) Machine(id string) MachineConfig {
 		mc.Key = NormalizeID(id)
 	}
 	return mc
+}
+
+// SensitiveStrings is every configured string the sanitised Markdown must
+// never carry: the entry URL and token file, and per machine its own URL,
+// listener address, ssh destination, scratch base and token file. Empty
+// values are dropped and the result is sorted, so a caller can hand it to
+// Report.Secrets without worrying about order or blanks. It is deliberately
+// seeded from configuration only; addresses resolved at run time (a listener
+// whose host was looked up) are added by the caller with Report.AddSecret.
+func (c *Config) SensitiveStrings() []string {
+	if c == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	add := func(s string) {
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+	}
+	add(c.URL)
+	add(c.TokenFile)
+	for _, mc := range c.machines {
+		add(mc.URL)
+		add(mc.Addr)
+		add(mc.SSH)
+		add(mc.CWD)
+		add(mc.TokenFile)
+	}
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Model returns the model named for a runtime, if any.

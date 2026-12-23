@@ -36,6 +36,16 @@ type Report struct {
 	Secrets []string `json:"-"`
 }
 
+// AddSecret records one more string the sanitised Markdown must never carry.
+// The configured strings come from Config.SensitiveStrings; this is for what
+// only a run can know, such as a listener address resolved to an IP. An empty
+// string is ignored so a caller need not guard every optional value.
+func (r *Report) AddSecret(s string) {
+	if r != nil && s != "" {
+		r.Secrets = append(r.Secrets, s)
+	}
+}
+
 // MachineReport names one machine and what it reported about itself.
 type MachineReport struct {
 	ID      string `json:"id"`

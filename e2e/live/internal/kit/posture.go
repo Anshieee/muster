@@ -9,13 +9,19 @@ const (
 	// why FX1's unattended session is also the confined cell's starting point.
 	PostureUnattended = "unattended"
 	// PostureConfined is unattended with the network closed: the posture the
-	// sandbox probes S2/S6 run under. `files` is deliberately omitted —
-	// `attendance: unattended` already asks for confinement, and an empty
-	// `files: {}` is not a shape the spec documents.
+	// sandbox probes S2/S6 run under.
 	PostureConfined = "confined"
 	// PostureOpen is unattended with the network open: the control posture,
 	// so a closed network's effect can be told from the sandbox's.
 	PostureOpen = "open"
+	// PostureConfinedOpen confines file access (an empty `files: {}`) with the
+	// network open. It is the posture form of the O column: confinement alone,
+	// told apart from the network by its open network. #643 adds it so a
+	// dry-run can show file confinement is enforceable where closed is not.
+	PostureConfinedOpen = "confined-open"
+	// PostureConfinedClosed confines file access AND closes the network: the
+	// posture form of the C column.
+	PostureConfinedClosed = "confined-closed"
 )
 
 // Posture is one named posture the suite asks the service to lower against
@@ -29,12 +35,18 @@ type Posture struct {
 
 // Postures is what P6 dry-runs. #642 only needed the one posture whose
 // behaviour it exercises (`attendance: unattended`); the cross pass (#645) adds
-// the confined and open variants it uses, so this slice stays the single place
-// that set is named.
+// the confined and open variants it uses, and the sandbox matrix (#643) adds the
+// two `files: {}` forms, so this slice stays the single place that set is named.
+//
+// Every posture names its network, so a machine's sandbox policy cannot change
+// what a dry-run lowered: an unnamed network is the machine's to say, and a
+// P6 row must not depend on that.
 var Postures = []Posture{
 	{Name: PostureUnattended, Body: map[string]any{"attendance": "unattended"}},
 	{Name: PostureConfined, Body: map[string]any{"attendance": "unattended", "network": "closed"}},
 	{Name: PostureOpen, Body: map[string]any{"attendance": "unattended", "network": "open"}},
+	{Name: PostureConfinedOpen, Body: map[string]any{"attendance": "unattended", "network": "open", "files": map[string]any{}}},
+	{Name: PostureConfinedClosed, Body: map[string]any{"attendance": "unattended", "network": "closed", "files": map[string]any{}}},
 }
 
 // PostureByName returns the named posture's body, for a case that wants one by
