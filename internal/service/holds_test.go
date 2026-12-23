@@ -24,10 +24,14 @@ import (
 // refuses it. Once it is clear the text is delivered.
 type holdSession struct {
 	stub.Driver
-	mu        sync.Mutex
-	unsent    bool
-	gone      bool
-	delivered []string
+	mu     sync.Mutex
+	unsent bool
+	gone   bool
+	// hardRefusal makes Send refuse once unsent is false, WITHOUT
+	// ClearsByItself: a cause the release cannot fix, so the hold ends
+	// refused rather than staying open (muster #683's non-accepted endings).
+	hardRefusal bool
+	delivered   []string
 	// deliveredOpts is the SendOptions of each delivery, in the same order as
 	// delivered. Unlike opts it excludes the refusals the composer returned
 	// while the hold waited, so a test can read the options a release actually
@@ -44,6 +48,9 @@ func (d *holdSession) Send(_ context.Context, _ fleet.Request, _ fleet.SessionRe
 	d.opts = append(d.opts, opts)
 	if d.unsent {
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: "composer holds unsent input"}.Clearing(), nil
+	}
+	if d.hardRefusal {
+		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: "the composer will not take it"}, nil
 	}
 	d.delivered = append(d.delivered, text)
 	d.deliveredOpts = append(d.deliveredOpts, opts)
@@ -80,6 +87,12 @@ func (d *holdSession) State(context.Context, fleet.Request, fleet.SessionRef) (f
 func (d *holdSession) setUnsent(v bool) {
 	d.mu.Lock()
 	d.unsent = v
+	d.mu.Unlock()
+}
+
+func (d *holdSession) setHardRefusal(v bool) {
+	d.mu.Lock()
+	d.hardRefusal = v
 	d.mu.Unlock()
 }
 
@@ -425,6 +438,135 @@ func TestDeferred_AHoldExpiresAndEndsWithTheSession(t *testing.T) {
 	if got := d.got(); len(got) != 0 {
 		t.Fatalf("delivered %v for holds that ended", got)
 	}
+}
+
+// Acceptance (muster #683, Done-when): `done` set while a hold is open is
+// cleared when the hold is LATER released with an accepted outcome, and exactly
+// one session.labels event announces it — carrying the record's own start time,
+// not the nil the input handler passes in.
+func TestDone_AReleasedHoldClearsIt(t *testing.T) {
+	d := &holdSession{Driver: stub.Driver{DeadlineMs: 500}, unsent: true}
+	svc, srv := holdsRig(t, nil, d)
+	started := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+
+	if r := receiptOf(t, postInput(t, srv, "agent-token", nil, map[string]any{"text": "held work"})); r.Outcome != fleet.OutcomeDeferred {
+		t.Fatalf("send = %+v, want deferred", r)
+	}
+	// `done` arrives while the hold waits — the #609 gap: the release, not the
+	// arrival, is the accepted input.
+	svc.labels.setIfAbsent("stub", "s1", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"})
+	before := eventCount(svc, fleet.EventSessionLabels)
+
+	d.setUnsent(false)
+	holdWait(t, "the release to clear done", func() bool {
+		if _, ok := svc.labels.get("stub", "s1", &started)[fleet.LabelDone]; ok {
+			return false
+		}
+		return len(d.got()) == 1
+	})
+
+	if _, ok := svc.labels.get("stub", "s1", &started)[fleet.LabelDone]; ok {
+		t.Errorf("releasing a held send left done in place")
+	}
+	if after := eventCount(svc, fleet.EventSessionLabels); after != before+1 {
+		t.Errorf("session.labels events = %d, want %d (one clear)", after, before+1)
+	}
+
+	var clear *fleet.SessionLabelsPayload
+	svc.events.mu.Lock()
+	for _, ev := range svc.events.ring {
+		if ev.Kind != fleet.EventSessionLabels {
+			continue
+		}
+		p := ev.Payload.(fleet.SessionLabelsPayload)
+		if p.Ref.ID == "s1" {
+			q := p
+			clear = &q
+		}
+	}
+	svc.events.mu.Unlock()
+	if clear == nil || clear.StartedAt == nil || !clear.StartedAt.Equal(started) {
+		t.Errorf("the release's clear event startedAt = %v, want %v (#683)", clear, started)
+	}
+}
+
+// Acceptance (muster #683, Done-when): a hold that ends WITHOUT accepting the
+// text leaves `done` in place — refused, expired or cancelled. Only an accepted
+// release is new work; an unknown or non-accepted ending accepted nothing.
+func TestDone_AHoldThatEndsWithoutAcceptingLeavesIt(t *testing.T) {
+	started := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+
+	held := func(t *testing.T, before func(*Service)) (*Service, *httptest.Server, *holdSession, fleet.DeliveryReceipt) {
+		t.Helper()
+		d := &holdSession{Driver: stub.Driver{DeadlineMs: 500}, unsent: true}
+		svc, srv := holdsRig(t, nil, d)
+		if before != nil {
+			before(svc)
+		}
+		r := receiptOf(t, postInput(t, srv, "agent-token", nil, map[string]any{"text": "held work"}))
+		if r.Outcome != fleet.OutcomeDeferred {
+			t.Fatalf("send = %+v, want deferred", r)
+		}
+		svc.labels.setIfAbsent("stub", "s1", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"})
+		return svc, srv, d, r
+	}
+	doneLeft := func(t *testing.T, svc *Service) {
+		t.Helper()
+		if _, ok := svc.labels.get("stub", "s1", &started)[fleet.LabelDone]; !ok {
+			t.Errorf("a hold that accepted nothing cleared done")
+		}
+	}
+	ended := func(svc *Service, id, state string) func() bool {
+		return func() bool {
+			for _, e := range holdEvents(svc, fleet.EventDeliveryEnded) {
+				if e.HoldID == id && e.State == state {
+					return true
+				}
+			}
+			return false
+		}
+	}
+
+	t.Run("refused", func(t *testing.T) {
+		svc, _, d, r := held(t, nil)
+		// Set the cause first so the loop cannot deliver in the gap, then let
+		// the composer take input again: the send refuses for the release's
+		// own reason, which the hold cannot clear.
+		d.setHardRefusal(true)
+		d.setUnsent(false)
+		holdWait(t, "the hold to end refused", ended(svc, r.HoldID, fleet.HoldRefused))
+		doneLeft(t, svc)
+		if got := d.got(); len(got) != 0 {
+			t.Errorf("a refused hold delivered %v", got)
+		}
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		// The expiry is fixed at the send, so it has to be short before the
+		// hold is created.
+		svc, _, _, r := held(t, func(svc *Service) { svc.SetHoldExpiry(50 * time.Millisecond) })
+		holdWait(t, "the hold to expire", ended(svc, r.HoldID, fleet.HoldExpired))
+		doneLeft(t, svc)
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		svc, srv, d, r := held(t, nil)
+		req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v1/machines/owner/sessions/s1/holds/"+r.HoldID, nil)
+		req.Header.Set("Authorization", "Bearer agent-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		mustOK(t, resp)
+		holdWait(t, "the hold to end cancelled", ended(svc, r.HoldID, fleet.HoldCancelled))
+		doneLeft(t, svc)
+		d.setUnsent(false) // even a later clear must not deliver a cancelled hold
+		time.Sleep(50 * time.Millisecond)
+		if got := d.got(); len(got) != 0 {
+			t.Errorf("a cancelled hold delivered %v", got)
+		}
+	})
 }
 
 // peerHolder is a peer whose service holds the send: it answers `deferred`, and
