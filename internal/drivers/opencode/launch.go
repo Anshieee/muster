@@ -481,7 +481,10 @@ func (d *Driver) afterStart(ctx context.Context, srv *server, kind fleet.Credent
 				return err
 			}
 		}
-		return nil
+		// muster #704: the agents can hold this start's configuration before the
+		// runtime lists its tool servers. Asked last, so nothing above is left to
+		// run after the list was read.
+		return d.awaitToolServersListed(ctx, srv)
 	}
 	// muster #451: 1.x keeps today's subscription-only catch-up.
 	if kind == fleet.CredentialSubscription {

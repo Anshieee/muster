@@ -947,6 +947,11 @@ starts both lines needs one entry for each — `OPENCODE_EXPERIMENTAL_DISABLE_FI
 1.x and `OPENCODE_DISABLE_FILEWATCHER` for 2.x. Neither variable is one the driver owns, so an
 entry replaces the default.
 
+The 2.x runtime (measured in 2.6.6) also reads `OPENCODE_FILEWATCHER_DISABLE`, and reads it
+**first**: when that name is set, its value alone decides and `OPENCODE_DISABLE_FILEWATCHER` is
+not looked at. The driver does not set it, so an entry that does overrides the driver's default,
+and `0` there turns the watcher back on.
+
 ### Agents every opencode session on this machine receives
 
 An `opencode` session runs with a home and configuration directories of its own,

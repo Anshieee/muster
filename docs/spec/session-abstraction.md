@@ -2798,10 +2798,11 @@ service's. A create that carries `isolateEnvironment: true` against a `false` dr
   (muster #505);
 - `OPENCODE_DISABLE_CLAUDE_CODE=1`, because by default opencode loads the user's Claude Code
   instructions and skills;
-- `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`, because the runtime's own file watcher hangs about half
-  of a session's first turns (the runtime accepts the message, opens an empty assistant message and
-  stops answering), and the driver handles no `file.watcher.*` event. It is not an owned name: a
-  `sessionEnv` entry or the create's `env` replaces it (muster #682);
+- `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1` on a 1.x runtime, `OPENCODE_DISABLE_FILEWATCHER=1` on a
+  2.x one, because the runtime's own file watcher hangs about half of a session's first turns (the
+  runtime accepts the message, opens an empty assistant message and stops answering), and the driver
+  handles no `file.watcher.*` event. Neither is an owned name: a `sessionEnv` entry or the create's `env`
+  replaces it (muster #682);
 - this machine's `sessionEnv` entries that apply, then the create's `env` (a variable name may be
   declared by more than one entry only when each names `appliesTo.runtimes` and no two lists share a
   runtime id, so at most one entry per name can apply to a session — #365; any other duplicate is

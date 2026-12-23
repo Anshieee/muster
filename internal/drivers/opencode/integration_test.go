@@ -142,26 +142,34 @@ func TestIntegration_AReadByIDReportsAPinnedModelOfARealSession(t *testing.T) {
 	defer cancel()
 	req := fleet.RequestFrom(fleet.Caller{Principal: "integration-test"})
 
-	d, err := New(ctx, "test-machine", WithProviders([]string{builtinProvider}))
+	// The pinned model is one this test declares, on a provider of its own. A
+	// model taken from the runtime's free list is not safe to pin: a new server
+	// answers with the list built into the binary until it has downloaded a newer
+	// one, so two servers can disagree about a model the provider has retired
+	// (muster #384).
+	cwd := t.TempDir()
+	const config = `{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "pinned": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:1/v1", "apiKey": "not-a-real-key" },
+      "models": { "m": { "name": "M" } }
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(cwd, "opencode.json"), []byte(config), 0o644); err != nil {
+		t.Fatalf("writing project config: %v", err)
+	}
+
+	d, err := New(ctx, "test-machine", WithProviders([]string{"pinned"}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer d.Shutdown()
 
-	// The first create reads the model catalog, which is what names a model a
-	// create may pin.
-	first, err := d.Create(ctx, req, "integration-key-437a", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "muster #437 catalog"})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	defer d.Close(ctx, req, fleet.SessionRef{ID: first.ID})
-	ids := d.Models().IDs
-	if len(ids) == 0 {
-		t.Skip("the runtime lists no usable model to pin")
-	}
-	model := ids[0]
-
-	pinned, err := d.Create(ctx, req, "integration-key-437b", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "muster #437 pinned", Model: model})
+	const model = "pinned/m"
+	pinned, err := d.Create(ctx, req, "integration-key-437b", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "muster #437 pinned", Model: model})
 	if err != nil {
 		t.Fatalf("Create with model %q: %v", model, err)
 	}

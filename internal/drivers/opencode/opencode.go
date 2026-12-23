@@ -301,8 +301,11 @@ type Driver struct {
 	// probeTimeout bounds the startup `--version` probe (WithProbeTimeout).
 	probeTimeout time.Duration
 	now          func() time.Time
-	username     string
-	client       *http.Client
+	// settlePause is the pause between two tool-server status reads
+	// (checkToolServers); a test seam, time.After when nil.
+	settlePause func(time.Duration) <-chan time.Time
+	username    string
+	client      *http.Client
 
 	// busKeep is how long a server's event bus connection is kept with nobody
 	// following it (bus.go, muster #563); zero closes it with the last follower.
@@ -334,6 +337,8 @@ type Driver struct {
 	// so a test does not spend seconds on every refusal.
 	catalogSettle time.Duration
 	catalogPoll   time.Duration
+	// catalogWindow ends settleModel's window; a test seam, time.After when nil.
+	catalogWindow func(time.Duration) <-chan time.Time
 
 	// lastCatalog is the latest usable answer a catalog read produced, kept so
 	// GET /v1/runtimes can list models without a request of its own (muster
