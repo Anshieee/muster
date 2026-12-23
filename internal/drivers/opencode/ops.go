@@ -275,13 +275,19 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 		srv = started
 	}
+	// muster #704 finding 4: on the 2.x line every directory-scoped question below
+	// names the real directory behind any symbolic link, matching what the served
+	// process resolved its project to; otherwise the runtime treats the link as a
+	// different project and resolves none of the session's configuration. The 1.x
+	// line keeps the path as given.
+	wireCwd := wire2Workdir(srv.wire, spec.Cwd)
 	// muster #287: a wrong id would otherwise be accepted here and fail at the
 	// first turn, opaquely. muster #293: a runtime with nothing the operator
 	// allows would otherwise answer on whatever it has, so that is a refusal too —
 	// read for every create, with or without a model. Refused before any session
 	// exists, and the process started for it is torn down again.
 	cataloging := time.Now()
-	effortChecked, err := d.checkProviders(ctx, srv, spec.Model, spec.Effort, spec.Cwd)
+	effortChecked, err := d.checkProviders(ctx, srv, spec.Model, spec.Effort, wireCwd)
 	driver.NotePhase(ctx, phaseCatalog, cataloging)
 	if err != nil {
 		d.discardServer(srv)
@@ -290,14 +296,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #362: an agent the runtime does not list would be echoed back by the
 	// create and replaced by a default at the first turn. Refused here, on the same
 	// terms and at the same point as a model outside the catalog.
-	if err := d.checkAgent(ctx, srv, spec.Cwd, string(spec.Agent)); err != nil {
+	if err := d.checkAgent(ctx, srv, wireCwd, string(spec.Agent)); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err
 	}
 	// muster #466: the operator's tool servers this session was configured with must be
 	// connected in its own runtime. Refused here on the same terms: before a session
 	// exists, with the process started for it torn down again.
-	if err := d.checkToolServers(ctx, srv, spec.Cwd); err != nil {
+	if err := d.checkToolServers(ctx, srv, wireCwd); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err
 	}
@@ -317,14 +323,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// already resolves this start's readiness marker (wire2ProveRulesInForce,
 	// ruling condition 1). Nothing rides the 1.x path.
 	if srv.wire == wire2 {
-		if err := d.wire2ProveRulesInForce(ctx, srv, spec.Cwd, string(spec.Agent)); err != nil {
+		if err := d.wire2ProveRulesInForce(ctx, srv, wireCwd, string(spec.Agent)); err != nil {
 			d.discardServer(srv)
 			return fleet.Session{}, err
 		}
 	}
 
 	var sess wireSession
-	path := "/session?directory=" + url.QueryEscape(string(spec.Cwd))
+	path := "/session?directory=" + url.QueryEscape(string(wireCwd))
 	if err := d.do(ctx, srv, "POST", path, body, &sess); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err

@@ -235,6 +235,25 @@ func wire2RefuseStoredRules(sess *wireSession, where string) error {
 	return nil
 }
 
+// wire2Workdir is the working directory as a 2.x server resolves it: a symbolic
+// link in the path is followed to the real directory behind it (muster #704
+// finding 4). The served process reports its own project directory with any link
+// already resolved — the kernel's getcwd returns the real path — so a
+// directory-scoped question (a create's location, the agent list, the config, a
+// tool-server check) has to name the same real path. Asked with the link instead,
+// the runtime treats it as a DIFFERENT project and resolves none of the session's
+// configuration: the agent list then carries no readiness marker for any agent,
+// so wire2ProveRulesInForce stops the create. The 1.x line does not key these
+// questions on the resolved project directory, so its path is left exactly as
+// given. resolvePath falls back to the cleaned input when the directory no longer
+// resolves, so a gone one is still named rather than swallowed.
+func wire2Workdir(wire wireProtocol, cwd fleet.AbsolutePath) fleet.AbsolutePath {
+	if wire != wire2 {
+		return cwd
+	}
+	return fleet.AbsolutePath(resolvePath(string(cwd)))
+}
+
 // wire2ProveRulesInForce is the proof a 2.x create and a relaunch both make before
 // a session exists (muster #697, the #575 ruling's option A). It reads the agent
 // list WITH the session's own directory — the same read checkAgent makes — and
@@ -254,6 +273,9 @@ func wire2RefuseStoredRules(sess *wireSession, where string) error {
 // marker could be in one agent's rules while another — one a subagent could run
 // as — resolved none of the configuration.
 func (d *Driver) wire2ProveRulesInForce(ctx context.Context, srv *server, cwd fleet.AbsolutePath, requiredAgent string) error {
+	// muster #704 finding 4: ask with the real directory the served process
+	// resolves to, not a link into it, or the marker is not found.
+	cwd = wire2Workdir(srv.wire, cwd)
 	if srv.wireToken == "" {
 		return &wire2NoMarkerError{}
 	}

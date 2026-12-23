@@ -5,7 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
@@ -515,5 +520,129 @@ func TestWire2Create_RelaunchRefusesWhenTheProofFails(t *testing.T) {
 	}
 	if touched {
 		t.Errorf("the session was updated despite a failed proof")
+	}
+}
+
+// ---- finding 4 (muster #704): a symlinked working directory --------------------
+
+// muster #704 finding 4: the working directory a 2.x server is asked about is the
+// REAL directory behind any symbolic link. The served process resolves its own
+// project with the kernel's getcwd, which returns the real path, so a
+// directory-scoped question asked with the link names a DIFFERENT project — the
+// runtime resolves none of the session's configuration, the agent list carries no
+// readiness marker, and wire2ProveRulesInForce stops the create. The 1.x line keys
+// nothing on the resolved directory, so its path is left exactly as given. A path
+// that no longer resolves is still named, cleaned, never swallowed.
+func TestWire2Workdir_ResolvesTheLinkOn2xAndLeavesThePathAsGivenOn1x(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := wire2Workdir(wire2, fleet.AbsolutePath(link)); string(got) != resolved {
+		t.Errorf("wire2Workdir(wire2, link) = %q, want the real directory %q", got, resolved)
+	}
+	if got := wire2Workdir(wire1, fleet.AbsolutePath(link)); string(got) != link {
+		t.Errorf("wire2Workdir(wire1, link) = %q, want the path as given %q (the 1.x line keys nothing on it)", got, link)
+	}
+	if got := wire2Workdir(wire2, fleet.AbsolutePath(real)); string(got) != resolved {
+		t.Errorf("wire2Workdir(wire2, a real directory) = %q, want %q", got, resolved)
+	}
+	gone := filepath.Join(base, "gone")
+	if got := wire2Workdir(wire2, fleet.AbsolutePath(gone)); string(got) != gone {
+		t.Errorf("wire2Workdir(wire2, a gone directory) = %q, want the cleaned path %q, not swallowed", got, gone)
+	}
+}
+
+// muster #704 finding 4, at the seam: a create whose working directory is reached
+// through a symbolic link asks every directory-scoped question against the REAL
+// directory the served process resolves to, not the link. The stand-in records
+// what it was asked, so the resolution is visible without a real binary. Before
+// the fix the driver named the link, which a real 2.x server treats as a different
+// project: the agent list carried this start's readiness marker for no agent and
+// the create was refused (the bug this pins).
+func TestWire2Create_DirectoryScopedReadsUseTheResolvedDirectory(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir := "location[directory]=" + url.QueryEscape(resolved)
+	linkDir := url.QueryEscape(link)
+
+	var mu sync.Mutex
+	var queries []string
+	var createBody string
+	s := &wire2StandIn{}
+	s.reply = func(w http.ResponseWriter, path string) {
+		mu.Lock()
+		q := s.lastQuery
+		if q != "" {
+			queries = append(queries, q)
+		}
+		mu.Unlock()
+		switch path {
+		case "/api/agent":
+			w.Write([]byte(agentListAnswer("build", "Build", markerRule(wire2TestToken))))
+		case "/api/session":
+			mu.Lock()
+			createBody = s.lastBody
+			mu.Unlock()
+			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"build","location":{"directory":` +
+				strconv.Quote(resolved) + `}}}`))
+		default:
+			if !wire2CatalogReply(w, path) {
+				t.Errorf("the 2.x server was asked %q", path)
+			}
+		}
+	}
+	d, _ := newProvenWire2Driver(t, s)
+
+	if _, err := d.Create(context.Background(), fleet.Request{}, "key-link", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(link), Name: "t",
+	}); err != nil {
+		t.Fatalf("Create through a symlinked working directory: %v", err)
+	}
+
+	mu.Lock()
+	gotQueries := append([]string(nil), queries...)
+	body := createBody
+	mu.Unlock()
+
+	if len(gotQueries) == 0 {
+		t.Fatal("the server was asked nothing that carried a directory, so this proves nothing")
+	}
+	for _, q := range gotQueries {
+		if strings.Contains(q, linkDir) {
+			t.Errorf("a directory-scoped question named the link %q: %s", link, q)
+		}
+		if !strings.Contains(q, wantDir) {
+			t.Errorf("a directory-scoped question did not name the real directory %q: %s", resolved, q)
+		}
+	}
+	var sent map[string]any
+	if err := json.Unmarshal([]byte(body), &sent); err != nil {
+		t.Fatalf("the create body %q is not JSON: %v", body, err)
+	}
+	loc, _ := sent["location"].(map[string]any)
+	if loc["directory"] != resolved {
+		t.Errorf("the create's directory was %v, want the real directory %q", loc["directory"], resolved)
 	}
 }
