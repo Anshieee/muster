@@ -15,12 +15,21 @@ import (
 )
 
 // muster #704 finding 4: a create AND a relaunch whose working directory is
-// reached through a symbolic link succeed on the admitted 2.x binary. Before the
-// fix the driver asked the served process about the link, which the process
-// resolves to the real directory behind it (the kernel's getcwd) — so the runtime
-// treated the link as a DIFFERENT project, resolved none of the session's
-// configuration, and the proof refused the create with "agent(s) … do not carry
-// this start's readiness marker" (muster #697, the #575 ruling). The same form is
+// reached through a symbolic link succeed on the admitted 2.x binary. The driver
+// asks the served process about the real directory the link resolves to (the
+// kernel's getcwd) rather than the link itself, so the ask names the folder the
+// runtime keys its project by. Before the fix the driver asked about the link;
+// the proof then refused the create with "agent(s) … do not carry this start's
+// readiness marker" (muster #697, the #575 ruling).
+// rework 3: the cause once written here — that the runtime treated the link as a
+// DIFFERENT project and resolved none of the session's configuration — is wrong.
+// Measured on 2.6.6 a linked folder DOES get the session's configuration, only
+// late: configuration loads per folder on first use (the readiness marker was
+// missing at 375 ms and present at 619 ms), and an unrelated real folder behaves
+// the same. Naming the runtime's own form keeps the ask keyed to the folder the
+// runtime resolves to.
+//
+// The same form is
 // used for the relaunch's own directory-scoped questions, so a session that
 // created through a link must also come back through one.
 //
@@ -79,29 +88,62 @@ func TestV2Wire_AReal2xCreateAndRelaunchThroughASymlinkedWorkingDirectory(t *tes
 	if !ok {
 		t.Fatalf("the driver does not know session %s after its create", sess.ID)
 	}
-	// This service keeps the path the caller gave, never the runtime's real
-	// directory: the resolved form travels only on the 2.x wire.
+	// This service answers and records the path the caller gave. It also keeps the
+	// runtime's own resolved directory in the record beside it (rework 3: RuntimeDir),
+	// so a relaunch after the link is repointed stays in the folder the create really
+	// used rather than following the link.
 	if got := string(known.cwd); got != link {
 		t.Errorf("the driver recorded directory %q, want the path as given %q (the runtime's real directory is %q)", got, link, resolved)
 	}
 	if rec := parkedRecordOf(t, state, sess.ID); rec.Cwd != link {
 		t.Errorf("the stored record's cwd = %q, want the path as given %q", rec.Cwd, link)
 	}
+	if rec := parkedRecordOf(t, state, sess.ID); rec.RuntimeDir != string(resolved) {
+		t.Errorf("the stored record's runtimeDir = %q, want the runtime's own directory %q", rec.RuntimeDir, resolved)
+	}
+
+	// muster #704 finding 4, rework 3: the link is repointed at a folder the
+	// session never used, between the create and the relaunch. The relaunch must
+	// come back in the folder the create really used (the runtime's own directory
+	// the record kept), not follow the link into the new target — a relaunch into
+	// the empty folder could not prove the rules and would stop the session.
+	b := filepath.Join(base, "b")
+	if err := os.MkdirAll(b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, link); err != nil {
+		t.Fatalf("repointing the link: %v", err)
+	}
+	resolvedB, err := filepath.EvalSymlinks(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolvedB == resolved {
+		t.Fatal("the repointed link resolves to the same folder; the test would prove nothing")
+	}
 	if err := d.Shutdown(); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 
 	// The service starts again over the same state. It relaunches the session from
-	// its record; the record holds the link, so every 2.x directory-scoped question
-	// the relaunch makes is resolved to the real directory behind it — the
-	// agent-list proof, and the operator's tool servers. Before the fix the relaunch
-	// asked with the link, could not prove the rules, and stopped the session (or
-	// found no agents to read).
+	// its record; the record holds the caller's link for answers and the runtime's
+	// own resolved directory (RuntimeDir), so every 2.x directory-scoped question the
+	// relaunch makes is made against the folder the create really used — the
+	// agent-list proof, and the operator's tool servers — even after the link itself
+	// is repointed (see the repoint below). Before the fix the relaunch asked with
+	// the link, could not prove the rules, and stopped the session (or found no
+	// agents to read); it also followed a repointed link into the wrong folder.
 	//
 	// The relaunch carries an operator tool server (the same `__mcp` self-reexec
 	// TestV2Wire_ToolServerCheckHoldsThroughTheSeam uses), so the relaunch's tool-server
-	// question is exercised too: asked with the link, the real 2.x runtime resolves a
-	// different project and reports the server not listed, which refuses the relaunch.
+	// question is exercised too: asked with the link the server is not listed and the
+	// relaunch is refused; asked with the runtime's own resolved form it is. (rework 3:
+	// the link is not a different project — a linked folder gets the session's
+	// configuration, only late, per folder on first use — the check is just keyed to the
+	// resolved directory.)
 	// The server is configured only on the restarting service, so this pins finding 4's
 	// working-directory resolution at relaunch without racing the create's own check.
 	exe, err := os.Executable()
@@ -121,7 +163,7 @@ func TestV2Wire_AReal2xCreateAndRelaunchThroughASymlinkedWorkingDirectory(t *tes
 		t.Fatal("the session is not known after the restart")
 	}
 	if got := d2.phaseOf(known2.srv); got != phaseRunning {
-		t.Errorf("phase after the restart = %d, want running: the session was not relaunched through the linked folder", got)
+		t.Errorf("phase after the restart = %d, want running: the session was not relaunched in the folder the create used %q (the link now resolves to %q, which holds the session's configuration not at all)%s", got, resolved, resolvedB, whyNotRunning(known2))
 	}
 	// The relaunch really carried the tool server, so the line above did not pass
 	// vacuously.
@@ -130,6 +172,11 @@ func TestV2Wire_AReal2xCreateAndRelaunchThroughASymlinkedWorkingDirectory(t *tes
 	}
 	if len(known2.srv.toolServers) == 0 {
 		t.Errorf("the relaunched session carries no tool server, so its check would pass vacuously")
+	}
+	// The record the relaunch read back still keeps the runtime's own directory
+	// beside the caller's link; the repoint was not written into it.
+	if rec := parkedRecordOf(t, state, sess.ID); rec.RuntimeDir != string(resolved) || rec.Cwd != link {
+		t.Errorf("after the relaunch the record is Cwd=%q RuntimeDir=%q, want %q and %q", rec.Cwd, rec.RuntimeDir, link, resolved)
 	}
 	// A read confirms the relaunched session and still answers the path as given.
 	if _, err := d2.State(ctx, testReq, sess.SessionRef); err != nil {

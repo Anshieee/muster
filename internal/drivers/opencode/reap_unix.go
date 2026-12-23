@@ -46,34 +46,61 @@ func reapStale(r *sessionRecord) bool {
 // also one whose leader already exited, because a tool the session ran can
 // outlive the server it ran under (muster #280). Killing a group that has no
 // member left is not an error: a group id is not reused while it has members, so
-// the signal reaches our group or nothing. Returns the pids still running.
+// the signal reaches our group or nothing.
+//
+// After the kill it waits for the groups to leave the process table, up to
+// killGrace, and reports only the pids still there. A killed process leaves the
+// table when its parent reaps it, and a process whose parent is already gone
+// (a re-parented engine) is reaped by the system, which takes a moment: an
+// immediate look called a dead process alive — the false leak muster #704's
+// rework 3 measured on macOS, where 19 engines that had in fact stopped were
+// reported still running. What is still there after the grace is reported, never
+// waited for, the same rule stopStrays follows.
 func stopGroups(pids []int) (survivors []int) {
 	for _, pid := range pids {
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		running := false
-		for _, pid := range pids {
-			if syscall.Kill(pid, 0) == nil {
-				running = true
-				break
-			}
-		}
-		if !running {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitGroupGone(pids, termGrace)
 	for _, pid := range pids {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
-	for _, pid := range pids {
-		if syscall.Kill(pid, 0) == nil {
-			survivors = append(survivors, pid)
+	return waitGroupGone(pids, killGrace)
+}
+
+// termGrace is how long stopGroups gives a process group to end after the polite
+// signal, and killGrace how long after the kill it waits for the groups to leave
+// the process table. killGrace is longer than the wait stopStrays gives a stray:
+// here the process may be someone's child, reaped by the system rather than by us.
+const termGrace = 3 * time.Second
+
+// killGrace bounds the wait after SIGKILL. It leaves early: a group that is
+// already gone is not waited for at all.
+const killGrace = 2 * time.Second
+
+// stopPoll is how often a stopGroups wait looks at the process table again.
+const stopPoll = 50 * time.Millisecond
+
+// stillRunning reports whether pid is still in the process table — it answers
+// signal 0. It is a variable so waitGroupGone can be tested without a process.
+var stillRunning = func(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+// waitGroupGone reads the process table until none of pids is still running or
+// grace has passed, and returns the pids still there at the last read. An empty
+// answer ends the wait at once.
+func waitGroupGone(pids []int, grace time.Duration) (survivors []int) {
+	deadline := time.Now().Add(grace)
+	for {
+		var left []int
+		for _, pid := range pids {
+			if stillRunning(pid) {
+				left = append(left, pid)
+			}
 		}
+		if len(left) == 0 || !time.Now().Before(deadline) {
+			return left
+		}
+		time.Sleep(stopPoll)
 	}
-	return survivors
 }
 
 // scanServers finds the opencode servers running under root: the processes

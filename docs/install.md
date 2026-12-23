@@ -930,16 +930,22 @@ reason keeps the plain budget message.
 
 ### The runtime's file watcher is off
 
-The driver starts every opencode runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`
-(muster #682). On runtime 1.19.6 the runtime's own file watcher hung about half of first
+The driver starts every opencode runtime with its file watcher disabled (muster #682), and
+the variable that does it differs by line: the 1.x line reads
+`OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER`, the 2.x line reads `OPENCODE_DISABLE_FILEWATCHER`.
+The older `EXPERIMENTAL_` name has **no effect** on 2.x, so setting the wrong one would leave
+the watcher on. On runtime 1.19.6 the runtime's own file watcher hung about half of first
 turns: the message was accepted, an empty assistant message was opened, and the runtime
 stopped answering until the driver stopped it as wedged. The driver itself uses no watcher
-event, so a session loses nothing by it. It was measured on Linux only; macOS and the 2.x
-line are not measured yet.
+event, so a session loses nothing by it. The 1.x line was measured on Linux; the 2.x line was
+measured with `OPENCODE_DISABLE_FILEWATCHER` (0 of 20 hung, ADR 575 §"the file watcher"). macOS
+is not measured yet.
 
-To turn the watcher back on for this machine, add a `sessionEnv` entry that sets
-`OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER` to `0`; a create's own `env` can do the same for
-one session. The variable is not one the driver owns, so either replaces the default.
+To turn the watcher back on for this machine, add a `sessionEnv` entry that sets the variable
+the line reads to `0`; a create's own `env` can do the same for one session. A machine that
+starts both lines needs one entry for each — `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER` for
+1.x and `OPENCODE_DISABLE_FILEWATCHER` for 2.x. Neither variable is one the driver owns, so an
+entry replaces the default.
 
 ### Agents every opencode session on this machine receives
 
@@ -1362,16 +1368,19 @@ the machine's own decision:
   read of its seed). Anything wider is `400` with `reason: "sandbox-required"`, naming the grant and the
   paths the machine would accept. A `posture` that confines is the create's own sandbox and is judged the
   same way; an agent definition's `knowledge.home` is a path grant like any other, so under `required` it
-  must lie inside the profile. Containment is on the path as written: a symbolic link inside a granted
-  directory is not followed, so keep a directory you grant free of links that leave it.
+  must lie inside the profile. The policy compares paths as written (both sides absolute and clean,
+  ADR 438), so a create's grant that reaches into a granted directory through a symbolic link is not read
+  as inside it.
 - **The runtime's own outside-directory ask is not a boundary.** On both opencode lines the ask the
   runtime raises for a path outside the session's working directory judges the path as it is written and
   does **not** follow a symbolic link (muster #704, measured on 1.19.6 and 2.6.6). A link inside the working
   directory that names a file outside it is read and written with no ask, so that ask confines a session
-  no more than its agent's own rules do. What confines it is the sandbox above (whose containment is on
-  the path as written too): a link inside a granted directory is not followed, so a write through such a
-  link is denied rather than passed. Where a session must be unable to reach the rest of the machine, a
-  sandbox is the boundary, not the ask.
+  no more than its agent's own rules do. What confines it is the sandbox above. The profile's own
+  enforcement is not textual, though: on the Linux mechanism it follows a link to the directory it points
+  at, so a write through a link into a granted directory passes, and into an ungranted one is denied
+  (measured on 2.6.6). A link that leaves every grant is denied by where its target lies, not by the path
+  the write names. Where a session must be unable to reach the rest of the machine, a sandbox is the
+  boundary, not the ask.
 - **A runtime that cannot enforce a `required` profile refuses the create** `501` `unsupported`, with
   `reason: "sandbox-required"`, and never starts the session weaker or unconfined. That includes a runtime
   with no sandbox on this host (`sandboxUnavailable` in `GET /v1/runtimes` says why), the terminal runtime

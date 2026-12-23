@@ -275,9 +275,12 @@ func TestV2Wire_OperatorAgentsMeetAProjectAgent(t *testing.T) {
 	// muster #704 finding 4: this test speaks the runtime's raw route, not the
 	// driver's seam, so it must name the folder in the runtime's OWN form — the real
 	// directory behind any symbolic link a temp dir may be. The runtime keys its
-	// project by the kernel's getcwd, so a raw ask through the link names a
-	// DIFFERENT project and lists nothing; the driver's seam resolves this for its
-	// own requests, this test does it by hand.
+	// project by the kernel's getcwd, so the ask is made against that form; the
+	// driver's seam resolves this for its own requests, this test does it by hand.
+	// rework 3: a linked folder is not a different project — measured on 2.6.6 it
+	// gets the configuration, only late (configuration loads per folder on first
+	// use; an unrelated real folder behaves the same). Resolving here just names the
+	// same folder the runtime resolves to.
 	cwd := resolvePath(t.TempDir())
 	if out, err := exec.Command("git", "-C", cwd, "init", "-q", ".").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v: %s", err, out)

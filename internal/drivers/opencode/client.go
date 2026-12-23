@@ -239,14 +239,18 @@ func (d *Driver) exchangeWire2(ctx context.Context, srv *server, method, path st
 		return d.unsupportedRoute(err)
 	}
 	// muster #704 finding 4: a 2.x request that names the session's folder names
-	// the REAL directory the served process resolves to, not a link into it — the
-	// runtime keys its project by the kernel's getcwd, so a link names a DIFFERENT
-	// project and resolves none of the session's configuration. This is the ONE
+	// the REAL directory the served process resolves to (the kernel's getcwd), not
+	// a link into it — the folder the runtime keys its project by. This is the ONE
 	// place it happens, so every 2.x request (a create, the agent list, the config,
 	// a tool-server check, the relaunch's questions) is covered whether or not its
 	// caller resolved. The service's records and answers still keep the caller's
 	// path: the original path is what the response is keyed by and what telemetry
 	// sees.
+	//
+	// rework 3: a linked folder is NOT a different project. Measured on 2.6.6, it
+	// gets the session's configuration, only late — the runtime loads configuration
+	// per folder on first use (the readiness marker was missing at 375 ms and
+	// present at 619 ms) — and a folder unrelated to the session does the same.
 	sendPath, sendBody := r.toRequest(method, wire2ResolveDirectory(path), body)
 	resp, err := d.sendStatus(ctx, srv, method, sendPath, sendBody, path, note)
 	if err != nil {

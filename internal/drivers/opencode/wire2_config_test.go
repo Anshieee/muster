@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -269,6 +271,87 @@ func TestWire2Config_MCPArrayBecomesTheStatusMap(t *testing.T) {
 	// over the directory the seam resolves it to (muster #704 finding 4).
 	if len(*seen) == 0 || !strings.HasPrefix((*seen)[0], "/api/mcp?") || !strings.Contains((*seen)[0], wire2WantDirectory(fleet.AbsolutePath("/work/x"))) {
 		t.Errorf("the tool-server check asked %v, want /api/mcp with the directory moved to location[directory]", *seen)
+	}
+}
+
+// The 2.x runtime loads a folder's configuration on its first use (ADR 575), so
+// right after the start the session's configured tool server may not be listed
+// yet. That is the runtime not having got to it, not a refusal, so the check asks
+// again within the start's own budget rather than refusing at once: a relaunch on
+// a slow machine must not fail on a server that is still arriving.
+func TestWire2Config_AToolServerTheRuntimeListsLateIsWaitedFor(t *testing.T) {
+	var mu sync.Mutex
+	reads := 0
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		if !strings.HasPrefix(path, "/api/mcp") {
+			t.Errorf("the tool-server check was asked %q", path)
+		}
+		mu.Lock()
+		reads++
+		n := reads
+		mu.Unlock()
+		// The first two reads list nothing — the folder has not been loaded — and
+		// the third lists the server connected.
+		if n < 3 {
+			w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		w.Write([]byte(`{"data":[{"name":"ctx7","status":{"status":"connected"}}]}`))
+	})
+	srv.toolServers = []string{"ctx7"}
+
+	if err := d.checkToolServers(context.Background(), srv, "/work/x"); err != nil {
+		t.Fatalf("a server the runtime listed late was refused instead of waited for: %v", err)
+	}
+	mu.Lock()
+	got := reads
+	mu.Unlock()
+	if got < 3 {
+		t.Errorf("the check made %d reads, want it to ask again until the server was listed", got)
+	}
+}
+
+// A 2.x server the runtime never lists is refused once the wait is over, naming
+// the server and the runtime's word: the check is waited out, never skipped.
+func TestWire2Config_AToolServerNeverListedOn2xIsRefusedAfterTheWait(t *testing.T) {
+	old := readyTimeout
+	readyTimeout = 700 * time.Millisecond
+	t.Cleanup(func() { readyTimeout = old })
+
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[]}`))
+	})
+	srv.toolServers = []string{"ctx7"}
+
+	err := d.checkToolServers(context.Background(), srv, "/work/x")
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), `"ctx7"`) || !strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("checkToolServers = %v, want an unsupported refusal naming ctx7 as not listed after the wait", err)
+	}
+}
+
+// On the 1.x wire the configuration is loaded before readiness, so a server the
+// runtime does not list is one it will never connect: refused at once, not waited
+// for. The 2.x wait must not have touched that.
+func TestWire2Config_A1xServerNotListedIsRefusedAtOnce(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := toolServerDriver(t, `{"cards":{"type":"local","command":[`+jsonString(executable(t))+`]}}`)
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, ".fake-mcp-status.json"), []byte(`{"cards":"connected"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{Prompt: "go", Cwd: fleet.AbsolutePath(cwd)})
+	known := mustSeen(t, d, sess.ID)
+	// The session's runtime lists `cards`, but the driver now looks for a server
+	// the runtime never lists.
+	known.srv.toolServers = []string{"ghost"}
+
+	start := time.Now()
+	err := d.checkToolServers(context.Background(), known.srv, known.cwd)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("the 1.x check waited %v for a server that is not listed; it must refuse at once", elapsed)
+	}
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), `"ghost"`) || !strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("checkToolServers = %v, want an unsupported refusal naming ghost as not listed", err)
 	}
 }
 

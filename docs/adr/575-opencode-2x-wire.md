@@ -58,6 +58,17 @@ default rules (`* allow`; a rule only the configuration names is missing from
 server started in the runs watched by hand). This is what 2.5.1 showed as `allow`
 for rules the configuration denies.
 
+**The load is per folder and starts on first use (muster #704 finding 5, rework 3).**
+A comment written while fixing finding 4 said a working directory reached through a
+symbolic link does not get the session's configuration, so its rules never enter force.
+That is not the cause. Measured on 2.6.6: for a folder reached through a link the
+readiness marker is missing when the agent list is first read (375 ms after it was used)
+and present a moment later (619 ms), and a real folder with no relation to a running
+session behaves the same. The runtime loads a folder's configuration the first time that
+folder is used, so what a create sees depends on how long after the first read it looks
+— which is exactly why the start waits for the marker (its readiness-marker poll) instead
+of trusting the first answer. The link is not the cause; the per-folder load is.
+
 **What holds from the first prompt, measured (`TestV2Probe_PermissionRulesHoldFromFirstPrompt`:
 4 fresh servers per arm, a prompt sent the moment the server answered):**
 

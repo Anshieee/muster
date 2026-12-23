@@ -692,6 +692,26 @@ func (d *Driver) checkToolServers(ctx context.Context, srv *server, cwd fleet.Ab
 		return nil
 	}
 	path := "/mcp?directory=" + url.QueryEscape(string(cwd))
+	// refuse is the one place the refusal names the server and the runtime's own
+	// status word, and nothing else: the runtime's error text echoes the command
+	// and the address.
+	refuse := func(name, word string) error {
+		return d.toolServerRefusal(name, fmt.Errorf("the session's runtime reports it %s, not connected "+
+			"(a local server's command must run inside the session's sandbox, a remote server's address must answer)", word))
+	}
+	// On the 2.x wire a folder's configuration is loaded late, on its first use
+	// (ADR 575). Right after the runtime is ready the session's configured server
+	// has not been listed yet — the runtime has not loaded that folder, which is
+	// not the runtime refusing the server. So on 2.x an unlisted server is waited
+	// out, within the same budget the start waited for the runtime (readyBudget),
+	// and refused only once that window is gone: a server that never appears is
+	// still refused, never skipped. On 1.x the configuration is loaded before
+	// readiness, so a server the runtime does not list is one it will not connect,
+	// and "not listed" is refused at once, as it always was. A server that IS
+	// listed with any other status has settled on both wires and is refused at
+	// once.
+	waitForUnlisted := srv.wire == wire2
+	unlistedWindow := time.Now().Add(readyBudget(ctx))
 	var status map[string]struct {
 		Status string `json:"status"`
 	}
@@ -718,27 +738,33 @@ func (d *Driver) checkToolServers(ctx context.Context, srv *server, cwd fleet.Ab
 			return d.toolServerRefusal(srv.toolServers[0],
 				errors.New("the runtime could not report whether its tool servers connected, and a session is not started on a guess"))
 		}
-		pending := ""
+		pending, unlisted := "", ""
 		for _, name := range srv.toolServers {
 			st, listed := status[name]
 			switch {
 			case listed && st.Status == toolServerConnectedStatus:
 			case listed && st.Status == "pending":
 				pending = name
+			case !listed && waitForUnlisted:
+				// Not listed yet on 2.x: the runtime may not have loaded this
+				// folder's configuration. Hold the judgement, ask again.
+				unlisted = name
 			default:
 				word := "not listed"
 				if listed {
 					word = st.Status
 				}
-				return d.toolServerRefusal(name, fmt.Errorf("the session's runtime reports it %s, not connected "+
-					"(a local server's command must run inside the session's sandbox, a remote server's address must answer)", word))
+				return refuse(name, word)
 			}
 		}
-		if pending == "" {
+		if pending == "" && unlisted == "" {
 			return nil
 		}
-		if attempt+1 >= toolServerSettleAttempts {
+		if pending != "" && attempt+1 >= toolServerSettleAttempts {
 			return d.toolServerRefusal(pending, errors.New("the session's runtime still reports it pending after waiting for it"))
+		}
+		if unlisted != "" && !time.Now().Before(unlistedWindow) {
+			return refuse(unlisted, "not listed")
 		}
 		select {
 		case <-time.After(toolServerSettleWait):

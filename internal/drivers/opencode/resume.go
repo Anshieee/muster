@@ -364,11 +364,26 @@ func (d *Driver) noteRelaunch(rec *sessionRecord, failed bool) {
 	}
 }
 
+// runtimeDir is the directory the session's runtime runs in: the directory the
+// runtime itself reported when the record kept it (the 2.x line, muster #704
+// finding 4), and the caller's path otherwise. A relaunch starts the process in
+// this directory and grants the sandbox it, so a symbolic link repointed between
+// the create and the relaunch cannot move the session or widen what it may write.
+// A 1.x record has no separate field — its Cwd already holds the runtime's own
+// directory — and an old record without the field reads as the caller's path,
+// exactly as before.
+func (r *sessionRecord) runtimeDir() fleet.AbsolutePath {
+	if r.RuntimeDir != "" {
+		return fleet.AbsolutePath(r.RuntimeDir)
+	}
+	return fleet.AbsolutePath(r.Cwd)
+}
+
 // spec is the create's request as the record kept it: what a start needs to build
 // the session's environment, sandbox and permission posture again.
 func (r *sessionRecord) spec() fleet.SessionSpec {
 	s := fleet.SessionSpec{
-		Cwd: fleet.AbsolutePath(r.Cwd), Agent: fleet.AgentId(r.SpecAgent), Marker: r.SpecMarker,
+		Cwd: r.runtimeDir(), Agent: fleet.AgentId(r.SpecAgent), Marker: r.SpecMarker,
 		Model:   r.SpecModel,  // muster #458: a relaunch judges "is this session bound for the provider" as the create did
 		Effort:  r.SpecEffort, // muster #657: and carries the effort the create asked for
 		Sandbox: r.Sandbox, PermissionMode: r.PermissionMode,

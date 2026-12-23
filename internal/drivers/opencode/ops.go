@@ -370,15 +370,30 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	startedAt := time.UnixMilli(sess.Time.Created)
 	ref := fleet.SessionRef{Machine: d.machine, ID: sess.ID, Name: sess.Title}
-	// muster #704 finding 4: this service keeps the working directory the CALLER
-	// gave it, in its record and in every answer, even where the runtime reports a
-	// different form. On the 2.x line the runtime reports the REAL directory behind
-	// any symbolic link (the kernel's getcwd), and the create asked with that form
-	// (exchangeWire2 resolves it on the wire) so the session's configuration
-	// resolved; the record and the answer still name the path as written, so a
-	// caller reads back what it asked for. Every later 2.x request resolves the
-	// path the same way, at that same seam.
+	// muster #704 finding 4: the record and every answer keep the working directory
+	// the CALLER named, even where the runtime reports a different form. On the 2.x
+	// line that different form is the REAL directory behind any symbolic link (the
+	// kernel's getcwd), which the create asked with on the wire (exchangeWire2
+	// resolves it at the one seam every request passes) so the session's
+	// configuration resolved. The runtime's own directory is kept beside the
+	// caller's path (RuntimeDir), so a relaunch starts the process in the folder the
+	// runtime is really running in and grants the sandbox that folder — a link
+	// repointed between the create and the relaunch can neither move the session nor
+	// widen what it may write (rework 3).
+	//
+	// The 1.x line names no link resolution of its own and reports the directory its
+	// process is really in, so it keeps what it reported, exactly as this driver
+	// always did: the listed path and the environment's directory filter agree with
+	// the process, and a relaunch cannot follow a repointed link.
 	cwd := spec.Cwd
+	runtimeDir := ""
+	if srv.wire != wire2 {
+		if dir := fleet.AbsolutePath(sess.Directory); dir != "" {
+			cwd = dir
+		}
+	} else if sess.Directory != "" {
+		runtimeDir = string(fleet.AbsolutePath(sess.Directory))
+	}
 	created := knownSession{
 		srv: srv, cwd: cwd, name: sess.Title, agent: sess.Agent, specAgent: string(spec.Agent), specModel: spec.Model,
 		specEffort: spec.Effort, specEffortChecked: effortChecked, startedAt: startedAt,
@@ -390,7 +405,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// Before the session is announced or handed an id: a session the caller
 		// can see but a restart cannot find would make SupportsResume a lie.
 		rec := &sessionRecord{
-			ID: sess.ID, Cwd: string(cwd), Name: sess.Title, Agent: sess.Agent,
+			ID: sess.ID, Cwd: string(cwd), RuntimeDir: runtimeDir, Name: sess.Title, Agent: sess.Agent,
 			SpecAgent: string(spec.Agent), SpecMarker: spec.Marker, SpecModel: spec.Model, SpecEffort: spec.Effort,
 			SpecEffortChecked: effortChecked,
 			StartedAtMs:       sess.Time.Created, Dir: srv.dir, EnvNames: callerEnvNames,
@@ -803,11 +818,17 @@ func (d *Driver) readState(ctx context.Context, ref fleet.SessionRef) (fleet.Ses
 	// the session's server may have been replaced meanwhile (muster #421), and a
 	// session closed meanwhile must not be put back.
 	//
-	// muster #704 finding 4: the working directory is NOT taken from the runtime's
-	// answer here. On the 2.x line that answer is the REAL directory behind any link
-	// (the kernel's getcwd), and this service keeps the path the caller gave it; the
-	// name and the agent are the runtime's, and only those are refreshed.
+	// muster #704 finding 4: on the 1.x line the runtime reports the directory its
+	// process is really in, which this driver has always kept; the 2.x line's answer
+	// is the link-resolved form, which is NOT taken — the caller's path is kept, and
+	// the runtime's own directory lives in the record so a relaunch does not follow a
+	// link repointed since the create. The name and the agent are the runtime's.
 	d.refreshSeen(sess.ID, func(k *knownSession) {
+		if srv.wire != wire2 {
+			if dir := fleet.AbsolutePath(sess.Directory); dir != "" {
+				k.cwd = dir
+			}
+		}
 		k.name, k.agent = sess.Title, sess.Agent
 		k.startedAt = time.UnixMilli(sess.Time.Created)
 	})

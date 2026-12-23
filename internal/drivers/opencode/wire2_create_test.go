@@ -542,12 +542,16 @@ func TestWire2Create_RelaunchRefusesWhenTheProofFails(t *testing.T) {
 
 // muster #704 finding 4: the working directory a 2.x server is asked about is the
 // REAL directory behind any symbolic link. The served process resolves its own
-// project with the kernel's getcwd, which returns the real path, so a
-// directory-scoped question asked with the link names a DIFFERENT project — the
-// runtime resolves none of the session's configuration, the agent list carries no
-// readiness marker, and wire2ProveRulesInForce stops the create. The 1.x line keys
-// nothing on the resolved directory, so its path is left exactly as given. A path
-// that no longer resolves is still named, cleaned, never swallowed.
+// project with the kernel's getcwd, which returns the real path, so the ask names
+// the folder the runtime keys its project by.
+// rework 3: the cause once written here — that the ask with the link names a
+// DIFFERENT project and the runtime resolves none of the session's configuration —
+// is wrong. Measured on 2.6.6 a linked folder DOES get the session's configuration,
+// only late (configuration loads per folder on first use: the readiness marker was
+// missing at 375 ms and present at 619 ms, and an unrelated real folder behaves the
+// same). The 1.x line keys nothing on the resolved directory, so its path is left
+// exactly as given. A path that no longer resolves is still named, cleaned, never
+// swallowed.
 func TestWire2Workdir_ResolvesTheLinkOn2xAndLeavesThePathAsGivenOn1x(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
