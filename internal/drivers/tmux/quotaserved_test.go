@@ -2,6 +2,8 @@ package tmux
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1167,6 +1169,186 @@ func TestAResumedSessionsOldNoticeDoesNotPullAnUndatedBlockBack(t *testing.T) {
 	if c := d.cutOffFor("beta"); c == nil || !c.observed {
 		t.Fatalf("setup: the resumed beta did not read its own record: %+v", c)
 	}
+}
+
+// The restart path (#715). beta is refused and gamma answers, alpha's notice
+// raises an undated block, and the service restarts, forgetting every answer it
+// had seen. alpha's notice leaves the screen and beta, resumed as a new process
+// with no cut-off, repaints its old notice. Only alpha's own record may move
+// alpha's block, so the block stays until an answer dated after it.
+func TestARestartDoesNotPullAnUndatedBlockBackForAResumedSession(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := newUndatedAfterAnswer(t)
+	var clock atomic.Int64
+	d1 := u.driverAt(&clock, WithState(store))
+	u.answerThenNewNotice(t, d1, &clock)
+
+	beta := u.f.sessions[1]
+	u.f.sessions = []fakeSession{u.f.sessions[0], u.f.sessions[2]}
+	u.f.setCapture("%1", refusalScreen)
+	listAt(t, d1, &clock, 120*time.Minute)
+	wantUndatedBlockSince(t, d1, sessionStart.Add(2*time.Hour))
+
+	d2 := u.driverAt(&clock, WithState(store))
+	u.f.setCapture("%1", idleFixtureFor("alpha"))
+	beta.created++
+	u.f.sessions = append(u.f.sessions, beta)
+	listAt(t, d2, &clock, 125*time.Minute)
+	listAt(t, d2, &clock, 126*time.Minute)
+	wantUndatedBlockSince(t, d2, sessionStart.Add(2*time.Hour))
+
+	appendRecordLine(t, u.root, "/work/gamma", "conv-gamma",
+		cleanTurnEntry("conv-gamma", sessionStart.Add(127*time.Minute)))
+	listAt(t, d2, &clock, 130*time.Minute)
+	if q, _ := d2.quotaBlockFor(credentialDefault); q != nil {
+		t.Errorf("an answer dated after the block did not end it: %+v", q)
+	}
+}
+
+// raisedByAlpha is the opening of the tests below: alpha's notice, which no
+// record dates, raises an undated block at +2h with state saved in store.
+func raisedByAlpha(t *testing.T, clock *atomic.Int64) (*undatedAfterAnswer, *state.Store, *Driver) {
+	t.Helper()
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := newUndatedAfterAnswer(t)
+	d := u.driverAt(clock, WithState(store))
+	u.answerThenNewNotice(t, d, clock)
+	u.f.setCapture("%1", refusalScreen)
+	listAt(t, d, clock, 120*time.Minute)
+	wantUndatedBlockSince(t, d, sessionStart.Add(2*time.Hour))
+	return u, store, d
+}
+
+// alphasRecord gives alpha, under the name title, a record that dates its
+// refusal one minute before its notice was first seen.
+func (u *undatedAfterAnswer) alphasRecord(t *testing.T, title string) time.Time {
+	t.Helper()
+	at := sessionStart.Add(119 * time.Minute)
+	writeConversationWithAPIError(t, u.root, "/work/alpha", "conv-alpha", title, sessionStart,
+		rateLimitEntry("conv-alpha", at, "9:50pm (Asia/Saigon)"))
+	return at
+}
+
+func wantDatedBlockSince(t *testing.T, d *Driver, at time.Time) {
+	t.Helper()
+	q, observed := d.quotaBlockFor(credentialDefault)
+	if q == nil || !observed || !q.Since.Equal(at) {
+		t.Errorf("block = %+v observed=%v, want one the record dates at %v", q, observed, at)
+	}
+}
+
+// The session whose notice raised the block is saved with it, so its own record
+// still dates the block after a restart.
+func TestTheRaisingSessionsRecordStillDatesItsBlockAfterARestart(t *testing.T) {
+	var clock atomic.Int64
+	u, store, _ := raisedByAlpha(t, &clock)
+	d2 := u.driverAt(&clock, WithState(store))
+	at := u.alphasRecord(t, "alpha💬")
+	listAt(t, d2, &clock, 125*time.Minute)
+	wantDatedBlockSince(t, d2, at)
+}
+
+// A rename is the same process: the block's raiser follows it, as the cut-offs
+// do, and the new name is what is saved.
+func TestTheRaisingSessionFollowsARename(t *testing.T) {
+	var clock atomic.Int64
+	u, store, d := raisedByAlpha(t, &clock)
+	d.rekeySessionState("alpha💬", "omega")
+	u.f.sessions[0].name = "omega"
+	d2 := u.driverAt(&clock, WithState(store))
+	at := u.alphasRecord(t, "omega")
+	listAt(t, d2, &clock, 125*time.Minute)
+	wantDatedBlockSince(t, d2, at)
+}
+
+// A later session that reuses the raiser's name is a different process: its
+// record may not move the block.
+func TestALaterSessionReusingTheNameDoesNotPullTheBlockBack(t *testing.T) {
+	var clock atomic.Int64
+	u, store, _ := raisedByAlpha(t, &clock)
+	d2 := u.driverAt(&clock, WithState(store))
+	u.f.sessions[0].created++
+	writeConversationWithAPIError(t, u.root, "/work/alpha", "conv-alpha", "alpha💬", sessionStart,
+		rateLimitEntry("conv-alpha", sessionStart.Add(10*time.Minute), "9:50pm (Asia/Saigon)"))
+	listAt(t, d2, &clock, 125*time.Minute)
+	listAt(t, d2, &clock, 126*time.Minute)
+	if c := d2.cutOffFor("alpha💬"); c == nil || !c.observed {
+		t.Fatalf("setup: the new process's record was not read: %+v", c)
+	}
+	wantUndatedBlockSince(t, d2, sessionStart.Add(2*time.Hour))
+}
+
+// A resumed session whose record is not readable yet counts as a newer undated
+// notice and moves the block forward. The block then rests on two sessions'
+// notices, so neither record may move it back once it is read.
+func TestASecondSessionsUndatedNoticeDoesNotTakeOverTheBlock(t *testing.T) {
+	var clock atomic.Int64
+	u, store, _ := raisedByAlpha(t, &clock)
+	d2 := u.driverAt(&clock, WithState(store))
+	u.f.setCapture("%1", idleFixtureFor("alpha"))
+	u.f.sessions[1].created++
+	record := filepath.Join(u.root, recordDirFor("/work/beta"), "conv-beta.jsonl")
+	if err := os.Rename(record, record+".away"); err != nil {
+		t.Fatal(err)
+	}
+	listAt(t, d2, &clock, 125*time.Minute)
+	wantUndatedBlockSince(t, d2, sessionStart.Add(125*time.Minute))
+
+	if err := os.Rename(record+".away", record); err != nil {
+		t.Fatal(err)
+	}
+	listAt(t, d2, &clock, 126*time.Minute)
+	listAt(t, d2, &clock, 127*time.Minute)
+	wantUndatedBlockSince(t, d2, sessionStart.Add(125*time.Minute))
+}
+
+// Two notices first seen on the same read gave the block its time together, so
+// one of them alone may not move it, even after the other has left the screen.
+func TestABlockTwoNoticesRaisedTogetherIsNotMovedByOneRecord(t *testing.T) {
+	u := newUndatedAfterAnswer(t)
+	u.f.sessions = append(u.f.sessions, fakeSession{name: "delta", paneID: "%4", cwd: "/work/delta", pid: 400, created: 1785600003, title: "2_1_220"})
+	u.f.captures["%4"] = idleFixtureFor("delta")
+	var clock atomic.Int64
+	d := u.driverAt(&clock)
+	u.answerThenNewNotice(t, d, &clock)
+	u.f.setCapture("%1", refusalScreen)
+	u.f.setCapture("%4", refusalScreen)
+	listAt(t, d, &clock, 120*time.Minute)
+	u.alphasRecord(t, "alpha💬")
+	u.f.setCapture("%4", idleFixtureFor("delta"))
+	listAt(t, d, &clock, 121*time.Minute)
+	if c := d.cutOffFor("alpha💬"); c == nil || !c.observed {
+		t.Fatalf("setup: alpha's record was not read: %+v", c)
+	}
+	wantUndatedBlockSince(t, d, sessionStart.Add(2*time.Hour))
+}
+
+// An undated block saved by an older build names no session, so no record may
+// move it back: an answer dated after it is what ends it.
+func TestAnUndatedBlockSavedWithoutASessionIsNotMovedBack(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	since := sessionStart.Add(2 * time.Hour)
+	if err := store.Save("quota", map[string]any{"credentials": map[string]any{
+		credentialDefault: map[string]any{"since": since},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	u := newUndatedAfterAnswer(t)
+	u.f.setCapture("%1", refusalScreen)
+	u.alphasRecord(t, "alpha💬")
+	var clock atomic.Int64
+	d := u.driverAt(&clock, WithState(store))
+	listAt(t, d, &clock, 125*time.Minute)
+	wantUndatedBlockSince(t, d, since)
 }
 
 // A record may move an undated time back, but never past a newer refusal this

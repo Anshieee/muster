@@ -956,7 +956,12 @@ Stall {
 > not promote a new block; a screen that changed after it is a new one. When no such record can be resolved, `since`
 > falls back to the time this driver first observed the notice — a real
 > fact, just not the one the field name promises — and `evidence` says so
-> explicitly rather than presenting one as the other.
+> explicitly rather than presenting one as the other. Such a `since` moves back
+> to a recorded time only on the record of the session whose notice gave it
+> (#715): another session's old notice, repainted, dates a different refusal.
+> That session is saved with the block, so this holds across a restart. Where
+> two sessions' notices gave the time, or a block was saved naming none, no
+> record moves it back, and an answer dated after it is what ends it.
 
 > **A credential being blocked and a session being refused are two facts, and
 > `status: quota_blocked` is the second (muster #622).** #621 settled the
