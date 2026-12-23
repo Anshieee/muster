@@ -94,6 +94,10 @@ var specFieldTypes = map[string]any{
 	"AgentSpec":      AgentSpec{},
 	"AgentKnowledge": AgentKnowledge{},
 
+	// #631: the commands a definition carries, and which parts a runtime translates.
+	"AgentCommand":   AgentCommand{},
+	"AgentSpecParts": AgentSpecParts{},
+
 	// #185: the optional external delivery module surface.
 	"DeliveryPath":         DeliveryPath{},
 	"DeliveryLane":         DeliveryLane{},

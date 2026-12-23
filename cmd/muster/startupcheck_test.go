@@ -143,6 +143,23 @@ func TestValidateConfigExtras_StartupSettings(t *testing.T) {
 			map[string]any{"opencode": map[string]any{"mcp": map[string]any{"cards": map[string]any{"type": "sse"}}}},
 			map[string]string{"FLEET_RUNTIME": "none"}, `opencode.mcp "cards": "type" must be "local" or "remote"`},
 
+		// muster #631: the operator's plugin files are judged by name and path.
+		{"opencode plugins, a file by name",
+			map[string]any{"opencode": map[string]any{"plugins": map[string]any{"guard": "/etc/fleet/guard.js"}}}, tmux_, ""},
+		{"opencode plugins, an empty object", map[string]any{"opencode": map[string]any{"plugins": map[string]any{}}}, tmux_, ""},
+		{"opencode plugins, a relative path",
+			map[string]any{"opencode": map[string]any{"plugins": map[string]any{"guard": "guard.js"}}}, tmux_,
+			`opencode.plugins.guard must be an absolute path`},
+		{"opencode plugins, another kind of file",
+			map[string]any{"opencode": map[string]any{"plugins": map[string]any{"guard": "/etc/fleet/guard.sh"}}}, tmux_,
+			`opencode.plugins.guard must name a .js, .mjs or .ts file`},
+		{"opencode plugins, a value that is not a path",
+			map[string]any{"opencode": map[string]any{"plugins": map[string]any{"guard": map[string]any{"path": "/x.js"}}}}, tmux_,
+			`opencode.plugins.guard must be a string`},
+		{"opencode plugins, a name with a slash",
+			map[string]any{"opencode": map[string]any{"plugins": map[string]any{"a/b": "/etc/fleet/guard.js"}}},
+			map[string]string{"FLEET_RUNTIME": "none"}, `opencode.plugins: the name "a/b" is not`},
+
 		// muster #400: a declared model list is the Claude Code runtime's alone.
 		{"models, the terminal runtime", map[string]any{"models": map[string]any{string(tmux.DefaultRuntime): []string{"opus", "sonnet"}}}, tmux_, ""},
 		{"models, an empty list", map[string]any{"models": map[string]any{string(tmux.DefaultRuntime): []string{}}}, tmux_, ""},

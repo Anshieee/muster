@@ -1365,6 +1365,7 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// muster #509: a portable agent definition is rendered as a plugin directory
 		// the default agent CLI loads for the one session (agentspec.go).
 		SupportsAgentSpec: fleet.Declared(d.supportsAgentSpec()),
+		AgentSpecParts:    terminalAgentSpecParts(), // muster #631
 		// respond answers every prompt this driver reports, with or without a
 		// kind: it works from the screen's own option list, and refuses by the
 		// answer's shape rather than by what the prompt is. A kind this driver

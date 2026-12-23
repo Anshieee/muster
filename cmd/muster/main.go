@@ -162,7 +162,10 @@
 //	                       given to the isolated opencode sessions its
 //	                       appliesTo selector matches; bypass sessions only
 //	                       where it names bypass; a credential only as
-//	                       {env:NAME} from sessionEnv). When present the
+//	                       {env:NAME} from sessionEnv), and opencode.plugins
+//	                       (muster issue #631: plugin files by name, loaded only
+//	                       by a session whose agent definition names one). When
+//	                       present the
 //	                       principal table is authoritative and FLEET_TOKEN /
 //	                       FLEET_ALLOW_* are ignored. Absent means
 //	                       single-token mode.
@@ -976,6 +979,14 @@ func main() {
 		if n := toolServers.Len(); n > 0 {
 			log.Printf("muster: opencode operator tool servers configured: %d (#466)", n)
 		}
+		// muster #631: the operator's plugin files. The count only, as above.
+		plugins, err := opencode.ParseOperatorPlugins(cfgFile.operatorPlugins())
+		if err != nil {
+			log.Fatalf("muster: %v", err) // validateConfigExtras refused this already; unreachable
+		}
+		if n := plugins.Len(); n > 0 {
+			log.Printf("muster: opencode operator plugins configured: %d (#631)", n)
+		}
 		stopOpencode = svc.StartOptionalRuntime(context.Background(), service.OptionalRuntime{
 			Runtime:    opencode.DefaultRuntime,
 			DeadlineMs: opencode.DefaultDeadlineMs,
@@ -1015,6 +1026,9 @@ func main() {
 					// its selector matches. Fixed here; judged again against every create and
 					// relaunch. Empty defines none.
 					opencode.WithOperatorToolServers(toolServers),
+					// muster #631: plugin files the operator names, given only to a session
+					// whose agent definition names one. Fixed here; read at every start.
+					opencode.WithOperatorPlugins(plugins),
 					// muster #398: the driver says, one line per process, when it stops a
 					// server an earlier service left running.
 					opencode.WithLogf(func(format string, args ...any) { log.Printf("muster: "+format, args...) }),
