@@ -1009,7 +1009,8 @@ the driver answers, so a create that fails after the handover still leaves an
 change one that is there: an exact retry (same text, same proof header) of a
 create that failed gives that record the session and the outcome the replay
 reports. It takes the first use's decision on the proof instead of spending it
-again, and only until that create is delivered. Neither happens after a restart
+again, and only until that create is delivered. A different proof is judged, and
+spent if valid, whether or not the call turns out to be a replay. Neither happens after a restart
 of the service.
 
 - **`person`** (#349) is the human the caller said it acted for, `<id>@<issuer>`,
@@ -1472,7 +1473,10 @@ fails after the handover still leaves an `error` record. A proof for `input` is
 refused on a create and the
 reverse — the two verbs never stand in for each other. Across a relay the header
 is forwarded unchanged and the machine that will own the session judges it. An
-`Idempotency-Key` replay writes no second record and spends no second proof. One
+`Idempotency-Key` replay leaves no second record. A proof is judged before the
+driver is asked, so a replay does not undo that: an exact retry with the same
+header spends nothing new, while a different valid proof sent with a replay is
+spent. One
 limit: a relayed create does **not** carry the `Fleet-Human-Relay` assertion, so a
 caller whose turn is human only by its own `human-relay` grant — not by a signed
 proof — is recorded labelled on the owning machine. A signed proof is the only

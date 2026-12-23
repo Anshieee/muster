@@ -1767,7 +1767,8 @@ hands nothing over and leaves no second record. An **exact retry** of the key's
 first create (same text, same proof header, no other create for the key since,
 nothing seen delivered) takes the first use's decision where the verifier would
 answer that the proof's id is spent; an expired header is still refused as
-expired. If such a retry is a replay, it completes the failed create's record
+expired. Any other proof is judged before the driver answers, so a valid one is
+spent even when the call turns out to be a replay. If such a retry is a replay, it completes the failed create's record
 with the session and outcome the replay reports. Both are forgotten at a restart
 of the service. A peer that verifies signed relays but
 predates #565 refuses a relayed create that carries the header (401, the header

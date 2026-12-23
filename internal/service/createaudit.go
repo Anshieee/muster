@@ -36,8 +36,8 @@ import (
 //   - not a replay: this call's record gets the outcome, and the session if one
 //     was made;
 //   - a replay: nothing was handed over, so this call's record is dropped. The
-//     one thing a replay can still do is give the key's record the session an
-//     earlier, failed create of it did not learn.
+//     one thing a replay can still do is give the key's record, if an earlier
+//     call wrote it, the session that call did not learn.
 //
 // # The open create
 //
@@ -129,18 +129,27 @@ func (a *inputAuditStore) settleCreate(c createClaim, session, outcome, replayed
 	defer a.mu.Unlock()
 	now := a.now()
 	if !replayed {
-		a.completeLocked(c.id, session, outcome, now)
+		if r, ok := a.byID[c.id]; ok && r.Session != "" && r.Session != session {
+			// A replay gave this call's record another session while this call
+			// was still in the driver. What this call did gets its own record.
+			own := *r
+			own.ID, own.Session, own.Outcome = a.nextIDLocked(), session, outcome
+			a.adoptLocked(own)
+			a.appendLocked(own, true, now)
+			a.pruneLocked(now)
+		} else {
+			a.completeLocked(c.id, session, outcome, now)
+		}
 		if session != "" {
 			// Delivered: the open create's header proves nothing further.
 			delete(a.openCreate, c.keyID)
 		}
 		return
 	}
-	if _, open := a.openCreate[c.keyID]; open && a.byID[c.keyID].SHA256 == replayedPromptHash {
+	// Only an earlier claim's record: a call whose own claim is the key's record
+	// delivered nothing, so it has nothing to complete.
+	if _, open := a.openCreate[c.keyID]; open && c.id != c.keyID && a.byID[c.keyID].SHA256 == replayedPromptHash {
 		a.completeLocked(c.keyID, session, outcome, now)
-		if c.id == c.keyID {
-			return
-		}
 	}
 	a.forgetLocked(c.id)
 }

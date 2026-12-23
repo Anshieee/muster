@@ -62,7 +62,8 @@ record of that finding.
    key: every create writes its own pending record before the driver runs, and it
    is dropped only when the driver says it replayed the key and handed nothing
    over. A create's proof is judged with `verb: "create"` and targets the
-   `Idempotency-Key`. Only an exact retry of the key's first create, while none
+   `Idempotency-Key`, before the driver answers, so a valid proof sent with what
+   turns out to be a replay is spent. Only an exact retry of the key's first create, while none
    of its attempts is seen to deliver, may take that first decision in place of
    "this proof's id is spent", and only such a retry, when replayed, completes
    the first record with the session it did not learn. Both rest on memory the

@@ -1650,10 +1650,188 @@ func TestCreateAudit_AReplayNeverMovesARecordToAnotherSession(t *testing.T) {
 	noProof := func() proofDecision { return proofDecision{} }
 
 	c1 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
+	st.settleCreate(c1, "", inputOutcomeError, "", false)
 	c2 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	st.settleCreate(c1, "s1", inputOutcomePending, hash, true)
-	st.settleCreate(c2, "s2", inputOutcomePending, hash, true)
+	c3 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
+	st.settleCreate(c2, "s1", inputOutcomePending, hash, true)
+	st.settleCreate(c3, "s2", inputOutcomePending, hash, true)
 	if r := st.byID[c1.keyID]; r.Session != "s1" {
 		t.Errorf("record = %+v, want session s1", r)
+	}
+}
+
+// overlapCreates sends one create, holds it inside the driver after its claim,
+// runs an identical one to completion (so that one delivers), then releases the
+// first, which the driver answers as a replay.
+func overlapCreates(t *testing.T, srv *httptest.Server, d *replayCreateDriver, key, prompt string, headers map[string]string) {
+	t.Helper()
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	entered := make(chan string, 1)
+	d.mu.Lock()
+	d.hold, d.entered = hold, entered
+	d.mu.Unlock()
+
+	type result struct {
+		status int
+		raw    string
+		err    error
+	}
+	first := make(chan result, 1)
+	go func() {
+		status, raw, err := tryCreateProof(srv, "owner", "creator-token", key, headers, createPromptBody(prompt))
+		first <- result{status, raw, err}
+	}()
+	defer release()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the driver was never entered")
+	}
+	d.mu.Lock()
+	d.hold = nil
+	d.mu.Unlock()
+
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", key, headers, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	release()
+	res := <-first
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	mustCreated(t, res.status, res.raw)
+}
+
+// A replay never completes its own claim. The create that claimed the key's
+// record delivered nothing, so that record goes, and a later proven create that
+// is only replayed leaves none either.
+func TestCreateProof_AnOvertakenFirstCreateLeavesNoRecordToProve(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "agent text"
+	overlapCreates(t, srv, d, "key-ov", prompt, nil)
+
+	proof := iss.mint(t, proofFor{aud: "owner", target: "key-ov", verb: "create", text: prompt, id: "ov-1"})
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-ov", proofHeader(proof), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	recs := recordsForPrompt(t, srv, "owner", "auditor-token", prompt)
+	if len(recs) != 1 || recs[0].Via != "" || len(d.deliveredPrompts()) != 1 {
+		t.Errorf("records = %+v, want only the one delivery, unproven", recs)
+	}
+}
+
+// The same with one client sending one proven create three times, two of them
+// overlapping: one delivery, one record, and no refused row beside it.
+func TestCreateProof_ThreeSendsOfOneProvenCreateLeaveOneRecord(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "person text"
+	proof := proofHeader(iss.mint(t, proofFor{aud: "owner", target: "key-3x", verb: "create", text: prompt, id: "3x-1"}))
+	overlapCreates(t, srv, d, "key-3x", prompt, proof)
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-3x", proof, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	recs := recordsForPrompt(t, srv, "owner", "auditor-token", prompt)
+	if len(recs) != 1 || recs[0].Via != inputViaProof || recs[0].ProofRefused != "" {
+		t.Errorf("records = %+v, want one, proven", recs)
+	}
+}
+
+// The key's record has left the log while the driver still knows the key: a
+// proven create that is only replayed writes no record.
+func TestCreateProof_AReplayAfterTheRecordWasPrunedProvesNothing(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	svc := New("owner")
+	keys := filepath.Join(t.TempDir(), "keys.json")
+	iss.keyList(t, keys)
+	svc.SetHumanProof(humanproof.NewVerifier([]string{keys}))
+	if err := svc.RegisterLocalDriver("stub", d); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: []Principal{
+		{Name: "creator", Token: "creator-token", Grants: []Grant{GrantCreate, GrantRead}},
+	}}))
+	t.Cleanup(srv.Close)
+	prompt := "agent text"
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-pr", nil, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	svc.inputAudit.setRetention(time.Nanosecond)
+	svc.inputAudit.query(inputAuditQuery{}) // a read prunes
+	svc.inputAudit.setRetention(time.Hour)
+	if recs := recordsForPrompt(t, srv, "owner", "creator-token", prompt); len(recs) != 0 {
+		t.Fatalf("records = %+v, want the first one pruned", recs)
+	}
+
+	proof := iss.mint(t, proofFor{aud: "owner", target: "key-pr", verb: "create", text: prompt, id: "pr-1"})
+	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", "key-pr", proofHeader(proof), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	if recs := recordsForPrompt(t, srv, "owner", "creator-token", prompt); len(recs) != 0 {
+		t.Errorf("records = %+v, want none: nothing was handed over", recs)
+	}
+}
+
+// A replay gave the slow first claim's record a session before that claim's own
+// create turned out to have started another one. That delivery gets a record of
+// its own.
+func TestCreateAudit_ADeliveryWhoseRecordWasTakenGetsItsOwn(t *testing.T) {
+	st := newInputAuditStore()
+	at, hash := time.Now(), textSHA256("t")
+	base := InputRecord{Machine: "owner", SHA256: hash}
+	noProof := func() proofDecision { return proofDecision{} }
+
+	a := st.claimCreate("owner", "k", hash, "", at, base, noProof)
+	b := st.claimCreate("owner", "k", hash, "", at, base, noProof)
+	c := st.claimCreate("owner", "k", hash, "", at, base, noProof)
+	st.settleCreate(c, "s1", inputOutcomePending, hash, true)
+	st.settleCreate(b, "s1", inputOutcomePending, "", false)
+	st.settleCreate(a, "s2", inputOutcomePending, "", false)
+
+	seen := map[string]int{}
+	for _, r := range st.recs {
+		seen[r.Session]++
+	}
+	if seen["s2"] != 1 || st.byID[a.keyID].Session != "s1" {
+		t.Errorf("records per session = %v, want one for s2 and the key's record still on s1", seen)
+	}
+}
+
+// A replay writes no session onto its own claim, not even for the moment before
+// that record is dropped: if the log cannot be rewritten, the line that stays
+// behind must not name a session this call never delivered to.
+func TestCreateAudit_AReplayedOwnClaimIsNeverGivenTheSessionOnDisk(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes to a read-only directory")
+	}
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newInputAuditStore()
+	if err := a.load(st); err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+	hash := textSHA256("t")
+	c := a.claimCreate("owner", "k", hash, "h", time.Now(), InputRecord{Machine: "owner", SHA256: hash},
+		func() proofDecision { return proofDecision{Valid: true} })
+
+	// Appends still reach the open file; the rewrite cannot make its new one.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	a.settleCreate(c, "s1", inputOutcomePending, hash, true)
+
+	recs := loggedRecords(t, dir)
+	if len(recs) != 1 {
+		t.Fatalf("on-disk records = %+v, want the pending line the rewrite could not drop", recs)
+	}
+	if recs[0].Session != "" {
+		t.Errorf("on-disk record = %+v, want no session", recs[0])
 	}
 }
