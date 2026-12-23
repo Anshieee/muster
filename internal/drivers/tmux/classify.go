@@ -1485,12 +1485,13 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 			// option shows, it cannot be told from the question of a following
 			// menu, and a following menu is what resets it.
 			i := len(p.Options) - 1
-			if joinsAccountChangedLabel(p.Options[i]) {
+			if joinsAccountChangedLabel(p.Options[i], p.Options) {
 				// A wrapped label row is indented exactly like a description
-				// (muster#629): the account-changed dialog's fourth option wraps
-				// its "→ <new account>" tail onto the next row, and reading that
+				// (muster#629): the account-changed dialog's options wrap their
+				// tails onto the next row — option 4's "→ <new account>", and
+				// option 3's organisation name (muster#741) — and reading that
 				// row as a description listed a phantom extra option and cut
-				// option 4 short. The wording it belongs to is specific enough
+				// the option short. The wording it belongs to is specific enough
 				// not to catch an ordinary description.
 				p.Options[i] = clipRunes(p.Options[i]+" "+questionRow(line), maxOptionDescriptionRunes)
 			} else {
@@ -1755,12 +1756,32 @@ func rowIndent(raw string) int {
 
 // joinsAccountChangedLabel reports whether a row indented to the option label
 // is the wrapped tail of an account-changed dialog option rather than a
-// description (muster #629). Only the two options known to wrap are named: a
-// wrapped label and a description are structurally identical on the screen, so
-// the decision has to come from the wording it follows.
-func joinsAccountChangedLabel(option string) bool {
+// description (muster #629, #741). A wrapped label and a description are
+// structurally identical on the screen, so the decision has to come from the
+// wording the option opens with.
+//
+// "Change login" is named whole. "Continue, and don't ask again for …" is
+// matched by its opening words, because the account names that follow are what
+// push it past one row. "Copy to <account> (<org>) and continue" is matched the
+// same way (muster#741): a long organisation name wraps the option after
+// "…(<org>", so its first row cannot be required to end with " and continue".
+// That option is joined only while the dialog is the account-changed one — the
+// options read so far carry its "Change login" sibling — so an unrelated menu
+// option that merely opens with "Copy to" stays a description.
+func joinsAccountChangedLabel(option string, options []string) bool {
 	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(option), "’", "'"))
-	return s == "change login" || strings.HasPrefix(s, "continue, and don't ask again for")
+	if s == "change login" || strings.HasPrefix(s, "continue, and don't ask again for") {
+		return true
+	}
+	if !strings.HasPrefix(s, "copy to ") {
+		return false
+	}
+	for _, o := range options {
+		if strings.ToLower(strings.ReplaceAll(strings.TrimSpace(o), "’", "'")) == "change login" {
+			return true
+		}
+	}
+	return false
 }
 
 // clipRunes keeps the first max runes of s.

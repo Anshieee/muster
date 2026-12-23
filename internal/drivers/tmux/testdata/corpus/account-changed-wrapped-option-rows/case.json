@@ -1,0 +1,26 @@
+{
+  "name": "account-changed-wrapped-option-rows",
+  "for": "The account-changed dialog a resumed conversation stops on (muster#629) with a long organisation name, at a width narrow enough that options 3 and 4 both wrap. Before #741 only option 4 was joined to its label: a wrapped row indented to the label column is structurally identical to a description, and joinsAccountChangedLabel named only 'Change login' and 'Continue, and don't ask again for', so option 3's 'Copy to <account> (<org>) and continue' was cut at 'Copy to …(<org>' with the rest reported as its description. This case pins that both wrapped options are joined into their labels, so the prompt offers exactly four whole options — the 7 numbered buttons a client drew from a misread prompt are what this prevents — and that the whole question survives beside them. The redactor keeps the dialog's fixed wording and masks the account names it is about (see redact.go's redactAccountChangedOption).",
+  "source": "#741",
+  "redactedFrom": "synthetic: composed from the shape #741 describes (the #629 dialog with a long organisation name, options 3 and 4 wrapped, at a narrow width), then run through corpus-redact. Every account identifier and the question's prose are discarded by the redactor; the committed screen carries only layout, the dialog's footer, and the fixed option wording the classifier keys on. No such dialog has been captured from the runtime.",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "waiting_input",
+      "wantKind": "account-changed",
+      "wantMultiSelect": false,
+      "wantFreeText": false,
+      "wantPreviewPane": false,
+      "wantQuestionPartial": false,
+      "wantOptions": [
+        "Exit Claude Code",
+        "Change login",
+        "Copy to [redacted] [redacted]",
+        "Continue, and don't ask again for [redacted] [redacted]"
+      ],
+      "wantQuestion": "[redacted] [redacted] [redacted]"
+    }
+  ]
+}
