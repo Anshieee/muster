@@ -42,6 +42,12 @@ func TestMain(m *testing.M) {
 	// binary, so it is not asked here — the row is tested on its own with answers
 	// it is handed.
 	doctorOpencodeVersion = func(context.Context, string) (string, error) { return "opencode 1.19.6", nil }
+	// And whether it can start a scope in a slice (muster #706): the real reading
+	// starts one. runtime.slice is tested on its own with facts it is handed, and
+	// no default test run may make a scope.
+	doctorSessionSlice = func(context.Context, func(string) string, bool) sliceFacts {
+		return sliceFacts{GOOS: "test"}
+	}
 	// And what the host can offer as a sandbox: the real check starts a confined child
 	// on Linux and applies a profile on macOS. sandbox.host is tested on its own with
 	// reports it is handed.

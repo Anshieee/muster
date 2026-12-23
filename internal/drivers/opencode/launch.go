@@ -416,7 +416,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// proof, the create's location) then names. A 1.x server is started on the
 	// path as given, as it always was.
 	serverCwd := wire2Workdir(wire, spec.Cwd)
-	srv, err := startServerWire(ctx, wire, wantVersion, d.bin, string(serverCwd), user, d.buildEnvFor(wire, dir, extra), launch, args...)
+	srv, err := startServerPlaced(ctx, d.slice, wire, wantVersion, d.bin, string(serverCwd), user, d.buildEnvFor(wire, dir, extra), launch, args...)
 	if err != nil {
 		cleanup()
 		// muster #722: when the readiness wait is what ran out and this start

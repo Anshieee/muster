@@ -208,6 +208,7 @@ import (
 	"github.com/futurelastic/muster/internal/procgroup"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionenv"
+	"github.com/futurelastic/muster/internal/sessionslice"
 )
 
 // DefaultRuntime is the runtime id this driver registers under.
@@ -512,6 +513,9 @@ type Driver struct {
 	memStopOnce   sync.Once
 	rssOf         func(pgid int) (int64, bool)
 	oomKills      func() (int64, bool)
+	// slice places every server this driver starts in the machine's session slice
+	// (muster #706). Nil places nothing.
+	slice *sessionslice.Launcher
 	// wedgeWG counts the goroutines replacing a server that answers 5xx for ever
 	// (muster #513; wedge.go): Shutdown waits for them, so none outlives the driver.
 	wedgeWG sync.WaitGroup
@@ -655,6 +659,12 @@ type Option func(*Driver)
 // WithBinary overrides the executable resolved by Probe / New. Empty (the
 // default) resolves "opencode" on PATH.
 func WithBinary(bin string) Option { return func(d *Driver) { d.bin = bin } }
+
+// WithSessionSlice starts every server this driver starts in l's slice, so that
+// it and everything it runs share the CPU as that slice and not as this service
+// (muster #706). Nil, and a launcher that cannot place a start, leave a start as
+// it was.
+func WithSessionSlice(l *sessionslice.Launcher) Option { return func(d *Driver) { d.slice = l } }
 
 // WithSessionEnv declares this machine's identity for its sessions (muster
 // #94): the same entries the multiplexer driver applies, with the same

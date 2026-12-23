@@ -81,6 +81,8 @@ and restarts the service when it exits.
   names the effective limit and whether it came from the default or the variable, and
   each session's `state.memory.limit` carries the same figure. See
   [`deploy.md`](deploy.md) for the full behaviour.
+- **On Linux, session runtimes run in a low-weight slice (muster #706).** See
+  [the session slice](#the-session-slice-linux-muster-706) below.
 - **Idempotent.** A second run changes nothing and says `Nothing to change`. After
   an npm upgrade it replaces the installed binary and restarts the service. It
   also restarts a service whose `/v1/health` reports a different build from the
@@ -260,6 +262,59 @@ muster service uninstall --purge   # ...and delete them (the tokens go too)
 Not covered, and continuing in the manual procedure: peers (steps 5-6 of it, the
 two-sided enrolment), delivery modules (step 7), tmux 3.7 or newer (step 8), and
 Windows ([its own section](#windows)). The command prints these when it finishes.
+
+### The session slice (Linux, muster #706)
+
+On a systemd host the service starts every session runtime in one slice of the
+user manager, `muster_sessions.slice`, so a build or a test run inside a session
+cannot take the CPU the service needs to answer. The runtime is started with
+`systemd-run --user --scope`: it keeps its process id, its arguments, its
+environment and its working directory, and whatever it starts later (a build, a
+test runner, a dev server) is in the slice too.
+
+- **What is in it.** Every opencode server, and the multiplexer server with its
+  sessions, **when started after the upgrade**. A runtime that was already
+  running is not moved; it goes there the next time it is started, and a
+  multiplexer server only when a new one is started. The service's own group keeps
+  the service, its control clients, delivery modules and short probes: they carry
+  every state read, so they are not slowed with the sessions.
+- **The weights.** `muster service install` writes the slice's unit file beside the
+  service's, with `CPUWeight=20` and `IOWeight=20` (the default for every other
+  unit is 100). A weight is a share under contention, not a limit: an idle machine
+  gives the sessions everything. To change them, use a drop-in
+  (`systemctl --user edit muster_sessions.slice`); `install` rewrites the file
+  itself and leaves drop-ins alone. `IOWeight` has an effect only where the `io`
+  controller is delegated to the user manager, which many distributions do not do
+  by default.
+- **A limit, if you want one.** Add `FLEET_SESSION_CPU_QUOTA` (a percentage of one
+  core, `600%` is six cores) or `FLEET_SESSION_MEMORY_HIGH` (`24G`, or `60%`) to
+  the service's unit, in the unit itself and not a drop-in, and run
+  `muster service install` again. Neither is set by default. A bad value is
+  refused before anything is written.
+- **A limit on the service's unit no longer covers the sessions.** `MemoryHigh=`,
+  `MemoryMax=` or `CPUQuota=` there bounded the runtimes while they ran in the
+  service's group. Move it to the two settings above; `doctor` warns about a
+  memory limit that was left behind.
+- **Another name, or off.** `FLEET_SESSION_SLICE` names the slice: letters, digits
+  and `_`, ending `.slice`. No `-`, which systemd reads as nesting the slice under
+  another one, where its weight would protect nothing. Set it to the empty string
+  (`Environment=FLEET_SESSION_SLICE=`) to turn the slice off; a value that cannot
+  be used also turns it off, and the log says so. After a change, run
+  `muster service install` again, which also removes the file of the old name.
+  Runtimes already in a slice stay there until they are next started. A slice file
+  you wrote yourself is never rewritten or removed.
+- **Where it cannot be done, sessions start as before.** No `systemd-run`, no
+  reachable user manager, or a `systemd-run` that refuses: no session fails for
+  it. systemd 254 or newer passes the runtime's arguments through unchanged; an
+  older one is used only if a trial start shows they arrive as sent.
+- **Checking it.** `muster doctor`, row `runtime.slice`, says whether a runtime
+  started now would be in the slice, and why not. To see what is there:
+  `systemd-cgls --user-unit muster_sessions.slice`. Do not `systemctl --user stop`
+  the slice: that ends every session in it. `muster service uninstall` removes the
+  file and leaves running sessions alone.
+- **If you upgrade the binary without `muster service install`**, runtimes still go
+  to the slice but it has no unit file, so it has the default weight until you run
+  it.
 
 ## From the release host
 
@@ -635,6 +690,9 @@ order of this page and the order of its output are the same.
      machine reports about the sandbox", below; row `sandbox.host` says what the host
      itself can offer, whether or not the runtime is enabled). `FLEET_TMUX_SANDBOX=off`
      stops the runtime offering it;
+   - on Linux, row `runtime.slice` says whether session runtimes are started in the
+     [session slice](#the-session-slice-linux-muster-706); it starts one trial
+     scope to find out, and `--skip=runtime.slice` leaves it out;
    - when `FLEET_RUNTIME_OPENCODE=1`, set `FLEET_OPENCODE_BIN` to the opencode
      binary's absolute path, for the same reason (row: `runtime.opencode`,
      which resolves the binary and never runs it; row `runtime.opencode.servers`

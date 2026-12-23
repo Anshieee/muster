@@ -18,7 +18,8 @@ import (
 func startServe(t *testing.T, env ...string) (*exec.Cmd, *bufio.Scanner) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "serve")
-	cmd.Env = append(os.Environ(), append([]string{asMainEnv + "=1"}, env...)...)
+	// muster #706: a child service places nothing, so no test run makes a scope.
+	cmd.Env = append(os.Environ(), append([]string{asMainEnv + "=1", "FLEET_SESSION_SLICE="}, env...)...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
