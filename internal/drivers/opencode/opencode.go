@@ -542,6 +542,14 @@ type Driver struct {
 	idem     map[string]idemEntry
 	inflight map[string]chan struct{} // idempotency key -> closed when the create holding it finishes
 
+	// sends is the in-memory ledger of detached sends (muster #670; sendledger.go).
+	sends *sendLedger
+	// sendBound, sendHoldFor and abandonRetain override the ledger's windows for a
+	// test; zero means the production values.
+	sendBound     time.Duration
+	sendHoldFor   time.Duration
+	abandonRetain time.Duration
+
 	// runtimeGate holds the last verdict on whether the binary is a supported
 	// version, keyed to the file it was made against so a binary swapped under
 	// a running service is judged again (runtimeversion.go, muster #667).
@@ -925,6 +933,7 @@ func New(ctx context.Context, machine fleet.MachineId, opts ...Option) (*Driver,
 		idem:         make(map[string]idemEntry),
 		inflight:     make(map[string]chan struct{}),
 	}
+	d.sends = &sendLedger{d: d, ents: make(map[string]*sendEntry)}
 	d.catalogSettle, d.catalogPoll = defaultCatalogSettle, defaultCatalogPoll
 	d.busKeep, d.busConnect = defaultBusKeep, busConnectTimeout
 	d.wedgeTimeoutRun, d.wedgeTimeoutSpan, d.wedgeAnswerWait = wedgeTimeoutRun, wedgeTimeoutSpan, wedgeAnswerWait
@@ -1085,9 +1094,14 @@ func (d *Driver) Shutdown() error {
 	// Before the servers are paused: no sweep may be listing or removing
 	// directories while they are being stopped (muster #419).
 	d.stopDirSweep()
-	d.stopIdleSweep()      // muster #421: a park in progress finishes first
-	d.stopMemorySweep()    // muster #534: and so does a stop for memory
-	d.wedgeWG.Wait()       // muster #513: and so does a replacement in progress
+	d.stopIdleSweep()   // muster #421: a park in progress finishes first
+	d.stopMemorySweep() // muster #534: and so does a stop for memory
+	d.wedgeWG.Wait()    // muster #513: and so does a replacement in progress
+	// muster #670: a detached send holds a request slot on a server about to be
+	// paused; cancel it and wait for it, so none outlives the driver.
+	if d.sends != nil {
+		d.sends.shutdown()
+	}
 	d.stopCatalogRefresh() // muster #496: and so does the start-up read, with the server it may have started
 	d.endSubscriptions()
 	if d.grantCancel != nil {
@@ -1353,6 +1367,16 @@ func (d *Driver) wasSeen(id string) (knownSession, bool) {
 	return info, ok
 }
 
+// shutDown reports whether Shutdown has run (muster #673). Shutdown empties the
+// record (seen), so "no longer held" says nothing about a session after a stop:
+// it is still there after a restart. A read that meets a stop is retryable, not
+// gone.
+func (d *Driver) shutDown() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.closed
+}
+
 // forgetSeen removes id from this driver's cache — the counterpart
 // markSeen never had (muster #78). List answers entirely from this
 // cache (see knownIDs' own comment on why: the runtime's own bulk listing
@@ -1366,6 +1390,11 @@ func (d *Driver) wasSeen(id string) (knownSession, bool) {
 // still need to corroborate a later call against (§5.4) would trade one
 // bug for a worse one.
 func (d *Driver) forgetSeen(id string) {
+	// muster #670: every place that really forgets a session drops its send ledger
+	// entry here too, answering any waiter ErrNoSuchSession.
+	if d.sends != nil {
+		d.sends.forget(id)
+	}
 	d.mu.Lock()
 	gone := d.seen[id]
 	delete(d.seen, id)

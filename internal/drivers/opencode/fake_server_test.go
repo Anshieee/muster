@@ -50,6 +50,17 @@ type fakeServer struct {
 	// creating anything — a create in flight while the test does something else
 	// (muster #549).
 	createHold chan struct{}
+	// promptHold, when non-nil, makes POST /session/{id}/prompt_async record the
+	// prompt and then wait until it is closed before answering — a runtime that
+	// read the message and went silent (muster #670).
+	promptHold chan struct{}
+	// promptStatus, when set, makes prompt_async answer that status instead of 204.
+	promptStatus int
+	// getHoldOnce, when non-nil, makes the FIRST GET /session/{id} wait until it is
+	// closed before answering; later reads pass through. It is how a session read is
+	// stalled while a close of the same session runs (muster #673).
+	getHoldOnce chan struct{}
+	getHeld     bool
 	// createStatus, when set, makes POST /session answer that status with a body
 	// that names a directory and an address, as a runtime's own error text can
 	// (muster #477).
@@ -369,6 +380,22 @@ func (f *fakeServer) handleCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeServer) handleGet(w http.ResponseWriter, r *http.Request) {
+	// The first GET /session/{id} may be held: a read stalled while a close of the
+	// same session runs (muster #673). Later reads pass through, so the close's own
+	// corroborating read answers.
+	f.mu.Lock()
+	hold, first := f.getHoldOnce, !f.getHeld
+	if hold != nil && first {
+		f.getHeld = true
+	}
+	f.mu.Unlock()
+	if hold != nil && first {
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+			return
+		}
+	}
 	id := strings.TrimPrefix(r.URL.Path, "/session/")
 	f.mu.Lock()
 	sess, ok := f.sessions[id]
@@ -547,9 +574,23 @@ func (f *fakeServer) handlePromptAsync(w http.ResponseWriter, r *http.Request) {
 	if ok {
 		f.prompts = append(f.prompts, decodePrompt(id, raw))
 	}
+	status, hold := f.promptStatus, f.promptHold
 	f.mu.Unlock()
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	// Recorded first, then held: the runtime read the message and is not answering
+	// (muster #670). A request cut off while held answers nothing, like a real one.
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if status != 0 {
+		w.WriteHeader(status)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

@@ -37,9 +37,12 @@ import (
 // at all (the runtime is unreachable) is not one of them: it is the error it is.
 
 // RecordMedia implements driver.RecordMediaReader.
-func (d *Driver) RecordMedia(ctx context.Context, req fleet.Request, ref fleet.SessionRef, media string) (fleet.RecordMedia, error) {
+func (d *Driver) RecordMedia(ctx context.Context, req fleet.Request, ref fleet.SessionRef, media string) (out fleet.RecordMedia, err error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
+	// muster #673: a read whose session was closed while it waited answers
+	// not_found, not unreachable.
+	defer func() { err = d.goneSince(ref.ID, err) }()
 	srv, created, err := d.openRead(ctx, req, ref, "record media")
 	if err != nil {
 		return fleet.RecordMedia{}, err

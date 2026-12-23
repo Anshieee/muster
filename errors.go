@@ -179,6 +179,17 @@ const ReasonReplayOfEndedSession = "replay-of-ended-session"
 // needs somebody's hands answers unsupported (not retryable).
 const ReasonRuntimeUnavailable = "runtime-unavailable"
 
+// ReasonRuntimeSilent marks the unreachable (504, retryable) a read or a send
+// gets when the runtime that owns the session accepted the request and then
+// never answered — as opposed to the machine being unreachable (muster #673).
+// The Kind alone reads as "the machine did not answer. Nothing is known", which
+// is wrong: the machine answered for every other session, and only this session's
+// runtime is silent. A viewer shows "this session's runtime is not answering";
+// the Reason lets it do so without parsing Message. The same Reason is set on a
+// send whose request may already be on the runtime's wire (muster #670), where a
+// repeat is answered from the driver's own record rather than sent again.
+const ReasonRuntimeSilent = "runtime-silent"
+
 // ReasonReconciling marks the unreachable (504, retryable) a mutating call on
 // this machine's own sessions gets while the service is still reconciling what
 // it found at start (api-http.md §2, session-abstraction.md §12, muster #508).

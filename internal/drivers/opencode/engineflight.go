@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	fleet "github.com/futurelastic/muster"
 )
 
 // Bounding what the driver asks of one runtime (muster #562).
@@ -156,12 +154,7 @@ func (d *Driver) coalescedGet(ctx context.Context, srv *server, path string, out
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(context.Cause(ctx), context.Canceled) {
 			d.noteTimeout(srv, time.Since(started))
 		}
-		return &fleet.Error{
-			Kind:      fleet.ErrorUnreachable,
-			Message:   fmt.Sprintf("no answer from the local opencode server: %v", ctx.Err()),
-			Machine:   d.machine,
-			Retryable: true,
-		}
+		return d.silent(ctx, fmt.Sprintf("no answer from the local opencode server: %v", ctx.Err()))
 	}
 	if fl.err != nil {
 		return fl.err
@@ -188,12 +181,7 @@ func (d *Driver) exchangeBounded(ctx context.Context, srv *server, method, path 
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
 	case <-ctx.Done():
-		return &fleet.Error{
-			Kind:      fleet.ErrorUnreachable,
-			Message:   fmt.Sprintf("opencode: %s %s: waited for a place among the runtime's requests: %v", method, pathOnly(path), ctx.Err()),
-			Machine:   d.machine,
-			Retryable: true,
-		}
+		return d.silent(ctx, fmt.Sprintf("opencode: %s %s: waited for a place among the runtime's requests: %v", method, pathOnly(path), ctx.Err()))
 	}
 	return d.exchange(ctx, srv, method, path, body, out, note)
 }

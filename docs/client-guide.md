@@ -448,8 +448,24 @@ about the same as a single read.
 | `404 not_found` | the machine answered; there is no such session, and there never was | treat as gone |
 | `200` with `state.status: "dead"` | the machine had this session and it has ended | treat as finished |
 | `504 unreachable` | **the machine did not answer. Nothing is known.** | retry; never report the work as gone |
+| `504 unreachable`, `reason: "runtime-silent"` | the machine answered — it is up and serving its other sessions — but **this session's own runtime** did not (#673) | show the *session's runtime* as silent, not the machine; retry |
 
 A client that treats 504 as 404 will confidently report live work as lost.
+
+**A `504` can name the runtime, not the machine, as the silent part.** Without
+`reason: "runtime-silent"` a viewer can only show the whole host as unreachable,
+and an operator chases a machine that is fine while one session's runtime is
+stuck. When the reason is present the machine is up — say *the session's runtime*
+is not answering, not the machine. It is absent when you hung up (that says
+nothing about the runtime) and on an answer relayed from a peer. The remedy is
+unchanged: still `retryable: true`.
+
+**A session closed while your read of it was waiting is `not_found`, not
+`unreachable` (#673).** If you ask for a session and it is closed — or its
+runtime is torn down and the session is forgotten — before the read can answer,
+the machine has answered and the session is gone: `404 not_found`. Do not report
+that as an unreachable machine. `runtime-silent` is only ever about a session
+that still exists with a runtime that did not answer.
 
 ## 6. Answering a question the agent is blocked on
 
@@ -807,6 +823,18 @@ The service will not send it again: for 30 minutes, or until it is recorded,
 the same text from the same sender to the same session is answered with the same
 `unknown` on every path, `resumeIfStranded` included, because sending it again
 could deliver it twice. Different text is a different message and goes through.
+
+**On the `opencode` runtime, a send the runtime was handed but did not answer for
+in time comes back `unknown`, never `unreachable` (#670).** The runtime starts a
+turn when it accepts the request, before it answers, so once the prompt was
+written a caller that ran out of time cannot be told nothing happened. A `504`
+there would invite a retry, and a retry the runtime accepts starts another turn —
+your three attempts, its three turns, one message. So the service holds the send
+past your deadline and answers the receipt `unknown`; **do not resend it**, for
+the same reason as the module `unknown` above: the same text, from the same
+sender, to the same session, joins the first send and reaches the runtime only
+once. A runtime the service **could not reach at all** — nothing was written — is
+still a plain `504 unreachable`, and that one you may send again.
 
 **The draft rule (#180): the service never clears or submits composer text it
 cannot prove is its own, unless you prove you saw it.** When no live record

@@ -100,7 +100,7 @@ var (
 )
 
 // Record implements driver.RecordReader.
-func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.RecordQuery) (fleet.RecordPage, error) {
+func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.RecordQuery) (page fleet.RecordPage, err error) {
 	limit := q.Limit
 	if limit == 0 {
 		limit = fleet.DefaultRecordLimit
@@ -108,6 +108,9 @@ func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	if limit < 0 || limit > fleet.MaxRecordLimit {
 		return fleet.RecordPage{}, fmt.Errorf("limit must be between 1 and %d", fleet.MaxRecordLimit)
 	}
+	// muster #673: a read whose session was closed while it waited answers
+	// not_found, not unreachable.
+	defer func() { err = d.goneSince(ref.ID, err) }()
 
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
@@ -121,11 +124,46 @@ func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		return fleet.RecordPage{}, err
 	}
 	gen := srv.status.recordGeneration()
-	page, err := d.recordPage(ctx, srv, ref, created, q, limit)
-	if err == nil && q.Since != "" && q.Before == "" && len(page.Messages) == 0 {
+	page, err = d.recordPage(ctx, srv, ref, created, q, limit)
+	if err != nil {
+		return page, err
+	}
+	if q.Since != "" && q.Before == "" && len(page.Messages) == 0 {
 		srv.status.keepRecord(ref.ID, recordMemo{since: q.Since, next: page.Next, created: created, at: d.now()}, gen)
 	}
 	return page, err
+}
+
+// goneSince turns a read failure into not_found when the session was forgotten
+// while the read waited (muster #673). A close removes the id from this driver's
+// own record; a read that was in flight when that happened is reading a session
+// that is gone, not one whose runtime is merely silent. Without this, a read that
+// met a closing session answers `unreachable` — and, at the service, a resolution
+// probe that raced the close answers 400 about `?runtime=`, both wrong.
+//
+// A driver that has been shut down is a different case: Shutdown empties the
+// record (opencode.go), so "no longer held" says nothing, and the session is
+// still there after a restart. Such a read answers a plain, reasonless,
+// retryable unreachable ("this service is stopping"), never not_found.
+//
+// The old error is not wrapped with %w: writeDriverError adopts any *fleet.Error
+// it finds and would answer 504 again.
+func (d *Driver) goneSince(id string, err error) error {
+	if err == nil || errors.Is(err, fleet.ErrNoSuchSession) {
+		return err
+	}
+	if d.shutDown() {
+		return &fleet.Error{
+			Kind:      fleet.ErrorUnreachable,
+			Message:   "opencode: this service is stopping; the session was not read",
+			Machine:   d.machine,
+			Retryable: true,
+		}
+	}
+	if _, ok := d.wasSeen(id); !ok {
+		return fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)
+	}
+	return err
 }
 
 // recordUnchanged answers a `since` read from memory when the last read from the

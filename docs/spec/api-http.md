@@ -81,6 +81,16 @@ unless a case documents one. Two cases do today:
 - `runtime-unavailable` on an `unreachable` or an `unsupported` (muster #297)
   — a call named, or was routed to, a runtime the operator enabled and that has
   no working driver at this moment. See §3.1 for which kind carries it and why.
+- `runtime-silent` on an `unreachable` (muster #673) — the request reached this
+  machine, which is up and answered for its other sessions, but the **session's
+  own runtime** behind it gave no answer: it accepted the connection and went
+  silent past the deadline, or the request could not be delivered to it at all.
+  The distinction is the point: a bare `unreachable` reads as "the machine did
+  not answer", and a viewer then shows the whole host as down when only one
+  session's runtime is stuck. `retryable: true`. Absent when the caller itself
+  hung up (that says nothing about the runtime) and on a relayed answer, whose
+  machine is the peer and whose silent part the relay cannot speak for
+  (`setResolutionHeaders`). See §3.3.
 - `unsafe_server_context` on an `unsupported` (muster #336) — a `create` that
   would start the terminal runtime's session server from a macOS context other
   than `Background`. `retryable: false`; see §3.1.
@@ -1603,6 +1613,31 @@ runtime's words. The message of the 5xx names the method, the path without its
 query and the status; the runtime's body is not repeated, and the path's query
 (which names a create's working directory) is cut. A launcher that declined to
 start the runtime keeps its own answer: the same start refuses the same way.
+
+**A run out of time names the runtime, not the machine, when the runtime is the
+silent part** (muster #673). A `504 unreachable` on a read would otherwise read
+as "the machine did not answer", and a viewer shows the whole host as down while
+it is up and serving every other session. So a call whose park of the silence is
+one session's **own runtime** — it accepted the connection and never answered
+past the deadline — carries `reason: "runtime-silent"`: same `kind`, same 504,
+same `retryable: true`, but a caller can show "this session's runtime is not
+answering" rather than "the machine is unreachable". It is absent when the caller
+hung up (that says nothing about the runtime) and on a relayed answer (the relay
+cannot speak for the peer's runtime). A runtime the service could not reach at
+all — nothing was listening — is the same `runtime-silent`: the machine is up,
+the runtime is not taking the request.
+
+**A send the runtime was handed but did not answer for is `unknown`, never
+`unreachable`** (muster #670). The runtime starts a turn the moment it accepts
+the request, before it answers; a caller whose deadline runs out after the
+request was written but before the answer came back has no way to tell whether it
+landed. Answering `unreachable` there invites a retry, and every retry that
+landed starts its own turn — three attempts, three turns, one intended message.
+So such a send is answered `200 { "outcome": "unknown" }` (the receipt's own
+rule, api.md §3.2) and a repeat of the same text from the same sender joins the
+first send rather than reaching the runtime again. A runtime that **cannot be
+connected to at all** — nothing was written — is still the plain `unreachable`
+here: the caller's remedy really is to try again.
 
 A create that fails before the runtime ever runs is answered the same way
 (muster #479): there was no port or credential to be had, the sandbox's command

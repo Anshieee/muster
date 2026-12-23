@@ -1981,6 +1981,20 @@ terminal operation; it is not the way to retry a lane `unknown`.** Read the
 session's transcript and wait. Different text, or the same text from another
 sender, is a different message and is not held.
 
+**An `opencode` send the runtime was handed but did not answer for in time is
+`unknown`, never `unreachable` (#670).** The runtime starts a turn the moment it
+accepts the request — before it answers — so once the prompt POST is on the wire,
+a caller whose deadline runs out cannot be told nothing happened. Answering
+`unreachable` there is an invitation to retry, and each retry the runtime
+accepted starts its own turn: three attempts become three turns for one intended
+message. So the service holds the send itself, outlives your deadline, and
+answers the receipt `unknown` (`delivery.route: "module"`) rather than a 504. A
+repeat of the same text, from the same sender to the same session, joins the
+first send instead of reaching the runtime again — the same rule as any module
+`unknown` above. Only a runtime the service **could not reach at all**, where
+nothing was written, is still `unreachable` here; that caller's remedy really is
+to send again.
+
 **Two refusals worth recognising by their `reason` (#180):**
 
 - A `reason` beginning **`composer busy, retryable: `** means another
@@ -2930,6 +2944,15 @@ gives — e.g. `create`'s own `"replay-of-ended-session"`, or `revive`'s
 `"not-revivable"` (the session is not one a revive can bring back, and asking
 again will not change that) — plus whatever fields that reason needs; check it
 before parsing `message`.
+
+An `unreachable` may likewise carry a `reason`. `"runtime-silent"` (#673) means
+the machine answered — it is up and serving its other sessions — but the
+**session's own runtime** behind it did not: it took the connection and went
+silent past the deadline, or it is not reachable at all. Without the reason a
+caller can only show "the machine is unreachable", which reads as the whole host
+being down while only one session's runtime is stuck. Show the session's runtime
+as silent, not the machine. The reason is absent when you hung up (that says
+nothing about the runtime) and on an answer relayed from a peer.
 
 ---
 

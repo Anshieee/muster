@@ -412,7 +412,13 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	d.announceCreated(srv, created, ref)
 
 	if spec.Prompt != "" {
-		if err := d.sendPrompt(ctx, srv, sess.ID, spec.Prompt, string(spec.Agent), contextText, spec.Effort); err != nil {
+		// muster #670: the opening prompt runs through the same detached ledger as
+		// Send, so a create whose runtime reads the prompt and then goes quiet is
+		// answered honestly instead of the caller being left to retry into a
+		// duplicate turn. The context, agent and effort come from the recorded
+		// session (just written), not from local variables here.
+		rec, err := d.sends.opening(ctx, req.Caller, sess.ID, spec.Prompt)
+		if err != nil {
 			// The session exists but could not be started. Reported as a
 			// failure of THIS create — a caller retrying with the same
 			// idempotency key gets the session back (see below) and may
@@ -420,7 +426,18 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			d.idemStore(key, ref)
 			return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt failed: %w", sess.ID, err)
 		}
-		d.turnStarted(sess.ID) // muster #426
+		if rec.Outcome == fleet.OutcomeUnknown {
+			// The runtime was handed the prompt and did not answer in time: it may
+			// still arrive, so this is not a failure the caller may blindly retry
+			// into a second turn. The create is reported as failed (it did not
+			// settle), and replaying the same Idempotency-Key returns the session
+			// without resending.
+			d.idemStore(key, ref)
+			return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt may still arrive "+
+				"(the runtime did not answer in time); replaying the same Idempotency-Key returns the session and does not resend", sess.ID)
+		}
+		// turnStarted is called by the detached post goroutine once the runtime
+		// accepted the prompt (muster #426).
 	}
 	d.idemStore(key, ref)
 	// No turn has run yet, so there is nothing to resolve the agent pin from.
@@ -571,7 +588,11 @@ func pinOutcomeFrom(agent, model, effort string, ev turnEvidence, unread string,
 func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, system, effort string) error {
 	path := "/session/" + url.PathEscape(id) + "/prompt_async"
 	if srv.wire == wire2 {
-		if err := d.applyPromptState(ctx, srv, id, agent, system); err != nil {
+		// muster #670: the probe counts the PROMPT only. On 2.x the agent and
+		// context are written as session state before it, and those pre-requests
+		// must not fire the probe (or they would release the session lock and read
+		// as "the prompt may have been sent" when it never was).
+		if err := d.applyPromptState(probeFree(ctx), srv, id, agent, system); err != nil {
 			return err
 		}
 		return d.do(ctx, srv, "POST", path, map[string]any{"text": text}, nil)
@@ -616,35 +637,14 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	if !opts.Submit {
 		return fleet.DeliveryReceipt{}, driver.ErrUnsupported
 	}
-	// muster #421: a session whose server was stopped for being idle is started
-	// again here, under the session's lock, and held until the prompt is accepted.
-	known, unlock, err := d.liveFor(ctx, ref.ID)
-	if err != nil {
-		return fleet.DeliveryReceipt{}, err
-	}
-	defer unlock()
+	// muster #670: the post runs DETACHED from this caller (sendledger.go). A
+	// caller that runs out of time after the runtime may already have read the
+	// request is answered `unknown`, never a retry-inviting `unreachable`, so a
+	// repeat joins the first send instead of adding a second turn. The caller's own
+	// bound only bounds ITS wait.
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
-	// muster #419: the runtime accepts a prompt before it reports the session
-	// working; a status read made in between must not be kept.
-	defer d.invalidateStatus(known.srv)
-
-	if err := d.sendPrompt(ctx, known.srv, ref.ID, text, known.specAgent, known.context, known.specEffort); err != nil {
-		if isNotFound(err) {
-			return fleet.DeliveryReceipt{}, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
-		}
-		return fleet.DeliveryReceipt{}, err
-	}
-	// A new turn supersedes the one a restart interrupted (muster #282), and is
-	// one a listing will have to read the end of (muster #426).
-	d.turnStarted(ref.ID)
-	// HTTP 204 from prompt_async means the runtime accepted the message
-	// and will process it; it is not synchronous confirmation that the
-	// agent has started reading it (that only shows up on the status
-	// endpoint moments later, per #55's own measurement). ConfirmsDelivery
-	// is false for exactly this reason, and Queued is the honest outcome
-	// for it — not Submitted, which this driver has not verified.
-	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeQueued}, nil
+	return d.sends.send(ctx, req, ref.ID, text, opts)
 }
 
 // State reads current state (§3).
@@ -660,7 +660,9 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
 	st, err := d.readState(ctx, ref)
 	if err != nil {
-		return st, err
+		// muster #673: a session closed while this read waited is gone, not a
+		// silent runtime — and a service that is stopping is neither.
+		return st, d.goneSince(ref.ID, err)
 	}
 	// muster #281: the profile is a fact of the session's process, not of this
 	// read, so it is stamped on whatever the read concluded — including dead.
@@ -927,6 +929,13 @@ func (d *Driver) Interrupt(ctx context.Context, req fleet.Request, ref fleet.Ses
 // still ErrNoSuchSession, and shared mode still refuses — there the server is
 // every session's, and a failed read is no licence to guess about one.
 func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
+	// muster #670: before taking the lock, tell the send ledger this session is
+	// being closed, so a post still waiting for the lock is refused (and one under
+	// way but not yet on the wire is cancelled) rather than being waited out. An
+	// entry past GotConn is left alone: its lock is already free.
+	if d.sends != nil {
+		d.sends.interrupt(ref.ID)
+	}
 	// muster #421: under the session's lock, so a close and a park or a start of the
 	// same session do not interleave. muster #427: taken with or without an idle
 	// bound, because a revive starts a server in the session's directory and a close
