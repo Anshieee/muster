@@ -133,7 +133,7 @@ func TestV2Wire_CatalogListsAConfiguredProvider(t *testing.T) {
 	if !ok {
 		t.Fatalf("the configuration document is not the shape the catalog reads: %s", truncate(doc, 300))
 	}
-	if !ps["stub"]["m"] {
+	if _, ok := ps["stub"]["m"]; !ok {
 		t.Fatalf("the configuration source names no model of the configured provider: %v", ps)
 	}
 

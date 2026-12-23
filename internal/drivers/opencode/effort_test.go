@@ -1,7 +1,11 @@
 package opencode
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
@@ -162,4 +166,74 @@ func TestEffort_ThePinStaysUnresolvedWhenTheEffortWasNotChecked(t *testing.T) {
 	if p.Evidence == "" {
 		t.Error("Evidence is empty; an unresolved pin must say why")
 	}
+}
+
+// muster #710 (the test #657 left out): the effort a create pinned survives a
+// driver restart. The effort lives in the session record, so a Send from a driver
+// that came back over the same state directory must still carry `variant` in its
+// prompt body — otherwise the pinned effort is silently dropped the moment the
+// service restarts, the way it would be if a Send left the field off at all.
+// Measured correct by hand on 1.19.6; this pins it.
+func TestEffort_ASendAfterARestartCarriesTheVariant(t *testing.T) {
+	state := t.TempDir()
+	cwd := t.TempDir()
+	plantCatalogWithVariants(t, cwd,
+		map[string][]string{"deepseek": {"deepseek-v4-pro"}},
+		nil,
+		map[string]map[string][]string{"deepseek": {"deepseek-v4-pro": {"low", "high"}}})
+	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "t",
+		Model: "deepseek/deepseek-v4-pro", Effort: "high", Prompt: "go"}
+
+	d1 := newStateDriver(t, state)
+	sess := mustCreate(t, d1, "k-restart", spec)
+	known, _ := d1.wasSeen(sess.ID)
+	// The stand-in appends every prompt body it is sent here, and the file lives
+	// in the session's own data directory, which outlives the process (muster #371).
+	prompts := filepath.Join(known.srv.dir, "xdg", "data", "fake-prompts.jsonl")
+	if err := d1.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	// A new driver over the same state directory finds the session again and
+	// resumes it, record and all — including the effort it was created with.
+	d2 := newStateDriver(t, state)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	if _, ok := listed(t, d2)[sess.ID]; !ok {
+		t.Fatal("the session is not listed after the restart")
+	}
+	if _, err := d2.Send(context.Background(), testReq, fleet.SessionRef{ID: sess.ID}, "more",
+		driver.SendOptions{Submit: true}); err != nil {
+		t.Fatalf("Send after the restart: %v", err)
+	}
+
+	lines := promptLines(t, prompts)
+	if len(lines) < 2 {
+		t.Fatalf("the session sent %d prompts, want the create's and the Send's", len(lines))
+	}
+	var body struct {
+		Variant string `json:"variant"`
+	}
+	if err := json.Unmarshal(lines[len(lines)-1], &body); err != nil {
+		t.Fatalf("the last prompt body is not JSON: %v: %s", err, lines[len(lines)-1])
+	}
+	if body.Variant != "high" {
+		t.Errorf("the Send after the restart carried variant %q, want \"high\": the pinned effort was dropped", body.Variant)
+	}
+}
+
+// promptLines reads the non-empty lines a session's stand-in recorded, each one a
+// prompt body it was sent.
+func promptLines(t *testing.T, path string) [][]byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading the recorded prompts: %v", err)
+	}
+	var out [][]byte
+	for _, line := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
+		if len(bytes.TrimSpace(line)) > 0 {
+			out = append(out, line)
+		}
+	}
+	return out
 }

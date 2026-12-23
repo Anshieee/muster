@@ -250,6 +250,96 @@ func wire2ProvidersObject(raw json.RawMessage) map[string]json.RawMessage {
 	return out
 }
 
+// wire2ModelFacts is what one 2.x catalog source said about a single model
+// (muster #710): the reasoning-effort values it accepts, and whether the source
+// named any at all.
+//
+// named distinguishes the two absences the 1.x catalog does not have to tell
+// apart, because on 2.x the runtime invents a variant set when the operator
+// declares none (measured on 2.6.6): a model the source listed with NO
+// `variants` key is named=false — the source did not say, and the runtime may
+// auto-generate a set at run time — which the create reads as "could not tell"
+// and carries the effort rather than refuse it (§5.7). named=true with an empty
+// list is a positive "the source named variants and there are none", so the
+// model takes no effort.
+type wire2ModelFacts struct {
+	efforts []string
+	named   bool
+}
+
+// wire2ProviderFacts is a 2.x catalog source's provider id to the facts of each
+// model it lists.
+type wire2ProviderFacts map[string]map[string]wire2ModelFacts
+
+// wire2VariantIDs reads a 2.x model's `variants` as the effort values it names.
+// Measured on 2.6.6: an array of `{id, settings}` — the runtime normalises the
+// operator's object form into this — e.g.
+// `[{"id":"high","settings":{"reasoningEffort":"high"}}]`, where the `id` is the
+// effort value and the `settings` (which variant's effect) this driver does not
+// read. An object keyed by id is accepted defensively. named is false when the
+// value is absent or is neither shape: the source did not say, which is never
+// "takes none" (the runtime auto-generates a set when none is declared).
+func wire2VariantIDs(raw json.RawMessage) (ids []string, named bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var arr []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		for _, e := range arr {
+			if id, ok := wire2String(e["id"]); ok && id != "" {
+				ids = append(ids, id)
+			}
+		}
+		sort.Strings(ids)
+		return ids, true
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		for id := range obj {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		return ids, true
+	}
+	return nil, false
+}
+
+// wire2ModelFactsFromEntry reads one model entry's effort facts from its
+// `variants`. An entry this driver cannot read as an object names no variants
+// (named=false), which is "did not say".
+func wire2ModelFactsFromEntry(raw json.RawMessage) wire2ModelFacts {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return wire2ModelFacts{}
+	}
+	ids, named := wire2VariantIDs(obj["variants"])
+	return wire2ModelFacts{efforts: ids, named: named}
+}
+
+// wire2MergeFacts unions two sources' facts for one model: the efforts are the
+// union (a value one source named cannot be erased by another that named none),
+// and the model is named when either source named variants.
+func wire2MergeFacts(have, add wire2ModelFacts) wire2ModelFacts {
+	if !add.named {
+		return have
+	}
+	have.named = true
+	have.efforts = unionSorted(have.efforts, add.efforts)
+	return have
+}
+
+// unionSorted returns the values of both, each once, sorted.
+func unionSorted(a, b []string) []string {
+	out := append([]string(nil), a...)
+	for _, v := range b {
+		if !effortListHas(out, v) {
+			out = append(out, v)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // wire2ConfigDocument is the subset of a 2.x configuration document's `info`
 // this driver reads: the providers the configuration defines.
 type wire2ConfigDocument struct {
@@ -257,10 +347,14 @@ type wire2ConfigDocument struct {
 }
 
 // wire2ConfigProviders reads the `providers` a 2.x configuration document names,
-// as provider id to the set of model ids it lists. ok is false when the document
-// is not an object this driver can read (so the source is unknown, never empty);
-// a document that names no providers is (nil, true).
-func wire2ConfigProviders(doc []byte) (map[string]map[string]bool, bool) {
+// as provider id to the facts of each model id it lists. ok is false when the
+// document is not an object this driver can read (so the source is unknown,
+// never empty); a document that names no providers is (nil, true).
+//
+// muster #710: the document is where 2.x carries a model's declared reasoning
+// efforts (`variants`) at first read, before any turn has loaded the provider —
+// the only source available to a create on a fresh server.
+func wire2ConfigProviders(doc []byte) (wire2ProviderFacts, bool) {
 	if len(doc) == 0 {
 		return nil, false
 	}
@@ -300,13 +394,16 @@ func wire2MCPRoute(path string, raw []byte) ([]byte, error) {
 }
 
 // wire2ProviderSet reads a 2.x list of providers as provider id to its model
-// ids. Two spellings are accepted, because the non-empty shape was not measured
-// (ADR 575 recorded only that `/api/provider` returned `[]` for a configured
-// provider): an array of `{id, models}` entries, and an object keyed by provider
-// id whose value is `{models}` or a bare list of models. ok is false when
-// neither parses, which the caller reads as this source being unknown.
-func wire2ProviderSet(raw []byte) (map[string]map[string]bool, bool) {
-	out := map[string]map[string]bool{}
+// facts. Two spellings are accepted, because the non-empty shape was not measured
+// when the model ids were all that was read (ADR 575 recorded only that
+// `/api/provider` returned `[]` for a configured provider): an array of
+// `{id, models}` entries (the measured `/api/provider` shape, whose entries carry
+// no `models` — a provider known with no models), and an object keyed by provider
+// id whose value is `{models}` or a bare list of models (the measured
+// `/api/config` document shape). ok is false when neither parses, which the
+// caller reads as this source being unknown.
+func wire2ProviderSet(raw []byte) (wire2ProviderFacts, bool) {
+	out := wire2ProviderFacts{}
 	if len(raw) == 0 {
 		return out, true
 	}
@@ -341,19 +438,18 @@ func wire2ProviderSet(raw []byte) (map[string]map[string]bool, bool) {
 	return out, true
 }
 
-// wire2ModelSet reads a provider's models as a set of model ids. It accepts the
-// same spellings wireProviders does on 1.x (an object keyed by model id) and,
-// defensively, an array of ids or of `{id}` objects — the 2.x shape was not
-// measured down to this level.
-func wire2ModelSet(raw json.RawMessage) map[string]bool {
-	out := map[string]bool{}
+// wire2ModelSet reads a provider's models as model id to its effort facts. It
+// accepts the same spellings wireProviders does on 1.x (an object keyed by model
+// id) and, defensively, an array of ids or of `{id}` objects.
+func wire2ModelSet(raw json.RawMessage) map[string]wire2ModelFacts {
+	out := map[string]wire2ModelFacts{}
 	if len(raw) == 0 {
 		return out
 	}
 	var byID map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &byID); err == nil {
-		for id := range byID {
-			out[id] = true
+		for id, entry := range byID {
+			out[id] = wire2ModelFactsFromEntry(entry)
 		}
 		return out
 	}
@@ -363,30 +459,30 @@ func wire2ModelSet(raw json.RawMessage) map[string]bool {
 	}
 	for _, e := range ids {
 		if id, ok := wire2String(e); ok && id != "" {
-			out[id] = true
+			out[id] = wire2ModelFacts{}
 			continue
 		}
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(e, &obj); err == nil {
 			if id, ok := wire2String(obj["id"]); ok && id != "" {
-				out[id] = true
+				out[id] = wire2ModelFactsFromEntry(e)
 			}
 		}
 	}
 	return out
 }
 
-// wire2ModelList reads the 2.x `/api/model` answer as provider id to model ids.
-// Measured only as `[]`; a non-empty shape is read defensively from an element
-// that names the provider (providerID, or a provider/model single string), and a
-// body that yields no providers is returned as unknown so it can never turn a
-// listing into a false "empty".
-func wire2ModelList(raw []byte) (map[string]map[string]bool, bool) {
+// wire2ModelList reads the 2.x `/api/model` answer as provider id to its model
+// facts. Measured on 2.6.6 as an array of model entries carrying `providerID`,
+// `id` and `variants`; an element that names the provider (providerID, or a
+// provider/model single string) is read, and a body that yields no providers is
+// returned as unknown so it can never turn a listing into a false "empty".
+func wire2ModelList(raw []byte) (wire2ProviderFacts, bool) {
 	var arr []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &arr); err != nil {
 		return nil, false
 	}
-	out := map[string]map[string]bool{}
+	out := wire2ProviderFacts{}
 	for _, e := range arr {
 		provider, id := "", ""
 		if p, ok := wire2String(e["providerID"]); ok {
@@ -411,9 +507,10 @@ func wire2ModelList(raw []byte) (map[string]map[string]bool, bool) {
 			continue
 		}
 		if out[provider] == nil {
-			out[provider] = map[string]bool{}
+			out[provider] = map[string]wire2ModelFacts{}
 		}
-		out[provider][id] = true
+		ids, named := wire2VariantIDs(e["variants"])
+		out[provider][id] = wire2MergeFacts(out[provider][id], wire2ModelFacts{efforts: ids, named: named})
 	}
 	return out, true
 }
@@ -443,7 +540,7 @@ func wire2String(raw json.RawMessage) (string, bool) {
 // readConfiguredModel uses); the provider and model routes are the raw 2.x
 // routes, read directly because they have no 1.x spelling.
 func (d *Driver) fetchCatalogWire2(ctx context.Context, srv *server) (catalogAnswer, catalogRead, error) {
-	providers := map[string]map[string]bool{}
+	providers := wire2ProviderFacts{}
 	unknown := false
 
 	// The configuration document: where 2.x names a provider the configuration
@@ -490,14 +587,15 @@ func (d *Driver) fetchCatalogWire2(ctx context.Context, srv *server) (catalogAns
 	return ans, read, nil
 }
 
-// mergeProviders adds each provider and model of src into dst.
-func mergeProviders(dst, src map[string]map[string]bool) {
+// mergeProviders adds each provider and model of src into dst, unioning the
+// effort facts of a model both sources name.
+func mergeProviders(dst, src wire2ProviderFacts) {
 	for provider, models := range src {
 		if dst[provider] == nil {
-			dst[provider] = map[string]bool{}
+			dst[provider] = map[string]wire2ModelFacts{}
 		}
-		for id := range models {
-			dst[provider][id] = true
+		for id, f := range models {
+			dst[provider][id] = wire2MergeFacts(dst[provider][id], f)
 		}
 	}
 }
@@ -508,19 +606,34 @@ func mergeProviders(dst, src map[string]map[string]bool) {
 // catalogUnknown (fail-open, "could not tell"), and every source read and empty
 // means catalogEmpty (a positive "no provider here is usable").
 //
+// A model whose source named its efforts contributes an entry to efforts, so a
+// create can judge a pinned effort against it (muster #710); a model no source
+// named efforts for contributes no key, which checkEffort reads as "could not
+// tell" and carries rather than refuse (§5.7). The map is nil when no source
+// named any, so a 2.x read of a catalog with no declared variants is still the
+// nil map a create treats as unknown.
+//
 // The defaults stay empty on 2.x: ADR 575 did not measure where a 2.x server
 // reports a provider's own default model, so this driver does not name one. An
 // unpinned create under a policy that allows only some models is then refused
 // (checkUnpinnedDefault), which is the repo's fail-closed posture for that
 // policy — pin a model, and it is judged against this catalog.
-func catalogFromProviders(providers map[string]map[string]bool, unknown bool) (catalogAnswer, catalogRead) {
+func catalogFromProviders(providers wire2ProviderFacts, unknown bool) (catalogAnswer, catalogRead) {
 	var ans catalogAnswer
+	efforts := map[string][]string{}
 	for provider, models := range providers {
-		for id := range models {
-			ans.ids = append(ans.ids, provider+"/"+id)
+		for id, f := range models {
+			full := provider + "/" + id
+			ans.ids = append(ans.ids, full)
+			if f.named {
+				efforts[full] = append([]string(nil), f.efforts...)
+			}
 		}
 	}
 	sort.Strings(ans.ids)
+	if len(efforts) > 0 {
+		ans.efforts = efforts
+	}
 	switch {
 	case len(ans.ids) > 0:
 		return ans, catalogListed

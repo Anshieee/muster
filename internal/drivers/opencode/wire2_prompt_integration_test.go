@@ -62,12 +62,15 @@ type v2RecModel struct {
 
 // v2RecRequest is one request the runtime made to the model, kept for the
 // assertions: the joined system messages, every message joined, the last user
-// text (the marker carrier) and whether a tool result was present.
+// text (the marker carrier), whether a tool result was present, and the
+// top-level `reasoning_effort` the provider was given (muster #710) — empty when
+// the request carried none, which is the control the effort test reads against.
 type v2RecRequest struct {
-	system  string
-	all     string
-	last    string
-	toolRes bool
+	system    string
+	all       string
+	last      string
+	toolRes   bool
+	reasoning string
 }
 
 func newV2RecModel(t *testing.T) *v2RecModel {
@@ -113,8 +116,8 @@ func (m *v2RecModel) waitFor(t *testing.T, limit time.Duration, what string, ok 
 func (m *v2RecModel) dump() string {
 	var b strings.Builder
 	for i, req := range m.snapshot() {
-		fmt.Fprintf(&b, "#%d tool_result=%v\n  system: %s\n  all: %s\n",
-			i, req.toolRes, truncate([]byte(req.system), 400), truncate([]byte(req.all), 600))
+		fmt.Fprintf(&b, "#%d tool_result=%v reasoning_effort=%q\n  system: %s\n  all: %s\n",
+			i, req.toolRes, req.reasoning, truncate([]byte(req.system), 400), truncate([]byte(req.all), 600))
 	}
 	return b.String()
 }
@@ -125,6 +128,9 @@ func (m *v2RecModel) handle(w http.ResponseWriter, req *http.Request) {
 			Role    string          `json:"role"`
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
+		// muster #710: the effort the runtime applied, top-level beside model and
+		// messages. Absent or JSON null both land as "" — either way, no effort.
+		ReasoningEffort string `json:"reasoning_effort"`
 	}
 	_ = json.NewDecoder(req.Body).Decode(&body)
 	var system, all, last string
@@ -141,7 +147,7 @@ func (m *v2RecModel) handle(w http.ResponseWriter, req *http.Request) {
 			last = text
 		}
 	}
-	m.note(v2RecRequest{system: system, all: all, last: last, toolRes: hasToolResult})
+	m.note(v2RecRequest{system: system, all: all, last: last, toolRes: hasToolResult, reasoning: body.ReasoningEffort})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	fl, _ := w.(http.Flusher)
@@ -227,15 +233,30 @@ func v2RecText(raw json.RawMessage) string {
 
 // v2RecEnv is the environment a driver-started 2.x session needs for the recorder
 // to be its model provider. It mirrors v2StubEnv but points at the recorder (the
-// stub's own Server cannot be reassigned without leaking its listener).
+// stub's own Server cannot be reassigned without leaking its listener). The model
+// declares no effort variants.
 func v2RecEnv(t *testing.T, rec *v2RecModel) map[string]string {
 	t.Helper()
+	return v2RecEnvVariants(t, rec, nil)
+}
+
+// v2RecEnvVariants is v2RecEnv with the model's reasoning-effort variants
+// declared (muster #710). A nil map leaves the key out entirely — the shape that
+// makes the runtime auto-generate a set — while an empty map declares the model
+// takes none. Each variant's effect comes from its `settings.reasoningEffort`,
+// not its id, so the effort test declares e.g. {"high": {"reasoningEffort": "high"}}.
+func v2RecEnvVariants(t *testing.T, rec *v2RecModel, variants map[string]any) map[string]string {
+	t.Helper()
+	model := map[string]any{"name": "m", "tool_call": true,
+		"limit": map[string]any{"context": 100000, "output": 4000}}
+	if variants != nil {
+		model["variants"] = variants
+	}
 	cfg := map[string]any{
 		"provider": map[string]any{"stub": map[string]any{
 			"npm": "@ai-sdk/openai-compatible", "name": "stub",
 			"options": map[string]any{"baseURL": rec.URL + "/v1", "apiKey": "x"},
-			"models": map[string]any{"m": map[string]any{"name": "m", "tool_call": true,
-				"limit": map[string]any{"context": 100000, "output": 4000}}},
+			"models":  map[string]any{"m": model},
 		}},
 		"model": "stub/m", "small_model": "stub/m",
 	}
@@ -588,11 +609,139 @@ func TestV2Wire_DeleteThenReadIsNotFound(t *testing.T) {
 	}
 }
 
-// ---- what these five cover, and what they do not ------------------------------
+// ---- 6. the create-body effort reaches the provider ---------------------------
+
+// v2Create2xVariant is v2Create2x with the model pinned, mirroring the create body
+// Create builds: the model as {"providerID","id"} and, when effort is not empty,
+// its "variant" — the one place this runtime takes a reasoning effort (muster
+// #657; TestCreate_EffortRidesAsTheModelVariant pins the body itself). effort ""
+// is a create that pins none, the control arm.
+func v2Create2xVariant(t *testing.T, srv *server, dir, effort string) string {
+	t.Helper()
+	model := map[string]any{"providerID": "stub", "id": "m"}
+	if effort != "" {
+		model["variant"] = effort
+	}
+	raw := v2OK(t, srv, "POST", "/api/session", map[string]any{
+		"title":    "wire2 effort test",
+		"location": map[string]any{"directory": dir},
+		"model":    model,
+	})
+	id, _ := jsonGet(raw, "data", "id").(string)
+	if id == "" {
+		t.Fatalf("the 2.x create returned no session id: %s", truncate(raw, 300))
+	}
+	return id
+}
+
+// TestV2Wire_EffortReachesTheProvider is the measurement clause #710 owns, run
+// against a REAL 2.6.6 server with the recorder as its model provider: an effort
+// pinned at create (sent as the model's `variant`) is applied by the runtime to
+// the provider's OWN request — read from the body the provider was sent, not the
+// server's echo — on the OPENING prompt AND on a later send. The provider sees
+// the effort because the variant's `settings.reasoningEffort` says so, not its id
+// (measured on 2.6.6), so the declared variant is named "high" with that setting.
 //
-// The five above are the plan's five for this part. Everything they rest on was
-// measured on 2.6.6 with a server the driver started and a stub that records what
-// the model is sent:
+// The control arm is the SAME configuration with no effort pinned: its turn must
+// reach the provider with no `reasoning_effort` at all, so a green above is the
+// effort's doing and not a runtime that always sends one.
+//
+// The pinned arm also reads the source of values the clause asks about: the
+// driver's own catalog read (fetchCatalog over the 2.x seam) must name this
+// model's declared efforts, so a create can check an effort before it starts.
+func TestV2Wire_EffortReachesTheProvider(t *testing.T) {
+	bin := requireV2Probe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	// The variant ids the runtime accepts for stub/m, and the effort each applies.
+	variants := map[string]any{
+		"high": map[string]any{"reasoningEffort": "high"},
+		"low":  map[string]any{"reasoningEffort": "low"},
+	}
+
+	// run starts a fresh driver-started server with the declared variants, pins
+	// effort at create (empty for the control), sends an opening prompt and a
+	// later one, and returns the recorder plus the driver's catalog answer.
+	run := func(t *testing.T, effort string) (*v2RecModel, catalogAnswer) {
+		t.Helper()
+		rec := newV2RecModel(t)
+		d, _ := v2LaunchDriver(t, bin)
+		cwd := t.TempDir()
+		srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
+			Cwd:  fleet.AbsolutePath(cwd),
+			Name: "effort reaches the provider",
+			Env:  v2RecEnvVariants(t, rec, variants),
+		})
+		if err != nil {
+			t.Fatalf("startSessionServer: %v", err)
+		}
+		id := v2Create2xVariant(t, srv, cwd, effort)
+		if err := d.sendPrompt(ctx, srv, id, "EFFORT-OPENING", "", "", ""); err != nil {
+			t.Fatalf("sendPrompt opening: %v", err)
+		}
+		v2WaitIdle2x(t, srv, id, 90*time.Second)
+		if err := d.sendPrompt(ctx, srv, id, "EFFORT-LATER", "", "", ""); err != nil {
+			t.Fatalf("sendPrompt later: %v", err)
+		}
+		v2WaitIdle2x(t, srv, id, 90*time.Second)
+		ans, _, err := d.fetchCatalog(ctx, srv)
+		if err != nil {
+			t.Fatalf("fetchCatalog over the 2.x seam: %v", err)
+		}
+		return rec, ans
+	}
+
+	t.Run("pinned", func(t *testing.T) {
+		rec, ans := run(t, "high")
+		for _, marker := range []string{"EFFORT-OPENING", "EFFORT-LATER"} {
+			req := rec.waitFor(t, 60*time.Second, marker+" with reasoning_effort high", func(r v2RecRequest) bool {
+				return strings.Contains(r.last, marker) && r.reasoning == "high"
+			})
+			if req.reasoning != "high" {
+				t.Errorf("the provider's %s request carried reasoning_effort %q, want \"high\"", marker, req.reasoning)
+			}
+		}
+		// The source of values: the driver's own read names the declared efforts.
+		got := ans.efforts["stub/m"]
+		if !containsAll(got, []string{"high", "low"}) {
+			t.Errorf("the 2.x catalog read named efforts %v for stub/m, want both declared values (high, low)", got)
+		}
+	})
+
+	t.Run("control", func(t *testing.T) {
+		rec, _ := run(t, "")
+		req := rec.waitFor(t, 60*time.Second, "the control prompt", func(r v2RecRequest) bool {
+			return strings.Contains(r.last, "EFFORT-OPENING")
+		})
+		if req.reasoning != "" {
+			t.Errorf("the control turn (no effort pinned) sent reasoning_effort %q to the provider, want none", req.reasoning)
+		}
+	})
+}
+
+// containsAll reports whether hay carries every want.
+func containsAll(hay, want []string) bool {
+	for _, w := range want {
+		found := false
+		for _, h := range hay {
+			if h == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// ---- what these cover, and what they do not -----------------------------------
+//
+// The first five are the plan's five for this part; the sixth is muster #710's
+// measurement. Everything they rest on was measured on 2.6.6 with a server the
+// driver started and a stub that records what the model is sent:
 //
 //   - Agent and context reach the model's system message, the context wrapped as
 //     `<context key="context">…</context>` (test 1).
@@ -603,6 +752,9 @@ func TestV2Wire_DeleteThenReadIsNotFound(t *testing.T) {
 //   - The interrupt's response is the recorded fixture's 200 `{"interrupted":true}`
 //     (test 4).
 //   - A deleted session reads back 404 (test 5).
+//   - A create-body effort (`model.variant`) reaches the provider's own request as
+//     `reasoning_effort`, on the opening prompt and a later send, while the same
+//     config with no effort pinned sends none (test 6, muster #710).
 //
 // Not covered here: the measurement above had further rows — a prompt carrying a
 // different context, repeating the same context, and a no-context prompt sent

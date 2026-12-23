@@ -2,12 +2,15 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
+
+	fleet "github.com/futurelastic/muster"
 )
 
 // These exercise the 2.x configuration/catalog/tool-server seam against a
@@ -318,6 +321,149 @@ func TestWire2Config_ProviderWithoutModelsIsNotUnknown(t *testing.T) {
 	sort.Strings(ids)
 	if strings.Join(ids, ",") != "acme/big" {
 		t.Errorf("ids = %v, want only the configured provider's model", ids)
+	}
+}
+
+// ---- muster #710: the catalog carries each model's declared reasoning efforts --
+
+// catalogAnswerFor is fetchCatalog with the whole answer, for the effort tests.
+func catalogAnswerFor(t *testing.T, d *Driver, srv *server) catalogAnswer {
+	t.Helper()
+	ans, _, err := d.fetchCatalog(context.Background(), srv)
+	if err != nil {
+		t.Fatalf("fetchCatalog: %v", err)
+	}
+	return ans
+}
+
+// The configuration document is where 2.x carries a model's DECLARED reasoning
+// efforts (`variants`), measured on 2.6.6 as an array of `{id, settings}`. The
+// catalog must surface those ids, so a create can judge a pinned effort against
+// the set the runtime will accept — and refuse one it will not, at create time
+// rather than as an opaque failed turn (muster #710).
+func TestWire2Config_CatalogCarriesDeclaredEfforts(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"name":"stub",` +
+				`"models":{"m":{"name":"m",` +
+				`"variants":[{"id":"high","settings":{"reasoningEffort":"high"}},{"id":"low","settings":{"reasoningEffort":"low"}}],` +
+				`"limit":{"context":100000,"output":4000}}}}}}}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if got := strings.Join(ans.efforts["stub/m"], ","); got != "high,low" {
+		t.Fatalf("efforts[stub/m] = %q, want the declared high,low (all: %v)", got, ans.efforts)
+	}
+	// A declared effort is accepted; an undeclared one is refused, at create time.
+	if checked, err := d.checkEffort("stub/m", "high", ans.efforts); err != nil || !checked {
+		t.Errorf("a declared effort was not accepted: checked=%v err=%v", checked, err)
+	}
+	checked, err := d.checkEffort("stub/m", "turbo", ans.efforts)
+	var fe *fleet.Error
+	if !checked || !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("an undeclared effort was not refused unsupported: checked=%v err=%v", checked, err)
+	}
+	if !strings.Contains(fe.Message, "does not take reasoning effort") || !strings.Contains(fe.Message, "high") {
+		t.Errorf("the refusal does not name the accepted efforts: %s", fe.Message)
+	}
+}
+
+// A model the document lists with NO `variants` key is one the source did not
+// say anything about: the runtime auto-generates a set at run time (measured on
+// 2.6.6), so absence is "could not tell", never "takes none". The create carries
+// the effort rather than refuse it (§5.7).
+func TestWire2Config_NoDeclaredVariantsIsUnknownNotNone(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":{"name":"m"}}}}}}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if _, ok := ans.efforts["stub/m"]; ok {
+		t.Fatalf("a model with no declared variants carried an efforts entry %v; want none (unknown)", ans.efforts["stub/m"])
+	}
+	if checked, err := d.checkEffort("stub/m", "high", ans.efforts); err != nil || checked {
+		t.Errorf("an effort on a model with no declared variants was judged: checked=%v err=%v; want carry", checked, err)
+	}
+}
+
+// The `/api/model` route names a model's full accepted set (measured on 2.6.6 as
+// the same array-of-`{id}` shape). Once a turn has loaded the provider, the
+// catalog must carry those ids too.
+func TestWire2Config_ModelRouteCarriesEfforts(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{}}]}`))
+		case "/api/model":
+			w.Write([]byte(`{"data":[{"providerID":"stub","id":"m",` +
+				`"variants":[{"id":"low","settings":{}},{"id":"medium","settings":{}},{"id":"high","settings":{}}]}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if got := strings.Join(ans.efforts["stub/m"], ","); got != "high,low,medium" {
+		t.Fatalf("efforts[stub/m] = %q, want the /api/model set high,low,medium (all: %v)", got, ans.efforts)
+	}
+}
+
+// When both sources name a model, the declared document's efforts and the
+// model route's are unioned: a value one source named is not erased by the other.
+func TestWire2Config_EffortsUnionAcrossSources(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":` +
+				`{"variants":[{"id":"high"},{"id":"low"}]}}}}}}]}`))
+		case "/api/model":
+			w.Write([]byte(`{"data":[{"providerID":"stub","id":"m","variants":[{"id":"low"},{"id":"medium"}]}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if got := strings.Join(ans.efforts["stub/m"], ","); got != "high,low,medium" {
+		t.Fatalf("efforts[stub/m] = %q, want the union high,low,medium", got)
+	}
+}
+
+// A model the source names with an EMPTY variants array is a positive "takes no
+// effort" (the source named variants and there are none), which refuses a pinned
+// effort rather than silently dropping it (§2.1).
+func TestWire2Config_EmptyVariantsTakesNone(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":` +
+				`{"variants":[]}}}}}}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	vals, ok := ans.efforts["stub/m"]
+	if !ok || len(vals) != 0 {
+		t.Fatalf("efforts[stub/m] = %v (present %v), want a present empty list", vals, ok)
+	}
+	checked, err := d.checkEffort("stub/m", "high", ans.efforts)
+	var fe *fleet.Error
+	if !checked || !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("an effort on a model that names no variants was not refused: checked=%v err=%v", checked, err)
+	}
+	if !strings.Contains(fe.Message, "takes no reasoning effort") {
+		t.Errorf("the refusal does not say the model takes none: %s", fe.Message)
 	}
 }
 

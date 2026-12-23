@@ -33,11 +33,13 @@ import (
 // message, so the create body alone pins nothing — muster #362) and refuses one
 // the runtime does not list; it carries Model in the create body and reports it
 // unresolved until a turn's own record names the model it ran on (muster #373);
-// it carries Effort as the model's `variant` on every prompt it sends (the
-// runtime chooses the effort per message, so the create body alone pins nothing
-// — muster #657), refusing one the model's own catalog does not take and
-// requiring a model for it, and reports the effort pin unresolved until a turn's
-// own record names the variant it ran on (muster #657). It REFUSES rather than
+// it carries Effort as the model's `variant` — on 1.x on every prompt it sends
+// (the runtime chooses the effort per message there, so the create body alone
+// pins nothing — muster #657), and on 2.x in the create body alone, where the
+// runtime stores it as session state and a later send takes the effort the
+// session was created with (muster #710) — refusing one the model's own catalog
+// does not take and requiring a model for it, and reports the effort pin
+// unresolved until a turn's own record names the variant it ran on (muster #657). It REFUSES rather than
 // silently drops McpConfig, Settings (muster #247), Resume and ConversationId
 // (muster #224) — none of which
 // this substrate has an honest mechanism for. ContextRef is honoured (muster
