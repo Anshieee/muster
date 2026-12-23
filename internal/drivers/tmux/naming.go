@@ -226,30 +226,34 @@ func numberedName(name string, n int) string {
 // and an AMBIGUOUS prefix reports "no such session" rather than a hit. That
 // reads as "the name is free" and hands the multiplexer a name it will refuse.
 // Enumerating sidesteps the whole trap.
-func (d *Driver) liveNames(ctx context.Context) map[string]bool {
-	out, err := d.run(ctx, d.bin, "list-sessions", "-F", "#{session_name}")
-	if err == nil && d.server != "" && !d.def.drained.Load() {
+//
+// listed is false when a server that may hold sessions could not be read, so a
+// name missing from names is not known to be free. The names that were read are
+// still returned, and still taken. A server that is not running holds none,
+// which is an answer.
+func (d *Driver) liveNames(ctx context.Context) (names map[string]bool, listed bool) {
+	names, listed = map[string]bool{}, true
+	read := func(ctx context.Context) {
+		out, err := d.run(ctx, d.bin, "list-sessions", "-F", "#{session_name}")
+		if err != nil {
+			if !noServerRunning(err) {
+				listed = false
+			}
+			return
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				names[line] = true
+			}
+		}
+	}
+	read(ctx)
+	if d.server != "" && !d.def.drained.Load() {
 		// muster #545: a name held on the default server is taken too, or a new
 		// session could share it and one name would route to two servers.
-		if dout, derr := d.run(withServerTag(ctx, tagDefault), d.bin, "list-sessions", "-F", "#{session_name}"); derr == nil {
-			out = append(out, '\n')
-			out = append(out, dout...)
-		}
+		read(withServerTag(ctx, tagDefault))
 	}
-	if err != nil {
-		// No enumeration is not the same as no sessions, and this must not
-		// invent an empty fleet: returning nil makes resolveName skip
-		// numbering, and the create that follows fails loudly on a duplicate
-		// name rather than silently targeting somebody else's session.
-		return nil
-	}
-	names := map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
-			names[line] = true
-		}
-	}
-	return names
+	return names, listed
 }
 
 // maxNameAttempts bounds the collision search. A machine with this many
@@ -290,12 +294,13 @@ func dropReservedRows(rows []paneRow) []paneRow {
 // noteAssertedName, so the NEXT resolveName for this same string can answer
 // markerStateFor exactly instead of guessing again.
 func (d *Driver) resolveName(ctx context.Context, requested, marker string) (name string, applied bool, ok bool) {
-	return d.pickName(requested, marker, d.liveNames(ctx), nil)
+	live, _ := d.liveNames(ctx)
+	return d.pickName(requested, marker, live, nil)
 }
 
 // pickName is resolveName's decision over names already read: live is what the
-// multiplexer holds (nil when it could not be read) and held is what creates
-// still running have claimed. Either makes a name taken.
+// multiplexer holds, as far as it could be read, and held is what creates have
+// claimed. Either makes a name taken.
 func (d *Driver) pickName(requested, marker string, live, held map[string]bool) (name string, applied bool, ok bool) {
 	marker = sanitizeName(marker)
 	sanitized := sanitizeName(requested)
@@ -333,13 +338,29 @@ type nameClaim struct {
 // sandbox profile it launches under included, and removed them when the
 // multiplexer refused the duplicate.
 //
-// nameMu covers the listing as well as the hold, so a create cannot read the
-// names before another's session is up and claim after that one let go.
+// nameMu is never held while the names are being read: a multiplexer that does
+// not answer one create must not make another wait past its own deadline. A name
+// let go during a read stays taken for that read instead, because the listing
+// may be from before its session started.
 func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim nameClaim, release func(), ok bool) {
+	letGo := &nameRead{names: map[string]bool{}}
+	d.nameMu.Lock()
+	if d.nameReads == nil {
+		d.nameReads = map[*nameRead]bool{}
+	}
+	d.nameReads[letGo] = true
+	d.nameMu.Unlock()
+
+	live, listed := d.liveNames(ctx)
+
 	d.nameMu.Lock()
 	defer d.nameMu.Unlock()
-	live := d.liveNames(ctx)
-	name, applied, ok := d.pickName(requested, marker, live, d.heldNames)
+	delete(d.nameReads, letGo)
+	taken := letGo.names
+	for held := range d.heldNames {
+		taken[held] = true
+	}
+	name, applied, ok := d.pickName(requested, marker, live, taken)
 	if !ok {
 		return nameClaim{}, nil, false
 	}
@@ -351,9 +372,16 @@ func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim
 		d.nameMu.Lock()
 		defer d.nameMu.Unlock()
 		delete(d.heldNames, name)
+		for r := range d.nameReads {
+			r.names[name] = true
+		}
 	}
-	return nameClaim{name: name, markerApplied: applied, listed: live != nil}, release, true
+	return nameClaim{name: name, markerApplied: applied, listed: listed}, release, true
 }
+
+// nameRead is one listing of the live names in progress: what was let go while
+// it ran (claimName).
+type nameRead struct{ names map[string]bool }
 
 // clearNameLeftovers removes what is still kept under name from an earlier
 // session, before a create that holds the name uses it (muster #717). A create
@@ -361,19 +389,21 @@ func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim
 // next session of that name must not be read as theirs: an unconfined one would
 // be reported as confined for as long as it lived.
 //
-// listed is nameClaim.listed. When the names could not be read, the leftovers
-// may be a live session's, so it looks before removing anything and refuses the
-// create where it finds one or cannot tell.
-func (d *Driver) clearNameLeftovers(ctx context.Context, name string, listed bool) error {
+// listed is nameClaim.listed, and writes is whether this create keeps files
+// under the name. When the names could not be read, those files and any left
+// ones may be a live session's, so it looks before touching either and refuses
+// the create where it finds one or cannot tell: written under a live unconfined
+// session, a sandbox report would describe it.
+func (d *Driver) clearNameLeftovers(ctx context.Context, name string, listed, writes bool) error {
 	if !listed {
-		if !d.hasNameLeftovers(name) {
+		if !writes && !d.hasNameLeftovers(name) {
 			return nil
 		}
 		live, err := d.sessionLive(ctx, name)
 		if err != nil {
 			return &fleet.Error{
 				Kind: fleet.ErrorUnreachable,
-				Message: fmt.Sprintf("create: the session names could not be read, and files are still kept under %q; "+
+				Message: fmt.Sprintf("create: the session names could not be read, so %q is not known to be free; "+
 					"refusing rather than write over what a live session may be using: %v", name, err),
 				Machine:   d.machine,
 				Retryable: true,

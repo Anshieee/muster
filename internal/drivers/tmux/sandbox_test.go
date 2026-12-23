@@ -732,7 +732,7 @@ func TestSandboxedCreateRefusesTheHomeInAnyLetterCase(t *testing.T) {
 }
 
 func TestSandboxedCreateThatFailsToStartRemovesItsPrivateDirectory(t *testing.T) {
-	e := newSandboxEnv(t, liveDeadline())
+	e := newSandboxEnv(t)
 	e.f.failCreate = true
 	if _, err := e.create("k1", "gamma", &fleet.SandboxSpec{}); err == nil {
 		t.Fatal("setup: the create was expected to fail")

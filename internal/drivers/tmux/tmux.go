@@ -496,10 +496,16 @@ type Driver struct {
 	idem      *idemStore
 	retention time.Duration
 
-	// heldNames are the session names creates still running have claimed
-	// (claimName, muster #717), under nameMu.
+	// heldNames are the session names creates still running have claimed, and
+	// nameReads the listings in progress (claimName, muster #717), under nameMu.
 	nameMu    sync.Mutex
 	heldNames map[string]bool
+	nameReads map[*nameRead]bool
+
+	// heldKeys are the idempotency keys creates still running have claimed
+	// (holdKey, muster #717), under keyMu.
+	keyMu    sync.Mutex
+	heldKeys map[string]*keyHold
 
 	// quotas is the account-level block of each CREDENTIAL (§2.3's QuotaBlock,
 	// muster #490), remembered because it outlives the screen that announced it
@@ -5650,6 +5656,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 		sandboxProg, sandboxMech = prog, mech
 	}
+	// muster #717: one create per key at a time. A repeat that arrives while the
+	// first still runs would find its record pending and its session not yet
+	// listed, and start a second one (§10).
+	releaseKey, err := d.holdKey(ctx, key)
+	if err != nil {
+		return fleet.Session{}, err
+	}
+	defer releaseKey()
 	// A completed key returns what it produced; a pending one means this
 	// driver was interrupted mid-create and must find out what happened
 	// before doing anything (§10, see idempotency.go).
@@ -5923,7 +5937,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		return fleet.Session{}, err
 	}
 	// muster #717: what an earlier session left under this name is not this one's.
-	if err := d.clearNameLeftovers(ctx, name, claim.listed); err != nil {
+	writesByName := spec.Sandbox != nil || spec.AgentSpec != nil || d.statusLineWanted(spec)
+	if err := d.clearNameLeftovers(ctx, name, claim.listed, writesByName); err != nil {
 		return fleet.Session{}, err
 	}
 
@@ -6112,14 +6127,22 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// in the terminal is exactly the line someone will read. A no-op unless the
 	// request asked for its phases (driver.NotePhase).
 	terminalStart := time.Now()
+	// muster #717: a context that has already ended asks the multiplexer
+	// nothing, so a failure after it cannot have started a session.
+	asked := ctx.Err() == nil
 	_, newSessionErr := d.run(ctx, d.bin, args...)
 	driver.NotePhase(ctx, "terminal", terminalStart)
 	if newSessionErr != nil {
-		// The create demonstrably failed, so the reservation describes
-		// nothing. Releasing it keeps a retry from being answered with a
-		// session that was never started.
+		// The reservation is released, so a retry is not answered with a
+		// session that was never started (see below for the one exception).
 		d.mods.abandon(name)
-		_ = d.idem.release(key)
+		// Unknown outcome: the call was made and its answer never arrived.
+		unknown := asked && ctx.Err() != nil
+		// A call already waiting on this key must find out what happened by
+		// looking, as after an interrupted create, so its record stays pending.
+		if !unknown || !d.keyAwaited(key) {
+			_ = d.idem.release(key)
+		}
 		// And the staged file is now certain to have no reader. It may hold a
 		// credential, so it goes now rather than at the sweep below.
 		if envPath != "" {
@@ -6138,7 +6161,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// muster #717: the same doubt covers the directories kept under the
 		// name. They stay, and the sweeps remove them once no listed session
 		// carries it.
-		if ctx.Err() != nil {
+		if unknown {
 			if credential != nil {
 				credential.Leave()
 			}
