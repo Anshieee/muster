@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -199,4 +200,63 @@ func (d *Driver) resolvePending(ctx context.Context, key string, rec idemRecord)
 		return ref, true
 	}
 	return fleet.SessionRef{}, false
+}
+
+// keyHold is one idempotency key a running create has claimed (muster #717).
+type keyHold struct {
+	done    chan struct{} // closed when the create returns
+	waiting int           // calls waiting for it, under keyMu
+}
+
+// holdKey claims key for one create, waiting while another holds it, for as long
+// as ctx lasts. The record alone does not serialise them: it says "pending" both
+// for a create that was interrupted and for one that is still running, and only
+// the first is safe to resolve by looking.
+func (d *Driver) holdKey(ctx context.Context, key string) (release func(), err error) {
+	for {
+		d.keyMu.Lock()
+		other := d.heldKeys[key]
+		if other == nil {
+			mine := &keyHold{done: make(chan struct{})}
+			if d.heldKeys == nil {
+				d.heldKeys = map[string]*keyHold{}
+			}
+			d.heldKeys[key] = mine
+			d.keyMu.Unlock()
+			return func() {
+				d.keyMu.Lock()
+				defer d.keyMu.Unlock()
+				delete(d.heldKeys, key)
+				close(mine.done)
+			}, nil
+		}
+		other.waiting++
+		d.keyMu.Unlock()
+
+		select {
+		case <-other.done:
+		case <-ctx.Done():
+		}
+
+		d.keyMu.Lock()
+		other.waiting--
+		d.keyMu.Unlock()
+		if ctx.Err() != nil {
+			return nil, &fleet.Error{
+				Kind: fleet.ErrorUnreachable,
+				Message: fmt.Sprintf("create: another create with idempotency key %q is still running, "+
+					"and this call ran out of time waiting for it: %v", key, ctx.Err()),
+				Machine:   d.machine,
+				Retryable: true,
+			}
+		}
+	}
+}
+
+// keyAwaited is whether a call is waiting on a held key.
+func (d *Driver) keyAwaited(key string) bool {
+	d.keyMu.Lock()
+	defer d.keyMu.Unlock()
+	h := d.heldKeys[key]
+	return h != nil && h.waiting > 0
 }
