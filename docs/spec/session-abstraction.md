@@ -1260,6 +1260,7 @@ Request {
   caller : Caller
   expect : Expectation
   runtimeHint? : RuntimeId  // the runtime the caller named for a session-addressed call (muster #461)
+  humanProof? : string      // a signed human proof the caller carried, to be judged by the machine that owns the target (muster #743)
 }
 
 Caller {
@@ -1312,6 +1313,19 @@ peer resolves its own runtimes (§13.1): a remote driver forwards it, verbatim,
 on the peer-addressed call it makes, and a call without it goes out exactly as
 it would have before the field existed. Operations that address no session
 (`create`, which carries its runtime in its body, and listings) ignore it.
+
+`humanProof` is a signed human proof the caller carried for this operation
+(ADR 565, muster #743), the wire value of the `Fleet-Human-Proof` header. It is
+caller-side context — it vouches for *the caller*, and names nothing about the
+target — which is why it is a field here and not on `SessionSpec`, which models
+the session being created. An operation that judges it (a `create` whose
+initial prompt, or an input's text, is the user's own turn) consumes it where
+the call is handled, against its own key list and its own audience; a remote
+driver forwards it, verbatim, so that the machine that owns the target — not
+the one that first received the call — performs that judgement (§13.1). Absent
+means the call carries no proof, which is every call made before the field
+existed; and a proof is never required, so its absence changes no operation's
+outcome.
 
 **What does not belong here:** deadlines, which the context already carries and
 §4.4 already governs — a second field would be a second source of truth about

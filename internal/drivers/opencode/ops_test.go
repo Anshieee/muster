@@ -23,14 +23,25 @@ func createOne(t *testing.T, d *Driver, cwd, key string) fleet.SessionRef {
 func TestCreate_IdempotencyKeyReturnsSameSession(t *testing.T) {
 	f := newFakeServer(t)
 	d := newTestDriver(t, f)
+	req := fleet.RequestFrom(fleet.Caller{Principal: "test"})
+	spec := fleet.SessionSpec{Cwd: "/work/x", Name: "t"}
 
-	a := createOne(t, d, "/work/x", "key-1")
-	b := createOne(t, d, "/work/x", "key-1")
+	a, err := d.Create(context.Background(), req, "key-1", spec)
+	if err != nil {
+		t.Fatalf("first Create: %v", err)
+	}
+	b, err := d.Create(context.Background(), req, "key-1", spec)
+	if err != nil {
+		t.Fatalf("second Create: %v", err)
+	}
 	if a.ID != b.ID {
 		t.Errorf("second create with the same key returned a different session: %q vs %q", a.ID, b.ID)
 	}
 	if len(f.sessions) != 1 {
 		t.Errorf("fake server holds %d sessions, want exactly 1 (the repeat must not have created a second one)", len(f.sessions))
+	}
+	if a.Replayed || !b.Replayed {
+		t.Errorf("Replayed = first %v, second %v: a repeat of a completed key must mark its answer (muster #743)", a.Replayed, b.Replayed)
 	}
 }
 

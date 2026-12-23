@@ -81,6 +81,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				// resolve the agent pin (muster #362).
 				Pins:         pinOutcomeForAgent(spec, d.turnEvidenceFor(ctx, info, ref.ID, spec), info.specEffortChecked),
 				Conversation: info.conversationRef(),
+				// muster #743: this is a repeat of a completed key, not a session
+				// started by this call. The caller must not attribute this call's
+				// spec — above all its prompt — to the session answered here.
+				Replayed: true,
 			}, nil
 		}
 		wait, leader := d.idemBegin(key)

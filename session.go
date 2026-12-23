@@ -670,6 +670,21 @@ type Session struct {
 	// rule ResumeOutcome's own nil follows for resume.
 	PromptDelivery *PromptDelivery `json:"promptDelivery,omitempty"`
 
+	// Replayed reports that this Create answered a repeat of an Idempotency-Key
+	// it had already honoured, rather than starting a session (muster #743). The
+	// driver's key memory is short — minutes on a running service, and lost on a
+	// restart on a driver that keeps it only in memory — while the audit it feeds
+	// is durable, so the two disagree about what a key means. This is how the
+	// caller of Create tells the two apart: the session is the SAME one the first
+	// create returned, no prompt from THIS call was delivered, and nothing about
+	// it may be attributed to this call's own text or proof.
+	//
+	// It is not a JSON field: it is a fact about the CALL, meaningful only to the
+	// service that made it, never something a peer or a caller reads back. A
+	// non-replayed Create — including a driver with no idempotency memory — leaves
+	// it false.
+	Replayed bool `json:"-"`
+
 	// Delivery is which delivery lane this session's input takes, when an
 	// optional external delivery module is configured on the machine that owns
 	// the session (#185; see DeliveryLane). Nil means nothing is configured or

@@ -5688,6 +5688,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				Conversation:      conversationCapturedRef(spec.ConversationId),
 				IdentityAssertion: d.identityAssertionForCreate(ref.ID),
 				Marker:            d.markerForCreate(ref.ID),
+				// muster #743: a completed key returns what it produced; this
+				// call delivered nothing new, so its prompt and proof must not
+				// be attributed to this session.
+				Replayed: true,
 			}, nil
 		}
 		if adopted, ok := d.resolvePending(ctx, key, rec); ok {
@@ -5699,6 +5703,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				Conversation:      conversationCapturedRef(spec.ConversationId),
 				IdentityAssertion: d.identityAssertionForCreate(adopted.ID),
 				Marker:            d.markerForCreate(adopted.ID),
+				// muster #743: a surviving session from an interrupted create
+				// is the same replay — this call started nothing.
+				Replayed: true,
 			}, nil
 		}
 		// Nothing was started, or nothing survives. Safe to proceed.
