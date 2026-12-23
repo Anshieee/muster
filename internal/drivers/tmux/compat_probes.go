@@ -55,7 +55,7 @@ func (s compatShot) ansi() string  { return strings.Join(s.sc.raw, "\n") }
 
 // paneOf finds a session's pane on the private server.
 func (w *compatWorld) paneOf(ctx context.Context, ref fleet.SessionRef) (paneRow, bool) {
-	rows, _, err := w.d.enumerate(ctx)
+	rows, err := w.d.enumerateRows(ctx, driver.PassProbe)
 	if err != nil {
 		return paneRow{}, false
 	}

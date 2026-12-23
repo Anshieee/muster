@@ -1176,9 +1176,10 @@ GET /v1/metrics[?format=json|prometheus]
 → 401 unauthorized — no credential, or the principal lacks `read`
 ```
 
-The fields — `rows`, `process`, `engines`, the two windows, and how `p50`/`p95`
-are read — are defined in [`metrics.md`](../metrics.md); this specification
-repeats none of them.
+The fields — `rows`, `process`, `engines`, the two windows, how `p50`/`p95` are
+read, the closed set of reasons a pane pass is filed under and the `panes` figure
+those rows carry — are defined in [`metrics.md`](../metrics.md); this
+specification repeats none of them.
 
 ### 3.2 Sessions
 

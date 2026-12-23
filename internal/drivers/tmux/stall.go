@@ -7,6 +7,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/delivery"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // A session that reads `working` and whose screen has not changed (muster
@@ -126,7 +127,7 @@ func (d *Driver) stalledOnSend(ctx context.Context, ref fleet.SessionRef) (fleet
 
 	bounded, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, captures, err := d.enumerateScreens(bounded)
+	rows, captures, err := d.enumerateScreens(bounded, driver.PassSend)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, false
 	}

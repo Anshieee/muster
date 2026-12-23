@@ -29,7 +29,8 @@ Loops recorded today:
 | `record.resolve` | finding which driver owns the session a record read names |
 | `record.driver-read <runtime>` | that driver reading the record (a relayed read: the peer's whole answer) |
 | `service.reconcile` | how long the start-up reconcile window stayed open |
-| `tmux.enumerate` | one pane enumeration (list of panes plus their screens) |
+| `tmux.enumerate` | one pane pass: the pane listing plus the screens read for it, if any |
+| `tmux.pass` | the same passes again, filed by who asked for them (the principal is the reason, see below) |
 | `tmux.capture-chunk` | one batched screen capture inside it |
 | `opencode.list` | the opencode driver's listing |
 | `opencode.engine <METHOD> <path>` | one call to an engine's own HTTP API (ids and query left out of the name) |
@@ -39,6 +40,40 @@ Loops recorded today:
 
 A new loop is one line: `defer telemetry.Loop("name")()` (package
 `internal/telemetry`).
+
+## Listing passes, by reason (#730)
+
+Every pane pass is recorded twice: under `tmux.enumerate` (principal `-`), and
+under `tmux.pass` with the **reason** as the principal. The `tmux.pass` rows add
+up to the `tmux.enumerate` row, in passes (`count`) and in panes (`panes`).
+
+`panes` is how many pane screens the passes read from the multiplexer in the
+window. A pass that only needed the listing adds 0 (#727), a read of one session
+adds at most 1 through a listing by id or a state read (#729), and a screen served
+from the capture cache (#449) is not counted. A verb's own capture of one pane
+outside a pass is not a pass and is not counted here.
+
+The set of reasons is closed:
+
+| reason | whose passes |
+|---|---|
+| `list` | a session listing |
+| `state` | one session's state read |
+| `stream` | the event stream: attaching, and every listing it diffs |
+| `hold` | the loop that delivers held messages |
+| `closer` | the auto-closer |
+| `probe` | finding which driver, or which process, is a session's |
+| `record` | reading a session's conversation record (turns, record, media) |
+| `send` | delivering input, and every read made for that delivery |
+| `verb` | another action on a session: respond, key, discard, composer read, interrupt, close, rename, title sync, switch, remote control |
+| `lane` | the delivery-module lanes |
+| `create` | creating a session |
+| `reconcile` | the start-up reconcile |
+| `other` | a reason this list does not have |
+
+The outermost caller names the pass: a state read made by the hold loop is `hold`,
+not `state`. A reason does not cross to a peer: a relayed read is counted on the
+peer under the peer's own reason for it.
 
 ## Reading it
 
@@ -51,7 +86,10 @@ A new loop is one line: `defer telemetry.Loop("name")()` (package
   "rows": [
     { "kind": "route", "name": "GET …/record", "principal": "…",
       "1h":  { "count": 0, "errors": 0, "p50Ms": 0, "p95Ms": 0, "maxMs": 0, "meanMs": 0 },
-      "24h": { "count": 0, "errors": 0, "p50Ms": 0, "p95Ms": 0, "maxMs": 0, "meanMs": 0 } }
+      "24h": { "count": 0, "errors": 0, "p50Ms": 0, "p95Ms": 0, "maxMs": 0, "meanMs": 0 } },
+    { "kind": "loop", "name": "tmux.pass", "principal": "stream",
+      "1h":  { "count": 0, "p50Ms": 0, "p95Ms": 0, "maxMs": 0, "meanMs": 0, "panes": 0 },
+      "24h": { "count": 0, "p50Ms": 0, "p95Ms": 0, "maxMs": 0, "meanMs": 0, "panes": 0 } }
   ],
   "process": { "goroutines": 0, "heapBytes": 0, "sysBytes": 0, "gcPauseTotalMs": 0, "startedAt": "…" },
   "engines": { "processes": 0, "rssBytes": 0 }
@@ -59,7 +97,10 @@ A new loop is one line: `defer telemetry.Loop("name")()` (package
 ```
 
 - Rows come slowest first (24 h p95).
-- `errors` counts 5xx answers and handlers that panicked; a 4xx is not a failure.
+- `errors` counts 5xx answers and handlers that panicked (a 4xx is not a failure), and
+  for the pane passes, the passes whose listing failed.
+- `panes` is present only on the rows that count screens. In Prometheus text it is
+  `muster_work_panes`, with the same labels as `muster_work_count`.
 - `since` is when recording began. **Every figure resets on a restart**, so a
   "24 h" window younger than a day says so here.
 - `p50`/`p95` are read from a log-spaced histogram (√2 per bin from 1 ms): the

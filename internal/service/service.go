@@ -1815,6 +1815,9 @@ func (s *Service) probeHolders(ctx context.Context, req fleet.Request, local map
 	holders = make(map[fleet.RuntimeId]driver.Driver)
 	inconclusive = make(map[fleet.RuntimeId]driver.Driver)
 	ref := fleet.SessionRef{Machine: s.self, ID: id}
+	// #730: a probe's state read is counted as a probe, unless a loop of the
+	// service's own is the one resolving.
+	ctx = driver.WithPassReason(ctx, driver.PassProbe)
 	// muster #673: first pass, no runtime asked. A driver whose own record holds
 	// id is the holder; the State probe below runs for the other drivers only.
 	for rt, d := range local {
