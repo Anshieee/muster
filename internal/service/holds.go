@@ -510,6 +510,13 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 
 // finishHold ends a hold whose text reached the session (or may have), writes
 // the release's audit record and announces it.
+//
+// muster #683: a release that ENDED accepted (submitted, queued, delivered) is
+// accepted input like any other, so it clears the caller's `done` label on the
+// session it was delivered to — this is the path #609 left out. The decision is
+// on the receipt's outcome, never on the hold state `released`: a release can
+// also end `unknown` (the text may have reached the composer and is never sent
+// again), and an unknown accepted nothing, so `done` must stay.
 func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, reason string) {
 	if _, ok := s.holds.remove(h.ID); !ok {
 		return
@@ -520,6 +527,9 @@ func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, 
 	id := s.inputAudit.begin(rec)
 	s.inputAudit.finish(id, string(outcome))
 	s.publishHold(h, fleet.EventDeliveryReleased, state, outcome, reason)
+	if outcome.Accepted() {
+		s.clearDoneOnAcceptedInput(s.self, h.Runtime, h.Session, nil)
+	}
 }
 
 // endHold ends a hold without delivering it.

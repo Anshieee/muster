@@ -1043,19 +1043,37 @@ func (s *Service) publishLabels(machine fleet.MachineId, sess fleet.Session) {
 // It is a no-op when the session carries no `done`: nothing is written and no
 // event is published. A relayed send is not this machine's to clear — the
 // machine that OWNS the session clears there, so the input handler only calls
-// this for a send it resolved locally. Driver-internal sends (title sync,
-// finishing a stranded delivery, remote control) never pass through the input
-// handler at all, so they cannot reach here.
+// this for a send it resolved locally. It is called on the hold-release path
+// too (muster #683, from attemptRelease via finishHold): a held send that is
+// released with an accepted outcome is accepted input — one path, one rule.
+// Driver-internal sends (title sync, finishing a stranded delivery, remote
+// control) still never pass through here.
 func (s *Service) clearDoneOnAcceptedInput(machine fleet.MachineId, runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp) {
 	// Accepted input is also what restarts the closer's quiet clock (muster #694).
 	s.noteInput(id)
-	labels, changed := s.labels.clear(runtime, id, startedAt, fleet.LabelDone)
+	labels, recordedAt, changed := s.labels.clear(runtime, id, startedAt, fleet.LabelDone)
 	if !changed {
 		return
 	}
+	// muster #683: the clear event carries the record's own start time when it
+	// is known (it came back from clear because a record holding only `done` is
+	// deleted), and the caller's whenever the record never knew one. The input
+	// handler passes nil, so before this the event always omitted the field.
+	if recordedAt == nil {
+		recordedAt = startedAt
+	}
+	// muster #613/#683: a closed session keeps the labels of its last sighting,
+	// so the seen record a tombstone is built from must be refreshed here too —
+	// on both the input path and the hold-release path — or the closed record
+	// keeps a `done` this clear just removed.
+	s.history.relabel(runtime, fleet.Session{
+		SessionRef: fleet.SessionRef{Machine: machine, ID: id},
+		StartedAt:  recordedAt,
+		Labels:     labels,
+	})
 	s.publishLabels(machine, fleet.Session{
 		SessionRef: fleet.SessionRef{Machine: machine, ID: id},
-		StartedAt:  startedAt,
+		StartedAt:  recordedAt,
 		Labels:     labels,
 	})
 }
