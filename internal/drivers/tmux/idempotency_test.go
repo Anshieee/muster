@@ -85,7 +85,7 @@ func TestInterruptedCreateAdoptsWhatItStarted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := idem.reserve("key-c", "alpha💬", "/work/alpha", ""); err != nil {
+	if err := idem.reserve("key-c", "alpha💬", "/work/alpha"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -111,7 +111,7 @@ func TestInterruptedCreateThatStartedNothingProceeds(t *testing.T) {
 	f := twoSessions()
 	st, _ := state.Open(dir)
 	idem, _ := newIdemStore(st, time.Hour, func() time.Time { return time.Unix(1785760000, 0) })
-	if err := idem.reserve("key-d", "never-started", "/work/ghost", ""); err != nil {
+	if err := idem.reserve("key-d", "never-started", "/work/ghost"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -135,7 +135,7 @@ func TestPendingAdoptionCorroboratesMoreThanTheName(t *testing.T) {
 	st, _ := state.Open(dir)
 	idem, _ := newIdemStore(st, time.Hour, func() time.Time { return time.Unix(1785760000, 0) })
 	// Same name as a live session, different cwd.
-	if err := idem.reserve("key-e", "alpha💬", "/somewhere/else", ""); err != nil {
+	if err := idem.reserve("key-e", "alpha💬", "/somewhere/else"); err != nil {
 		t.Fatal(err)
 	}
 
