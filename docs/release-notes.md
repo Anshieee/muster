@@ -14,6 +14,16 @@ every entry sits under the release that actually carries it.
   sessions on the 2.x wire, and a session recorded on 1.x is relaunched onto 2.x
   the first time. **Moving a session to 2.x is one way**: a 2.x session is refused
   on a 1.x runtime and does not move back. See `docs/install.md` and ADR 575.
+- **A session is answered by request number, and can list, send and reply over MCP**
+  (muster #638): `POST /v1/mcp` and `POST …/requests/{request}/input` are new, and a
+  session's own credential may reach them (the second only for a request it
+  received). A message that expects an answer opens `[from #<number>: …]`, so
+  anything that parses `[from: ` must accept that too. A sender's name in that line
+  loses every bracket except round ones. On the `opencode` runtime a labelled message
+  now opens with the same first line; it had none. A held send follows its session
+  through a rename made through this API. A send whose session id is longer than
+  512 bytes is now refused with `400`. See `docs/api.md` and
+  `docs/adr/638-a-session-is-answered-by-request-number.md`.
 
 - **A create that fails or times out no longer touches another session's files** (muster #717,
   terminal runtime). The service now holds a session's name for the whole create, so two creates

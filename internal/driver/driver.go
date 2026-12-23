@@ -181,6 +181,26 @@ type SendOptions struct {
 	// A driver that never gates it ignores the field.
 	RemoteControl bool
 
+	// ReplyNumber (muster #638) is the number the receiving session answers
+	// this message by. A driver that writes the sender label puts it there
+	// (FromLine); 0 means the message records no request. It is set by the
+	// service and never by a caller's body, and it is never part of any key a
+	// driver recognises a repeat by.
+	ReplyNumber int
+
+	// ReplyRequest (muster #638) is the id of the request this send records on
+	// the sending machine, set only when the session belongs to another machine.
+	// Only a driver that forwards the call reads it: it travels in the
+	// Fleet-Reply-Request header, and the owning machine assigns the number.
+	ReplyRequest string
+
+	// ReplyTo (muster #638) is the id of the request this send answers, empty
+	// for an ordinary send. A driver that forwards the call sends it to the
+	// peer's reply route instead of a session's input route. A driver that
+	// recognises a repeat by its text must also compare it: the same words
+	// answering two requests are two messages.
+	ReplyTo string
+
 	// From (muster #158) is who the message says it comes from. Nil
 	// means unlabelled, exactly as before #158. By the time a driver sees
 	// it, Machine has already been stamped by the service (see

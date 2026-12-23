@@ -19,6 +19,9 @@ import (
 type sessionIdentity struct {
 	Runtime fleet.RuntimeId
 	ID      string
+	// Handle names the credential record that authenticated this call (muster
+	// #638): the exact session, whatever it is called now.
+	Handle string
 }
 
 // SetSessionCredentials gives the service the credential store it accepts
@@ -65,12 +68,14 @@ func (svc *Service) sessionPrincipal(cfg Config, id sessioncred.Identity) Princi
 	return Principal{
 		Name:    name,
 		Grants:  grants,
-		session: &sessionIdentity{Runtime: id.Runtime, ID: id.ID},
+		session: &sessionIdentity{Runtime: id.Runtime, ID: id.ID, Handle: id.Handle},
 	}
 }
 
 // sessionGate is the narrowing field Decision 1 adds: it admits a session to
-// exactly the routes whose authority is "list and send". It follows
+// exactly the routes whose authority is "list and send": listing, sending input,
+// the MCP endpoint that replays those two (muster #638), whoami, and answering a
+// request this very session received. It follows
 // Principal.Scope's precedent (ADR 395) — a field that only narrows, checked at
 // one gate in front of every route — so a route added later is refused by
 // default rather than silently granted.
@@ -85,15 +90,24 @@ func (svc *Service) sessionGate(p Principal, r *http.Request) *fleet.Error {
 	switch r.Pattern {
 	case "GET /v1/sessions",
 		"POST /v1/machines/{machine}/sessions/{id}/input",
-		"GET /v1/whoami":
+		"GET /v1/whoami",
+		mcpPattern:
 		return nil
+	case replyPattern:
+		// muster #638: a session answers only a request it received. Any other
+		// falls to the refusal below, the same one as for every route a session
+		// does not reach.
+		if p.session != nil && svc.requests.received(p.session.Handle,
+			fleet.MachineId(r.PathValue("machine")), r.PathValue("request")) {
+			return nil
+		}
 	}
 	need := grantForVerb(r)
 	target := fleet.MachineId(r.PathValue("machine"))
 	denied := &fleet.Error{
 		Kind: fleet.ErrorUnauthorized,
-		Message: "a session credential holds only listing and sending input; " +
-			"this route is neither. It is refused with reason " +
+		Message: "a session credential holds only listing, sending input and answering a " +
+			"request it received; this route is none of those. It is refused with reason " +
 			fleet.ReasonSessionCredential + " — the caller is a session, whose " +
 			"authority is narrow by construction, not a principal missing a grant.",
 		Machine: target,
