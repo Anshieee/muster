@@ -573,6 +573,10 @@ type quotaEvidenceResult struct {
 	// dated after the record-dated refusal but before the notice cannot end it
 	// (#621 ship-grade finding 1).
 	refusalObserved bool
+	// raiser is the session whose notice, on THIS read, gave refusal its time
+	// when that refusal is undated (#715). It is nobody when no notice here did,
+	// and when two sessions' notices gave the same time.
+	raiser quotaRaiser
 }
 
 // quotaEvidence settles, for one whole listing, what the evidence says about
@@ -668,6 +672,7 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 	}
 
 	var sawLimit bool
+	var raiser quotaRaiser
 	var undated []int // flagged sessions whose own record dates no refusal
 
 	// Pass 1: each flagged session's own record, before any other session's. A
@@ -702,9 +707,9 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 			// just before the notice is first listed, so the recorded time is
 			// normally the earlier one. A refusal already the record's own is
 			// never moved backwards here, and neither is an undated time by
-			// an OLD refusal (mayBackdate): this may be another session's
-			// stale notice.
-			if f.at.After(refusal) || (!refusalObserved && d.mayBackdate(credential, sessions[i].ID, f.at)) {
+			// an OLD refusal or by another session than the one whose notice
+			// raised the block (mayBackdate): that is its stale notice.
+			if f.at.After(refusal) || (!refusalObserved && d.mayBackdate(credential, sessions[i], f.at)) {
 				refusal = f.at
 				refusalObserved = true
 			}
@@ -727,6 +732,9 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 		if t := d.screenSince(sessions[i].ID); t.After(refusal) {
 			refusal = t
 			refusalObserved = false
+			raiser = raiserOf(sessions[i])
+		} else if t.Equal(refusal) && raiser.id != "" {
+			raiser = quotaRaiser{}
 		}
 	}
 
@@ -789,23 +797,33 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 			sawLimit:        sawLimit,
 			refusal:         refusal,
 			refusalObserved: refusalObserved,
+			raiser:          raiser,
 		}
 	}
 	return quotaEvidenceResult{verdict: recordUnavailable, sawLimit: sawLimit}
 }
 
-// mayBackdate reports whether the refusal session id's record dates at at may
-// move an undated refusal time back to it (#621). Only a refusal that is new to
-// this driver may: not one an answer it has already seen outranked, and not one
-// the session's own remembered cut-off already recorded. The first guard covers
-// a session that holds no cut-off yet, the second a restart, which forgets the
-// answers but keeps the cut-offs.
-func (d *Driver) mayBackdate(credential, id string, at time.Time) bool {
-	if !at.After(d.servedAt(credential)) {
+// mayBackdate reports whether the refusal session s's record dates at at may
+// move an undated refusal time back to it (#621). Only the session whose notice
+// gave credential's block that time may (#715): the block is saved with its
+// name, so this holds across a restart and for a session resumed as a new
+// process. And only with a refusal that is new to this driver: not one an answer
+// it has already seen outranked, and not one the session's own remembered
+// cut-off already recorded.
+func (d *Driver) mayBackdate(credential string, s fleet.Session, at time.Time) bool {
+	if !d.raisedBlock(credential, raiserOf(s)) || !at.After(d.servedAt(credential)) {
 		return false
 	}
-	c := d.cutOffFor(id)
+	c := d.cutOffFor(s.ID)
 	return c == nil || !c.observed || c.refusal.Before(at)
+}
+
+// raisedBlock reports whether r's notice alone gave credential's block its time.
+func (d *Driver) raisedBlock(credential string, r quotaRaiser) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	a := d.quotas[credential]
+	return a != nil && a.block != nil && a.raisedBy.is(r)
 }
 
 // screenSince is when this driver first saw session id's screen showing what it
