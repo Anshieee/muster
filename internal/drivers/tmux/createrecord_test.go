@@ -3,7 +3,10 @@ package tmux
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,6 +69,13 @@ func TestCreate_PromptDeliveryPendingWhenNotYetDelivered(t *testing.T) {
 // forever must write a terminal outcome. A permanently-pending record is a
 // worse false negative than the ambiguity #86 measured, because unlike an
 // ordinary poll it never clears.
+//
+// #711 carves out exactly one exception, and only one: a refusal Send issues
+// before writing anything for a cause the wait already handles (a dialog on
+// screen, no composer yet, other text in the composer) is recorded PENDING,
+// not refused, because settleNewSession keeps polling and delivers once the
+// session is ready. Every other exit — including a refusal for a cause that
+// waiting cannot fix, such as a dead session — still resolves terminally.
 func TestPromptDeliveryAlwaysResolves(t *testing.T) {
 	const cwd = "/work/alpha"
 	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
@@ -105,22 +115,57 @@ func TestPromptDeliveryAlwaysResolves(t *testing.T) {
 	})
 
 	t.Run("first attempt refused outright", func(t *testing.T) {
-		// "beta" (paneID %2) already holds unsent text in twoSessions'
-		// default fixture — the same setup TestSendRefusesWhenComposerHoldsUnsentInput
-		// uses to reach OutcomeRefused on the very first Send.
-		betaRef := fleet.SessionRef{Machine: "testbox", ID: "beta"}
+		// A dead session: Send refuses before writing anything, and readiness
+		// reports the process has exited — a cause waiting cannot fix, so the
+		// refusal is final (#711 keeps this path terminal; the waitable causes
+		// are exercised separately below).
+		ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
 		f := twoSessions()
+		f.sessions[0].dead = true
 		d := newTestDriver(f)
-		d.noteCreateRecord(betaRef.ID, "/work/beta", fleet.SessionSpec{Cwd: "/work/beta", Prompt: "hi"})
+		d.noteCreateRecord(ref.ID, cwd, fleet.SessionSpec{Cwd: cwd, Prompt: "hi"})
 
-		d.deliverInitialPrompt(context.Background(), testCaller, betaRef, "hi")
+		d.deliverInitialPrompt(context.Background(), testCaller, ref, "hi")
 
-		rec, ok := d.createRecordFor(betaRef.ID, "/work/beta")
+		rec, ok := d.createRecordFor(ref.ID, cwd)
 		if !ok || rec.PromptOutcome != string(fleet.OutcomeRefused) {
 			t.Errorf("record = %+v (found=%v), want resolved refused", rec, ok)
 		}
 		if rec.PromptEvidence == "" {
 			t.Error("a refusal must still explain itself in the evidence")
+		}
+	})
+
+	t.Run("a pre-write refusal on a waitable cause stays pending", func(t *testing.T) {
+		// #711: "beta" (paneID %2) already holds unsent text, so Send refuses
+		// before writing. That is a cause settleNewSession's loop already waits
+		// out, so deliverInitialPrompt must leave the prompt pending with the
+		// machine-readable class rather than record a final refusal.
+		betaRef := fleet.SessionRef{Machine: "testbox", ID: "beta"}
+		f := twoSessions()
+		d := newTestDriver(f)
+		d.noteCreateRecord(betaRef.ID, "/work/beta", fleet.SessionSpec{Cwd: "/work/beta", Prompt: "hi"})
+
+		resolved, wait := d.deliverInitialPrompt(context.Background(), testCaller, betaRef, "hi")
+		if resolved {
+			t.Error("deliverInitialPrompt reported the delivery resolved, want unresolved (still waiting)")
+		}
+		if wait.waitingOn != fleet.WaitingUnsentInput {
+			t.Errorf("waitingOn = %q, want %q (the composer holds other text)", wait.waitingOn, fleet.WaitingUnsentInput)
+		}
+
+		rec, ok := d.createRecordFor(betaRef.ID, "/work/beta")
+		if !ok {
+			t.Fatal("create record vanished")
+		}
+		if rec.PromptOutcome != "" {
+			t.Errorf("PromptOutcome = %q, want empty (pending, not a final refusal)", rec.PromptOutcome)
+		}
+		if rec.PromptWaitingOn != string(fleet.WaitingUnsentInput) {
+			t.Errorf("PromptWaitingOn = %q, want %q", rec.PromptWaitingOn, fleet.WaitingUnsentInput)
+		}
+		if rec.PromptEvidence == "" {
+			t.Error("a pending prompt must still explain itself in the evidence")
 		}
 	})
 
@@ -238,23 +283,120 @@ func TestPromptDeliveryAlwaysResolves(t *testing.T) {
 	})
 }
 
+// #711: the failing-first oracle. A startup dialog is drawn in the gap
+// between settleNewSession's own readiness read and Send's read of the same
+// screen. The first batched capture — the readiness read — sees an empty
+// composer, so the loop believes the session is ready; every read after it
+// sees a selection menu. Send refuses the prompt before writing anything, and
+// the fix must leave it PENDING on that dialog, not record a refusal, then
+// deliver it exactly once after the dialog is answered.
+func TestSettleNewSessionWaitsThroughADialogDrawnAfterTheReadinessRead(t *testing.T) {
+	const text = "the work this session was created for"
+
+	f := twoSessions()
+	f.captures["%1"] = idleFixtureFor("alpha") // the readiness read sees this
+
+	var mu sync.Mutex
+	var delivered []string
+	var reads atomic.Int32
+	var answered atomic.Bool
+
+	exec := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 3 && args[0] == "load-buffer" {
+			if raw, err := os.ReadFile(args[3]); err == nil {
+				mu.Lock()
+				delivered = append(delivered, string(raw))
+				mu.Unlock()
+			}
+		}
+		out, err := f.exec(ctx, name, args...)
+		// The batched enumeration is the only display-message carrying a
+		// chained command line (len > 5; the single-pane queries are len == 5).
+		// The FIRST one is settleNewSession's readiness read, so it is served
+		// the empty composer above; from the read after it the pane shows the
+		// dialog, until the test answers.
+		if len(args) > 0 && args[0] == "display-message" && len(args) > 5 {
+			if reads.Add(1) == 1 && !answered.Load() {
+				f.setCapture("%1", fixtureMenu)
+			}
+		}
+		return out, err
+	}
+	d := New("testbox", withExec(exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }))
+
+	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
+	const cwd = "/work/alpha"
+	spec := fleet.SessionSpec{Cwd: cwd, Prompt: text}
+	d.noteCreateRecord(ref.ID, cwd, spec)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.settleNewSession(testCaller, ref, spec)
+	}()
+
+	// While the dialog is up, the prompt must be recorded pending ON the
+	// dialog — never refused, and never left without a machine-readable class.
+	waitFor(t, "the prompt to be recorded pending on the dialog", func() bool {
+		rec, ok := d.createRecordFor(ref.ID, cwd)
+		return ok && rec.PromptOutcome == "" && rec.PromptWaitingOn == string(fleet.WaitingPrompt)
+	})
+
+	// A human answers the dialog; the session becomes ready and the loop
+	// delivers the prompt it was holding.
+	answered.Store(true)
+	f.setCapture("%1", idleFixtureFor("alpha"))
+
+	select {
+	case <-done:
+	case <-time.After(waitForTimeout):
+		t.Fatal("settleNewSession never returned after the dialog was answered")
+	}
+
+	rec, ok := d.createRecordFor(ref.ID, cwd)
+	if !ok {
+		t.Fatal("create record vanished")
+	}
+	if rec.PromptOutcome == "" {
+		t.Fatalf("the prompt never resolved after the dialog was answered (evidence %q)", rec.PromptEvidence)
+	}
+	if rec.PromptOutcome == string(fleet.OutcomeRefused) {
+		t.Fatalf("the prompt resolved refused (%q); want it delivered once the dialog was answered", rec.PromptEvidence)
+	}
+	mu.Lock()
+	n := len(delivered)
+	mu.Unlock()
+	if n != 1 {
+		t.Errorf("the prompt was delivered %d time(s); want exactly once", n)
+	}
+}
+
 // The resolved outcome on the create record must be the same value send()
 // itself would have answered with — no separate vocabulary, no lossy
-// mapping.
+// mapping. A dead session is used because its refusal is final (#711): a
+// waitable refusal is deliberately NOT resolved on the record, so it has no
+// send()-answered counterpart to match yet.
 func TestPromptDeliveryOutcomeMatchesSendReceipt(t *testing.T) {
-	betaRef := fleet.SessionRef{Machine: "testbox", ID: "beta"}
-	f := twoSessions() // beta/%2 already holds unsent text: Send refuses
+	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
+	f := twoSessions()
+	f.sessions[0].dead = true // Send refuses: the process has exited
 	d := newTestDriver(f)
 
-	direct, err := d.Send(context.Background(), testCaller, betaRef, "hi", driver.SendOptions{Submit: true})
+	direct, err := d.Send(context.Background(), testCaller, ref, "hi", driver.SendOptions{Submit: true})
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
+	if direct.Outcome != fleet.OutcomeRefused {
+		t.Fatalf("Send on a dead session = %q, want refused", direct.Outcome)
+	}
 
-	d2 := newTestDriver(twoSessions())
-	d2.noteCreateRecord(betaRef.ID, "/work/beta", fleet.SessionSpec{Cwd: "/work/beta", Prompt: "hi"})
-	d2.deliverInitialPrompt(context.Background(), testCaller, betaRef, "hi")
-	rec, ok := d2.createRecordFor(betaRef.ID, "/work/beta")
+	f2 := twoSessions()
+	f2.sessions[0].dead = true
+	d2 := newTestDriver(f2)
+	d2.noteCreateRecord(ref.ID, "/work/alpha", fleet.SessionSpec{Cwd: "/work/alpha", Prompt: "hi"})
+	d2.deliverInitialPrompt(context.Background(), testCaller, ref, "hi")
+	rec, ok := d2.createRecordFor(ref.ID, "/work/alpha")
 	if !ok {
 		t.Fatal("create record vanished")
 	}
