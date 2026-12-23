@@ -27,11 +27,14 @@ const (
 
 	// teardownReserve is kept back from -timeout so closing sessions has time
 	// even when the cases used the whole budget.
-	teardownReserve     = 3 * time.Minute
-	minSmokeTimeout     = 15 * time.Minute
-	minFullTimeout      = 50 * time.Minute
+	teardownReserve = 3 * time.Minute
+	minSmokeTimeout = 15 * time.Minute
+	// The full tier gained the sandbox matrix's extra sessions, so its floor
+	// and default rose with it (plan #643 §5). They must stay above the
+	// smoke tier's so a run that only fits smoke is told, not truncated.
+	minFullTimeout      = 75 * time.Minute
 	defaultSmokeTimeout = 20 * time.Minute
-	defaultFullTimeout  = 60 * time.Minute
+	defaultFullTimeout  = 90 * time.Minute
 
 	// startTimeout is how long a new session may sit in `starting`.
 	startTimeout = 90 * time.Second
@@ -82,6 +85,18 @@ type harness struct {
 	// postureOK stays the unattended-only view FX1 uses.
 	postureEnforceable map[string]bool
 
+	// sandboxControls is the unconfined control the confined rows compare
+	// against: the N (mode none) row's verdict for one probe, keyed
+	// machine/runtime/probe. A confined probe may only read as a pass when the
+	// same probe passed unconfined, so a probe that never worked cannot read
+	// as confinement.
+	sandboxControls map[string]kit.Verdict
+
+	// extraSecrets are strings only a run can know (resolved listener
+	// addresses, a canary root). refreshSecrets folds them into the scrub list
+	// beside the configured ones. It never replaces them.
+	extraSecrets []string
+
 	// crossReceiptFields and crossReceiptRT are X3's cross-runtime receipt
 	// parity baseline: the top-level field names the first runtime answered
 	// /input with, and which runtime set them.
@@ -98,8 +113,14 @@ type harness struct {
 
 	opened map[string]openedSession
 	dirs   []madeDir
-	slots  int
-	dirSeq int
+	// canaryRoots are the run's canary roots already queued for teardown, keyed
+	// by machine and path. A cell registers its own `<run id>/<nonce>` canary;
+	// the `<run id>` root above it is registered once per machine so the run
+	// leaves no canary directory behind (the plan's oracle 4). Keying by
+	// machine too keeps a second machine's root when the two share a home path.
+	canaryRoots kit.TeardownDirs
+	slots       int
+	dirSeq      int
 
 	t *testing.T
 }
@@ -191,6 +212,10 @@ func TestLive(t *testing.T) {
 		return
 	}
 	h.runCells()
+	// The sandbox matrix runs after the lifecycle cells and before the
+	// federation pass: it is the confined counterpart of the lifecycle
+	// cells, full-tier only, and it reuses the same entry client.
+	h.runSandbox()
 	// The federation pass runs after the lifecycle cells and before the
 	// fixtures: it creates sessions through a peer and reads a peer's event
 	// stream, so it only runs in the full tier.
@@ -239,6 +264,7 @@ func newHarness(ctx context.Context, cfg *kit.Config) (*harness, error) {
 		credList:           map[string][]kit.Credential{},
 		postureOK:          map[string]bool{},
 		postureEnforceable: map[string]bool{},
+		sandboxControls:    map[string]kit.Verdict{},
 
 		blockedMachine: map[kit.MachineID]string{},
 		blockedCell:    map[string]string{},
@@ -344,6 +370,9 @@ func (h *harness) skipEverything(reason string) {
 	for _, cell := range h.federationCells() {
 		h.skipFederation(cell, kit.Skip{Reason: reason}, kit.KindSkip)
 	}
+	// The sandbox matrix is full-tier only; skipSandbox is a no-op otherwise,
+	// so smoke's report stays free of S rows.
+	h.skipSandbox(reason)
 	// The cross pass runs only in the full tier; skipCrossPlan is a no-op
 	// otherwise, so smoke's report stays free of X rows.
 	for _, p := range h.crossPlans() {
@@ -496,11 +525,31 @@ func (h *harness) save() {
 }
 
 func (h *harness) refreshSecrets() {
-	secrets := []string{h.cfg.URL, h.home}
-	for _, mc := range h.machineCfg {
-		secrets = append(secrets, mc.URL, mc.SSH, mc.CWD)
+	// The configured strings come from Config.SensitiveStrings, the single
+	// place that knows which fields are addresses, hosts or paths; a
+	// hand-rolled list here was one field short. h.extraSecrets adds what only
+	// a run can know (a listener address resolved to an IP). The list is
+	// rebuilt on every save because its whole contract is "nothing here may
+	// reach the sanitised Markdown".
+	secrets := append([]string(nil), h.cfg.SensitiveStrings()...)
+	secrets = append(secrets, h.home)
+	for _, s := range h.extraSecrets {
+		if s != "" {
+			secrets = append(secrets, s)
+		}
 	}
 	h.report.Secrets = secrets
+}
+
+// addSecret records one more string the sanitised Markdown must never carry,
+// for what only a run can know (a listener address, a canary root). It is
+// idempotent and ignores an empty string, so a caller need not guard every
+// optional value.
+func (h *harness) addSecret(s string) {
+	if s == "" {
+		return
+	}
+	h.extraSecrets = appendUnique(h.extraSecrets, s)
 }
 
 // registerSession remembers a created session for teardown.
@@ -610,7 +659,7 @@ func testTimeout() time.Duration {
 // command renders the documented invocation for a tier, for a refusal message.
 func command(tier string) string {
 	if tier == tierFull {
-		return "MUSTER_E2E_LIVE=1 MUSTER_E2E_TIER=full go test -tags live -count=1 -v -timeout 60m ./e2e/live/"
+		return "MUSTER_E2E_LIVE=1 MUSTER_E2E_TIER=full go test -tags live -count=1 -v -timeout 90m ./e2e/live/"
 	}
 	return "MUSTER_E2E_LIVE=1 go test -tags live -count=1 -v -timeout 20m ./e2e/live/"
 }

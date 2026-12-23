@@ -173,6 +173,36 @@ func TestCreateSendsPosture(t *testing.T) {
 	}
 }
 
+func TestCreateSendsSandboxMcpConfigAndMarker(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(Session{ID: "sess-1", Machine: "machine-a", Runtime: "claude-code"})
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "", time.Second), "run")
+	if _, err := s.Create(context.Background(), CreateOpts{
+		Cell:      localCell(),
+		Sandbox:   map[string]any{"network": "closed"},
+		McpConfig: []string{"/w/probe-mcp.json"},
+		Marker:    "m1",
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sandbox, ok := body["sandbox"].(map[string]any)
+	if !ok || sandbox["network"] != "closed" {
+		t.Fatalf("create body sandbox = %v", body["sandbox"])
+	}
+	mcp, ok := body["mcpConfig"].([]any)
+	if !ok || len(mcp) != 1 || mcp[0] != "/w/probe-mcp.json" {
+		t.Fatalf("create body mcpConfig = %v", body["mcpConfig"])
+	}
+	if body["marker"] != "m1" {
+		t.Fatalf("create body marker = %v", body["marker"])
+	}
+}
+
 func TestCreateKeepsStatusOnRefusal(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)

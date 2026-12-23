@@ -2,6 +2,7 @@ package kit
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -100,7 +101,7 @@ func TestCheckP2VersionSkewIsAWarning(t *testing.T) {
 func TestCheckP3MechanismMismatchIsFatal(t *testing.T) {
 	rows := []RuntimeRow{{
 		Machine: "a", Runtime: "claude-code", Status: "available",
-		Capabilities: Capabilities{Sandbox: SandboxCap{Mechanism: "workspace-write"}},
+		Capabilities: Capabilities{Sandbox: &SandboxCap{Mechanism: "workspace-write"}},
 	}}
 	got := CheckP3(rows, map[MachineID]string{"a": "darwin"})
 	if len(got) != 1 || !got[0].Fatal {
@@ -114,16 +115,20 @@ func TestCheckP3MechanismMismatchIsFatal(t *testing.T) {
 }
 
 func TestCheckP3SandboxUnavailableIsAWarning(t *testing.T) {
+	// A driver that cannot confine omits `capabilities.sandbox` and may name a
+	// sentence saying why. There is no mechanism to compare, so it is a warning.
 	rows := []RuntimeRow{{
 		Machine: "a", Runtime: "claude-code", Status: "available",
 		Capabilities: Capabilities{
-			Sandbox:            SandboxCap{Mechanism: "macos-sandbox-exec"},
 			SandboxUnavailable: "sandbox-exec not permitted by seatbelt profile",
 		},
 	}}
 	got := CheckP3(rows, map[MachineID]string{"a": "darwin"})
 	if len(got) != 1 || !got[0].Warning || got[0].Fatal {
 		t.Fatalf("unavailable = %+v", got)
+	}
+	if !strings.Contains(got[0].Detail, "sandbox-exec not permitted") {
+		t.Errorf("detail = %q, want the service's sentence", got[0].Detail)
 	}
 }
 
@@ -134,7 +139,7 @@ func TestCheckP3AvailableStatusIsHealthy(t *testing.T) {
 	for _, status := range []string{"available", ""} {
 		rows := []RuntimeRow{{
 			Machine: "a", Runtime: "claude-code", Status: status,
-			Capabilities: Capabilities{Sandbox: SandboxCap{Mechanism: "macos-sandbox-exec"}},
+			Capabilities: Capabilities{Sandbox: &SandboxCap{Mechanism: "macos-sandbox-exec"}},
 		}}
 		if got := CheckP3(rows, map[MachineID]string{"a": "darwin"}); len(got) != 0 {
 			t.Fatalf("status %q = %+v", status, got)
@@ -142,7 +147,7 @@ func TestCheckP3AvailableStatusIsHealthy(t *testing.T) {
 	}
 	rows := []RuntimeRow{{
 		Machine: "a", Runtime: "claude-code", Status: "unavailable",
-		Capabilities: Capabilities{Sandbox: SandboxCap{Mechanism: "macos-sandbox-exec"}},
+		Capabilities: Capabilities{Sandbox: &SandboxCap{Mechanism: "macos-sandbox-exec"}},
 	}}
 	if got := CheckP3(rows, map[MachineID]string{"a": "darwin"}); len(got) != 1 || !got[0].Warning {
 		t.Fatalf("unavailable = %+v", got)
@@ -152,7 +157,7 @@ func TestCheckP3AvailableStatusIsHealthy(t *testing.T) {
 func TestCheckP3UnknownOSSkipsMechanismCheck(t *testing.T) {
 	rows := []RuntimeRow{{
 		Machine: "a", Runtime: "x", Status: "available",
-		Capabilities: Capabilities{Sandbox: SandboxCap{Mechanism: "anything"}},
+		Capabilities: Capabilities{Sandbox: &SandboxCap{Mechanism: "anything"}},
 	}}
 	if got := CheckP3(rows, map[MachineID]string{}); len(got) != 0 {
 		t.Fatalf("unknown OS = %+v", got)
@@ -197,5 +202,67 @@ func TestCheckP5CompleteIsClean(t *testing.T) {
 	all := []string{"read", "create", "send", "close", "record", "rename", "label", "relay", "interrupt", "model", "effort"}
 	if got := CheckP5(&Whoami{Grants: all}); len(got) != 0 {
 		t.Fatalf("complete principal = %+v", got)
+	}
+}
+
+func TestCapabilitySandboxAccessors(t *testing.T) {
+	var none Capabilities
+	if none.HasSandbox() || none.SupportsNetwork(SandboxNetworkClosed) || none.SupportsPackageCache(PackageCachePrivate) {
+		t.Fatalf("a runtime with no sandbox offered confinement: %+v", none)
+	}
+	caps := Capabilities{Sandbox: &SandboxCap{
+		Network:      []string{"open", "closed"},
+		PackageCache: []string{"private"},
+	}}
+	if !caps.HasSandbox() {
+		t.Error("HasSandbox = false with a sandbox declared")
+	}
+	if !caps.SupportsNetwork(SandboxNetworkClosed) || !caps.SupportsPackageCache(PackageCachePrivate) {
+		t.Errorf("declared facilities not reported: %+v", caps.Sandbox)
+	}
+	if caps.SupportsNetwork(SandboxNetwork("sideways")) || caps.SupportsPackageCache(PackageCacheShared) {
+		t.Errorf("an undeclared facility was reported: %+v", caps.Sandbox)
+	}
+}
+
+func TestUnattendedEnforceable(t *testing.T) {
+	var absent *PostureSupport
+	if absent.UnattendedEnforceable() {
+		t.Error("an absent posture read as enforceable")
+	}
+	if (&PostureSupport{}).UnattendedEnforceable() {
+		t.Error("a posture that forbids unattended read as enforceable")
+	}
+	if !(&PostureSupport{Unattended: true}).UnattendedEnforceable() {
+		t.Error("an enforceable unattended posture read as not")
+	}
+}
+
+func TestUnscopedSandboxPolicy(t *testing.T) {
+	unefDefault := RuntimeSandboxPolicy{Mode: "default", Network: "closed", Enforceable: false}
+	if got := UnscopedSandboxPolicy([]RuntimeSandboxPolicy{unefDefault}); got != nil {
+		t.Errorf("an unenforceable default rule was read as confining N: %+v", got)
+	}
+
+	required := RuntimeSandboxPolicy{Mode: "required", Network: "closed", Enforceable: false}
+	if got := UnscopedSandboxPolicy([]RuntimeSandboxPolicy{required}); got == nil {
+		t.Error("a required rule did not confine N, though the create would be refused")
+	}
+
+	enforceableDefault := RuntimeSandboxPolicy{Mode: "default", Network: "open", Enforceable: true}
+	if got := UnscopedSandboxPolicy([]RuntimeSandboxPolicy{enforceableDefault}); got == nil {
+		t.Error("an enforceable default rule did not confine N")
+	}
+
+	scoped := RuntimeSandboxPolicy{Mode: "required", Enforceable: true, AppliesTo: &PolicyScope{Agents: []string{"bot"}}}
+	if got := UnscopedSandboxPolicy([]RuntimeSandboxPolicy{scoped}); got != nil {
+		t.Errorf("an agent-scoped rule was read as reaching a plain create: %+v", got)
+	}
+
+	// A scoped rule that does not reach N is skipped, but a later unscoped one
+	// is not.
+	rows := []RuntimeSandboxPolicy{scoped, required}
+	if got := UnscopedSandboxPolicy(rows); got == nil || got.Mode != "required" {
+		t.Errorf("a later unscoped rule was missed: %+v", got)
 	}
 }

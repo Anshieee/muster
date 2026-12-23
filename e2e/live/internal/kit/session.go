@@ -213,6 +213,20 @@ type CreateOpts struct {
 	Resume string
 	// IdempotencyKey overrides the derived one (replay uses the same value).
 	IdempotencyKey string
+	// Sandbox is the create's `sandbox` object: the profile the caller asks
+	// for (network, paths, package cache). Nil omits it, which is the
+	// unconfined none row and every lifecycle cell that wants no sandbox.
+	Sandbox map[string]any
+	// McpConfig lists the local tool-server config files the runtime should
+	// start with the session (the `mcpConfig` array). A confined cell starts
+	// its probe script this way: a tool server is a child of the confined
+	// process, so it runs inside the profile without a model turn. Empty omits
+	// the field.
+	McpConfig []string
+	// Marker names the marker a sandbox policy rule may be scoped to (the
+	// `marker` field), so a create can be subject to a rule that only applies
+	// to that marker. Empty omits it.
+	Marker string
 }
 
 // Sessions is the create/get/wait/send/close helper for one entry client. It
@@ -339,6 +353,15 @@ func (s *Sessions) Create(ctx context.Context, opts CreateOpts) (*Session, error
 	}
 	if len(opts.Env) > 0 {
 		body["env"] = opts.Env
+	}
+	if opts.Sandbox != nil {
+		body["sandbox"] = opts.Sandbox
+	}
+	if len(opts.McpConfig) > 0 {
+		body["mcpConfig"] = opts.McpConfig
+	}
+	if opts.Marker != "" {
+		body["marker"] = opts.Marker
 	}
 	labels := map[string]string{"e2e-run": s.RunID}
 	if opts.Case != "" {

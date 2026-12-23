@@ -50,6 +50,36 @@ func TestCoverageNeedsTheWholeLifecycle(t *testing.T) {
 	}
 }
 
+func TestReportScrubsListenerAddress(t *testing.T) {
+	const addr = "10.0.0.7:9000"
+	r := &Report{Schema: 1, RunID: "r", Tier: "smoke"}
+	// A configured address and a run-resolved one must both be scrubbed from
+	// the Markdown a run may attach to a public issue.
+	r.Secrets = []string{addr}
+	r.AddSecret("10.0.0.7") // the resolved host, a prefix of the address
+	r.AddSecret("")         // empty must not accumulate
+	r.AddCase(CaseReport{ID: "S6", Kind: string(KindFail),
+		Reason: "no hit from 10.0.0.7:9000 to 10.0.0.7"})
+	dir := t.TempDir()
+	if err := r.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	md, err := os.ReadFile(filepath.Join(dir, "report.md"))
+	if err != nil {
+		t.Fatalf("read md: %v", err)
+	}
+	got := string(md)
+	if strings.Contains(got, "10.0.0.7") {
+		t.Fatalf("report.md leaks a listener address:\n%s", got)
+	}
+	if !strings.Contains(got, "<redacted>") {
+		t.Fatalf("report.md did not show a redaction:\n%s", got)
+	}
+	if len(r.Secrets) != 2 {
+		t.Fatalf("AddSecret kept an empty value: %v", r.Secrets)
+	}
+}
+
 func TestReportCountsAndExit(t *testing.T) {
 	r := &Report{}
 	r.AddCase(CaseReport{ID: "L1", Kind: string(KindPass)})

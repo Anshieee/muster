@@ -67,9 +67,43 @@ type (
 		Complete bool           `json:"complete"`
 	}
 
-	// SandboxCap is a runtime's sandbox facility.
+	// SandboxCap is a runtime's sandbox facility. `network` and `packageCache`
+	// carry the postures and cache modes the driver can enforce right now
+	// (SandboxSupport.Network / .PackageCache); each is a closed list and
+	// presence of the whole object is the signal that the driver can confine
+	// at all, which is why Capabilities.Sandbox is a pointer.
 	SandboxCap struct {
-		Mechanism string `json:"mechanism"`
+		Mechanism    string   `json:"mechanism"`
+		Network      []string `json:"network"`
+		PackageCache []string `json:"packageCache"`
+	}
+
+	// PostureSupport mirrors the service's own: what a runtime can enforce of a
+	// create's `posture`, derived from its capabilities. The target's own row
+	// carries it; absent is "unknown", never "nothing enforceable".
+	PostureSupport struct {
+		Unattended          bool     `json:"unattended"`
+		Files               bool     `json:"files"`
+		Network             []string `json:"network"`
+		IsolatedEnvironment bool     `json:"isolatedEnvironment"`
+		PackageCache        []string `json:"packageCache"`
+	}
+
+	// PolicyScope is the agent and marker axes of a sandbox policy rule's scope.
+	PolicyScope struct {
+		Agents  []string `json:"agents,omitempty"`
+		Markers []string `json:"markers,omitempty"`
+	}
+
+	// RuntimeSandboxPolicy is one entry of a runtime row's `sandboxPolicy`
+	// (muster #438): an operator rule that can reach a create on the runtime.
+	RuntimeSandboxPolicy struct {
+		Mode        string       `json:"mode"`
+		AppliesTo   *PolicyScope `json:"appliesTo,omitempty"`
+		ReadPaths   []string     `json:"readPaths"`
+		WritePaths  []string     `json:"writePaths"`
+		Network     string       `json:"network"`
+		Enforceable bool         `json:"enforceable"`
 	}
 
 	// SwitchValue is the closed list of values one switch accepts on a
@@ -104,9 +138,13 @@ type (
 		// SupportsAgentSpec is a pointer, not a bool: a runtime that cannot
 		// translate a portable agent answers `unsupported`, and an absent
 		// field must read as "unknown", not "false" (api-http.md).
-		SupportsAgentSpec *bool      `json:"supportsAgentSpec,omitempty"`
-		Switch            SwitchCap  `json:"switch"`
-		Sandbox           SandboxCap `json:"sandbox"`
+		SupportsAgentSpec *bool     `json:"supportsAgentSpec,omitempty"`
+		Switch            SwitchCap `json:"switch"`
+		// Sandbox is a pointer: the service omits `capabilities.sandbox` for a
+		// driver that cannot confine, and presence is what a cell reads, not a
+		// mechanism that happens to be empty. A value copy could not tell
+		// "this host cannot confine" from "the driver named no mechanism".
+		Sandbox *SandboxCap `json:"sandbox,omitempty"`
 		// SandboxUnavailable is a sentence saying why the runtime cannot
 		// confine, empty when it can. It is a string on the wire, not an
 		// object: the service reports one human-readable reason, and a
@@ -149,8 +187,15 @@ type (
 		Cause        string       `json:"cause"`
 		Reason       string       `json:"reason"`
 		Capabilities Capabilities `json:"capabilities"`
-		Models       Models       `json:"models"`
-		Credentials  []Credential `json:"credentials"`
+		// Posture is what the runtime can enforce of a create's `posture`;
+		// absent says nobody said, which a cell reads as "unknown", never
+		// "nothing enforceable".
+		Posture *PostureSupport `json:"posture"`
+		// SandboxPolicy is the operator's sandbox rules as they reach this
+		// runtime; absent or empty says no rule does.
+		SandboxPolicy []RuntimeSandboxPolicy `json:"sandboxPolicy"`
+		Models        Models                 `json:"models"`
+		Credentials   []Credential           `json:"credentials"`
 	}
 
 	// Runtimes is `GET /v1/runtimes`.
@@ -194,6 +239,71 @@ func (c SwitchCap) HasModel() bool { return c.Model != nil }
 
 // HasEffort reports whether the runtime offers a live effort switch at all.
 func (c SwitchCap) HasEffort() bool { return c.Effort != nil }
+
+// HasSandbox reports whether the runtime declares any sandbox facility at all.
+// It reads presence of `capabilities.sandbox`, which is what the service sends
+// only for a driver that can confine: a runtime without it is the S11 subject
+// and the reason a confined cell skips.
+func (c Capabilities) HasSandbox() bool { return c.Sandbox != nil }
+
+// SupportsNetwork reports whether the runtime's sandbox can enforce a network
+// posture. A runtime that declares no sandbox supports none.
+func (c Capabilities) SupportsNetwork(n SandboxNetwork) bool {
+	if c.Sandbox == nil {
+		return false
+	}
+	for _, v := range c.Sandbox.Network {
+		if v == string(n) {
+			return true
+		}
+	}
+	return false
+}
+
+// SupportsPackageCache reports whether the runtime's sandbox can start a
+// session from a cache of the given mode.
+func (c Capabilities) SupportsPackageCache(m PackageCacheMode) bool {
+	if c.Sandbox == nil {
+		return false
+	}
+	for _, v := range c.Sandbox.PackageCache {
+		if v == string(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// UnattendedEnforceable reports whether an unattended create can be enforced on
+// the runtime, read from the row's own `posture`. An absent posture is
+// "unknown", which this predicate answers false: a cell needs a positive to run
+// and skips otherwise.
+func (p *PostureSupport) UnattendedEnforceable() bool { return p != nil && p.Unattended }
+
+// SandboxRequired reports whether a policy rule confines unless the create
+// narrows it. A mode this build does not know is read as required (the service
+// says the set is open on read).
+func (p RuntimeSandboxPolicy) SandboxRequired() bool { return p.Mode != "" && p.Mode != "default" }
+
+// UnscopedSandboxPolicy returns the first entry of a runtime row's
+// `sandboxPolicy` that reaches a plain create — one naming no agent and no
+// marker — and would confine it, or nil. That is the entry that makes an N
+// session sandboxed and so turns its negative rows into skips: an unscoped rule
+// that is enforceable or required applies to every create on the runtime. An
+// unenforceable `default` rule is NOT returned: a default is not applied to a
+// caller who did not ask, so N still runs unconfined.
+func UnscopedSandboxPolicy(policies []RuntimeSandboxPolicy) *RuntimeSandboxPolicy {
+	for i := range policies {
+		p := &policies[i]
+		if p.AppliesTo != nil && (len(p.AppliesTo.Agents) > 0 || len(p.AppliesTo.Markers) > 0) {
+			continue
+		}
+		if p.Enforceable || p.SandboxRequired() {
+			return p
+		}
+	}
+	return nil
+}
 
 // SessionStatuses is the closed set a session's `state.status` may hold.
 var SessionStatuses = []string{
@@ -317,9 +427,13 @@ func CheckP3(rows []RuntimeRow, osByMachine map[MachineID]string) []Finding {
 				Detail: "runtime unavailable: " + firstNonEmpty(row.Reason, row.Cause, row.Status)})
 			continue
 		}
-		if row.Capabilities.SandboxUnavailable != "" {
-			out = append(out, Finding{Check: "P3", Machine: row.Machine, Runtime: row.Runtime, Warning: true,
-				Detail: "sandbox unavailable: " + row.Capabilities.SandboxUnavailable})
+		if !row.Capabilities.HasSandbox() {
+			detail := "cannot confine a session"
+			if row.Capabilities.SandboxUnavailable != "" {
+				detail = "sandbox unavailable: " + row.Capabilities.SandboxUnavailable
+			}
+			out = append(out, Finding{Check: "P3", Machine: row.Machine, Runtime: row.Runtime, Warning: true, Detail: detail})
+			continue
 		}
 		goos := osByMachine[row.Machine]
 		want := ExpectedSandboxMechanism(goos)
