@@ -7,6 +7,18 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A create that fails or times out no longer touches another session's files** (muster #717,
+  terminal runtime). The service now holds a session's name for the whole create, so two creates
+  that ask for one name at the same time both succeed, the second as `<name>-2`; before, the second
+  was refused as a duplicate and removed the first one's sandbox directory. A create whose context
+  ended while the multiplexer was starting the session keeps the directories kept under its name,
+  and they are removed once no session of that name is listed. A repeat of an idempotency key that
+  arrives while the first create is still running now waits for it and answers with its session; it
+  answers `unreachable` (retryable) if its own deadline passes first. New refusals, only where the
+  session names cannot be read and the create would keep files under the name, or files are already
+  there: `conflict` when a session of that name is running, `unreachable` (retryable) when that
+  cannot be told either.
+
 - **An opencode prompt-free (`permissionMode: "bypass"`) session no longer needs a `sandbox`**
   (muster #655): a caller whose keys hold `send` may start one unconfined, with no `createPolicy`
   rule required — the grant is the boundary, exactly as on the terminal runtime. Its tools are
