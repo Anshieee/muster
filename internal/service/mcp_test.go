@@ -39,6 +39,19 @@ type chatDriver struct {
 	chatMu sync.Mutex
 	sent   []chatSend
 	mode   map[string]string
+	// onSend and onRename let a test act in the middle of a call: before the
+	// text is judged, and after the rename took effect but before the caller
+	// hears of it.
+	onSend   func(id string)
+	onRename func()
+}
+
+func (d *chatDriver) Rename(ctx context.Context, req fleet.Request, ref fleet.SessionRef, to string) (fleet.RenameAck, error) {
+	ack, err := d.labelDriver.Rename(ctx, req, ref, to)
+	if d.onRename != nil {
+		d.onRename()
+	}
+	return ack, err
 }
 
 type chatSend struct {
@@ -51,6 +64,9 @@ func newChatDriver(machine fleet.MachineId) *chatDriver {
 }
 
 func (d *chatDriver) Send(_ context.Context, _ fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
+	if d.onSend != nil {
+		d.onSend(ref.ID)
+	}
 	d.chatMu.Lock()
 	defer d.chatMu.Unlock()
 	switch d.mode[ref.ID] {

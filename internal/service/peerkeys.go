@@ -208,7 +208,7 @@ func (svc *Service) authenticateSigned(cfg Config, r *http.Request, deferBody bo
 	// principal. A failed one is dropped, not a 401: the message still arrives.
 	p.extensions, p.failedExtensions = peerkey.CheckExtensions(h, r, string(svc.Self()), keys[matched])
 	if len(p.failedExtensions) > 0 {
-		log.Printf("peer %q: ignored %s on %s %s: its own signature is missing or does not verify",
+		log.Printf("peer %q: ignored %q on %s %q: its own signature is missing or does not verify",
 			p.Name, strings.Join(p.failedExtensions, ", "), r.Method, r.URL.Path)
 	}
 	// A key past the first is a retired one still in its grace period. It may

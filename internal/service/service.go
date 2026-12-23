@@ -429,14 +429,6 @@ func newService(self fleet.MachineId) *Service {
 		maxInputBytes: defaultMaxInputBytes,
 	}
 	svc.requests = newRequestStore()
-	svc.requests.alive = func(handle string) bool {
-		creds := svc.sessionCredentialStore()
-		if creds == nil {
-			return true
-		}
-		_, ok := creds.Resolve(handle)
-		return ok
-	}
 	return svc
 }
 
@@ -883,6 +875,35 @@ func (s *Service) ListSessions(ctx context.Context, req fleet.Request, scope Sco
 // that no driver could have changed, and a snapshot may keep a listing that
 // carries one (see listsnapshot.go) but never one a driver failed to answer.
 func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Scope, filter driver.ListFilter, callerDeadline time.Duration) (col fleet.Collection[fleet.Session], driversOK bool, err error) {
+	return s.listNarrowed(ctx, req, "", scope, filter, callerDeadline)
+}
+
+// reconcileRuntime lists one local runtime, which ends or moves the credential
+// records of its sessions that are gone or renamed. It reports whether that
+// listing was complete: only then does it say anything about a session that is
+// not in it. Another runtime that cannot list has no say here.
+func (s *Service) reconcileRuntime(ctx context.Context, req fleet.Request, runtime fleet.RuntimeId, deadline time.Duration) bool {
+	if !s.hasLocalDriver(runtime) {
+		return false
+	}
+	_, ok, err := s.listNarrowed(ctx, req, runtime, ScopeLocal, driver.ListFilter{}, deadline)
+	reconciling, _ := s.Reconciling()
+	return err == nil && ok && !reconciling
+}
+
+// hasLocalDriver reports whether runtime has registered; "" asks for any.
+func (s *Service) hasLocalDriver(runtime fleet.RuntimeId) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if runtime == "" {
+		return len(s.local) > 0
+	}
+	_, ok := s.local[runtime]
+	return ok
+}
+
+// listNarrowed is listSessions narrowed to one local runtime when only is set.
+func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only fleet.RuntimeId, scope Scope, filter driver.ListFilter, callerDeadline time.Duration) (col fleet.Collection[fleet.Session], driversOK bool, err error) {
 	var items []fleet.Session
 	var sources []fleet.SourceStatus
 
@@ -895,6 +916,14 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 	}
 	pending := s.retryingRuntimesLocked()
 	s.mu.RUnlock()
+	if only != "" {
+		for rt := range local {
+			if rt != only {
+				delete(local, rt)
+			}
+		}
+		pending = nil
+	}
 	// ?machine= names the one source to read (muster #574): a machine other
 	// than this one is not asked of this machine's drivers, and this machine is
 	// not asked of any peer. Skipping is the point — a filter applied to what

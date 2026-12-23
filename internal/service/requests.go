@@ -37,7 +37,8 @@ const requestStateName = "requests"
 const (
 	// requestRetention is how long a record is kept.
 	requestRetention = 30 * 24 * time.Hour
-	// requestsPerSession bounds the records one session holds, each way.
+	// requestsPerSession bounds the records one session holds, each way. When
+	// it is full, the records of whoever is adding go first (trimmed).
 	requestsPerSession = 200
 )
 
@@ -65,6 +66,9 @@ type inboundRequest struct {
 	Handle string          `json:"handle"`
 	Number int             `json:"number"`
 	Origin fleet.MachineId `json:"origin"`
+	// Sender is the sending session's handle when it is on this machine, and
+	// empty for a peer's request. With Origin it says who filled a slot.
+	Sender string `json:"sender,omitempty"`
 	// Request is the id the origin machine gave it.
 	Request    string     `json:"request"`
 	CreatedAt  time.Time  `json:"createdAt"`
@@ -74,9 +78,10 @@ type inboundRequest struct {
 type requestDoc struct {
 	Outbound []*outboundRequest `json:"outbound"`
 	Inbound  []*inboundRequest  `json:"inbound"`
-	// Next is the last number given per receiving handle. A number is never
-	// given twice in one session.
-	Next map[string]int `json:"next"`
+	// Last is the last number given on this machine, to any session. A number
+	// is never given twice: a conversation that is resumed still shows the old
+	// numbers, under a new credential.
+	Last int `json:"last"`
 }
 
 type requestStore struct {
@@ -85,15 +90,12 @@ type requestStore struct {
 	// out and in are in creation order, oldest first.
 	out  []*outboundRequest
 	in   []*inboundRequest
-	next map[string]int
+	last int
 	now  func() time.Time
-	// alive reports whether a handle still names a session. It only decides when
-	// the number counter of a closed session can be forgotten.
-	alive func(handle string) bool
 }
 
 func newRequestStore() *requestStore {
-	return &requestStore{next: map[string]int{}, now: time.Now}
+	return &requestStore{now: time.Now}
 }
 
 func (rs *requestStore) load(st *state.Store) error {
@@ -115,8 +117,9 @@ func (rs *requestStore) load(st *state.Store) error {
 			rs.in = append(rs.in, r)
 		}
 	}
-	if doc.Next != nil {
-		rs.next = doc.Next
+	rs.last = doc.Last
+	for _, r := range rs.in {
+		rs.last = max(rs.last, r.Number)
 	}
 	rs.expireLocked()
 	return nil
@@ -126,7 +129,7 @@ func (rs *requestStore) saveLocked() error {
 	if rs.st == nil {
 		return nil
 	}
-	return rs.st.Save(requestStateName, requestDoc{Outbound: rs.out, Inbound: rs.in, Next: rs.next})
+	return rs.st.Save(requestStateName, requestDoc{Outbound: rs.out, Inbound: rs.in, Last: rs.last})
 }
 
 // persistLocked saves a change that only refines a record already on disk. A
@@ -143,9 +146,12 @@ func (rs *requestStore) expireLocked() {
 	rs.in = slices.DeleteFunc(rs.in, func(r *inboundRequest) bool { return r.CreatedAt.Before(cutoff) })
 }
 
-// trimmed returns list with one session's records cut to requestsPerSession:
-// answered ones go first, oldest first, then the oldest of the rest.
-func trimmed[T any](list []*T, handle string, handleOf func(*T) string, answered func(*T) bool) []*T {
+// trimmed returns list with one session's records cut to requestsPerSession.
+// The records from the same source as added go first, so whoever fills the
+// session's slots pushes out its own records before anyone else's. Within each
+// group, answered ones go first, oldest first, then the oldest of the rest.
+// added itself is never dropped.
+func trimmed[T any](list []*T, added *T, handle string, handleOf func(*T) string, sameSource, answered func(*T) bool) []*T {
 	held := 0
 	for _, r := range list {
 		if handleOf(r) == handle {
@@ -153,12 +159,13 @@ func trimmed[T any](list []*T, handle string, handleOf func(*T) string, answered
 		}
 	}
 	excess := held - requestsPerSession
-	for _, answeredOnly := range []bool{true, false} {
+	for _, pass := range []struct{ ownOnly, answeredOnly bool }{{true, true}, {true, false}, {false, true}, {false, false}} {
 		if excess <= 0 {
 			break
 		}
 		list = slices.DeleteFunc(list, func(r *T) bool {
-			if excess <= 0 || handleOf(r) != handle || (answeredOnly && !answered(r)) {
+			if excess <= 0 || r == added || handleOf(r) != handle ||
+				(pass.ownOnly && !sameSource(r)) || (pass.answeredOnly && !answered(r)) {
 				return false
 			}
 			excess--
@@ -192,8 +199,9 @@ func (rs *requestStore) open(handle string, machine fleet.MachineId, session, sh
 	}
 	r := &outboundRequest{ID: id, Handle: handle, Machine: machine, Session: session, SHA256: sha, CreatedAt: rs.now()}
 	before := slices.Clone(rs.out)
-	rs.out = trimmed(append(rs.out, r), handle,
+	rs.out = trimmed(append(rs.out, r), r, handle,
 		func(o *outboundRequest) string { return o.Handle },
+		func(*outboundRequest) bool { return true }, // all the sending session's own
 		func(o *outboundRequest) bool { return o.AnsweredAt != nil })
 	if err := rs.saveLocked(); err != nil {
 		rs.out = before
@@ -253,44 +261,29 @@ func (rs *requestStore) answeredOutbound(id string) {
 }
 
 // assign gives the receiving session handle its number for (origin, request).
-// The same request always gets the same number. An error means nothing was
+// The same request always gets the same number. sender is the sending
+// session's handle when it is on this machine. An error means nothing was
 // recorded, and the message carries no number.
-func (rs *requestStore) assign(handle string, origin fleet.MachineId, request string) (int, error) {
+func (rs *requestStore) assign(handle string, origin fleet.MachineId, sender, request string) (int, error) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.expireLocked()
 	if r := rs.inboundLocked(handle, origin, request); r != nil {
 		return r.Number, nil
 	}
-	before, last := slices.Clone(rs.in), rs.next[handle]
-	number := last + 1
-	rs.next[handle] = number
-	rs.in = trimmed(append(rs.in, &inboundRequest{Handle: handle, Number: number, Origin: origin, Request: request, CreatedAt: rs.now()}), handle,
+	before := slices.Clone(rs.in)
+	rs.last++
+	added := &inboundRequest{Handle: handle, Number: rs.last, Origin: origin, Sender: sender, Request: request, CreatedAt: rs.now()}
+	rs.in = trimmed(append(rs.in, added), added, handle,
 		func(i *inboundRequest) string { return i.Handle },
+		func(i *inboundRequest) bool { return i.Origin == origin && i.Sender == sender },
 		func(i *inboundRequest) bool { return i.AnsweredAt != nil })
-	rs.forgetCountersLocked()
 	if err := rs.saveLocked(); err != nil {
-		rs.in, rs.next[handle] = before, last
+		rs.in = before
+		rs.last--
 		return 0, err
 	}
-	return number, nil
-}
-
-// forgetCountersLocked drops the counter of a session that is closed and holds no
-// record. Its handle is random and never returns, so the number cannot be reused.
-func (rs *requestStore) forgetCountersLocked() {
-	if rs.alive == nil {
-		return
-	}
-	held := make(map[string]bool, len(rs.in))
-	for _, r := range rs.in {
-		held[r.Handle] = true
-	}
-	for handle := range rs.next {
-		if !held[handle] && !rs.alive(handle) {
-			delete(rs.next, handle)
-		}
-	}
+	return added.Number, nil
 }
 
 func (rs *requestStore) inboundLocked(handle string, origin fleet.MachineId, request string) *inboundRequest {

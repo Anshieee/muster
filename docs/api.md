@@ -145,6 +145,8 @@ every configured peer, exactly one hop — peers never recurse.
 | `GET` | `…/{id}/record/media/{ref}` | One image of that record, by the reference an `image` entry carries (the bytes, not JSON) | `record` ⚠️ | yes |
 | `GET` | `…/{id}/composer` | The unsent text in the composer, with the digest `discard` accepts | `read` ⚠️ | yes |
 | `POST` | `…/{id}/input` | Deliver text to the composer | `send` | yes |
+| `POST` | `/v1/machines/{machine}/requests/{request}/input` | Answer a request a session sent, by its id | `send` (a session: only one it received) | yes |
+| `POST` | `/v1/mcp` | The list, send and reply tools for a session, over MCP (loopback only) | a session's own credential | this machine only |
 | `GET` | `/v1/machines/{machine}/input-audit` | Which principal sent which text (by hash) to which session, and when | `read` | this machine only |
 | `POST` | `…/{id}/respond` | Answer a prompt the session is blocked on | `send` | yes |
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
@@ -1102,6 +1104,10 @@ no record (except on the entry machine of a relayed create, see `direction` in
 the read below). The session is
 recorded under the id the caller used; a query uses the same id.
 
+The `sha256` is of the text as the caller sent it. On the `opencode` runtime a
+labelled message's turn begins with its `[from: …]` line (muster #638), so a
+hash of that turn's text no longer matches the record's.
+
 ### `GET /v1/machines/{machine}/sessions/{id}/turns`
 
 What the session's own agent wrote — **assistant turns only**, oldest first:
@@ -1970,7 +1976,13 @@ Returns `200` with a **delivery receipt** — always `200`, even on refusal.
 records a request: the message's first line reads `[from #<number>: …]`, and the
 receipt carries `"reply": {"request": "…", "number": 3}`, or `{"reason": "…"}`
 when no reply can come back (the message is delivered all the same). Send
-`"expectsReply": false` for a message that wants no answer.
+`"expectsReply": false` for a message that wants no answer. Numbers are counted
+per machine and never given twice. A held message that carries one stays with
+the session it was sent to: it follows a rename, and ends `ended` if that
+session closes, even when a new one takes its name.
+
+The session id in the path is at most 512 bytes; a longer one is `400` and
+nothing is recorded.
 
 **`route`** (optional, #184) chooses the delivery path: `"auto"` (the default —
 omitted and `""` mean the same), `"terminal"`, or — when the machine has enabled

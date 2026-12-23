@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -80,6 +81,10 @@ type holdRecord struct {
 	// release follows it through a rename and ends the hold if it has closed.
 	ReplyTo      string `json:"replyTo,omitempty"`
 	SenderHandle string `json:"senderHandle,omitempty"`
+	// TargetHandle is the credential handle a numbered message was addressed
+	// to (muster #638): the hold stays with that session, not with its name.
+	// Empty for a hold that carries no number.
+	TargetHandle string `json:"targetHandle,omitempty"`
 	// Reply is what the deferred call's receipt said about being answered, so
 	// the release labels the message with the same number and a repeat of the
 	// send is told it again.
@@ -122,15 +127,31 @@ type holdStore struct {
 	// attempting is the hold whose release is in flight in this process, so a
 	// cancel can say so instead of racing the write.
 	attempting string
+	// renaming counts the renames in progress by the id being renamed away
+	// from, and renames records the finished ones: see beginRename.
+	renaming map[string]int
+	renames  []holdRename
 }
+
+// holdRename is one finished rename, kept for renameMemory.
+type holdRename struct {
+	runtime  fleet.RuntimeId
+	from, to string
+	at       time.Time
+}
+
+// renameMemory is how far back a finished rename is remembered. It only has to
+// outlast a send that was in progress across the rename.
+const renameMemory = 10 * time.Minute
 
 func newHoldStore() *holdStore {
 	return &holdStore{
-		recs:   map[string]*holdRecord{},
-		expiry: DefaultHoldExpiry,
-		poll:   holdPollInterval,
-		wake:   make(chan struct{}, 1),
-		now:    time.Now,
+		recs:     map[string]*holdRecord{},
+		renaming: map[string]int{},
+		expiry:   DefaultHoldExpiry,
+		poll:     holdPollInterval,
+		wake:     make(chan struct{}, 1),
+		now:      time.Now,
 	}
 }
 
@@ -213,8 +234,10 @@ func (hs *holdStore) openFor(session string) bool {
 //
 // muster #638: the text match also requires the same request a reply answers.
 // "done" sent to two requests is two replies, and holding the second as a repeat
-// of the first would lose it while telling its sender it was accepted.
-func (hs *holdStore) duplicate(session, principal, sha, key, person, personID, replyTo string) (holdRecord, bool) {
+// of the first would lose it while telling its sender it was accepted. It also
+// requires the same session where the hold is bound to one: target is the handle
+// of the session now under this name.
+func (hs *holdStore) duplicate(session, principal, sha, key, person, personID, replyTo, target string) (holdRecord, bool) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	var best *holdRecord
@@ -224,6 +247,7 @@ func (hs *holdStore) duplicate(session, principal, sha, key, person, personID, r
 		}
 		keyMatch := key != "" && r.Key == key
 		textMatch := r.SHA256 == sha && r.ReplyTo == replyTo &&
+			(r.TargetHandle == "" || r.TargetHandle == target) &&
 			(r.Person != "") == (person != "") &&
 			(person == "" || r.Audit.Person == personID)
 		if keyMatch || textMatch {
@@ -238,14 +262,37 @@ func (hs *holdStore) duplicate(session, principal, sha, key, person, personID, r
 	return *best, true
 }
 
+// beginRename marks session as being renamed, from before the driver is asked
+// until its holds have moved: in between, the driver no longer knows the old id
+// and that must not end them. The returned func ends the mark; it may be called
+// more than once.
+func (hs *holdStore) beginRename(session string) func() {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	hs.renaming[session]++
+	return sync.OnceFunc(func() {
+		hs.mu.Lock()
+		defer hs.mu.Unlock()
+		if hs.renaming[session]--; hs.renaming[session] <= 0 {
+			delete(hs.renaming, session)
+		}
+	})
+}
+
 // rekey moves a renamed session's holds to its new id (muster #638): they are
 // keyed by id, and would otherwise end as holds of a session that is gone.
 func (hs *holdStore) rekey(runtime fleet.RuntimeId, from, to string) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
+	if from == to {
+		return
+	}
+	now := time.Now()
+	hs.renames = append(slices.DeleteFunc(hs.renames, func(m holdRename) bool { return now.Sub(m.at) > renameMemory }),
+		holdRename{runtime: runtime, from: from, to: to, at: now})
 	moved := false
 	for _, r := range hs.recs {
-		if r.Session == from && (r.Runtime == runtime || r.Runtime == "") && from != to {
+		if r.Session == from && (r.Runtime == runtime || r.Runtime == "") {
 			r.Session, moved = to, true
 		}
 	}
@@ -264,10 +311,55 @@ func (hs *holdStore) move(id, session string) {
 	}
 }
 
-// add queues a hold at the tail of its session's queue.
-func (hs *holdStore) add(r holdRecord) holdRecord {
+// removeGone removes a hold whose release found no session under its id, and
+// reports whether it did. It does not when that says nothing about the session:
+// the hold has moved to another id since the attempt read it, or the id is being
+// renamed right now. The hold then stays for a later pass.
+func (hs *holdStore) removeGone(id, attempted string) bool {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
+	r, ok := hs.recs[id]
+	if !ok {
+		return false
+	}
+	if hs.attempting == id {
+		hs.attempting = ""
+	}
+	if r.Session != attempted || hs.renaming[attempted] > 0 {
+		r.Attempting = false
+		hs.saveLocked()
+		return false
+	}
+	delete(hs.recs, id)
+	hs.saveLocked()
+	return true
+}
+
+// unbind drops the number from a held message, and with it the tie to one
+// session: nothing is left that could say which session that is.
+func (hs *holdStore) unbind(h holdRecord, reason string) holdRecord {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	r, ok := hs.recs[h.ID]
+	if !ok {
+		return h
+	}
+	r.TargetHandle, r.Reply = "", &fleet.ReplyReceipt{Reason: reason}
+	hs.saveLocked()
+	return *r
+}
+
+// add queues a hold at the tail of its session's queue. began is when the send
+// started: a rename that finished since then has not moved this hold yet, so it
+// is added under the new id.
+func (hs *holdStore) add(r holdRecord, began time.Time) holdRecord {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	for _, m := range hs.renames {
+		if m.at.After(began) && r.Session == m.from && (r.Runtime == m.runtime || r.Runtime == "") {
+			r.Session = m.to
+		}
+	}
 	hs.seq++
 	r.Seq = hs.seq
 	r.ID = newHoldID()
@@ -488,6 +580,12 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 	machine := s.self
 	ctx := context.Background()
 	req := fleet.Request{Caller: fleet.Caller{Principal: h.Principal}}
+	// The loop starts with the stored holds, before anything has registered. Wait
+	// for the runtime: until then its sessions cannot be read, and the credential
+	// store may not be attached yet, which is not the same as switched off.
+	if !s.hasLocalDriver(h.Runtime) {
+		return false
+	}
 	// muster #638: a held reply goes to one exact session. Find it again before
 	// anything is read by id, so a rename made outside this service is followed
 	// and a session that closed never hands its name, and this text, to another.
@@ -495,13 +593,42 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 		sender, ferr := s.resolveSender(ctx, req, h.SenderHandle, 0)
 		switch {
 		case ferr != nil && ferr.Reason == fleet.ReasonSenderClosed:
-			s.endHold(h, fleet.HoldEnded, "", "the session being answered has closed")
+			reason := "the session being answered has closed"
+			if s.sessionCredentialStore() == nil {
+				reason = "session credentials are switched off, so the session being answered cannot be verified"
+			}
+			s.endHold(h, fleet.HoldEnded, "", reason)
 			return true
 		case ferr != nil:
 			return false // cannot verify it right now
 		case sender.ID != h.Session:
 			hs.move(h.ID, sender.ID)
 			return true
+		}
+	}
+	// The same for a message that carries a number: it was addressed to one
+	// session, and its reply number is that session's.
+	if h.TargetHandle != "" {
+		creds := s.sessionCredentialStore()
+		if creds == nil {
+			h = hs.unbind(h, "session credentials are switched off, so this message carries no reply number")
+		} else {
+			target, ferr := s.resolveSender(ctx, req, h.TargetHandle, 0)
+			switch {
+			case ferr != nil && ferr.Reason == fleet.ReasonSenderClosed:
+				s.endHold(h, fleet.HoldEnded, "", "the session this was sent to has closed")
+				return true
+			case ferr != nil:
+				return false // cannot verify it right now
+			case target.ID != h.Session:
+				hs.move(h.ID, target.ID)
+				return true
+			}
+			// The name must still lead back to the same session. Mid-rename it
+			// may not yet; a later pass will see where it went.
+			if now, ok := creds.HandleOf(target.Runtime, target.ID); !ok || now != h.TargetHandle {
+				return false
+			}
 		}
 	}
 	d, _, _, resErr := s.resolveSessionDriver(ctx, req, machine, h.Session, h.Runtime, 0)
@@ -516,8 +643,7 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 	ref := fleet.SessionRef{Machine: machine, ID: h.Session}
 
 	if _, err := d.State(callCtx, req, ref); errors.Is(err, fleet.ErrNoSuchSession) {
-		s.endHold(h, fleet.HoldEnded, "", "the session ended before the text could be delivered")
-		return true
+		return s.endGoneHold(h)
 	}
 
 	if !hs.beginAttempt(h.ID) {
@@ -540,9 +666,7 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 		hs.endAttempt(h.ID, "")
 		return false
 	case errors.Is(err, fleet.ErrNoSuchSession):
-		hs.endAttempt(h.ID, "")
-		s.endHold(h, fleet.HoldEnded, "", "the session ended before the text could be delivered")
-		return true
+		return s.endGoneHold(h)
 	case err != nil:
 		// A driver-level failure: the text may or may not have reached the
 		// session, and an unknown is never resent.
@@ -599,6 +723,16 @@ func (r holdRecord) replyNumber() int {
 		return 0
 	}
 	return r.Reply.Number
+}
+
+// endGoneHold ends a hold whose session the driver no longer knows, unless a
+// rename explains that. It reports whether the hold ended.
+func (s *Service) endGoneHold(h holdRecord) bool {
+	if !s.holds.removeGone(h.ID, h.Session) {
+		return false
+	}
+	s.publishHold(h, fleet.EventDeliveryEnded, fleet.HoldEnded, "", "the session ended before the text could be delivered")
+	return true
 }
 
 // endHold ends a hold without delivering it.

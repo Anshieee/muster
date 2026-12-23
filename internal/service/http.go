@@ -2105,11 +2105,22 @@ func handleSendInput(svc *Service, cfg Config) http.HandlerFunc {
 	}
 }
 
+// maxSessionIDBytes bounds the session id a send names (muster #638). The id is
+// stored with the request, the hold and the audit record before anything says
+// whether such a session exists, so its length is checked first.
+const maxSessionIDBytes = 512
+
 // serveSend is POST …/input after its body is read, and the whole of a reply
 // (reply non-nil): the same grants, holds, labels and audit for both.
 func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config, body sendBody, reply *replyTarget) {
 	machine := fleet.MachineId(r.PathValue("machine"))
 	id := r.PathValue("id")
+	began := time.Now()
+	if len(id) > maxSessionIDBytes {
+		writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: machine,
+			Message: fmt.Sprintf("the session id is longer than %d bytes: nothing was delivered", maxSessionIDBytes)})
+		return
+	}
 	runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
 	replyTo, senderHandle := "", ""
 	if reply != nil {
@@ -2281,7 +2292,8 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	if deferrable {
 		// A repeat while its hold is open is the same send: it gets that hold's
 		// receipt and nothing is queued twice.
-		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, person, personID, replyTo); ok {
+		current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
+		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, person, personID, replyTo, current); ok {
 			clearDone()
 			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
 			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
@@ -2329,10 +2341,10 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			Runtime: resolvedRuntime, Session: id, Principal: holdPrincipal, Key: holdKey,
 			Text: body.Text, SHA256: auditRec.SHA256, Bytes: auditRec.Bytes,
 			From: from, Person: person,
-			ReplyTo: replyTo, SenderHandle: senderHandle, Reply: sr.reply,
+			ReplyTo: replyTo, SenderHandle: senderHandle, TargetHandle: sr.target, Reply: sr.reply,
 			Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
 			RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
-		})
+		}, began)
 		svc.inputAudit.finishHeld(auditID, string(fleet.OutcomeDeferred), h.ID)
 		svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
 		svc.kickHolds()
@@ -2734,6 +2746,13 @@ func handleRename(svc *Service) http.HandlerFunc {
 		// bookkeeping must not be moved along by the service's Rename, so the
 		// store only moves records that claimed the name no later than this.
 		renameAt := time.Now()
+		// muster #638: until the holds have moved, "no session under the old
+		// id" says nothing about a held send.
+		renamed := func() {}
+		if via != resolvedPeer {
+			renamed = svc.holds.beginRename(id)
+		}
+		defer renamed()
 		ack, err := d.Rename(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, name)
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
@@ -2770,6 +2789,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 			}
 			// muster #638: a held send follows its session to the new id.
 			svc.holds.rekey(resolvedRuntime, id, name)
+			renamed()
 			ack.Title = syncTitle(ctx, d, req, fleet.SessionRef{Machine: machine, ID: name})
 		}
 		writeJSON(w, http.StatusAccepted, ack)

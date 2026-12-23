@@ -14,7 +14,8 @@ every entry sits under the release that actually carries it.
   anything that parses `[from: ` must accept that too. A sender's name in that line
   loses every bracket except round ones. On the `opencode` runtime a labelled message
   now opens with the same first line; it had none. A held send follows its session
-  through a rename made through this API. See `docs/api.md` and
+  through a rename made through this API. A send whose session id is longer than
+  512 bytes is now refused with `400`. See `docs/api.md` and
   `docs/adr/638-a-session-is-answered-by-request-number.md`.
 
 - **A create that fails or times out no longer touches another session's files** (muster #717,

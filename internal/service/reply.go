@@ -9,7 +9,6 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
-	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/peerkey"
 )
 
@@ -36,6 +35,9 @@ type sendRequest struct {
 	forward string
 	// number labels the message: a target on this machine.
 	number int
+	// target is the credential handle the number was given to, for a target on
+	// this machine: a held message stays with that session.
+	target string
 	// reply is what the receipt says.
 	reply *fleet.ReplyReceipt
 }
@@ -90,9 +92,8 @@ func (svc *Service) recordRequest(ctx context.Context, cfg Config, req fleet.Req
 	// outside this service, nor be told apart from a later session under its
 	// name. A listing fills it in.
 	if !creds.HasStartTime(handle) {
-		if _, _, err := svc.listSessions(ctx, req, ScopeLocal, driver.ListFilter{}, 0); err != nil {
-			log.Printf("requests: listing to date the sending session's record: %v", err)
-		}
+		senderRuntime, _ := p.sessionRuntimeAndID()
+		svc.reconcileRuntime(ctx, req, senderRuntime, 0)
 	}
 	rec, found, err := svc.requests.open(handle, machine, id, sha, want)
 	if err != nil {
@@ -105,13 +106,13 @@ func (svc *Service) recordRequest(ctx context.Context, cfg Config, req fleet.Req
 	if peer {
 		return sendRequest{outbound: rec.ID, forward: rec.ID}
 	}
-	target, ok := creds.HandleOf(runtime, id)
+	target, ok := svc.targetHandle(ctx, req, runtime, id)
 	if !ok {
 		out := noNumber("the receiving session has no credential of its own, so it cannot reply by number")
 		out.outbound = rec.ID
 		return out
 	}
-	number, err := svc.requests.assign(target, svc.Self(), rec.ID)
+	number, err := svc.requests.assign(target, svc.Self(), handle, rec.ID)
 	if err != nil {
 		log.Printf("requests: could not record a request: %v", err)
 		out := noNumber("the request could not be saved, so this message carries no reply number")
@@ -119,13 +120,27 @@ func (svc *Service) recordRequest(ctx context.Context, cfg Config, req fleet.Req
 		return out
 	}
 	svc.requests.setNumber(rec.ID, number)
-	return sendRequest{outbound: rec.ID, number: number, reply: &fleet.ReplyReceipt{Request: rec.ID, Number: number}}
+	return sendRequest{outbound: rec.ID, number: number, target: target, reply: &fleet.ReplyReceipt{Request: rec.ID, Number: number}}
+}
+
+// targetHandle returns the credential handle of the session now at (runtime,
+// id), with its start time filled in so that a later session under the same
+// name can be told apart from it.
+func (svc *Service) targetHandle(ctx context.Context, req fleet.Request, runtime fleet.RuntimeId, id string) (string, bool) {
+	creds := svc.sessionCredentialStore()
+	handle, ok := creds.HandleOf(runtime, id)
+	if ok && !creds.HasStartTime(handle) {
+		svc.reconcileRuntime(ctx, req, runtime, 0)
+		handle, ok = creds.HandleOf(runtime, id)
+	}
+	return handle, ok
 }
 
 // relayedRequest is the receiving side of a send another machine's session made:
 // it reads the request the peer forwarded and gives this session its number. It
 // honours the header only from a trusted relay whose stamped machine is a
-// configured peer, which is where the reply would go.
+// configured peer, which is where the reply would go, and, where the caller is
+// a named principal, is that peer itself.
 func (svc *Service) relayedRequest(cfg Config, r *http.Request, from *fleet.MessageFrom, runtime fleet.RuntimeId, id string) sendRequest {
 	request, state := relayExtension(r, peerkey.ReplyRequestHeader)
 	if state == extensionAbsent {
@@ -138,7 +153,10 @@ func (svc *Service) relayedRequest(cfg Config, r *http.Request, from *fleet.Mess
 	if _, isPeer := svc.peerDrivers()[origin]; !isPeer || origin == svc.Self() {
 		return sendRequest{}
 	}
+	p, named := principalOf(r)
 	switch {
+	case named && p.Name != string(origin):
+		return noNumber("the message names another machine than the peer that sent it, so no reply number was given")
 	case state == extensionUnverified:
 		return noNumber("the " + peerkey.ReplyRequestHeader + " header did not verify on the receiving machine, so no reply number was given")
 	case !validRequestID(request):
@@ -146,16 +164,16 @@ func (svc *Service) relayedRequest(cfg Config, r *http.Request, from *fleet.Mess
 	case !svc.canSendBack(cfg, origin):
 		return noNumber(fmt.Sprintf("the receiving machine cannot send back to %q, so no reply could come back", origin))
 	}
-	target, ok := svc.sessionCredentialStore().HandleOf(runtime, id)
+	target, ok := svc.targetHandle(r.Context(), requestFrom(r), runtime, id)
 	if !ok {
 		return noNumber("the receiving session has no credential of its own, so it cannot reply by number")
 	}
-	number, err := svc.requests.assign(target, origin, request)
+	number, err := svc.requests.assign(target, origin, "", request)
 	if err != nil {
 		log.Printf("requests: could not record a request from %q: %v", origin, err)
 		return noNumber("the request could not be saved on the receiving machine, so this message carries no reply number")
 	}
-	return sendRequest{number: number, reply: &fleet.ReplyReceipt{Request: request, Number: number}}
+	return sendRequest{number: number, target: target, reply: &fleet.ReplyReceipt{Request: request, Number: number}}
 }
 
 // peerMayReply reports whether this machine would accept a send from the peer,
@@ -252,22 +270,25 @@ type senderAddress struct {
 	ID      string
 }
 
-// resolveSender turns a handle into the session it names now. It lists this
-// machine first, which ends the records of sessions that are gone or replaced,
-// so a name a new session took never receives the old one's reply. A listing
-// that could not be completed proves nothing, and is answered retryable rather
-// than "closed".
+// resolveSender turns a handle into the session it names now. It first lists
+// the one runtime that session belongs to, which ends the records of sessions
+// that are gone or replaced, so a name a new session took never receives what
+// was meant for the old one. A listing that could not be completed proves
+// nothing, and is answered retryable rather than "closed".
 func (svc *Service) resolveSender(ctx context.Context, req fleet.Request, handle string, deadline time.Duration) (senderAddress, *fleet.Error) {
-	unverified := &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: svc.Self(), Retryable: true,
-		Message: "this machine could not verify that the sending session is still open: send the reply again"}
-	_, driversOK, err := svc.listSessions(ctx, req, ScopeLocal, driver.ListFilter{}, deadline)
-	if reconciling, _ := svc.Reconciling(); err != nil || !driversOK || reconciling {
-		return senderAddress{}, unverified
-	}
-	id, ok := svc.sessionCredentialStore().Resolve(handle)
+	closed := &fleet.Error{Kind: fleet.ErrorNotFound, Machine: svc.Self(), Reason: fleet.ReasonSenderClosed,
+		Message: "that session has closed: the reply was not delivered to any session"}
+	creds := svc.sessionCredentialStore()
+	id, ok := creds.Resolve(handle)
 	if !ok {
-		return senderAddress{}, &fleet.Error{Kind: fleet.ErrorNotFound, Machine: svc.Self(), Reason: fleet.ReasonSenderClosed,
-			Message: "that session has closed: the reply was not delivered to any session"}
+		return senderAddress{}, closed
+	}
+	if !svc.reconcileRuntime(ctx, req, id.Runtime, deadline) {
+		return senderAddress{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: svc.Self(), Retryable: true,
+			Message: "this machine could not verify that the sending session is still open: send the reply again"}
+	}
+	if id, ok = creds.Resolve(handle); !ok {
+		return senderAddress{}, closed
 	}
 	return senderAddress{Runtime: id.Runtime, ID: id.ID}, nil
 }

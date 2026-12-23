@@ -2606,6 +2606,10 @@ be read as an empty send. The defined fields are exactly those in the shape
 above. A `resumeIfStranded` retry repeats the same text and so needs no
 exception.
 
+The session id in the path is at most 512 bytes (muster #638). A longer one is
+`400` `invalid` before anything is recorded, audited or relayed, on this route
+and on every call served as it (§3.4).
+
 **`submit` (muster #257) defaults to `true`.** An absent (or `null`) `submit`
 means the text is submitted; only an explicit `false` stages it in the
 composer without submitting. Before #257 an absent `submit` read as `false`.
@@ -3383,7 +3387,9 @@ delivery was in flight when the service stopped reads `unknown` and is not sent
 again. **At most once**: a repeat while a hold is open — the same principal,
 session and text (and, for a reply, the same request: §3.4), or the same
 `Idempotency-Key` header — is answered with that hold's receipt and queues
-nothing. A hold follows its session through a rename made through this API. Across a peer relay the machine that owns the
+nothing. A hold follows its session through a rename made through this API, and
+is never ended because a rename is in progress. A hold that carries a reply
+number is bound to the session it was sent to, not to its name (§3.4). Across a peer relay the machine that owns the
 session holds the send and answers `deferred` to the relaying machine.
 
 ```
@@ -4179,9 +4185,10 @@ principal records none.
 
 **The number.** The sending machine records the request, on disk, before the
 message goes anywhere, under a random id. The machine that owns the receiving
-session gives it a number: per receiving session, starting at 1, never given
-twice in that session, and the same for the same request however often it is
-sent. The message's first line reads `[from #<number>: <sender>]`. Only that
+session gives it a number: one counter for the whole machine, kept across
+restarts and never given twice, and the same for the same request however often
+it is sent. A conversation that is resumed still shows its old numbers under a
+new credential; answering one is `no-such-request`. The message's first line reads `[from #<number>: <sender>]`. Only that
 first line is the service's: a similar line further down is text the sender
 wrote. The receipt's `reply` field carries `request` and `number`, or a `reason`
 why there is none (the receiving session has no credential of its own; no reply
@@ -4192,15 +4199,24 @@ is delivered all the same.** A repeat of a send that no attempt confirmed
 confirmed, the same text is a new request.
 
 A record holds the two sessions, the target and a hash of the text, never the
-text. It is kept 30 days, at most 200 per session each way, answered ones
-dropped first.
+text. It is kept 30 days, at most 200 per session each way. When a session's
+records are full, those from the same sender (for a relayed request, the same
+peer) go first, answered ones before the rest.
+
+**A held message that carries a number stays with its session.** The release
+checks, listing only that session's runtime, that the session it was sent to is
+still there: renamed, the hold moves with it; closed or replaced by another
+under the same name, the hold ends `ended`; not verifiable right now, it waits.
+With session credentials switched off the check cannot be made, and the text is
+delivered by name without a number.
 
 **Across a relay** the relaying machine sends the request id in the
 `Fleet-Reply-Request` header, `v=<base64url>`, and a peer that signs its requests
 adds `; sig=<base64url>` (§5). A peer built before the header ignores it and
 delivers the message without a number. The owning machine honours it only on a
 relayed call from a principal holding `relay` whose stamped sender is one of its
-configured peers, and only when that machine could send the reply back.
+configured peers — with a principal table, the very peer that made the call — and
+only when that machine could send the reply back.
 
 ```
 POST /v1/machines/{machine}/requests/{request}/input
