@@ -43,6 +43,92 @@ const fixtureAccountChangedWrapped = `
   Enter to select · ↑/↓ to navigate · Esc to cancel
 `
 
+// muster #741: the same dialog with a long organisation name at a width
+// narrow enough that options 3 and 4 both wrap. Option 3's label carries the
+// organisation in parentheses, so its wrapped row indented to the label column
+// was read as its description and the label cut at "Copy to …(…" — the client
+// on the issue drew one numbered button per wrapped row (7, not 4). Both
+// wrapped rows must join back into their labels.
+const fixtureAccountChangedWrappedLongOrg = `
+  This session belongs to another account
+
+  Started as old@example.test
+  Logged in as new@example.test
+
+  ❯ 1. Exit Claude Code
+    2. Change login
+    3. Copy to new@example.test (Another Organisation With A
+       Very Long Name) and continue
+    4. Continue, and don't ask again for old@example.test →
+       new@example.test
+
+  Enter to select · ↑/↓ to navigate · Esc to cancel
+`
+
+// TestAccountChangedWrappedOptionsAreJoinedWhole pins #741: with two wrapped
+// options the prompt is still exactly four whole options and the whole
+// question, never one button per row.
+func TestAccountChangedWrappedOptionsAreJoinedWhole(t *testing.T) {
+	p, _ := readPrompt(newScreen(fixtureAccountChangedWrappedLongOrg))
+	if p == nil {
+		t.Fatal("the screen is not read as a prompt")
+	}
+	if p.Kind != fleet.PromptAccountChanged {
+		t.Fatalf("kind = %q, want %q", p.Kind, fleet.PromptAccountChanged)
+	}
+	want := []string{
+		"Exit Claude Code",
+		"Change login",
+		"Copy to new@example.test (Another Organisation With A Very Long Name) and continue",
+		"Continue, and don't ask again for old@example.test → new@example.test",
+	}
+	if len(p.Options) != len(want) {
+		t.Fatalf("options = %q, want exactly %d whole options", p.Options, len(want))
+	}
+	for i := range want {
+		if p.Options[i] != want[i] {
+			t.Errorf("option %d = %q, want %q", i+1, p.Options[i], want[i])
+		}
+	}
+	if p.OptionDetails != nil {
+		t.Errorf("optionDetails = %+v, want none: both wrapped rows are parts of options 3 and 4", p.OptionDetails)
+	}
+	if p.QuestionPartial {
+		t.Error("question marked partial, want the whole question read")
+	}
+	const wantQuestion = "This session belongs to another account Started as old@example.test Logged in as new@example.test"
+	if p.Question != wantQuestion {
+		t.Errorf("question = %q, want %q", p.Question, wantQuestion)
+	}
+}
+
+// The redactor keeps the dialog's fixed wording and masks the account names it
+// is about, including the organisation in option 3's parentheses.
+func TestAccountChangedWrappedOptionIsRedacted(t *testing.T) {
+	red := RedactCapture(fixtureAccountChangedWrappedLongOrg)
+	p, _ := readPrompt(newScreen(red))
+	if p == nil {
+		t.Fatal("the redacted screen is not read as a prompt")
+	}
+	want := []string{
+		"Exit Claude Code",
+		"Change login",
+		"Copy to [redacted] [redacted]",
+		"Continue, and don't ask again for [redacted] [redacted]",
+	}
+	if len(p.Options) != len(want) {
+		t.Fatalf("options = %q, want %q", p.Options, want)
+	}
+	for i := range want {
+		if p.Options[i] != want[i] {
+			t.Errorf("option %d = %q, want %q", i+1, p.Options[i], want[i])
+		}
+	}
+	if again := RedactCapture(red); again != red {
+		t.Errorf("the redacted screen is not a fixed point:\n%s\n---\n%s", red, again)
+	}
+}
+
 func TestAccountChangedScreenIsClassified(t *testing.T) {
 	for name, fixture := range map[string]string{
 		"unwrapped": fixtureAccountChanged,
