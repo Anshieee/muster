@@ -226,28 +226,36 @@ type InputAuditPage struct {
 }
 
 type inputAuditStore struct {
-	mu          sync.Mutex
-	dir         string // empty: in memory only
-	f           auditLogFile
-	recs        []*InputRecord // oldest first
-	byID        map[string]*InputRecord
-	retention   time.Duration
-	coveredFrom time.Time
-	lastCompact time.Time
-	seq         int64
-	epoch       string
-	now         func() time.Time
+	mu   sync.Mutex
+	dir  string // empty: in memory only
+	f    auditLogFile
+	recs []*InputRecord // oldest first
+	byID map[string]*InputRecord
+	// judgedHeader remembers, per record id, the hash of the proof header this
+	// machine already judged for that record (muster #743). A create retried
+	// with the same key need not spend its single-use proof twice, but the
+	// proof is reusable ONLY for the exact header already accepted — a
+	// different header is judged afresh. In memory only: after a restart the
+	// same header is judged again. Nil until the first create.
+	judgedHeader map[string]string
+	retention    time.Duration
+	coveredFrom  time.Time
+	lastCompact  time.Time
+	seq          int64
+	epoch        string
+	now          func() time.Time
 }
 
 func newInputAuditStore() *inputAuditStore {
 	now := time.Now()
 	return &inputAuditStore{
-		byID:        map[string]*InputRecord{},
-		retention:   DefaultInputAuditRetention,
-		coveredFrom: now,
-		lastCompact: now,
-		epoch:       strconv.FormatInt(now.UnixNano(), 36),
-		now:         time.Now,
+		byID:         map[string]*InputRecord{},
+		judgedHeader: map[string]string{},
+		retention:    DefaultInputAuditRetention,
+		coveredFrom:  now,
+		lastCompact:  now,
+		epoch:        strconv.FormatInt(now.UnixNano(), 36),
+		now:          time.Now,
 	}
 }
 
@@ -571,6 +579,7 @@ func (a *inputAuditStore) pruneLocked(now time.Time) {
 	for drop < len(a.recs) && (a.recs[drop].At.Before(cut) || len(a.recs)-drop > maxInputAuditRecords) {
 		r := a.recs[drop]
 		delete(a.byID, r.ID)
+		delete(a.judgedHeader, r.ID)
 		if r.At.After(a.coveredFrom) {
 			a.coveredFrom = r.At
 		}

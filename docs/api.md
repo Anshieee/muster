@@ -994,8 +994,11 @@ under the id of the session it made: `id`, `at`, `principal` (who authenticated;
 reads `<asserted principal> via <peer>`), `machine`, `session`, `sha256` and
 `bytes` of the text exactly as sent (never the text), `humanRelay`, `route`,
 `direction` and `outcome`, and — when the caller named the person it acted
-for — `person` or `personDropped` (below). For a create, `outcome` is the
-initial prompt's own delivery (`promptDelivery`), and — because a create has no
+for — `person` or `personDropped` (below). For a create, `outcome` is the initial
+prompt's own delivery as the driver reported it when the session was created, and
+it is never revised afterwards: on the terminal runtime that is `pending` (the
+opening prompt is handed over asynchronously), and on `opencode` it is `unknown`
+even when the prompt was delivered. And — because a create has no
 session id yet — a proof it carries names `verb: "create"` and targets the
 request's `Idempotency-Key`, not a session. A create's record is written before
 its prompt is handed to the driver and completed with the new session's id once
@@ -1030,8 +1033,10 @@ the driver answers, so a create that fails after the handover still leaves an
   own words — on a machine whose host has said more than one person holds its
   sessions, a proven turn also carries a first line `[person: …]` (*Naming the
   person*, above), so read the audit's `person` for the id and do not take an
-  absent label as an absent person; `false` means it was labelled as an agent's.
-  Nothing the caller sends can set
+  absent label as an absent person; `false` means it was labelled as an agent's —
+  except on a create, whose initial prompt is never labelled however it was sent,
+  so `false` there says only that no human path was found, not that the text is
+  an agent's. Nothing the caller sends can set
   it, and under `"proof-only"` only the proof path is left.
 - **`direction`**: `local` (this machine owns the session), `relayed-out` (this
   machine forwarded the call to a peer), `relayed-in` (a configured peer
@@ -1039,14 +1044,19 @@ the driver answers, so a create that fails after the handover still leaves an
   it had held; the record repeats the original call's facts) or `finished`
   (#589: the service submitted its own stranded delivery with no request behind
   it, so the record has no principal and no text hash). A relayed call is recorded on both machines; ask the
-  machine it entered for the original principal.
+  machine it entered for the original principal. A relayed **create** is thinner
+  on the entry machine: its record is written once, on success, so a relayed
+  create the peer refused leaves none there (see the create case above).
 - **`holdId`** (#588) is on the record of a call answered `deferred`, and on the
   record the service writes when it releases that hold (`direction: "released"`,
   with the outcome the delivery got), so a held send reads `deferred` → `queued`.
   Both carry the same facts about who sent the text.
-- **`outcome`** is the receipt's (`submitted`, `queued`, `refused`, `unknown`,
-  `stalled`, `deferred`, …), `error` when the driver failed after the call was attempted (the text may
-  have arrived), or `unknown` for a call the process died in the middle of.
+- **`outcome`** is the receipt's (`submitted`, `queued`, `pending`, `refused`,
+  `unknown`, `stalled`, `deferred`, …), `error` when the driver failed after the
+  call was attempted (the text may
+  have arrived), or `unknown` when the driver gave no outcome the service could
+  read — a call the process died in the middle of, or a create's opening prompt
+  the driver did not report on (see the create case above).
   A request refused for its own shape (empty text, unknown field) never reached
   a driver and leaves no record.
 

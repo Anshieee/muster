@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/drivers/stub"
 	"github.com/futurelastic/muster/internal/humanproof"
+	"github.com/futurelastic/muster/internal/state"
 )
 
 // muster #743. A create's initial prompt carries a signed human proof exactly as
@@ -107,13 +109,17 @@ type replayCreateDriver struct {
 	stub.Driver
 	mu        sync.Mutex
 	byKey     map[string]fleet.Session
+	hashByKey map[string]string
 	delivered []replayedDelivery
 	created   []string
 	calls     int
 	n         int
 
 	failAfterDelivery map[string]bool
+	failOnce          map[string]bool
 	forget            map[string]bool
+	entered           chan string
+	hold              chan struct{}
 }
 
 type replayedDelivery struct {
@@ -123,7 +129,9 @@ type replayedDelivery struct {
 func newReplayCreateDriver() *replayCreateDriver {
 	return &replayCreateDriver{
 		byKey:             map[string]fleet.Session{},
+		hashByKey:         map[string]string{},
 		failAfterDelivery: map[string]bool{},
+		failOnce:          map[string]bool{},
 		forget:            map[string]bool{},
 	}
 }
@@ -135,9 +143,32 @@ func (d *replayCreateDriver) Create(_ context.Context, _ fleet.Request, key stri
 	if d.forget[key] {
 		delete(d.forget, key)
 		delete(d.byKey, key)
+		delete(d.hashByKey, key)
+	}
+	// failOnce fails THIS create before it can store or replay the key, so a
+	// later retry gets no replay (the failure 4b covers: a failed retry of a
+	// finished key). Unlike failAfterDelivery the key is not remembered.
+	if d.failOnce[key] {
+		delete(d.failOnce, key)
+		return fleet.Session{}, fmt.Errorf("create: the runtime refused to start")
+	}
+	// entered/hold let a test observe the audit while a create is in flight:
+	// entered is signalled non-blockingly, then the create waits for hold.
+	if d.hold != nil {
+		if d.entered != nil {
+			select {
+			case d.entered <- key:
+			default:
+			}
+		}
+		hold := d.hold
+		d.mu.Unlock()
+		<-hold
+		d.mu.Lock()
 	}
 	if sess, ok := d.byKey[key]; ok {
 		sess.Replayed = true
+		sess.ReplayedPromptHash = d.hashByKey[key]
 		return sess, nil
 	}
 	d.n++
@@ -150,6 +181,7 @@ func (d *replayCreateDriver) Create(_ context.Context, _ fleet.Request, key stri
 	if spec.Prompt != "" {
 		d.delivered = append(d.delivered, replayedDelivery{key: key, session: id, text: spec.Prompt})
 		sess.PromptDelivery = fleet.PromptPending(fleet.WaitingStarting, "the composer has not painted yet")
+		d.hashByKey[key] = textSHA256(spec.Prompt)
 	}
 	d.created = append(d.created, id)
 	// The key is stored BEFORE any error: a create that fails after delivery is
@@ -198,6 +230,74 @@ func createProofServerUsing(t *testing.T, iss *proofIssuer, d *replayCreateDrive
 	}}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// createProofServerDurable is createProofServerUsing with a state directory, so
+// the input-audit log is on disk and a test can read what was committed before a
+// driver was asked to do anything.
+func createProofServerDurable(t *testing.T, iss *proofIssuer, d *replayCreateDriver) (*httptest.Server, string) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewWithState("owner", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if iss != nil {
+		keys := filepath.Join(t.TempDir(), "keys.json")
+		iss.keyList(t, keys)
+		svc.SetHumanProof(humanproof.NewVerifier([]string{keys}))
+	}
+	if err := svc.RegisterLocalDriver("stub", d); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: []Principal{
+		{Name: "creator", Token: "creator-token", Grants: []Grant{GrantCreate, GrantRead}},
+		{Name: "auditor", Token: "auditor-token", Grants: []Grant{GrantRead}},
+	}}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { svc.Close() })
+	return srv, dir
+}
+
+// loggedRecords reads the on-disk input-audit log, folding each id to its last
+// line (the final phase over the pending), so a test sees exactly what a restart
+// would adopt.
+func loggedRecords(t *testing.T, dir string) []InputRecord {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, inputAuditFile))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := map[string]InputRecord{}
+	var order []string
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var l inputAuditLine
+		if err := json.Unmarshal(line, &l); err != nil {
+			t.Fatalf("audit line %q: %v", line, err)
+		}
+		if l.Rec == nil {
+			continue
+		}
+		if _, seen := last[l.Rec.ID]; !seen {
+			order = append(order, l.Rec.ID)
+		}
+		last[l.Rec.ID] = *l.Rec
+	}
+	out := make([]InputRecord, 0, len(order))
+	for _, id := range order {
+		out = append(out, last[id])
+	}
+	return out
 }
 
 // createProofServer is an owning machine with a local "stub" driver and a
@@ -251,6 +351,26 @@ func postCreateProof(t *testing.T, srv *httptest.Server, machine, token, key str
 	return resp.StatusCode, sess, string(rawResp)
 }
 
+// tryCreateProof is postCreateProof without t.Fatal, for the tests that issue a
+// create from another goroutine (t.Fatal must not be called off the test's).
+func tryCreateProof(srv *httptest.Server, machine, token, key string, headers map[string]string, body map[string]any) (int, string, error) {
+	raw, _ := json.Marshal(body)
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/machines/"+machine+"/sessions", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", key)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	rawResp, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(rawResp), nil
+}
+
 func mustCreated(t *testing.T, status int, raw string) {
 	t.Helper()
 	if status != http.StatusCreated {
@@ -267,6 +387,14 @@ func createRecordFor(t *testing.T, srv *httptest.Server, machine, token, prompt 
 		t.Fatalf("records for prompt %q on %s = %+v", prompt, machine, page.Records)
 	}
 	return page.Records[0]
+}
+
+// recordsForPrompt returns every create record whose text hashes to prompt's,
+// for the tests that must distinguish "exactly one" from "two records".
+func recordsForPrompt(t *testing.T, srv *httptest.Server, machine, token, prompt string) []InputRecord {
+	t.Helper()
+	_, page := getAudit(t, srv, machine, token, "sha256="+textSHA256(prompt))
+	return page.Records
 }
 
 func createPromptBody(prompt string) map[string]any {
@@ -516,6 +644,50 @@ func TestCreateProof_ARetryReusesTheStoredDecisionAndSpendsNoSecondProof(t *test
 	}
 	if r.Session != retried.ID || r.Outcome != inputOutcomePending {
 		t.Errorf("record = %+v, want the retry's answer to complete it", r)
+	}
+}
+
+// The failed first attempt for a key leaves an undelivered record; a retry that
+// the driver does NOT replay (its key memory lapsed) is a NEW delivery, and it
+// must get its own record naming the session it actually started — the reuse
+// path's second half (createaudit.go beginCreateLocked). Here the first attempt
+// fails before the driver can remember anything, and there is no proof either,
+// so the reused decision is the empty one.
+func TestCreateProof_ARetryThatWasNotReplayedRecordsTheNewDelivery(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	d.failOnce["key-n"] = true
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "delivered on the second try"
+	key := "key-n"
+
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", key, nil, createPromptBody(prompt))
+	if status != http.StatusBadRequest {
+		t.Fatalf("first create status = %d, want 400: %s", status, raw)
+	}
+	status, retried, raw := postCreateProof(t, srv, "owner", "creator-token", key, nil, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	if got := d.callCount(); got != 2 {
+		t.Fatalf("driver was asked %d times, want 2", got)
+	}
+	recs := recordsForPrompt(t, srv, "owner", "auditor-token", prompt)
+	var delivered, failed int
+	for _, r := range recs {
+		switch {
+		case r.Session == retried.ID && r.Outcome == inputOutcomePending:
+			delivered++
+		case r.Session == "" && r.Outcome == inputOutcomeError:
+			failed++
+		}
+	}
+	if delivered != 1 || failed != 1 || len(recs) != 2 {
+		t.Errorf("records = %+v, want one delivered for %s and one failed attempt", recs, retried.ID)
+	}
+	for _, r := range recs {
+		if r.ProofRefused != "" {
+			t.Errorf("record %s was refused though no proof was sent: %+v", r.ID, r)
+		}
 	}
 }
 
@@ -788,5 +960,419 @@ func TestInputAudit_RecordOnceDedupesByID(t *testing.T) {
 	}
 	if got := page.Records[0]; got.ID != "create-x" || got.At.IsZero() {
 		t.Errorf("record = %+v, want the id and the call's own time", got)
+	}
+}
+
+// --- Rework 2 (muster #743). The rule behind findings 1-4: a record may say
+// "proof" only if THIS call's own proof was judged for the text the driver says
+// that session received. The tests below drive the sequences the reviewer
+// reproduced; each is red against the code it fixes. ---
+
+// Finding 1a. A person creates with a valid proof; the key's memory lapses; a
+// later call with the SAME key and text carries NO proof. The reuse of the
+// stored decision is what let this new session be recorded as the person's own
+// turn. The new session must get its own, unproven record.
+func TestCreateProof_ALapsedKeyWithNoProofDoesNotReuseTheStoredProof(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "start the parser"
+	key := "key-1a"
+
+	proof := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "1a-1"})
+	status, first, raw := postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	// The key's memory lapses: the same key and text, this time with no proof,
+	// starts a new session.
+	d.forget[key] = true
+	status, second, raw := postCreateProof(t, srv, "owner", "creator-token", key, nil, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	if first.ID == second.ID {
+		t.Fatalf("both creates returned %s: the fixture must start a new session", first.ID)
+	}
+
+	recs := recordsForPrompt(t, srv, "owner", "auditor-token", prompt)
+	if len(recs) != 2 {
+		t.Fatalf("records = %+v, want one per session", recs)
+	}
+	for _, r := range recs {
+		switch r.Session {
+		case first.ID:
+			if !r.HumanRelay || r.Via != inputViaProof {
+				t.Errorf("the proof-bearing create's record = %+v, want a proven turn", r)
+			}
+		case second.ID:
+			if r.HumanRelay || r.Via != "" || r.ProofRefused != "" {
+				t.Errorf("the proofless create's record = %+v, want no proof conclusion (the stored decision was reused)", r)
+			}
+		default:
+			t.Errorf("record names an unexpected session: %+v", r)
+		}
+	}
+}
+
+// Finding 1b. The reverse: the first create carries no proof; the key lapses; a
+// later call with the same text carries a FRESH valid proof. That proof must be
+// judged, so the new session's record reads as the person's own turn.
+func TestCreateProof_AFreshProofOnALapsedKeyIsJudged(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "start the parser"
+	key := "key-1b"
+
+	status, first, raw := postCreateProof(t, srv, "owner", "creator-token", key, nil, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	d.forget[key] = true
+	proof := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "1b-1"})
+	status, second, raw := postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	if first.ID == second.ID {
+		t.Fatalf("both creates returned %s: the fixture must start a new session", first.ID)
+	}
+
+	recs := recordsForPrompt(t, srv, "owner", "auditor-token", prompt)
+	if len(recs) != 2 {
+		t.Fatalf("records = %+v, want one per session", recs)
+	}
+	var found bool
+	for _, r := range recs {
+		if r.Session == second.ID {
+			found = true
+			if !r.HumanRelay || r.Via != inputViaProof || r.Person != "boss" {
+				t.Errorf("the proven create's record = %+v, want the fresh proof judged", r)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("no record for the new session %s: %+v", second.ID, recs)
+	}
+}
+
+// Finding 2. Person text proven in session 1; the key lapses; agent text under
+// the same key starts session 2; person text again (no proof) replays session 2.
+// The proven record must keep naming session 1 — the replay must not move it to
+// a session that ran other text.
+func TestCreateProof_ARetryNeverMovesAProvenRecordToAnotherSessionsText(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	key := "key-2"
+	person, agent := "person text", "agent text"
+
+	proof := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: person, id: "2-1"})
+	status, s1, raw := postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(person))
+	mustCreated(t, status, raw)
+
+	// The key's memory lapses; agent text under the same key starts a new session.
+	d.forget[key] = true
+	status, s2, raw := postCreateProof(t, srv, "owner", "creator-token", key, nil, createPromptBody(agent))
+	mustCreated(t, status, raw)
+	if s1.ID == s2.ID {
+		t.Fatalf("both creates returned %s: the fixture must start a new session", s1.ID)
+	}
+
+	// Person text again, no proof: the driver replays session 2 (which ran the
+	// agent's text), so this call delivers nothing.
+	status, replayed, raw := postCreateProof(t, srv, "owner", "creator-token", key, nil, createPromptBody(person))
+	mustCreated(t, status, raw)
+	if replayed.ID != s2.ID {
+		t.Fatalf("the retry returned %s, want the replay of %s", replayed.ID, s2.ID)
+	}
+	if got := d.deliveredPrompts(); len(got) != 2 || got[0] != person || got[1] != agent {
+		t.Fatalf("driver delivered %q, want %q then %q", got, person, agent)
+	}
+
+	recPerson := recordsForPrompt(t, srv, "owner", "auditor-token", person)
+	if len(recPerson) != 1 {
+		t.Fatalf("records for the person's text = %+v, want exactly one", recPerson)
+	}
+	if recPerson[0].Session != s1.ID {
+		t.Errorf("the proven record names session %q, want %s (its text ran there)", recPerson[0].Session, s1.ID)
+	}
+	if !recPerson[0].HumanRelay || recPerson[0].Via != inputViaProof {
+		t.Errorf("the record = %+v, want the proven turn it always was", recPerson[0])
+	}
+}
+
+// Finding 3. A create with no prompt starts session 1 (the driver keeps the key
+// with an empty first-prompt hash). A second create with the same key, a prompt
+// and a proof fails and leaves an error record. Its retry replays session 1
+// (which received no prompt) — the prompt must not be recorded as delivered and
+// proven against that session.
+func TestCreateProof_APromptThatReplaysANoPromptSessionIsNotDelivered(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	key := "key-3"
+
+	// No prompt: not an audited delivery, but the driver remembers the key.
+	status, s1, raw := postCreateProof(t, srv, "owner", "creator-token", key, nil,
+		map[string]any{"cwd": "/tmp", "name": "s1"})
+	mustCreated(t, status, raw)
+
+	prompt := "never delivered"
+	d.failOnce[key] = true
+	proof := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "3-1"})
+	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(prompt))
+	if status != http.StatusBadRequest {
+		t.Fatalf("the failing create status = %d, want 400: %s", status, raw)
+	}
+
+	// The retry replays the no-prompt session; it hands nothing over.
+	status, retried, raw := postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	if retried.ID != s1.ID {
+		t.Fatalf("the retry returned %s, want the replay of %s", retried.ID, s1.ID)
+	}
+	if got := d.deliveredPrompts(); len(got) != 0 {
+		t.Fatalf("driver delivered %q, want nothing: no prompt was ever handed over", got)
+	}
+
+	recs := recordsForPrompt(t, srv, "owner", "auditor-token", prompt)
+	if len(recs) != 1 {
+		t.Fatalf("records = %+v, want exactly one", recs)
+	}
+	if recs[0].Session != "" {
+		t.Errorf("a prompt that was never delivered was recorded against session %q", recs[0].Session)
+	}
+}
+
+// Finding 4a. A slow first create pre-writes the key's record; a retry settles
+// it (the driver delivered a session); the slow first create then fails. The
+// error must not blank the settled session id.
+func TestCreateAudit_AnErrorDoesNotBlankASettledRecord(t *testing.T) {
+	st := newInputAuditStore()
+	at := time.Now()
+	hash := textSHA256("the text")
+	base := InputRecord{Machine: "owner", SHA256: hash, Bytes: len("the text"), Outcome: inputOutcomePending}
+	noProof := func() proofDecision { return proofDecision{} }
+
+	c1 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
+	c2 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
+	if !c1.wrote {
+		t.Fatal("the first create did not pre-write its record")
+	}
+	if c2.wrote {
+		t.Fatal("the retry pre-wrote a record instead of reusing the key's")
+	}
+	// The retry's driver delivered a session and settled the record.
+	st.settleCreate(c2, "s1", inputOutcomePending, hash, true)
+	// The slow first create finally errors.
+	st.settleCreate(c1, "", inputOutcomeError, "", false)
+
+	r := st.byID[c1.detID]
+	if r == nil {
+		t.Fatal("the record vanished")
+	}
+	if r.Session != "s1" {
+		t.Errorf("the late error changed the session id to %q, want s1: %+v", r.Session, r)
+	}
+	if r.Outcome != inputOutcomePending {
+		t.Errorf("outcome = %q, want %q: an error must not overwrite a settled record", r.Outcome, inputOutcomePending)
+	}
+}
+
+// Finding 4b. A key that already produced a session; a retry of the same key and
+// text fails in the driver. The failed retry must add no error row — the earlier
+// record stands.
+func TestCreateProof_AFailedRetryOfAFinishedKeyAddsNoErrorRow(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "the delivered text"
+	key := "key-4b"
+
+	proof := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "4b-1"})
+	status, first, raw := postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	d.failOnce[key] = true
+	proof2 := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "4b-2"})
+	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof2), createPromptBody(prompt))
+	if status != http.StatusBadRequest {
+		t.Fatalf("the failing retry status = %d, want 400: %s", status, raw)
+	}
+
+	recs := recordsForPrompt(t, srv, "owner", "auditor-token", prompt)
+	if len(recs) != 1 {
+		t.Fatalf("records = %+v, want only the delivered one (the failed retry added a row)", recs)
+	}
+	if recs[0].Session != first.ID || recs[0].Outcome == inputOutcomeError {
+		t.Errorf("record = %+v, want the delivered, non-error record for %s", recs[0], first.ID)
+	}
+}
+
+// Finding 4c. A lapsed key that delivers the same text again must write its
+// pending record to disk BEFORE the driver runs: a crash between claim and
+// settle would otherwise leave the delivered text with no record. While the
+// driver is held mid-create the log on disk already shows the second record.
+func TestCreateProof_ALapsedKeyWritesItsRecordBeforeDelivery(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv, dir := createProofServerDurable(t, iss, d)
+	prompt := "the same text"
+	key := "key-4c"
+
+	proof1 := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "4c-1"})
+	status, s1, raw := postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof1), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	// Lapse the key and hold the next create inside the driver, after the claim.
+	// release is deferred so a failed assertion still lets the held request
+	// finish, or httptest's Close would block on it.
+	d.forget[key] = true
+	d.hold = make(chan struct{})
+	d.entered = make(chan string, 1)
+	release := sync.OnceFunc(func() { close(d.hold) })
+	defer release()
+	proof2 := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "4c-2"})
+	type result struct {
+		status int
+		raw    string
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		status, raw, err := tryCreateProof(srv, "owner", "creator-token", key, proofHeader(proof2), createPromptBody(prompt))
+		done <- result{status, raw, err}
+	}()
+
+	select {
+	case <-d.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the driver was never entered")
+	}
+
+	recs := loggedRecords(t, dir)
+	var pending, settled bool
+	for _, r := range recs {
+		if r.SHA256 != textSHA256(prompt) {
+			continue
+		}
+		switch r.Session {
+		case s1.ID:
+			settled = true
+		case "":
+			if r.Outcome == inputOutcomePending {
+				pending = true
+			}
+		}
+	}
+	if !settled || !pending {
+		t.Errorf("on-disk records = %+v, want one settled for %s and one pending already written", recs, s1.ID)
+	}
+
+	release()
+	res := <-done
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	mustCreated(t, res.status, res.raw)
+}
+
+// Pin: the pending record is written and synced to disk BEFORE the driver is
+// asked to create anything. Remove that and this test fails — a crash in the
+// driver would leave delivered text with no record.
+func TestCreateProof_ThePendingRecordIsWrittenBeforeDelivery(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv, dir := createProofServerDurable(t, iss, d)
+	prompt := "written before delivery"
+	key := "key-pin-1"
+
+	d.hold = make(chan struct{})
+	d.entered = make(chan string, 1)
+	release := sync.OnceFunc(func() { close(d.hold) })
+	defer release()
+	proof := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "p1-1"})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		status, raw, err := tryCreateProof(srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(prompt))
+		if err == nil && status != http.StatusCreated {
+			t.Errorf("create status = %d, want 201: %s", status, raw)
+		}
+	}()
+	select {
+	case <-d.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the driver was never entered")
+	}
+
+	var pending *InputRecord
+	for _, r := range loggedRecords(t, dir) {
+		if r.SHA256 == textSHA256(prompt) {
+			if r.Session != "" || r.Outcome != inputOutcomePending {
+				t.Fatalf("on-disk record = %+v, want a pending record with no session yet", r)
+			}
+			rr := r
+			pending = &rr
+		}
+	}
+	if pending == nil {
+		t.Fatal("no pending record on disk before the driver was asked: the write was not made before delivery")
+	}
+
+	release()
+	<-done
+}
+
+// Pin: on a relayed create the entering machine forwards the human-proof header
+// unchanged, even for a repeated call for the same key. Remove that and the
+// owner cannot judge the fresh proof a legitimate retry carries.
+func TestCreateProof_ARelayForwardsTheHeaderOnARepeatedKey(t *testing.T) {
+	iss := newProofIssuer(t)
+	keys := filepath.Join(t.TempDir(), "keys.json")
+	iss.keyList(t, keys)
+
+	ownerSvc := New("owner")
+	ownerSvc.SetHumanProof(humanproof.NewVerifier([]string{keys}))
+	od := &createProofDriver{Driver: stub.Driver{DeadlineMs: 500}}
+	if err := ownerSvc.RegisterLocalDriver("stub", od); err != nil {
+		t.Fatal(err)
+	}
+	owner := httptest.NewServer(NewMux(ownerSvc, Config{AllowLocalMutations: true, Principals: []Principal{
+		{Name: "entrybox", Token: "peer-token", Grants: []Grant{GrantCreate, GrantRead}},
+		{Name: "auditor", Token: "auditor-token", Grants: []Grant{GrantRead}},
+	}}))
+	t.Cleanup(owner.Close)
+
+	entrySvc := New("entrybox")
+	if err := entrySvc.RegisterLocalDriver("stub", &stub.Driver{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := entrySvc.RegisterPeerDriver("owner",
+		remote.New("owner", owner.URL, remote.WithIdentity("peer-token"), remote.WithSelf("entrybox"))); err != nil {
+		t.Fatal(err)
+	}
+	entry := httptest.NewServer(NewMux(entrySvc, Config{AllowLocalMutations: true, Principals: []Principal{
+		{Name: "creator", Token: "creator-token", Grants: []Grant{GrantCreate, GrantRelay}},
+		{Name: "auditor", Token: "auditor-token", Grants: []Grant{GrantRead}},
+	}}))
+	t.Cleanup(entry.Close)
+
+	prompt := "across the wire twice"
+	key := "relay-repeat-key"
+	proof1 := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "rep-1"})
+	status, _, raw := postCreateProof(t, entry, "owner", "creator-token", key, proofHeader(proof1), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	// The same key again — a legitimate retry — with a FRESH proof. The entry
+	// must forward it; the owner judges it and records the person's own turn.
+	proof2 := iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "rep-2"})
+	status, _, raw = postCreateProof(t, entry, "owner", "creator-token", key, proofHeader(proof2), createPromptBody(prompt))
+	mustCreated(t, status, raw)
+
+	recs := recordsForPrompt(t, owner, "owner", "auditor-token", prompt)
+	if len(recs) != 2 {
+		t.Fatalf("owner records = %+v, want one per relayed create", recs)
+	}
+	for _, r := range recs {
+		if !r.HumanRelay || r.Via != inputViaProof || r.Person != "boss" {
+			t.Errorf("owner record = %+v, want a proven turn: the entry stopped forwarding the header", r)
+		}
 	}
 }

@@ -1520,7 +1520,10 @@ it made): `id`, `at`,
 `principal`, `machine`, `session`, `sha256` and `bytes` of the delivered text
 (never the text), `humanRelay`, `route`, `direction`, `outcome`, and, when the
 caller named the person it acted for, `person` or `personDropped` (§5, *Acting
-person*). A create's `outcome` is its initial prompt's own `promptDelivery`; its
+person*). A create's `outcome` is its initial prompt's own `promptDelivery` as
+the driver reported it at the `201`: `pending` on the terminal runtime (never
+revised when the prompt later settles) and `unknown` on `opencode` even when the
+prompt was delivered; its
 `route` and `direction` are the create's; and a proof it carries names `verb`
 `create` and targets the request's `Idempotency-Key`, not a session, because the
 session has no id yet (§3.3). It exists so a
@@ -1548,12 +1551,20 @@ controls any label in the text.
   `prompt` follows the same two phases (muster #743): it is written before the
   prompt is handed over, under the id derived from the request's
   `Idempotency-Key` (a session has no id yet), and completed with the new
-  session's id and the prompt's own `promptDelivery` when the driver answers — so
+  session's id and the initial prompt's `promptDelivery` as the driver reported
+  it at the `201` — `pending` on the terminal runtime and `unknown` on
+  `opencode`, the record not updated when the prompt later settles — so
   a create whose prompt never reached a driver still leaves a record (`error` if
   the driver failed after the attempt, `unknown` if the process died), and a
   replay of a spent key writes no new one. A create refused for its own shape (a
   missing `Idempotency-Key`, a prompt over the cap, an unresolvable runtime)
   never reaches a driver and leaves none.
+- **A relayed create is thinner than a relayed `input`.** On the entry machine
+  the record is written once, on success, under the key's id: a relayed create
+  the peer refused leaves **no** entry-machine record, and a key whose memory has
+  lapsed on the peer and started a new session gets no second one. The owning
+  machine writes the one that follows the delivery. This is the limit of "both
+  ends" on the create path; the `input` path records both ends as above.
 - `coveredFrom` is the earliest instant the record is complete for. An empty
   answer to a window that begins before it is **not** an absence proof. It moves
   forward with retention, with a record cap, and with any write the service
@@ -1746,8 +1757,10 @@ header is forwarded unchanged and the machine that will own the session judges
 it against its own trust list and its own id, as for `input`. A replay of a
 spent `Idempotency-Key` writes no second record and spends no second proof: the
 record is written before the prompt is handed to the driver, keyed by the
-`Idempotency-Key`, and completed with the new session's id and the prompt's
-`promptDelivery` once the driver answers, so a create that fails after the
+`Idempotency-Key`, and completed with the new session's id and the initial
+prompt's `promptDelivery` as the driver reported it at the `201` (`pending` on
+the terminal runtime, `unknown` on `opencode`; not updated when the prompt later
+settles), so a create that fails after the
 handover still leaves an `error` record. A peer that verifies signed relays but
 predates #565 refuses a relayed create that carries the header (401, the header
 read as an unauthenticated assertion); a peer that has #565 but not #743 accepts

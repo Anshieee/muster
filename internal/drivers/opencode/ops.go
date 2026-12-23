@@ -69,7 +69,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// repeat of an IN-FLIGHT key waits for it and then replays or, if it
 	// failed, takes over.
 	for {
-		if ref, ok := d.idemLookup(key); ok {
+		if ref, promptHash, ok := d.idemLookup(key); ok {
 			// A repeat of an already-completed create: report the same applied
 			// facts the original create observed and cached (markSeen), not a
 			// fresh echo of this call's own spec — muster #84 is exactly
@@ -85,6 +85,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				// started by this call. The caller must not attribute this call's
 				// spec — above all its prompt — to the session answered here.
 				Replayed: true,
+				// The text the answered session was first given, so the service
+				// records this call's prompt only when it agrees.
+				ReplayedPromptHash: promptHash,
 			}, nil
 		}
 		wait, leader := d.idemBegin(key)
@@ -417,6 +420,15 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// now, so the prompt's first change is on the stream (muster #284).
 	d.announceCreated(srv, created, ref)
 
+	// muster #743: the hash of the prompt THIS create was given, kept with the
+	// key so a replay reports it as ReplayedPromptHash. Empty when no prompt was
+	// carried, which is what tells a later replay's answer apart from a prompt
+	// that was never delivered.
+	promptHash := ""
+	if spec.Prompt != "" {
+		promptHash = textHash(spec.Prompt)
+	}
+
 	if spec.Prompt != "" {
 		// muster #670: the opening prompt runs through the same detached ledger as
 		// Send, so a create whose runtime reads the prompt and then goes quiet is
@@ -429,7 +441,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// failure of THIS create — a caller retrying with the same
 			// idempotency key gets the session back (see below) and may
 			// resend the prompt via Send.
-			d.idemStore(key, ref)
+			d.idemStore(key, ref, promptHash)
 			return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt failed: %w", sess.ID, err)
 		}
 		if rec.Outcome == fleet.OutcomeUnknown {
@@ -438,14 +450,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// into a second turn. The create is reported as failed (it did not
 			// settle), and replaying the same Idempotency-Key returns the session
 			// without resending.
-			d.idemStore(key, ref)
+			d.idemStore(key, ref, promptHash)
 			return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt may still arrive "+
 				"(the runtime did not answer in time); replaying the same Idempotency-Key returns the session and does not resend", sess.ID)
 		}
 		// turnStarted is called by the detached post goroutine once the runtime
 		// accepted the prompt (muster #426).
 	}
-	d.idemStore(key, ref)
+	d.idemStore(key, ref, promptHash)
 	// No turn has run yet, so there is nothing to resolve the agent pin from.
 	return fleet.Session{
 		SessionRef: ref, Cwd: spec.Cwd, Agent: fleet.AgentId(sess.Agent),

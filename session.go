@@ -685,6 +685,16 @@ type Session struct {
 	// it false.
 	Replayed bool `json:"-"`
 
+	// ReplayedPromptHash is, when Replayed is true, the lowercase-hex sha256 of
+	// the prompt the replayed session was FIRST given for this Idempotency-Key
+	// (muster #743) — empty when that first create carried no prompt. A driver
+	// keeps it with the key, so a caller can tell whether the text THIS call
+	// carries is the text the answered session actually received: a replay
+	// hands over nothing, so a record for a create may be completed with this
+	// session only when the hash agrees. Meaningless (empty) unless Replayed is
+	// true.
+	ReplayedPromptHash string `json:"-"`
+
 	// Delivery is which delivery lane this session's input takes, when an
 	// optional external delivery module is configured on the machine that owns
 	// the session (#185; see DeliveryLane). Nil means nothing is configured or

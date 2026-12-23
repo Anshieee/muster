@@ -632,6 +632,11 @@ type knownSession struct {
 type idemEntry struct {
 	ref     fleet.SessionRef
 	created time.Time
+	// promptHash is the lowercase-hex sha256 of the prompt the create for ref
+	// was FIRST given, empty when it carried none (muster #743). It is what a
+	// replay reports as ReplayedPromptHash, so the service can tell whether the
+	// text a retry carries is the text the answered session actually received.
+	promptHash string
 }
 
 // idempotencyRetention mirrors the tmux driver's window: long enough to
@@ -1325,21 +1330,22 @@ func matchesFilter(s fleet.Session, f driver.ListFilter) bool {
 }
 
 // idemLookup returns a previously-created session for key, if the record
-// has not expired.
-func (d *Driver) idemLookup(key string) (fleet.SessionRef, bool) {
+// has not expired, together with the hash of the prompt that create was first
+// given (empty when it carried none).
+func (d *Driver) idemLookup(key string) (fleet.SessionRef, string, bool) {
 	d.idemMu.Lock()
 	defer d.idemMu.Unlock()
 	e, ok := d.idem[key]
 	if !ok || d.now().Sub(e.created) > idempotencyRetention {
-		return fleet.SessionRef{}, false
+		return fleet.SessionRef{}, "", false
 	}
-	return e.ref, true
+	return e.ref, e.promptHash, true
 }
 
-func (d *Driver) idemStore(key string, ref fleet.SessionRef) {
+func (d *Driver) idemStore(key string, ref fleet.SessionRef, promptHash string) {
 	d.idemMu.Lock()
 	defer d.idemMu.Unlock()
-	d.idem[key] = idemEntry{ref: ref, created: d.now()}
+	d.idem[key] = idemEntry{ref: ref, created: d.now(), promptHash: promptHash}
 }
 
 // markSeen records what this driver knows about id — see the package doc's

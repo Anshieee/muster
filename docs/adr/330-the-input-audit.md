@@ -54,11 +54,19 @@ record of that finding.
 7. **A create's initial prompt is recorded too (#743).** A create that carries a
    `prompt` takes the same two phases as an `input`, under an id derived from the
    request's `Idempotency-Key` — a session has no id yet — and completed with the
-   new session's id and the prompt's own `promptDelivery`. The record follows the
-   delivery, not the key: a replay of a spent key (the driver hands nothing over)
-   adds nothing, while a key whose memory has lapsed and started a new session
-   gets its own record under a fresh id. The create side lives in
-   `internal/service/createaudit.go`.
+   new session's id and the initial prompt's `promptDelivery` as the driver
+   reported it at the `201` (`pending` on the terminal runtime, `unknown` on
+   `opencode`; the record is not updated when the prompt later settles). The
+   record follows the delivery, not the key: a replay of a spent key (the driver
+   hands nothing over) adds nothing, while a key whose memory has lapsed and
+   started a new session gets its own record under a fresh id. A create's proof
+   is judged with `verb: "create"` and targets the `Idempotency-Key`; a retry
+   that carries the exact header already judged reuses that decision instead of
+   spending the single-use proof again. A relayed create is recorded on the
+   owning machine, and on the entry machine only once, on success: a relayed
+   create the peer refused, and a key whose memory has lapsed on the peer, leave
+   no entry-machine record — the limit of "both ends" on this path. The create
+   side lives in `internal/service/createaudit.go`.
 
 ## Choices the issue left open, taken here
 
