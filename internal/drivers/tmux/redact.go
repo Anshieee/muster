@@ -574,6 +574,11 @@ func redactOption(n int, text string) string {
 			return strconv.Itoa(n) + ". " + exact
 		}
 	}
+	// The account-changed dialog (#629, #741) is kept by its fixed wording,
+	// with the account identifiers it is about masked.
+	if red, ok := redactAccountChangedOption(text); ok {
+		return strconv.Itoa(n) + ". " + red
+	}
 	lower := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(text)), "’", "'")
 	for _, phrase := range knownOptionPhrases {
 		if strings.HasPrefix(lower, phrase) {
@@ -581,6 +586,37 @@ func redactOption(n int, text string) string {
 		}
 	}
 	return strconv.Itoa(n) + ". " + placeholderToken
+}
+
+// redactAccountChangedOption keeps the fixed wording of the account-changed
+// dialog's options (muster#629) and masks the account identifiers they are
+// about (muster#741), so a redacted corpus screen still classifies as that
+// dialog and still reads its wrapped rows while publishing none of the names.
+//
+// "Exit Claude Code" and "Change login" are whole runtime literals and are
+// named exactly. "Continue, and don't ask again for <old> → <new>" is kept by
+// its opening words, with the account names after them masked. "Copy to
+// <account> (<org>) and continue" is kept the same way, and its opening words
+// ALONE are kept: a long organisation name wraps the option after "…(<org>", so
+// the row this function is handed ends inside the name and the trailing " and
+// continue" is on the row below. Keeping "Copy to " and masking the rest leaves
+// exactly the opening words joinsAccountChangedLabel matches the wrapped row
+// against, and is a fixed point — the masked row carries no account name to
+// redact on a second pass.
+func redactAccountChangedOption(text string) (string, bool) {
+	s := strings.TrimSpace(text)
+	lower := strings.ReplaceAll(strings.ToLower(s), "’", "'")
+	switch {
+	case lower == "exit claude code":
+		return "Exit Claude Code", true
+	case lower == "change login":
+		return "Change login", true
+	case strings.HasPrefix(lower, "copy to "):
+		return "Copy to " + placeholderToken, true
+	case strings.HasPrefix(lower, "continue, and don't ask again for"):
+		return "Continue, and don't ask again for " + placeholderToken, true
+	}
+	return "", false
 }
 
 // knownFooterPhrases are the runtime's fixed menu/status footer wording. Each is
