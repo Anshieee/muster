@@ -57,3 +57,7 @@ release:
   # `deploy: none` stays: a merge reaches the fleet machines through the fleet updater
   # following trunk (not a tag), and no workflow, script or LaunchAgent acts on an `-rc` tag.
 ship-batch: 3
+# ship-batch: set by the coordinator 2026-12-23; every landing since 2026-12-16 went alone at one branch
+# CI run each (median 7.4 min). The combined run fires through the `ship-batch/**` trigger in ci.yml and
+# ci-macos.yml; release-auto.yml cuts one candidate per green trunk head, so a batch gives one candidate,
+# and finals stay with a person.
