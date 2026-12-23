@@ -108,24 +108,36 @@ func TestModuleSend_ReadableComposerStillUsesTheLane(t *testing.T) {
 }
 
 // Create's first send is the same Send (RouteAuto), so it takes the same
-// composer gate: a prompt that could not reach a composer resolves refused,
-// never queued, and the lane never sees a write.
-func TestInitialPrompt_NoComposerResolvesRefusedAndWritesNothing(t *testing.T) {
+// composer gate: a prompt that could not reach a composer writes nothing and
+// the lane never sees a write. #711: the no-composer refusal is a cause
+// settleNewSession's loop already waits out, so deliverInitialPrompt leaves
+// the prompt PENDING with that reason — not a final refusal — and the loop
+// delivers it once a composer paints.
+func TestInitialPrompt_NoComposerStaysPendingAndWritesNothing(t *testing.T) {
 	r, id := liveRig(t, modtest.Behaviour{})
 	r.mux.setCapture(r.mux.paneIDForSession(id), noComposerScreen)
 	r.d.noteCreateRecord(id, "/work/lane1", fleet.SessionSpec{Cwd: "/work/lane1", Prompt: "do the thing"})
 
-	r.d.deliverInitialPrompt(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: id}, "do the thing")
+	resolved, wait := r.d.deliverInitialPrompt(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: id}, "do the thing")
+	if resolved {
+		t.Error("deliverInitialPrompt reported the delivery resolved, want unresolved (still waiting)")
+	}
+	if wait.waitingOn != fleet.WaitingStarting {
+		t.Errorf("waitingOn = %q, want %q (no composer painted yet)", wait.waitingOn, fleet.WaitingStarting)
+	}
 
 	rec, ok := r.d.createRecordFor(id, "/work/lane1")
 	if !ok {
 		t.Fatal("create record vanished")
 	}
-	if rec.PromptOutcome != string(fleet.OutcomeRefused) {
-		t.Fatalf("initial prompt outcome = %q, want %q (evidence %q)", rec.PromptOutcome, fleet.OutcomeRefused, rec.PromptEvidence)
+	if rec.PromptOutcome != "" {
+		t.Fatalf("initial prompt outcome = %q, want empty (pending, not a final refusal)", rec.PromptOutcome)
 	}
-	if !strings.Contains(rec.PromptEvidence, "no composer has been painted") {
-		t.Errorf("evidence = %q, want the no-composer reason", rec.PromptEvidence)
+	if rec.PromptWaitingOn != string(fleet.WaitingStarting) {
+		t.Errorf("PromptWaitingOn = %q, want %q", rec.PromptWaitingOn, fleet.WaitingStarting)
+	}
+	if !strings.Contains(rec.PromptEvidence, "composer") {
+		t.Errorf("evidence = %q, want it to name the missing composer", rec.PromptEvidence)
 	}
 	if r.sends() != 0 || r.pastes() != 0 {
 		t.Errorf("module sends = %d, pastes = %d; want 0 and 0", r.sends(), r.pastes())
