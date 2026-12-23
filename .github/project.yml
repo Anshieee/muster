@@ -56,3 +56,4 @@ release:
   # handbook permits the npm publish on `public-tool` alone, and npm is how this repo ships.
   # `deploy: none` stays: a merge reaches the fleet machines through the fleet updater
   # following trunk (not a tag), and no workflow, script or LaunchAgent acts on an `-rc` tag.
+ship-batch: 3
