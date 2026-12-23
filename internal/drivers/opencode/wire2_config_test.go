@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -396,8 +397,8 @@ func TestWire2Config_NoDeclaredVariantsIsUnknownNotNone(t *testing.T) {
 }
 
 // The `/api/model` route names a model's full accepted set (measured on 2.6.6 as
-// the same array-of-`{id}` shape). Once a turn has loaded the provider, the
-// catalog must carry those ids too.
+// the same array-of-`{id, settings}` shape, filled on a driver-started server
+// before the caller sends any prompt). The catalog must carry those ids too.
 func TestWire2Config_ModelRouteCarriesEfforts(t *testing.T) {
 	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
 		switch path {
@@ -405,7 +406,9 @@ func TestWire2Config_ModelRouteCarriesEfforts(t *testing.T) {
 			w.Write([]byte(`{"data":[{"type":"document","info":{}}]}`))
 		case "/api/model":
 			w.Write([]byte(`{"data":[{"providerID":"stub","id":"m",` +
-				`"variants":[{"id":"low","settings":{}},{"id":"medium","settings":{}},{"id":"high","settings":{}}]}]}`))
+				`"variants":[{"id":"low","settings":{"reasoningEffort":"low"}},` +
+				`{"id":"medium","settings":{"reasoningEffort":"medium"}},` +
+				`{"id":"high","settings":{"reasoningEffort":"high"}}]}]}`))
 		default:
 			w.Write([]byte(`{"data":[]}`))
 		}
@@ -414,6 +417,116 @@ func TestWire2Config_ModelRouteCarriesEfforts(t *testing.T) {
 	ans := catalogAnswerFor(t, d, srv)
 	if got := strings.Join(ans.efforts["stub/m"], ","); got != "high,low,medium" {
 		t.Fatalf("efforts[stub/m] = %q, want the /api/model set high,low,medium (all: %v)", got, ans.efforts)
+	}
+}
+
+// muster #710: a variant whose `settings` is present and EMPTY applies nothing —
+// measured on 2.6.6, a create pinning such a variant is accepted and sends no
+// reasoning effort at all. The catalog must drop it from the set the model
+// takes, so the create refuses the pin instead of reporting one the provider
+// never received.
+func TestWire2Config_EmptySettingsVariantIsRefused(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":` +
+				`{"variants":[{"id":"turbo","settings":{}}]}}}}}}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	vals, ok := ans.efforts["stub/m"]
+	if !ok || len(vals) != 0 {
+		t.Fatalf("efforts[stub/m] = %v (present %v), want a present empty list (the only variant applies nothing)", vals, ok)
+	}
+	checked, err := d.checkEffort("stub/m", "turbo", ans.efforts)
+	var fe *fleet.Error
+	if !checked || !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("an effort on a variant with empty settings was not refused: checked=%v err=%v", checked, err)
+	}
+	if !strings.Contains(fe.Message, "takes no reasoning effort") {
+		t.Errorf("the refusal does not say the model takes none: %s", fe.Message)
+	}
+}
+
+// muster #710: beside a variant that applies something, an empty-settings
+// variant is dropped and the refusal names the variant that works.
+func TestWire2Config_EmptySettingsVariantDroppedBesideASetOne(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":` +
+				`{"variants":[{"id":"high","settings":{"reasoningEffort":"high"}},{"id":"turbo","settings":{}}]}}}}}}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if got := strings.Join(ans.efforts["stub/m"], ","); got != "high" {
+		t.Fatalf("efforts[stub/m] = %q, want just high (turbo applies nothing)", got)
+	}
+	if checked, err := d.checkEffort("stub/m", "high", ans.efforts); err != nil || !checked {
+		t.Errorf("the set variant was not accepted: checked=%v err=%v", checked, err)
+	}
+	checked, err := d.checkEffort("stub/m", "turbo", ans.efforts)
+	var fe *fleet.Error
+	if !checked || !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("the empty-settings variant was not refused: checked=%v err=%v", checked, err)
+	}
+	if !strings.Contains(fe.Message, "high") {
+		t.Errorf("the refusal does not name the variant that works: %s", fe.Message)
+	}
+}
+
+// muster #710: the key inside `settings` is never read — another provider may
+// spell its effort differently — so any non-empty settings counts as a variant
+// that applies something.
+func TestWire2Config_SettingsKeyNameIsNotRead(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":` +
+				`{"variants":[{"id":"high","settings":{"thinkingBudget":"high"}}]}}}}}}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if got := strings.Join(ans.efforts["stub/m"], ","); got != "high" {
+		t.Fatalf("efforts[stub/m] = %q, want high (any non-empty settings counts)", got)
+	}
+}
+
+// muster #710: if two sources disagree about one variant — one knows its
+// settings are empty, another names it with settings — the known-empty answer
+// wins. The union must not undo it, or the create would accept an effort one
+// source knows never reaches the provider.
+func TestWire2Config_KnownEmptySettingsWinsOverTheUnion(t *testing.T) {
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":` +
+				`{"variants":[{"id":"turbo","settings":{}}]}}}}}}]}`))
+		case "/api/model":
+			w.Write([]byte(`{"data":[{"providerID":"stub","id":"m",` +
+				`"variants":[{"id":"turbo","settings":{"reasoningEffort":"turbo"}}]}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if got := strings.Join(ans.efforts["stub/m"], ","); got != "" {
+		t.Fatalf("efforts[stub/m] = %q, want empty: the known-empty source must win the union", got)
+	}
+	checked, err := d.checkEffort("stub/m", "turbo", ans.efforts)
+	var fe *fleet.Error
+	if !checked || !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+		t.Fatalf("a known-empty variant was accepted after the union: checked=%v err=%v", checked, err)
 	}
 }
 
@@ -464,6 +577,82 @@ func TestWire2Config_EmptyVariantsTakesNone(t *testing.T) {
 	}
 	if !strings.Contains(fe.Message, "takes no reasoning effort") {
 		t.Errorf("the refusal does not say the model takes none: %s", fe.Message)
+	}
+}
+
+// A driver-started 2.6.6 server answers /api/provider and /api/model from the
+// model list built into the binary right after readiness, before this start's
+// configuration is loaded into them (muster #710): a first read taken then names
+// none of the configured provider's models, or names them with no variants, so a
+// create would judge a pinned effort against a half-built catalog. The catalog
+// read must settle until the routes name the configured provider (muster #384).
+func TestWire2Config_SettlesUntilTheRoutesCarryTheConfiguredProvider(t *testing.T) {
+	configDoc := `{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":` +
+		`{"variants":[{"id":"high","settings":{"reasoningEffort":"high"}}]}}}}}}]}`
+
+	var mu sync.Mutex
+	providerReads := 0
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(configDoc))
+		case "/api/provider":
+			mu.Lock()
+			providerReads++
+			warm := providerReads == 1
+			mu.Unlock()
+			if warm {
+				// The list built into the binary: only the runtime's own provider.
+				w.Write([]byte(`{"data":[{"id":"opencode"}]}`))
+				return
+			}
+			w.Write([]byte(`{"data":[{"id":"stub"}]}`))
+		case "/api/model":
+			mu.Lock()
+			warm := providerReads == 1
+			mu.Unlock()
+			if warm {
+				w.Write([]byte(`{"data":[{"providerID":"opencode","id":"big-pickle"}]}`))
+				return
+			}
+			w.Write([]byte(`{"data":[{"providerID":"stub","id":"m","variants":[{"id":"high","settings":{"reasoningEffort":"high"}}]}]}`))
+		default:
+			w.Write([]byte(`{"data":[]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if got := strings.Join(ans.efforts["stub/m"], ","); got != "high" {
+		t.Fatalf("efforts[stub/m] = %q, want the settled high; the read did not wait out the warm-up", got)
+	}
+	mu.Lock()
+	reads := providerReads
+	mu.Unlock()
+	if reads < 2 {
+		t.Errorf("the provider route was read %d time(s), want the read repeated until it named the configured provider", reads)
+	}
+}
+
+// A provider the configuration names but the runtime never lists cannot warm up:
+// the read must still return at the window (the last answer, which still carries
+// the configuration document's models) rather than hang or fail.
+func TestWire2Config_GivesUpWarmingAtTheWindow(t *testing.T) {
+	old := wire2WarmupSettle
+	wire2WarmupSettle = 20 * time.Millisecond
+	t.Cleanup(func() { wire2WarmupSettle = old })
+
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		switch path {
+		case "/api/config":
+			w.Write([]byte(`{"data":[{"type":"document","info":{"providers":{"stub":{"models":{"m":{}}}}}}]}`))
+		default:
+			w.Write([]byte(`{"data":[{"id":"opencode"}]}`))
+		}
+	})
+
+	ans := catalogAnswerFor(t, d, srv)
+	if !wire2Has(ans.ids, "stub/m") {
+		t.Fatalf("ids = %v, want the configuration document's stub/m even though the routes never named it", ans.ids)
 	}
 }
 

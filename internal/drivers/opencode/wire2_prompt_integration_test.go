@@ -5,6 +5,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // muster #698: this part's clauses against a REAL 2.x server. The prompt path
@@ -611,130 +613,167 @@ func TestV2Wire_DeleteThenReadIsNotFound(t *testing.T) {
 
 // ---- 6. the create-body effort reaches the provider ---------------------------
 
-// v2Create2xVariant is v2Create2x with the model pinned, mirroring the create body
-// Create builds: the model as {"providerID","id"} and, when effort is not empty,
-// its "variant" — the one place this runtime takes a reasoning effort (muster
-// #657; TestCreate_EffortRidesAsTheModelVariant pins the body itself). effort ""
-// is a create that pins none, the control arm.
-func v2Create2xVariant(t *testing.T, srv *server, dir, effort string) string {
-	t.Helper()
-	model := map[string]any{"providerID": "stub", "id": "m"}
-	if effort != "" {
-		model["variant"] = effort
-	}
-	raw := v2OK(t, srv, "POST", "/api/session", map[string]any{
-		"title":    "wire2 effort test",
-		"location": map[string]any{"directory": dir},
-		"model":    model,
-	})
-	id, _ := jsonGet(raw, "data", "id").(string)
-	if id == "" {
-		t.Fatalf("the 2.x create returned no session id: %s", truncate(raw, 300))
-	}
-	return id
-}
-
 // TestV2Wire_EffortReachesTheProvider is the measurement clause #710 owns, run
-// against a REAL 2.6.6 server with the recorder as its model provider: an effort
-// pinned at create (sent as the model's `variant`) is applied by the runtime to
-// the provider's OWN request — read from the body the provider was sent, not the
-// server's echo — on the OPENING prompt AND on a later send. The provider sees
-// the effort because the variant's `settings.reasoningEffort` says so, not its id
-// (measured on 2.6.6), so the declared variant is named "high" with that setting.
+// against a REAL 2.6.6 server with the recorder as its model provider. Every arm
+// goes through the driver's OWN Create — the body Create builds, not one this
+// test hand-writes — so what is proved is the driver's path, not a re-typed
+// route: an effort pinned at create (sent as the model's `variant`) is applied by
+// the runtime to the provider's OWN request — read from the body the provider was
+// sent, not the server's echo — on the OPENING prompt AND on a later send, and
+// the effort pin resolves from the turn's own record.
 //
-// The control arm is the SAME configuration with no effort pinned: its turn must
-// reach the provider with no `reasoning_effort` at all, so a green above is the
-// effort's doing and not a runtime that always sends one.
+// The rows are the whole accepted-set table #710 measured, each one a Create:
 //
-// The pinned arm also reads the source of values the clause asks about: the
-// driver's own catalog read (fetchCatalog over the 2.x seam) must name this
-// model's declared efforts, so a create can check an effort before it starts.
+//   - declared high,low accepts high;
+//   - declared high refuses xhigh (`unsupported`), naming high;
+//   - none declared accepts an auto-generated high (the runtime's own
+//     low|medium|high);
+//   - none declared refuses bogus (`unsupported`), naming the generated set;
+//   - a variant declared with EMPTY settings is refused: it applies nothing, so
+//     the model is not said to take it (finding 1 — an empty-settings variant used
+//     to be accepted and reported honoured while the provider was sent no effort).
+//
+// The control arm is the SAME configuration with no effort pinned: its opening
+// AND its later turn must reach the provider with no `reasoning_effort` at all,
+// so a green above is the effort's doing and not a runtime that always sends one.
 func TestV2Wire_EffortReachesTheProvider(t *testing.T) {
 	bin := requireV2Probe(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 
-	// The variant ids the runtime accepts for stub/m, and the effort each applies.
-	variants := map[string]any{
+	highLow := map[string]any{
 		"high": map[string]any{"reasoningEffort": "high"},
 		"low":  map[string]any{"reasoningEffort": "low"},
 	}
+	high := map[string]any{"high": map[string]any{"reasoningEffort": "high"}}
+	emptyTurbo := map[string]any{"turbo": map[string]any{}}
 
-	// run starts a fresh driver-started server with the declared variants, pins
-	// effort at create (empty for the control), sends an opening prompt and a
-	// later one, and returns the recorder plus the driver's catalog answer.
-	run := func(t *testing.T, effort string) (*v2RecModel, catalogAnswer) {
-		t.Helper()
+	rows := []struct {
+		name     string
+		variants map[string]any
+		effort   string
+		refused  bool
+	}{
+		{"declared high,low accepts high", highLow, "high", false},
+		{"declared high refuses xhigh", high, "xhigh", true},
+		{"none declared accepts an auto-generated high", nil, "high", false},
+		{"none declared refuses bogus", nil, "bogus", true},
+		{"an empty-settings variant is refused", emptyTurbo, "turbo", true},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			rec := newV2RecModel(t)
+			d, _ := v2LaunchDriver(t, bin)
+			cwd := t.TempDir()
+			spec := fleet.SessionSpec{
+				Cwd:    fleet.AbsolutePath(cwd),
+				Name:   "effort reaches the provider",
+				Model:  "stub/m",
+				Effort: row.effort,
+				Prompt: "EFFORT-OPENING",
+				Env:    v2RecEnvVariants(t, rec, row.variants),
+			}
+			key := "effort-" + row.name
+
+			sess, err := d.Create(ctx, testReq, key, spec)
+			if row.refused {
+				var fe *fleet.Error
+				if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+					t.Fatalf("Create with effort %q over variants %v: err = %v, want an unsupported refusal", row.effort, row.variants, err)
+				}
+				if got := rec.snapshot(); len(got) != 0 {
+					t.Errorf("the refused create still reached the provider with %d request(s):\n%s", len(got), rec.dump())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Create with effort %q over variants %v: %v", row.effort, row.variants, err)
+			}
+			info, ok := d.wasSeen(sess.ID)
+			if !ok {
+				t.Fatalf("session %s is not known to the driver", sess.ID)
+			}
+			v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+
+			// The opening prompt's own request, from the body the provider was sent.
+			rec.waitFor(t, 60*time.Second, "the opening prompt with reasoning_effort "+row.effort, func(r v2RecRequest) bool {
+				return strings.Contains(r.last, "EFFORT-OPENING") && r.reasoning == row.effort
+			})
+
+			// A later send takes the effort the session was created with.
+			if _, err := d.Send(ctx, testReq, fleet.SessionRef{ID: sess.ID}, "EFFORT-LATER", driver.SendOptions{Submit: true}); err != nil {
+				t.Fatalf("Send the later prompt: %v", err)
+			}
+			v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+			later := rec.waitFor(t, 60*time.Second, "the later send with reasoning_effort "+row.effort, func(r v2RecRequest) bool {
+				return strings.Contains(r.last, "EFFORT-LATER") && r.reasoning == row.effort
+			})
+			if later.reasoning != row.effort {
+				t.Errorf("the later send's request carried reasoning_effort %q, want %q", later.reasoning, row.effort)
+			}
+
+			// The effort pin resolves from the turn's own record: replay the create
+			// under the same key, as effort_test.go does.
+			again, err := d.Create(ctx, testReq, key, spec)
+			if err != nil {
+				t.Fatalf("replayed Create: %v", err)
+			}
+			if again.ID != sess.ID {
+				t.Errorf("replay returned session %q, want %q", again.ID, sess.ID)
+			}
+			if again.Pins == nil || again.Pins.Effort == nil {
+				t.Fatalf("replayed Pins = %+v, want an Effort entry", again.Pins)
+			}
+			p := again.Pins.Effort
+			if p.Honoured == nil || !*p.Honoured {
+				t.Fatalf("effort pin = %+v, want honoured (the runtime's record names variant %q)", p, row.effort)
+			}
+			if p.Applied != row.effort {
+				t.Errorf("effort pin applied %q, want %q", p.Applied, row.effort)
+			}
+		})
+	}
+
+	// The control: the same config with NO effort pinned must reach the provider
+	// with no reasoning_effort, on the opening prompt and on a later send.
+	t.Run("control", func(t *testing.T) {
 		rec := newV2RecModel(t)
 		d, _ := v2LaunchDriver(t, bin)
 		cwd := t.TempDir()
-		srv, err := d.startSessionServer(ctx, fleet.SessionSpec{
-			Cwd:  fleet.AbsolutePath(cwd),
-			Name: "effort reaches the provider",
-			Env:  v2RecEnvVariants(t, rec, variants),
-		})
+		spec := fleet.SessionSpec{
+			Cwd:    fleet.AbsolutePath(cwd),
+			Name:   "effort control",
+			Model:  "stub/m",
+			Prompt: "EFFORT-OPENING",
+			Env:    v2RecEnvVariants(t, rec, highLow),
+		}
+		sess, err := d.Create(ctx, testReq, "effort-control", spec)
 		if err != nil {
-			t.Fatalf("startSessionServer: %v", err)
+			t.Fatalf("Create with no effort pinned: %v", err)
 		}
-		id := v2Create2xVariant(t, srv, cwd, effort)
-		if err := d.sendPrompt(ctx, srv, id, "EFFORT-OPENING", "", "", ""); err != nil {
-			t.Fatalf("sendPrompt opening: %v", err)
+		info, ok := d.wasSeen(sess.ID)
+		if !ok {
+			t.Fatalf("session %s is not known to the driver", sess.ID)
 		}
-		v2WaitIdle2x(t, srv, id, 90*time.Second)
-		if err := d.sendPrompt(ctx, srv, id, "EFFORT-LATER", "", "", ""); err != nil {
-			t.Fatalf("sendPrompt later: %v", err)
-		}
-		v2WaitIdle2x(t, srv, id, 90*time.Second)
-		ans, _, err := d.fetchCatalog(ctx, srv)
-		if err != nil {
-			t.Fatalf("fetchCatalog over the 2.x seam: %v", err)
-		}
-		return rec, ans
-	}
-
-	t.Run("pinned", func(t *testing.T) {
-		rec, ans := run(t, "high")
-		for _, marker := range []string{"EFFORT-OPENING", "EFFORT-LATER"} {
-			req := rec.waitFor(t, 60*time.Second, marker+" with reasoning_effort high", func(r v2RecRequest) bool {
-				return strings.Contains(r.last, marker) && r.reasoning == "high"
-			})
-			if req.reasoning != "high" {
-				t.Errorf("the provider's %s request carried reasoning_effort %q, want \"high\"", marker, req.reasoning)
-			}
-		}
-		// The source of values: the driver's own read names the declared efforts.
-		got := ans.efforts["stub/m"]
-		if !containsAll(got, []string{"high", "low"}) {
-			t.Errorf("the 2.x catalog read named efforts %v for stub/m, want both declared values (high, low)", got)
-		}
-	})
-
-	t.Run("control", func(t *testing.T) {
-		rec, _ := run(t, "")
-		req := rec.waitFor(t, 60*time.Second, "the control prompt", func(r v2RecRequest) bool {
+		v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+		opening := rec.waitFor(t, 60*time.Second, "the control opening prompt", func(r v2RecRequest) bool {
 			return strings.Contains(r.last, "EFFORT-OPENING")
 		})
-		if req.reasoning != "" {
-			t.Errorf("the control turn (no effort pinned) sent reasoning_effort %q to the provider, want none", req.reasoning)
+		if opening.reasoning != "" {
+			t.Errorf("the control's opening turn (no effort pinned) sent reasoning_effort %q to the provider, want none", opening.reasoning)
+		}
+		if _, err := d.Send(ctx, testReq, fleet.SessionRef{ID: sess.ID}, "EFFORT-LATER", driver.SendOptions{Submit: true}); err != nil {
+			t.Fatalf("Send the control's later prompt: %v", err)
+		}
+		v2WaitIdle2x(t, info.srv, sess.ID, 90*time.Second)
+		later := rec.waitFor(t, 60*time.Second, "the control later send", func(r v2RecRequest) bool {
+			return strings.Contains(r.last, "EFFORT-LATER")
+		})
+		if later.reasoning != "" {
+			t.Errorf("the control's later send (no effort pinned) sent reasoning_effort %q to the provider, want none", later.reasoning)
 		}
 	})
-}
-
-// containsAll reports whether hay carries every want.
-func containsAll(hay, want []string) bool {
-	for _, w := range want {
-		found := false
-		for _, h := range hay {
-			if h == w {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
 }
 
 // ---- what these cover, and what they do not -----------------------------------
