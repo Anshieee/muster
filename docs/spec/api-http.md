@@ -3630,7 +3630,7 @@ reports it `assumed`). No threshold or "full" judgement is made here. A change i
 
 `state.prompt.kind` — when present — names what is being asked
 (`resume-chooser`, `folder-trust`, `external-imports`, `settings-trust`,
-`tool-permission`, `feedback-review`, `sign-in-required`). `bypass-permissions` is deliberately absent from what CLASSIFICATION can produce:
+`tool-permission`, `feedback-review`, `sign-in-required`, `account-changed`). `bypass-permissions` is deliberately absent from what CLASSIFICATION can produce:
 its options are generic and its identifying words sit in the question, which this
 service does not read. See the client guide.
 It is **advisory and fails to absent**: an unrecognised prompt carries no kind.
@@ -3641,6 +3641,15 @@ with `choice` 1 and the screen's `nonce`; it is not consentable. The credential
 is listed in `quotas` with `cause: "credential-refused"` (no `resetHint`) and
 `machine.quota` carries the same block; a change of cause on an already-blocked
 credential is announced again. See session-abstraction.md §2.7.
+
+`account-changed` is the dialog a resumed conversation stops on when the
+signed-in account changed (options `["Exit Claude Code", "Change login",
+"Copy to <new> and continue", "Continue, and don't ask again for <old> → <new>"]`,
+with the account names as the runtime prints them). It is classified from option
+text, not as a `tool-permission`, and it is never consentable: continuing shares
+the conversation history with the new account, so which option to pick stays a
+person's decision answered through `POST .../respond`. See
+session-abstraction.md §2.7.
 
 `feedback-review` is the runtime's feedback-draft card, and it is the one kind
 that is **never auto-answered by anything**: it is not consentable, and a

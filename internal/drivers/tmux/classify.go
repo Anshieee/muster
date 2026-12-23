@@ -1478,21 +1478,31 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		}
 		described := false
 		if len(p.Options) > 0 && !hasPane && !wasGap && !isRule(line) && !isDialogDivider(line) &&
-			rowIndent(raw) >= labelCol && labelCol > 0 && p.Options[len(p.Options)-1] != "" {
+			rowIndent(raw) >= labelCol && labelCol > 0 && p.Options[len(p.Options)-1] != "" && questionRow(line) != "" {
 			described = true
 			// An unnumbered row indented to its label is the option's description
 			// (muster#324). It is still offered to since below: until the next
 			// option shows, it cannot be told from the question of a following
 			// menu, and a following menu is what resets it.
 			i := len(p.Options) - 1
-			for len(descs) <= i {
-				descs = append(descs, "")
-			}
-			if row := questionRow(line); row != "" {
-				if descs[i] != "" {
-					descs[i] += " "
+			if joinsAccountChangedLabel(p.Options[i]) {
+				// A wrapped label row is indented exactly like a description
+				// (muster#629): the account-changed dialog's fourth option wraps
+				// its "→ <new account>" tail onto the next row, and reading that
+				// row as a description listed a phantom extra option and cut
+				// option 4 short. The wording it belongs to is specific enough
+				// not to catch an ordinary description.
+				p.Options[i] = clipRunes(p.Options[i]+" "+questionRow(line), maxOptionDescriptionRunes)
+			} else {
+				for len(descs) <= i {
+					descs = append(descs, "")
 				}
-				descs[i] = clipRunes(descs[i]+row, maxOptionDescriptionRunes)
+				if row := questionRow(line); row != "" {
+					if descs[i] != "" {
+						descs[i] += " "
+					}
+					descs[i] = clipRunes(descs[i]+row, maxOptionDescriptionRunes)
+				}
 			}
 		}
 		if len(p.Options) == 0 && !dividerSeen {
@@ -1741,6 +1751,16 @@ func labelColumn(raw, label string) int {
 func rowIndent(raw string) int {
 	row := strings.TrimRight(raw, " \t\r")
 	return utf8.RuneCountInString(row) - utf8.RuneCountInString(strings.TrimLeft(row, " \t"))
+}
+
+// joinsAccountChangedLabel reports whether a row indented to the option label
+// is the wrapped tail of an account-changed dialog option rather than a
+// description (muster #629). Only the two options known to wrap are named: a
+// wrapped label and a description are structurally identical on the screen, so
+// the decision has to come from the wording it follows.
+func joinsAccountChangedLabel(option string) bool {
+	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(option), "’", "'"))
+	return s == "change login" || strings.HasPrefix(s, "continue, and don't ask again for")
 }
 
 // clipRunes keeps the first max runes of s.
@@ -2554,6 +2574,19 @@ func classifyPromptKind(p *fleet.SessionPrompt) fleet.PromptKind {
 		// only "Retry now" is a retry offer for some other failure and is not
 		// named a credential problem.
 		return fleet.PromptSignInRequired
+	case hasOption("change login") && hasOption("continue, and don't ask again for"):
+		// The dialog a resumed conversation stops on when the signed-in account
+		// changed (muster #629). It must be read before the "don't ask again"
+		// rule below, which otherwise claims it as a tool permission. Both
+		// halves, each in ONE option: a screen carrying only "Change login" is
+		// not enough to name this dialog.
+		return fleet.PromptAccountChanged
+	case hasOption("change login"), hasOption("continue, and don't ask again for"):
+		// A reworded account-changed dialog may still offer one of the two
+		// options, including the "don't ask again" wording that the rule below
+		// would claim as a tool permission. Failing to empty would let the
+		// tool-permission rule claim it again (muster #629).
+		return ""
 	case hasOption("don't ask again"), hasOption("allow this"):
 		return fleet.PromptToolPermission
 	}
