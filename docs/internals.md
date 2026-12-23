@@ -163,7 +163,8 @@ every ship wait on the `-race` suite, where a flake can block it. The owner then
 ruled (2026-10-11) that tests run on runners and never on a developer machine,
 which needs a run on the branch itself, so the trigger now covers the
 session-branch globs (`feat/**`, `fix/**`, `docs/**`, `chore/**`, `refactor/**`,
-`test/**`, `perf/**`, `design/**`) as well as trunk and pull requests. Each
+`test/**`, `perf/**`, `design/**`, plus `ship-batch/**` for the combined run of
+`colab ship --batch`) as well as trunk and pull requests. Each
 concern from #199 is answered:
 
 - **Exposure.** A branch push has already published the branch, so the trigger

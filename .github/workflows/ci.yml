@@ -13,7 +13,8 @@ name: CI
 #   - flakes: a -race flake on a branch now blocks that branch's ship. That is
 #     the accepted cost of `gate.authoritative: ci` in project.yml: the full
 #     suite runs here, on a hosted runner, and never on a developer machine.
-# The globs are the branch types in CLAUDE.md plus `design/`.
+# The globs are the branch types in CLAUDE.md, `design/`, and `ship-batch/` (the
+# combined run of `colab ship --batch`).
 #
 # The `dedupe` job (#463, the handbook's CI template) is the one gate every job
 # below hangs off: a push to `main` whose tree a branch run already passed skips
@@ -40,6 +41,7 @@ on:
       - "test/**"
       - "perf/**"
       - "design/**"
+      - "ship-batch/**"
   pull_request:
 
 jobs:

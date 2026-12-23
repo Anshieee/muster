@@ -16,8 +16,8 @@ name: CI macOS
 # tests (ci_macos_verdict_test.go).
 #
 # Same triggers as ci.yml, because the verdict looks for a run of the same event at
-# the same sha. A run of this workflow that fails on its own is a failure worth
-# reading; it just is not what the ship gate waits on.
+# the same sha (`ship-batch/**` included). A run of this workflow that fails on
+# its own is a failure worth reading; it just is not what the ship gate waits on.
 on:
   push:
     branches:
@@ -31,6 +31,7 @@ on:
       - "test/**"
       - "perf/**"
       - "design/**"
+      - "ship-batch/**"
   pull_request:
 
 jobs:
