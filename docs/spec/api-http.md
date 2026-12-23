@@ -1544,12 +1544,16 @@ controls any label in the text.
 - A record is appended **before** the driver is asked to deliver and completed
   after. A call the process died in the middle of reads `outcome: "unknown"`; a
   driver failure after the attempt reads `error`. A request refused for its own
-  shape never reached a driver and leaves no record. **A create is the one
-  exception to "appended before": its record's session id exists only after the
-  driver returns, so it is written once, after, under the new session's id
-  (muster #743)** — a create whose prompt never reached a driver still writes it
-  only when the driver answered; a create refused for its own shape (a missing
-  `Idempotency-Key`, a prompt over the cap, an unresolvable runtime) leaves none.
+  shape never reached a driver and leaves no record. A create that carries a
+  `prompt` follows the same two phases (muster #743): it is written before the
+  prompt is handed over, under the id derived from the request's
+  `Idempotency-Key` (a session has no id yet), and completed with the new
+  session's id and the prompt's own `promptDelivery` when the driver answers — so
+  a create whose prompt never reached a driver still leaves a record (`error` if
+  the driver failed after the attempt, `unknown` if the process died), and a
+  replay of a spent key writes no new one. A create refused for its own shape (a
+  missing `Idempotency-Key`, a prompt over the cap, an unresolvable runtime)
+  never reaches a driver and leaves none.
 - `coveredFrom` is the earliest instant the record is complete for. An empty
   answer to a window that begins before it is **not** an absence proof. It moves
   forward with retention, with a record cap, and with any write the service
@@ -1740,7 +1744,15 @@ record above (`via: "proof"`, `person`, `issuer`); a missing or invalid proof
 one, and only the record differs (`proofRefused: <code>`). Across a relay the
 header is forwarded unchanged and the machine that will own the session judges
 it against its own trust list and its own id, as for `input`. A replay of a
-spent `Idempotency-Key` writes no second record and spends no second proof.
+spent `Idempotency-Key` writes no second record and spends no second proof: the
+record is written before the prompt is handed to the driver, keyed by the
+`Idempotency-Key`, and completed with the new session's id and the prompt's
+`promptDelivery` once the driver answers, so a create that fails after the
+handover still leaves an `error` record. A peer that verifies signed relays but
+predates #565 refuses a relayed create that carries the header (401, the header
+read as an unauthenticated assertion); a peer that has #565 but not #743 accepts
+it and ignores the header. The owning machine is the caller's to know, and the
+"never fails the create" promise holds only there (§5).
 
 **A replay whose recorded session has since ended is `409`, not the ordinary
 `201` (muster #234).** Before this, a same-key-same-body replay answered

@@ -1457,6 +1457,18 @@ func TestCreateIsIdempotentPerKey(t *testing.T) {
 	// #84/#85/#86) are freshly allocated pointers on every call even for
 	// identical content — struct-identity != spuriously fails on two
 	// independently-built Sessions describing the same thing.
+	//
+	// Replayed is the one field that MUST differ: it is a fact about this CALL
+	// (muster #743), and the whole point of the bit is that the first create
+	// did not replay and the second did. Zero it here to compare the ref itself,
+	// and assert it separately.
+	if second.Replayed != true {
+		t.Error("a repeat of a completed key must mark its answer Replayed (muster #743)")
+	}
+	if first.Replayed != false {
+		t.Error("the first create of a key must not mark its answer Replayed (muster #743)")
+	}
+	first.Replayed, second.Replayed = false, false
 	if !reflect.DeepEqual(first, second) {
 		t.Errorf("same key must return the same ref: %+v vs %+v", first, second)
 	}

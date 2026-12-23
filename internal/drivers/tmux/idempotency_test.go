@@ -56,7 +56,12 @@ func TestIdempotencyKeysSurviveARestart(t *testing.T) {
 	// (Pins, RuntimeSurface, PromptDelivery) that are freshly allocated on
 	// every call even for identical content — a struct-identity != would
 	// spuriously fail on two independently-built Sessions describing the
-	// same thing.
+	// same thing. Replayed must differ (muster #743): it is a fact about this
+	// CALL, so zero it and assert it on its own.
+	if !again.Replayed || ref.Replayed {
+		t.Errorf("Replayed = again %v, original %v (muster #743)", again.Replayed, ref.Replayed)
+	}
+	again.Replayed, ref.Replayed = false, false
 	if !reflect.DeepEqual(again, ref) {
 		t.Errorf("after restart the key returned %+v, want the original %+v", again, ref)
 	}
@@ -253,6 +258,12 @@ func TestNoStoreStillEnforcesIdempotencyWithinTheProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Replayed is the one field that must differ (muster #743); zero it to
+	// compare the ref itself, and assert it on its own.
+	if !b.Replayed || a.Replayed {
+		t.Errorf("Replayed = b %v, a %v (muster #743)", b.Replayed, a.Replayed)
+	}
+	a.Replayed, b.Replayed = false, false
 	if !reflect.DeepEqual(a, b) || countCalls(f, "new-session") != before {
 		t.Error("in-process idempotency broke")
 	}

@@ -51,6 +51,14 @@ record of that finding.
    fan-out: a verifier asks the machine the call entered.
 6. **Retention** is 14 days by default (`inputAuditRetentionDays`), capped at
    100000 records.
+7. **A create's initial prompt is recorded too (#743).** A create that carries a
+   `prompt` takes the same two phases as an `input`, under an id derived from the
+   request's `Idempotency-Key` — a session has no id yet — and completed with the
+   new session's id and the prompt's own `promptDelivery`. The record follows the
+   delivery, not the key: a replay of a spent key (the driver hands nothing over)
+   adds nothing, while a key whose memory has lapsed and started a new session
+   gets its own record under a fresh id. The create side lives in
+   `internal/service/createaudit.go`.
 
 ## Choices the issue left open, taken here
 

@@ -917,7 +917,12 @@ itself against its own trust list and its own id. This holds for a create's proo
 as for an input's (muster #743): the machine that will own the session judges it.
 The header is covered by the peer
 signature (see the spec, §6). Until the owning machine is built with this header it
-ignores it and the input arrives labelled, the safe direction.
+ignores it and the input arrives labelled, the safe direction. A peer old enough to
+verify signed relays but not to know `Fleet-Human-Proof` refuses the whole relayed
+create (its signed relays reject the unknown header, `401`); a peer that knows the
+header but predates the create rule verifies it and ignores it on a create. The
+owning machine is the caller's to know, so this is the one place "a proof never
+fails a create" can be broken by a machine the caller does not control.
 
 ### Naming the person in the delivered text (`[person: …]`, #604)
 
@@ -992,8 +997,11 @@ reads `<asserted principal> via <peer>`), `machine`, `session`, `sha256` and
 for — `person` or `personDropped` (below). For a create, `outcome` is the
 initial prompt's own delivery (`promptDelivery`), and — because a create has no
 session id yet — a proof it carries names `verb: "create"` and targets the
-request's `Idempotency-Key`, not a session. An `Idempotency-Key` replay writes no
-second record and spends no second proof.
+request's `Idempotency-Key`, not a session. A create's record is written before
+its prompt is handed to the driver and completed with the new session's id once
+the driver answers, so a create that fails after the handover still leaves an
+`error` record — the same two-phase rule an `input` follows. An
+`Idempotency-Key` replay writes no second record and spends no second proof.
 
 - **`person`** (#349) is the human the caller said it acted for, `<id>@<issuer>`,
   recorded only when the claim was honoured (see *Acting person*). Read it with
@@ -1013,7 +1021,8 @@ second record and spends no second proof.
   (the bare id it signed) and `issuer` the fingerprint of the key that signed it.
   `proofRefused` is the first check a proof that was sent failed (see *Signed human
   proof*); the call was delivered labelled. A create's prompt record carries the
-  same fields (muster #743).
+  same fields (muster #743), save that a refused proof there changes only the
+  record: a create's prompt is never labelled, so it is delivered exactly as sent.
 - **`humanRelay`** is the fact the service itself computed: the caller holds the
   `human-relay` grant, its honoured person is in its `humanRelayFor`, a configured
   peer asserted it, or a signed human proof verified here. `via` says which.
@@ -1051,7 +1060,12 @@ directory and the records go with the process.
 Records are kept for `inputAuditRetentionDays` (config file, default 14), in
 `input-audit.jsonl` in the state directory, up to 100000 of them. The log is
 written before the driver is asked to deliver and completed after, so a crash
-mid-delivery leaves an `unknown` record rather than none. The session is
+mid-delivery leaves an `unknown` record rather than none. A create that carried a
+`prompt` is written the same way — before its prompt is handed to the driver,
+under the id derived from its `Idempotency-Key`, and completed with the new
+session's id and the prompt's own delivery (muster #743) — so a create that fails
+after the handover still leaves an `error` record; a replay of a spent key adds
+nothing. The session is
 recorded under the id the caller used; a query uses the same id.
 
 ### `GET /v1/machines/{machine}/sessions/{id}/turns`
@@ -1436,10 +1450,17 @@ makes the prompt the user's own turn, recorded in the input-audit
 (`GET …/input-audit`, above) under the new session's id with `via: "proof"`,
 `person` and `issuer`. A missing or invalid proof **never fails the create**: the
 prompt is delivered exactly as it is without one, and only the record changes
-(`proofRefused: <code>`). A proof for `input` is refused on a create and the
+(`proofRefused: <code>`). The record is written before the prompt is handed to the
+driver and completed with the new session's id once it answers, so a create that
+fails after the handover still leaves an `error` record. A proof for `input` is
+refused on a create and the
 reverse — the two verbs never stand in for each other. Across a relay the header
 is forwarded unchanged and the machine that will own the session judges it. An
-`Idempotency-Key` replay writes no second record and spends no second proof.
+`Idempotency-Key` replay writes no second record and spends no second proof. One
+limit: a relayed create does **not** carry the `Fleet-Human-Relay` assertion, so a
+caller whose turn is human only by its own `human-relay` grant — not by a signed
+proof — is recorded labelled on the owning machine. A signed proof is the only
+path that makes a relayed create's prompt the user's own turn.
 
 **`settings`** (#247) is a JSON object passed to the agent CLI at launch as
 `--settings '<json>'`, for settings the CLI reads only at boot and from no

@@ -475,8 +475,10 @@ func createRecordID(machine fleet.MachineId, key string) string {
 	return "create-" + hex.EncodeToString(sum[:])
 }
 
-// hasRecord reports whether this store already holds a record with id. A create
-// asks this before it judges a proof, so a replay spends no second proof.
+// hasRecord reports whether this store already holds a record with id. The
+// create path no longer asks this — claimCreate folds the replay itself, and
+// recordOnce is the plain dedupe it writes through — but the store's own tests
+// use it, and it is the plain statement of what "already recorded" means.
 func (a *inputAuditStore) hasRecord(id string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()

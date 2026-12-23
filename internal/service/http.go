@@ -1455,29 +1455,6 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		// muster #743: a create's initial prompt carries a human proof exactly
-		// as an input does, judged with the same checks in the same order and
-		// before any driver is resolved. Its target is the request's own
-		// Idempotency-Key — a session has no id yet — and the proof only decides
-		// whether the audit record reads as the user's own turn; it never fails
-		// the create.
-		//
-		// The record's id is derived from the machine and the key, so it is
-		// deterministic: a replay of the same create finds the record already
-		// present and judges no proof, spending none. Nothing is written until
-		// the create has succeeded, which is where the record's session id comes
-		// from.
-		auditID := ""
-		var createProof proofDecision
-		var auditAt time.Time
-		if body.Prompt != "" {
-			auditID = createRecordID(machine, key)
-			auditAt = time.Now()
-			if !svc.inputAudit.hasRecord(auditID) {
-				createProof = svc.humanProofForCreate(r, string(machine), key, body.Prompt)
-			}
-		}
-
 		if ferr := rejectOverLength("prompt", body.Prompt, machine, svc.MaxInputBytes()); ferr != nil {
 			writeError(w, ferr)
 			return
@@ -1751,12 +1728,59 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
 
-		// muster #743: a proof for this create's prompt is forwarded unchanged
-		// when the session is another machine's — this machine does not judge
-		// it, the owner does. Empty on every create that carried none.
+		// muster #743: a create's initial prompt is audited exactly as an input
+		// is. The proof is judged with verb "create", its target this request's
+		// own Idempotency-Key (a session has no id yet), and only decides whether
+		// the record reads as the user's own turn; it never fails the create.
+		//
+		// The claim is taken HERE, immediately before the driver is asked to do
+		// anything and after every cheap 400 above: claiming judges (so spends)
+		// the proof and writes a synced pending record — except a replay of a key
+		// whose exact create was already judged, which folds into that record —
+		// so neither may happen for a request this machine was always going to
+		// refuse. A session another machine owns is not judged here — the header
+		// is forwarded untouched and the OWNING machine checks it against its own
+		// id (finding 1's relay path); this machine records, on success, only
+		// that it relayed the call.
+		//
+		// The record follows the DRIVER'S DELIVERY, not the key: a replay folds
+		// into the key's record, and a key whose memory lapsed (or that was
+		// reused for new text and started a new session) gets its own.
+		auditAt := time.Now()
+		ownClaim, haveClaim := createClaim{}, false
+		var relayRec InputRecord
+		var relayProof proofDecision
+		haveRelay := false
+		if body.Prompt != "" {
+			humanRelay, _, humanRelayVia := svc.humanRelay(r)
+			base := InputRecord{
+				Principal:  svc.auditPrincipal(r),
+				Machine:    machine,
+				SHA256:     textSHA256(body.Prompt),
+				Bytes:      len(body.Prompt),
+				HumanRelay: humanRelay,
+				Via:        humanRelayVia,
+				Direction:  svc.directionOf(r, machine),
+			}.withActing(actingOf(r))
+			if machine == svc.Self() {
+				ownClaim = svc.inputAudit.claimCreate(machine, key, base.SHA256, auditAt, base, func() proofDecision {
+					return svc.humanProofForCreate(r, string(machine), key, body.Prompt)
+				})
+				haveClaim = true
+			} else {
+				relayProof = svc.humanProofForCreate(r, string(machine), key, body.Prompt)
+				relayRec = createRecord(base, relayProof)
+				haveRelay = true
+			}
+		}
+
+		// A proof for a session another machine owns is forwarded unchanged,
+		// whether or not this machine already has a record for the key: the
+		// header is the owner's to judge, and dropping it on a replay would deny
+		// a legitimate retry its person's own turn.
 		req := requestFrom(r)
-		if createProof.Forward {
-			req.HumanProof = createProof.Header
+		if haveRelay && relayProof.Forward {
+			req.HumanProof = relayProof.Header
 		}
 		// muster #450: the phases a slow create can be explained by. `create` is
 		// the driver's whole Create — starting the runtime, or the round trip to
@@ -1766,6 +1790,13 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		sess, err := d.Create(ctx, req, key, spec)
 		driver.NotePhase(r.Context(), "create", createStart)
 		if err != nil {
+			// The prompt may have been handed over before the failure (a runtime
+			// whose opening message "may still arrive"): record that, exactly as
+			// an input would. A relayed create records nothing here — whether
+			// the peer delivered is the peer's to say, and it does.
+			if haveClaim {
+				svc.inputAudit.settleCreate(ownClaim, auditAt, "", inputOutcomeError, false)
+			}
 			writeDriverError(w, machine, deadline, err)
 			return
 		}
@@ -1821,24 +1852,20 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				svc.publishLabels(svc.Self(), sess)
 			}
 		}
-		// muster #743: a create that carried a prompt is written to the input
-		// audit exactly as an input is, under the deterministic id derived above
-		// so a replay writes no second record. A relayed create records here that
-		// it forwarded the call; the machine that OWNS the session records there
-		// what it concluded about the proof (as with an input, both machines
-		// write their own log).
-		if auditID != "" {
-			rec := InputRecord{
-				Principal:  svc.auditPrincipal(r),
-				Machine:    machine,
-				Session:    sess.ID,
-				SHA256:     textSHA256(body.Prompt),
-				Bytes:      len(body.Prompt),
-				HumanRelay: createProof.Valid,
-				Direction:  svc.directionOf(r, machine),
-				Outcome:    createPromptOutcome(sess),
-			}.withActing(actingOf(r)).withProof(createProof)
-			svc.inputAudit.recordOnce(auditID, rec, auditAt)
+		// muster #743: settle what the claim reserved, with the session the
+		// driver actually made and the outcome its delivery reported. The driver's
+		// own "was this a replay" bit decides whether the pending record is
+		// completed or dropped, so a retry that handed nothing over records
+		// nothing. A relayed create writes here that it forwarded the call; the
+		// machine that OWNS the session records there what it concluded about the
+		// proof (as with an input, both machines write their own log).
+		if haveClaim {
+			svc.inputAudit.settleCreate(ownClaim, auditAt, sess.ID, createPromptOutcome(sess), sess.Replayed)
+		}
+		if haveRelay {
+			relayRec.Session = sess.ID
+			relayRec.Outcome = createPromptOutcome(sess)
+			svc.inputAudit.recordOnce(createRecordID(machine, key), relayRec, auditAt)
 		}
 		writeJSON(w, http.StatusCreated, sess)
 	}
