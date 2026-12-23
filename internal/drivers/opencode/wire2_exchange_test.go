@@ -138,8 +138,8 @@ func TestWire2Exchange_CreateMovesTheDirectoryIntoTheLocationBody(t *testing.T) 
 		t.Fatalf("server body %q is not JSON: %v", s.lastBody, err)
 	}
 	loc, _ := sent["location"].(map[string]any)
-	if loc["directory"] != "/w" {
-		t.Errorf("the server was sent %s, want location.directory /w", s.lastBody)
+	if want := string(wire2Workdir(wire2, fleet.AbsolutePath("/w"))); loc["directory"] != want {
+		t.Errorf("the server was sent %s, want location.directory %s", s.lastBody, want)
 	}
 	if _, moved := body["location"]; moved {
 		t.Errorf("the caller's body was mutated: %v", body)

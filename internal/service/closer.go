@@ -682,6 +682,10 @@ func (s *Service) closerBackoff(id string) {
 func (s *Service) closerVeto(cand closerCandidate, st fleet.SessionState, a activity) string {
 	// Labels are read again: a `keep` or a cleared `done` that arrived since the
 	// pass began wins.
+	// A paced relaunch is closing and resuming this session itself (muster #714).
+	if s.relaunch.marked(cand.runtime, cand.id) {
+		return "relaunching"
+	}
 	cur := s.labels.get(cand.runtime, cand.id, cand.startedAt)
 	if _, kept := cur[fleet.LabelKeep]; kept {
 		return "keep"
@@ -817,6 +821,16 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 	c.mu.Lock()
 	c.notes[cand.id] = closeNote{reason: cand.reason, at: now}
 	c.mu.Unlock()
+	// Counted like a request that changes the session, so a relaunch cannot take
+	// it between the veto above and the close (muster #714).
+	release, free := s.relaunch.admit(cand.id, cand.runtime)
+	if !free {
+		c.mu.Lock()
+		delete(c.notes, cand.id)
+		c.mu.Unlock()
+		return
+	}
+	defer release()
 	if err := s.closeLocalSession(ctx, s.closerRequest(cand), cand.id, cand.runtime); err != nil {
 		c.mu.Lock()
 		delete(c.notes, cand.id)

@@ -260,6 +260,14 @@ func handleReply(svc *Service, cfg Config) http.HandlerFunc {
 		}
 		target.handle, target.runtime = rec.Handle, sender.Runtime
 		r.SetPathValue("id", sender.ID)
+		// This route names no session, so mutating() saw none: the mark of a paced
+		// relaunch (muster #714) is checked here, on the one the reply goes to.
+		done, free := svc.relaunch.admit(sender.ID, sender.Runtime)
+		if !free {
+			writeError(w, relaunchingRefusal(machine, sender.ID))
+			return
+		}
+		defer done()
 		svc.serveSend(w, r, cfg, send, &target)
 	}
 }

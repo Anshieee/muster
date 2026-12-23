@@ -5,7 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
@@ -86,10 +91,25 @@ func newProvenWire2Driver(t *testing.T, s *wire2StandIn) (*Driver, *server) {
 	return d, srv
 }
 
+// wire2WantDirectory is the query a 2.x directory-scoped read carries for cwd:
+// the literal bracketed form the runtime is measured to accept, over the directory
+// resolved the way the driver resolves it (muster #704 finding 4). It is computed
+// rather than written out because the resolved directory is platform-shaped —
+// Windows cleans `/w` to `\w`, so a hardcoded `%2Fw` holds only on Unix. The
+// resolution itself is pinned by TestWire2Workdir_ResolvesTheLinkOn2xAndLeavesThePath
+// and TestWire2Create_DirectoryScopedReadsUseTheResolvedDirectory; this helper only
+// lets the seam tests assert the escaping and the bracket form on any platform.
+func wire2WantDirectory(cwd fleet.AbsolutePath) string {
+	return "location[directory]=" + url.QueryEscape(string(wire2Workdir(wire2, cwd)))
+}
+
 // TestWire2Create_AgentRouteMovesTheDirectoryToLocation pins the agent-list
 // translation the proof is read through: 2.x takes the directory as
 // `location[directory]` (a bare `location` is answered 400, muster #697 landing
-// review), and the list is looked up by the agent's ID.
+// review), and the list is looked up by the agent's ID. The directory is also
+// resolved the way the seam resolves it (muster #704 finding 4), so the expected
+// query is computed rather than written out: the resolved form is
+// platform-shaped, and a hardcoded `%2Fw` holds only on Unix.
 func TestWire2Create_AgentRouteMovesTheDirectoryToLocation(t *testing.T) {
 	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
 		if path != "/api/agent" {
@@ -106,8 +126,8 @@ func TestWire2Create_AgentRouteMovesTheDirectoryToLocation(t *testing.T) {
 	if s.lastPath != "/api/agent" {
 		t.Errorf("the request path reached the server as %q", s.lastPath)
 	}
-	if s.lastQuery != "location[directory]=%2Fw" {
-		t.Errorf("the directory reached the server as %q, want location[directory]=%%2Fw (the literal brackets the runtime is measured to accept; a bare location is answered 400)", s.lastQuery)
+	if want := wire2WantDirectory(fleet.AbsolutePath("/w")); s.lastQuery != want {
+		t.Errorf("the directory reached the server as %q, want %q (the literal brackets the runtime is measured to accept; a bare location is answered 400)", s.lastQuery, want)
 	}
 	if len(got) != 1 || got[0].ID != "build" || got[0].Name != "Build" || len(got[0].Permissions) != 1 {
 		t.Fatalf("the unwrapped list decoded as %+v", got)
@@ -207,8 +227,8 @@ func TestWire2Create_ProofResolvesTheConfiguredDefaultAgent(t *testing.T) {
 	if err := d.wire2ProveRulesInForce(context.Background(), srv, fleet.AbsolutePath("/w"), ""); err != nil {
 		t.Fatalf("the configured default agent was refused: %v", err)
 	}
-	if configQuery != "location[directory]=%2Fw" {
-		t.Errorf("the configuration was read with %q, want location[directory]=%%2Fw", configQuery)
+	if want := wire2WantDirectory(fleet.AbsolutePath("/w")); configQuery != want {
+		t.Errorf("the configuration was read with %q, want %q (the session's own directory in the 2.x bracketed form)", configQuery, want)
 	}
 }
 
@@ -330,8 +350,8 @@ func TestWire2Create_SendsNoRuleListOnTheCreateBody(t *testing.T) {
 		t.Errorf("Create returned %+v", sess)
 	}
 	// The proof read the agent list with the session's own directory.
-	if agentQuery != "location[directory]=%2Fw" {
-		t.Errorf("the agent list was read with %q, want location[directory]=%%2Fw", agentQuery)
+	if want := wire2WantDirectory(fleet.AbsolutePath("/w")); agentQuery != want {
+		t.Errorf("the agent list was read with %q, want %q (the session's own directory in the 2.x bracketed form)", agentQuery, want)
 	}
 	// The create body carries no rule list: a list there is what makes a subagent
 	// run under its parent's rules (the #575 ruling), so none may ride.
@@ -343,8 +363,8 @@ func TestWire2Create_SendsNoRuleListOnTheCreateBody(t *testing.T) {
 		t.Errorf("the create body carried a rule list: %s", s.lastBody)
 	}
 	loc, _ := sent["location"].(map[string]any)
-	if loc["directory"] != "/w" {
-		t.Errorf("the directory did not move into location: %s", s.lastBody)
+	if want := string(wire2Workdir(wire2, fleet.AbsolutePath("/w"))); loc["directory"] != want {
+		t.Errorf("the directory did not move into location as %q: %s", want, s.lastBody)
 	}
 }
 
@@ -515,5 +535,143 @@ func TestWire2Create_RelaunchRefusesWhenTheProofFails(t *testing.T) {
 	}
 	if touched {
 		t.Errorf("the session was updated despite a failed proof")
+	}
+}
+
+// ---- finding 4 (muster #704): a symlinked working directory --------------------
+
+// muster #704 finding 4: the working directory a 2.x server is asked about is the
+// REAL directory behind any symbolic link. The served process resolves its own
+// project with the kernel's getcwd, which returns the real path, so the ask names
+// the folder the runtime keys its project by.
+// rework 3: the cause once written here — that the ask with the link names a
+// DIFFERENT project and the runtime resolves none of the session's configuration —
+// is wrong. Measured on 2.6.6 a linked folder DOES get the session's configuration,
+// only late (configuration loads per folder on first use: the readiness marker was
+// missing at 375 ms and present at 619 ms, and an unrelated real folder behaves the
+// same). The 1.x line keys nothing on the resolved directory, so its path is left
+// exactly as given. A path that no longer resolves is still named, cleaned, never
+// swallowed.
+func TestWire2Workdir_ResolvesTheLinkOn2xAndLeavesThePathAsGivenOn1x(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := wire2Workdir(wire2, fleet.AbsolutePath(link)); string(got) != resolved {
+		t.Errorf("wire2Workdir(wire2, link) = %q, want the real directory %q", got, resolved)
+	}
+	if got := wire2Workdir(wire1, fleet.AbsolutePath(link)); string(got) != link {
+		t.Errorf("wire2Workdir(wire1, link) = %q, want the path as given %q (the 1.x line keys nothing on it)", got, link)
+	}
+	if got := wire2Workdir(wire2, fleet.AbsolutePath(real)); string(got) != resolved {
+		t.Errorf("wire2Workdir(wire2, a real directory) = %q, want %q", got, resolved)
+	}
+	gone := filepath.Join(base, "gone")
+	if got := wire2Workdir(wire2, fleet.AbsolutePath(gone)); string(got) != gone {
+		t.Errorf("wire2Workdir(wire2, a gone directory) = %q, want the cleaned path %q, not swallowed", got, gone)
+	}
+}
+
+// muster #704 finding 4, at the seam: a create whose working directory is reached
+// through a symbolic link asks every directory-scoped question against the REAL
+// directory the served process resolves to, not the link. The stand-in records
+// what it was asked, so the resolution is visible without a real binary. Before
+// the fix the driver named the link, which a real 2.x server treats as a different
+// project: the agent list carried this start's readiness marker for no agent and
+// the create was refused (the bug this pins).
+func TestWire2Create_DirectoryScopedReadsUseTheResolvedDirectory(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir := "location[directory]=" + url.QueryEscape(resolved)
+	linkDir := url.QueryEscape(link)
+
+	var mu sync.Mutex
+	var queries []string
+	var createBody string
+	s := &wire2StandIn{}
+	s.reply = func(w http.ResponseWriter, path string) {
+		mu.Lock()
+		q := s.lastQuery
+		if q != "" {
+			queries = append(queries, q)
+		}
+		mu.Unlock()
+		switch path {
+		case "/api/agent":
+			w.Write([]byte(agentListAnswer("build", "Build", markerRule(wire2TestToken))))
+		case "/api/session":
+			mu.Lock()
+			createBody = s.lastBody
+			mu.Unlock()
+			w.Write([]byte(`{"data":{"id":"ses_new","title":"t","agent":"build","location":{"directory":` +
+				strconv.Quote(resolved) + `}}}`))
+		default:
+			if !wire2CatalogReply(w, path) {
+				t.Errorf("the 2.x server was asked %q", path)
+			}
+		}
+	}
+	d, _ := newProvenWire2Driver(t, s)
+
+	sess, err := d.Create(context.Background(), fleet.Request{}, "key-link", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(link), Name: "t",
+	})
+	if err != nil {
+		t.Fatalf("Create through a symlinked working directory: %v", err)
+	}
+	// The runtime answered the REAL directory, but the service answers the caller
+	// in its own terms: the path it gave, the link. The resolved form is only ever
+	// sent on the 2.x wire (muster #704 finding 4, second half).
+	if got := string(sess.Cwd); got != link {
+		t.Errorf("the answered Cwd = %q, want the path as given %q", got, link)
+	}
+	if known, ok := d.wasSeen(sess.ID); !ok || string(known.cwd) != link {
+		t.Errorf("the recorded directory = %q (known %v), want the path as given %q", known.cwd, ok, link)
+	}
+
+	mu.Lock()
+	gotQueries := append([]string(nil), queries...)
+	body := createBody
+	mu.Unlock()
+
+	if len(gotQueries) == 0 {
+		t.Fatal("the server was asked nothing that carried a directory, so this proves nothing")
+	}
+	for _, q := range gotQueries {
+		if strings.Contains(q, linkDir) {
+			t.Errorf("a directory-scoped question named the link %q: %s", link, q)
+		}
+		if !strings.Contains(q, wantDir) {
+			t.Errorf("a directory-scoped question did not name the real directory %q: %s", resolved, q)
+		}
+	}
+	var sent map[string]any
+	if err := json.Unmarshal([]byte(body), &sent); err != nil {
+		t.Fatalf("the create body %q is not JSON: %v", body, err)
+	}
+	loc, _ := sent["location"].(map[string]any)
+	if loc["directory"] != resolved {
+		t.Errorf("the create's directory was %v, want the real directory %q", loc["directory"], resolved)
 	}
 }

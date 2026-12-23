@@ -32,7 +32,7 @@ func (v *versionDriver) RuntimeRefusal(context.Context) (fleet.UnavailableCause,
 		return "", "", false
 	}
 	return fleet.CauseUnsupportedVersion,
-		"the opencode runtime on this machine is version 2.6.6, and this service supports 1.19.4 or newer, but older than 2.0.0", true
+		"the opencode runtime on this machine is version 2.6.5, and this service supports 1.19.4 or newer, but older than 2.0.0, or exactly 2.6.6", true
 }
 
 func newVersionService(t *testing.T) (*Service, *versionDriver, *idDriver) {
@@ -61,7 +61,7 @@ func TestRuntimeVersion_RowIsUnavailableUnsupportedVersion(t *testing.T) {
 	if row.Status != fleet.RuntimeUnavailable || row.Cause != fleet.CauseUnsupportedVersion {
 		t.Errorf("rt-bad = %+v, want unavailable / unsupported-version", row)
 	}
-	if !strings.Contains(row.Reason, "2.6.6") || strings.Contains(row.Reason, "/") {
+	if !strings.Contains(row.Reason, "2.6.5") || strings.Contains(row.Reason, "/") {
 		t.Errorf("reason = %q, want a sentence naming the version and no path", row.Reason)
 	}
 	if okRow, i := findRow(rows, "rt-ok"); i < 0 || !okRow.Available() || i > idx {
@@ -92,7 +92,7 @@ func TestRuntimeVersion_CreateIsRefusedBeforeTheDriverIsAsked(t *testing.T) {
 		env.Error.Retryable || env.Error.Reason != fleet.ReasonRuntimeUnavailable {
 		t.Errorf("create: status %d, %+v; want 501 unsupported, not retryable, runtime-unavailable", resp.StatusCode, env.Error)
 	}
-	if !strings.Contains(env.Error.Message, "2.6.6") {
+	if !strings.Contains(env.Error.Message, "2.6.5") {
 		t.Errorf("message = %q, want it to name the unsupported version", env.Error.Message)
 	}
 	if bad.created != 0 {
@@ -144,7 +144,7 @@ func (v *versionReviveDriver) RuntimeRefusal(context.Context) (fleet.Unavailable
 		return "", "", false
 	}
 	return fleet.CauseUnsupportedVersion,
-		"the opencode runtime on this machine is version 2.6.6, and this service supports 1.19.4 or newer, but older than 2.0.0", true
+		"the opencode runtime on this machine is version 2.6.5, and this service supports 1.19.4 or newer, but older than 2.0.0, or exactly 2.6.6", true
 }
 
 func TestRuntimeVersion_ReviveIsRefused(t *testing.T) {
@@ -156,7 +156,7 @@ func TestRuntimeVersion_ReviveIsRefused(t *testing.T) {
 	if code != http.StatusNotImplemented {
 		t.Fatalf("revive → %d %s; want 501", code, body)
 	}
-	for _, want := range []string{`"kind":"unsupported"`, `"reason":"runtime-unavailable"`, "2.6.6"} {
+	for _, want := range []string{`"kind":"unsupported"`, `"reason":"runtime-unavailable"`, "2.6.5"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("revive body %s lacks %s", body, want)
 		}

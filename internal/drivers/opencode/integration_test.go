@@ -142,26 +142,34 @@ func TestIntegration_AReadByIDReportsAPinnedModelOfARealSession(t *testing.T) {
 	defer cancel()
 	req := fleet.RequestFrom(fleet.Caller{Principal: "integration-test"})
 
-	d, err := New(ctx, "test-machine", WithProviders([]string{builtinProvider}))
+	// The pinned model is one this test declares, on a provider of its own. A
+	// model taken from the runtime's free list is not safe to pin: a new server
+	// answers with the list built into the binary until it has downloaded a newer
+	// one, so two servers can disagree about a model the provider has retired
+	// (muster #384).
+	cwd := t.TempDir()
+	const config = `{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "pinned": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:1/v1", "apiKey": "not-a-real-key" },
+      "models": { "m": { "name": "M" } }
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(cwd, "opencode.json"), []byte(config), 0o644); err != nil {
+		t.Fatalf("writing project config: %v", err)
+	}
+
+	d, err := New(ctx, "test-machine", WithProviders([]string{"pinned"}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer d.Shutdown()
 
-	// The first create reads the model catalog, which is what names a model a
-	// create may pin.
-	first, err := d.Create(ctx, req, "integration-key-437a", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "muster #437 catalog"})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	defer d.Close(ctx, req, fleet.SessionRef{ID: first.ID})
-	ids := d.Models().IDs
-	if len(ids) == 0 {
-		t.Skip("the runtime lists no usable model to pin")
-	}
-	model := ids[0]
-
-	pinned, err := d.Create(ctx, req, "integration-key-437b", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "muster #437 pinned", Model: model})
+	const model = "pinned/m"
+	pinned, err := d.Create(ctx, req, "integration-key-437b", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd), Name: "muster #437 pinned", Model: model})
 	if err != nil {
 		t.Fatalf("Create with model %q: %v", model, err)
 	}
@@ -758,8 +766,11 @@ func TestIntegration_OperatorAgentsMeetAProjectAgentOfTheSameName(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	// The built-in provider is allowed on purpose: this session has no credential, and
-	// without a usable provider a create is refused before agents are looked at.
-	d, err := New(ctx, "test-machine", WithOperatorAgents(file), WithSessionRoot(t.TempDir()), WithProviders([]string{builtinProvider}))
+	// without a usable provider a create is refused before agents are looked at. The
+	// operator's `persona` names `anthropic/claude-x`, and since #402 an agent's own
+	// model is judged at create, so `anthropic` must be allowed too or the create is
+	// refused for the agent's model before this test can see the merge.
+	d, err := New(ctx, "test-machine", WithOperatorAgents(file), WithSessionRoot(t.TempDir()), WithProviders([]string{builtinProvider, "anthropic"}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1061,11 +1072,42 @@ func TestIntegration_TheRuntimeServesTheDefaultsAnUnpinnedCheckReads(t *testing.
 	t.Logf("GET /config/providers: %d models listed, defaults per provider = %v", len(answer.ids), answer.defaults)
 }
 
+// listedBuiltinModels reads the built-in provider's own catalogue from a real
+// runtime, spending nothing: the model ids a create on this machine would accept,
+// and the model the runtime would pick for an unpinned create. The list changes
+// with the runtime's release, so a test must not hardcode a name from it (muster
+// #704 finding 1): the refused-default case needs a model that IS listed but is
+// NOT the default, and the exact case needs the default itself. One unpinned create
+// pulls the catalogue; the session is closed without a turn.
+func listedBuiltinModels(t *testing.T, ctx context.Context) (ids []string, def string) {
+	t.Helper()
+	d, err := New(ctx, "test-machine", WithProviders([]string{builtinProvider}), WithSessionRoot(t.TempDir()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer d.Shutdown()
+	req := fleet.RequestFrom(fleet.Caller{Principal: "test"})
+	sess, err := d.Create(ctx, req, "k-listed", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())})
+	if err != nil {
+		t.Fatalf("Create to read the built-in provider's catalogue: %v", err)
+	}
+	defer d.Close(ctx, req, sess.SessionRef)
+	m := d.Models()
+	if len(m.IDs) == 0 {
+		t.Fatalf("the runtime lists no usable model on the built-in provider, so this test cannot read the catalogue it judges against")
+	}
+	if m.Default == nil {
+		t.Fatalf("the runtime names no single default model (ids %v), so an unpinned create's judgement cannot be read", m.IDs)
+	}
+	return m.IDs, *m.Default
+}
+
 // muster #401, end to end against the real runtime and with no turn: a create
 // that pins no model is judged against the model the runtime would pick. The
 // built-in provider's default is a zero-cost model WITHOUT a "-free" suffix, so
 // the exact-model allowlist is what keeps it out — and what lets it in when the
-// operator names it.
+// operator names it. The names come from the live catalogue (muster #704 finding
+// 1): the runtime's list changes between releases, so nothing here is hardcoded.
 func TestIntegration_AnUnpinnedCreateIsJudgedAgainstTheRuntimesDefault(t *testing.T) {
 	requireOpencodeIntegration(t)
 
@@ -1073,13 +1115,25 @@ func TestIntegration_AnUnpinnedCreateIsJudgedAgainstTheRuntimesDefault(t *testin
 	defer cancel()
 	req := fleet.RequestFrom(fleet.Caller{Principal: "test"})
 
-	// The operator allows one other model on the built-in provider, not its default.
-	other, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()), WithProviders([]string{"opencode/some-other-model"}))
+	ids, def := listedBuiltinModels(t, ctx)
+	if len(ids) < 2 {
+		t.Fatalf("the built-in provider lists only its default %q, so the whole provider cannot be allowed with the default denied", def)
+	}
+	t.Logf("the runtime lists %d model(s) on the built-in provider: %v; default %q", len(ids), ids, def)
+
+	// The operator allows the whole built-in provider but denies the exact model the
+	// runtime would pick for an unpinned create: something is usable, so the create
+	// is not stopped for "no provider usable", yet the default itself is outside the
+	// policy — which is the judgement under test. Only the default's own name, read
+	// from the live catalogue, is written down, so a runtime whose list changes
+	// between releases cannot make this refuse for the wrong reason (muster #704
+	// finding 1).
+	notDefault, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()), WithProviders([]string{"opencode", "!" + def}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer other.Shutdown()
-	_, err = other.Create(ctx, req, "k-other", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())})
+	defer notDefault.Shutdown()
+	_, err = notDefault.Create(ctx, req, "k-other", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())})
 	var fe *fleet.Error
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || !strings.Contains(fe.Message, "create: no model was pinned") {
 		t.Fatalf("an unpinned create whose default is outside the allowlist = %v, want the unsupported refusal naming that no model was pinned", err)
@@ -1099,7 +1153,7 @@ func TestIntegration_AnUnpinnedCreateIsJudgedAgainstTheRuntimesDefault(t *testin
 	_, _ = suffix.Close(ctx, req, sess.SessionRef)
 
 	// The operator names the default exactly.
-	exact, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()), WithProviders([]string{"opencode/big-pickle"}))
+	exact, err := New(ctx, "test-machine", WithSessionRoot(t.TempDir()), WithProviders([]string{def}))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
