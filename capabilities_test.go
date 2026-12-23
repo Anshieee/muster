@@ -186,7 +186,7 @@ func TestRespondSupport_NilKindsMarshalAsEmptyList(t *testing.T) {
 func TestPromptKindsListsEveryKind(t *testing.T) {
 	want := []PromptKind{
 		PromptResumeChooser, PromptFolderTrust, PromptExternalImports, PromptSettingsTrust,
-		PromptToolPermission, PromptBypassAcceptance, PromptFeedbackReview, PromptSignInRequired,
+		PromptToolPermission, PromptBypassAcceptance, PromptFeedbackReview, PromptSignInRequired, PromptAccountChanged,
 	}
 	got := PromptKinds()
 	if len(got) != len(want) {

@@ -212,6 +212,24 @@ const (
 	// nothing here answers it on a client's behalf, and the kind is absent from
 	// consentableKinds: a create-time consent has no credential to vouch for.
 	PromptSignInRequired PromptKind = "sign-in-required"
+	// PromptAccountChanged: the dialog a resumed conversation stops on when
+	// the runtime's signed-in account is no longer the one that started it
+	// (muster #629). Its options are "Exit Claude Code", "Change login",
+	// "Copy to <new> and continue" and "Continue, and don't ask again for
+	// <old> → <new>".
+	//
+	// # Not a tool permission
+	//
+	// The dialog carries a "don't ask again" option, so the tool-permission
+	// rule in classifyPromptKind used to claim it: clients showed a session
+	// blocked after an account change as a person approving a tool call. The
+	// kind names what is actually being asked.
+	//
+	// It is deliberately absent from consentableKinds: continuing shares the
+	// conversation's history — including files the agent read — with the new
+	// account, whose organization's administrators may be able to read it, so
+	// which option to pick is a person's decision, not a create-time consent.
+	PromptAccountChanged PromptKind = "account-changed"
 )
 
 // PromptKinds returns every kind this package defines, in declaration order, as
@@ -231,6 +249,7 @@ func PromptKinds() []PromptKind {
 		PromptBypassAcceptance,
 		PromptFeedbackReview,
 		PromptSignInRequired,
+		PromptAccountChanged,
 	}
 }
 

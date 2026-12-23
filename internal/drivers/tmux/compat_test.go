@@ -175,6 +175,20 @@ func TestStaticMarkersAreTiedToTheClassifier(t *testing.T) {
 			return classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Retry now", "Sign in again"}}) == fleet.PromptSignInRequired &&
 				classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Wait", "Sign in again"}}) == ""
 		},
+		// classifyPromptKind's account-changed rule (#629): "Change login" and
+		// the "Continue, and don't ask again for" option, each in its own row,
+		// ahead of the tool-permission rule the second wording would otherwise
+		// trip.
+		"change login": func() bool {
+			opts := []string{"Exit Claude Code", "Change login", "Copy to B and continue", "Continue, and don't ask again for A → B"}
+			return classifyPromptKind(&fleet.SessionPrompt{Options: opts}) == fleet.PromptAccountChanged &&
+				classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Change login", "Quit"}}) == ""
+		},
+		"continue, and don't ask again for": func() bool {
+			opts := []string{"Exit Claude Code", "Change login", "Copy to B and continue", "Continue, and don't ask again for A → B"}
+			return classifyPromptKind(&fleet.SessionPrompt{Options: opts}) == fleet.PromptAccountChanged &&
+				classifyPromptKind(&fleet.SessionPrompt{Options: []string{"Continue, and don't ask again for A → B", "Exit"}}) == ""
+		},
 		// controlStateIn
 		"/rc active": func() bool {
 			st, ok := controlStateIn("/rc active")
@@ -416,7 +430,7 @@ func TestRunCompatStaticChecks(t *testing.T) {
 // suite. Live checks belong behind FLEET_TMUX_INTEGRATION.
 func TestStaticCheckSetNeedsNoMultiplexer(t *testing.T) {
 	suite := newCompatSuite(&compatHarness{})
-	static := map[string]bool{"F-LIMIT": true, "F-APIERR": true, "H-RC": true, "H-RCREC": true, "F-USAGE": true, "F-DIALOG": true, "F-SIGNIN": true}
+	static := map[string]bool{"F-LIMIT": true, "F-APIERR": true, "H-RC": true, "H-RCREC": true, "F-USAGE": true, "F-DIALOG": true, "F-SIGNIN": true, "F-ACCOUNT": true}
 	probesOf := map[string][]string{}
 	for _, c := range suite.Checks {
 		probesOf[c.ID] = c.Probes
