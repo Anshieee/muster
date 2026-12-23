@@ -1,0 +1,13 @@
+  [redacted]
+
+  [redacted]
+  [redacted]
+
+  ❯ 1. Exit Claude Code
+    2. Change login
+    3. Copy to [redacted]
+       [redacted]
+    4. Continue, and don't ask again for [redacted]
+       [redacted]
+
+  Enter to select · ↑/↓ to navigate · Esc to cancel
