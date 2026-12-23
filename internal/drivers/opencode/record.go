@@ -149,16 +149,26 @@ func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.Sessio
 // The old error is not wrapped with %w: writeDriverError adopts any *fleet.Error
 // it finds and would answer 504 again.
 func (d *Driver) goneSince(id string, err error) error {
-	if err == nil || errors.Is(err, fleet.ErrNoSuchSession) {
+	if err == nil {
 		return err
 	}
+	// A shut-down driver is checked FIRST: Shutdown empties the record, so a
+	// read that met the emptied record answers ErrNoSuchSession ("no longer
+	// held") even though the session is still there after a restart. That must
+	// become the plain retryable unreachable below, not not_found (#673 rework).
 	if d.shutDown() {
-		return &fleet.Error{
-			Kind:      fleet.ErrorUnreachable,
-			Message:   "opencode: this service is stopping; the session was not read",
-			Machine:   d.machine,
-			Retryable: true,
+		if errors.Is(err, fleet.ErrNoSuchSession) {
+			return &fleet.Error{
+				Kind:      fleet.ErrorUnreachable,
+				Message:   "opencode: this service is stopping; the session was not read",
+				Machine:   d.machine,
+				Retryable: true,
+			}
 		}
+		return err
+	}
+	if errors.Is(err, fleet.ErrNoSuchSession) {
+		return err
 	}
 	if _, ok := d.wasSeen(id); !ok {
 		return fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)

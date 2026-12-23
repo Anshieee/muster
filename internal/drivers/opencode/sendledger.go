@@ -50,6 +50,10 @@ type sendLedger struct {
 	// wg counts the detached post goroutines. Shutdown cancels every entry and
 	// waits for them, so none outlives the driver.
 	wg sync.WaitGroup
+	// closed is set by shutdown under mu. Once set, submit refuses outright: the
+	// runtime is being paused, so a send must not open a new post that shutdown
+	// has already swept (muster #670 rework).
+	closed bool
 }
 
 // sendState is where an entry is in its life: pending while the post runs, then
@@ -176,13 +180,18 @@ const acceptedEarlierReason = "opencode: this exact message was already accepted
 // failed, or the last waiter giving up before the connection was obtained. It is
 // the unchanged, retryable unreachable; the message says plainly that nothing
 // was written, because a caller's remedy here really is to try again.
-func (d *Driver) nothingSentError(id string) *fleet.Error {
-	return &fleet.Error{
-		Kind:      fleet.ErrorUnreachable,
-		Message:   fmt.Sprintf("opencode: nothing was sent to session %q: the runtime did not receive this request", id),
-		Machine:   d.machine,
-		Retryable: true,
+//
+// It is built through d.silent, so on the wire it carries `runtime-silent` —
+// the runtime behind the session, not the machine, is the part that is silent —
+// unless ctx was CANCELLED, in which case (the caller hung up, or the service is
+// stopping) it is the old bare unreachable. cause, when non-nil, is kept in the
+// message: the caller may want to know why the post failed.
+func (d *Driver) nothingSentError(ctx context.Context, id string, cause error) *fleet.Error {
+	msg := fmt.Sprintf("opencode: nothing was sent to session %q: the runtime did not receive this request", id)
+	if cause != nil {
+		msg = fmt.Sprintf("%s: %v", msg, cause)
 	}
+	return d.silent(ctx, msg)
 }
 
 // sendKey is the identity of one send: the session, the sender's authority (its
@@ -237,6 +246,19 @@ func (l *sendLedger) opening(ctx context.Context, caller fleet.Caller, id, text 
 
 func (l *sendLedger) submit(ctx context.Context, id, text, key, openKey string) (fleet.DeliveryReceipt, error) {
 	l.mu.Lock()
+	// Shutdown empties the ledger and cancels every post; a send that arrives
+	// after that must not open a new post the sweep has already passed. Refuse
+	// outright: nothing was sent, and it is plain retryable (the runtime is not
+	// the silent part — the service is stopping) (muster #670 rework).
+	if l.closed {
+		l.mu.Unlock()
+		return fleet.DeliveryReceipt{}, &fleet.Error{
+			Kind:      fleet.ErrorUnreachable,
+			Message:   fmt.Sprintf("opencode: this service is stopping; the message was not sent to session %q", id),
+			Machine:   l.d.machine,
+			Retryable: true,
+		}
+	}
 	l.expireLocked(l.d.now())
 	e := l.ents[key]
 	if e == nil && openKey != "" {
@@ -297,7 +319,7 @@ func (l *sendLedger) await(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 		l.mu.Unlock()
 		return rec, err
 	case <-ctx.Done():
-		return l.leave(e)
+		return l.leave(ctx, e)
 	}
 }
 
@@ -306,7 +328,7 @@ func (l *sendLedger) await(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 // lockWait nothing was posted, so it is `unreachable`; in posting it cancels the
 // post only if the connection was not yet obtained, and then reports whatever
 // the post settled as.
-func (l *sendLedger) leave(e *sendEntry) (fleet.DeliveryReceipt, error) {
+func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryReceipt, error) {
 	l.mu.Lock()
 	e.waiters--
 	last := e.waiters == 0
@@ -324,7 +346,7 @@ func (l *sendLedger) leave(e *sendEntry) (fleet.DeliveryReceipt, error) {
 		e.cancelled = true
 		l.removeLocked(e)
 		l.mu.Unlock()
-		return fleet.DeliveryReceipt{}, l.d.nothingSentError(e.id)
+		return fleet.DeliveryReceipt{}, l.d.nothingSentError(ctx, e.id, nil)
 	default:
 		if !mayHaveSent {
 			// Past liveFor but before the connection: cancel the post and wait for
@@ -385,9 +407,9 @@ func (l *sendLedger) run(e *sendEntry, text string) {
 func (l *sendLedger) enterPosting(e *sendEntry) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if e.cancelled || e.interrupted {
+	if e.cancelled || e.interrupted || e.ctx.Err() != nil {
 		if !e.settled {
-			e.err = l.d.nothingSentError(e.id)
+			e.err = l.d.nothingSentError(e.ctx, e.id, nil)
 			l.removeLocked(e)
 			e.finish()
 		}
@@ -432,13 +454,9 @@ func (l *sendLedger) settlePost(e *sendEntry, err error) {
 		} else {
 			l.removeLocked(e)
 		}
-	case !e.probe.mayHaveSent():
-		// Nothing reached the wire: a refused or dropped connection, a slot wait, a
-		// 2.x pre-request that failed, or a cancel before the write. Retryable, and
-		// nothing was written.
-		e.err = l.d.nothingSentError(e.id)
-		l.removeLocked(e)
 	case isNotFound(err):
+		// The runtime ANSWERED 404: the session is gone. Judged before the
+		// nothing-was-sent row so a refusal is never mistaken for a retry.
 		e.err = fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, e.id)
 		l.removeLocked(e)
 	case isRuntimeFailure(err):
@@ -449,7 +467,16 @@ func (l *sendLedger) settlePost(e *sendEntry, err error) {
 		e.err = err
 		l.removeLocked(e)
 	case isRuntimeRefusal(err):
+		// A 4xx (other than 404): the runtime answered and refused. It carries its
+		// own words. Judged before mayHaveSent so a refusal is not reported as
+		// "nothing was sent, retry" (muster #670 rework).
 		e.err = err
+		l.removeLocked(e)
+	case !e.probe.mayHaveSent():
+		// Nothing reached the wire: a refused or dropped connection, a slot wait, a
+		// 2.x pre-request that failed, or a cancel before the write. Retryable, and
+		// nothing was written; the underlying cause is kept in the message.
+		e.err = l.d.nothingSentError(e.ctx, e.id, err)
 		l.removeLocked(e)
 	default:
 		// On the wire with no answer: a dropped connection after the write, the post
@@ -486,20 +513,27 @@ func (l *sendLedger) interrupt(id string) {
 // forget removes every entry of id and answers its waiters ErrNoSuchSession. It
 // is called from forgetSeen, the one place a session is really forgotten, so a
 // refused Close leaves the entry — and its waiters — as they were.
+//
+// EVERY entry of the id goes, settled or not: a settled entry (an `unknown` kept
+// so a repeat joins it, or a `queued` nobody waited for) would otherwise keep
+// answering a caller that asks about a session that is gone (muster #670
+// rework). Only the "answer the waiters" part is skipped for a settled entry.
 func (l *sendLedger) forget(id string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, e := range l.ents {
-		if e.id != id || e.settled {
+		if e.id != id {
 			continue
 		}
-		if e.cancel != nil {
-			e.cancel()
+		if !e.settled {
+			if e.cancel != nil {
+				e.cancel()
+			}
+			e.err = fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)
+			e.result = fleet.DeliveryReceipt{}
+			e.finish()
 		}
-		e.err = fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, id)
-		e.result = fleet.DeliveryReceipt{}
 		l.removeLocked(e)
-		e.finish()
 	}
 }
 
@@ -520,9 +554,12 @@ func (l *sendLedger) expireLocked(now time.Time) {
 	}
 }
 
-// shutdown cancels every entry and waits for the post goroutines.
+// shutdown cancels every entry and waits for the post goroutines. It sets closed
+// under the same lock, so a submit that arrives afterwards is refused rather than
+// opening a post the sweep has already passed.
 func (l *sendLedger) shutdown() {
 	l.mu.Lock()
+	l.closed = true
 	for _, e := range l.ents {
 		if e.cancel != nil {
 			e.cancel()

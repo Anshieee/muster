@@ -834,7 +834,9 @@ past your deadline and answers the receipt `unknown`; **do not resend it**, for
 the same reason as the module `unknown` above: the same text, from the same
 sender, to the same session, joins the first send and reaches the runtime only
 once. A runtime the service **could not reach at all** — nothing was written — is
-still a plain `504 unreachable`, and that one you may send again.
+still a `504 unreachable`, carrying `reason: "runtime-silent"` (the machine is
+up; that session's runtime is not taking the request), and that one you may send
+again.
 
 **The draft rule (#180): the service never clears or submits composer text it
 cannot prove is its own, unless you prove you saw it.** When no live record

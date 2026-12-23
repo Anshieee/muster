@@ -90,6 +90,10 @@ func TestSend_ARuntimeThatCannotBeConnectedToIsStillRetryableUnreachable(t *test
 	if fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
 		t.Fatalf("err = %+v, want unreachable and retryable — nothing was written", fe)
 	}
+	if fe.Reason != fleet.ReasonRuntimeSilent {
+		t.Errorf("Reason = %q, want %q — the machine is up and the runtime behind the session is not taking the request",
+			fe.Reason, fleet.ReasonRuntimeSilent)
+	}
 	if errors.Is(err, fleet.ErrNoSuchSession) {
 		t.Fatalf("err = %v, want unreachable, not not_found", err)
 	}
@@ -187,5 +191,187 @@ func TestRecord_ARuntimeThatDoesNotAnswerIsStillRetryableUnreachable(t *testing.
 	}
 	if errors.Is(err, fleet.ErrNoSuchSession) {
 		t.Fatalf("err = %v, want unreachable, not not_found", err)
+	}
+}
+
+// muster #670 rework (2): a runtime that ANSWERED a refusal (here a 400) is the
+// runtime's own answer, carrying its words — never the "nothing was sent, retry"
+// row, which is for a post that never reached the wire. Before the reorder the
+// mayHaveSent check ran first and swallowed the refusal.
+func TestSend_ARefusalFromTheRuntimeIsNotReportedAsNothingSent(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k-670-refuse")
+	f.promptStatus = 400
+
+	_, err := d.Send(context.Background(), fleet.RequestFrom(ledgerCaller),
+		fleet.SessionRef{ID: ref.ID}, "hello", driver.SendOptions{Submit: true})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) {
+		t.Fatalf("err = %v (%T), want a *fleet.Error", err, err)
+	}
+	if fe.Kind != fleet.ErrorInvalid {
+		t.Fatalf("a 400 refusal: err = %+v, want the runtime's own refusal, not an unreachable", fe)
+	}
+	if strings.Contains(fe.Message, "nothing was sent") {
+		t.Fatalf("a 400 refusal must not be reported as nothing-was-sent: %q", fe.Message)
+	}
+	if got := len(f.promptsFor(ref.ID)); got != 1 {
+		t.Fatalf("the runtime received %d prompts, want 1: the request DID reach it", got)
+	}
+}
+
+// muster #670 rework (2): a 404 the runtime answered is not_found, not a retry,
+// however the POST looked. Judged before the nothing-sent row.
+func TestSend_A404FromTheRuntimeAnswersNotFoundNotRetry(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k-670-404")
+	f.promptStatus = 404
+
+	_, err := d.Send(context.Background(), fleet.RequestFrom(ledgerCaller),
+		fleet.SessionRef{ID: ref.ID}, "hello", driver.SendOptions{Submit: true})
+	if !errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Fatalf("a 404 from the runtime: err = %v, want ErrNoSuchSession", err)
+	}
+}
+
+// muster #670 rework (1): a settled entry (here an accepted send nobody waited
+// for) must be dropped when the session is forgotten. Before the fix, forget
+// skipped every settled entry, so a repeat of the same text about a session that
+// is gone was still answered from the stale entry instead of not_found.
+func TestSend_ASessionForgottenAfterASendIsNotAnsweredFromTheStaleEntry(t *testing.T) {
+	f := newFakeServer(t)
+	f.promptHold = make(chan struct{})
+	d := newTestDriver(t, f)
+	d.sendBound = 2 * time.Second
+	ref := createOne(t, d, "/work/x", "k-670-forget")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	type res struct {
+		rec fleet.DeliveryReceipt
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		rec, err := d.Send(ctx, fleet.RequestFrom(ledgerCaller), fleet.SessionRef{ID: ref.ID},
+			"the same words", driver.SendOptions{Submit: true})
+		done <- res{rec, err}
+	}()
+	waitFor(t, "the prompt to reach the runtime", func() bool { return len(f.promptsFor(ref.ID)) >= 1 })
+	cancel()
+	if r := <-done; r.rec.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("the first send: Outcome = %q (%v), want unknown", r.rec.Outcome, r.err)
+	}
+
+	// The runtime now answers 204 with nobody waiting: the entry settles and is
+	// KEPT, so a repeat would be answered from it — until the session is forgotten.
+	close(f.promptHold)
+	waitFor(t, "the accepted send to settle", func() bool {
+		d.sends.mu.Lock()
+		defer d.sends.mu.Unlock()
+		for _, e := range d.sends.ents {
+			if e.id == ref.ID && e.settled {
+				return true
+			}
+		}
+		return false
+	})
+
+	d.forgetSeen(ref.ID)
+
+	rec, err := d.Send(context.Background(), fleet.RequestFrom(ledgerCaller),
+		fleet.SessionRef{ID: ref.ID}, "the same words", driver.SendOptions{Submit: true})
+	if !errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Fatalf("a repeat after the session was forgotten: err = %v, rec = %+v, want ErrNoSuchSession (the stale entry must be gone)", err, rec)
+	}
+	if got := len(f.promptsFor(ref.ID)); got != 1 {
+		t.Fatalf("the runtime received %d prompts, want 1: a forgotten id must not post again", got)
+	}
+}
+
+// muster #670 rework (3): once the ledger is shut down a send is refused
+// outright — nothing was sent, plain retryable, no new post. This is the guard
+// that keeps a send arriving mid-shutdown from outliving the sweep.
+func TestSend_AfterShutdownASendIsRefusedWithoutPosting(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k-670-shut")
+	d.sends.shutdown()
+
+	_, err := d.Send(context.Background(), fleet.RequestFrom(ledgerCaller),
+		fleet.SessionRef{ID: ref.ID}, "hello", driver.SendOptions{Submit: true})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) {
+		t.Fatalf("err = %v (%T), want a *fleet.Error", err, err)
+	}
+	if fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
+		t.Fatalf("after shutdown: err = %+v, want a plain retryable unreachable", fe)
+	}
+	if fe.Reason != "" {
+		t.Errorf("Reason = %q, want empty: the service is stopping, not the runtime silent", fe.Reason)
+	}
+	if got := len(f.promptsFor(ref.ID)); got != 0 {
+		t.Fatalf("the runtime received %d prompts, want 0: a send after shutdown must not post", got)
+	}
+}
+
+// muster #673 rework (4): a read that meets a driver that has been shut down is
+// a plain retryable unreachable — the session is still there after a restart —
+// even when the emptied record made the read answer ErrNoSuchSession. Before the
+// reorder, goneSince returned ErrNoSuchSession first, so a read after shutdown
+// wrongly claimed the session was gone.
+func TestRecord_AShutDownDriverAnswersRetryableUnreachableNotNotFound(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	if err := d.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	err := d.goneSince("ses_gone", fleet.ErrNoSuchSession)
+	var fe *fleet.Error
+	if !errors.As(err, &fe) {
+		t.Fatalf("err = %v (%T), want a *fleet.Error", err, err)
+	}
+	if fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
+		t.Fatalf("after shutdown: err = %+v, want a plain retryable unreachable", fe)
+	}
+	if errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Fatalf("err = %v, want unreachable, not not_found: the session is still there after a restart", err)
+	}
+
+	// The same ErrNoSuchSession for an id this driver never saw, with no shutdown,
+	// is still not_found: the ordinary gone case (#673 Done-when (2)).
+	d2 := newTestDriver(t, f)
+	if err := d2.goneSince("ses_never", fleet.ErrNoSuchSession); !errors.Is(err, fleet.ErrNoSuchSession) {
+		t.Fatalf("an id this driver never saw: err = %v, want ErrNoSuchSession", err)
+	}
+}
+
+// muster #670 rework (5): the "nothing was sent" answer names the RUNTIME as the
+// silent part (retryable, but about the runtime, not the machine), and drops the
+// reason only when the caller hung up — because that says nothing about the
+// runtime. The underlying cause is kept in the message.
+func TestNothingSentError_NamesTheRuntimeSilentUnlessTheCallerHungUp(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+
+	waited, cancelWaited := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelWaited()
+	fe := d.nothingSentError(waited, "ses_x", errors.New("connection refused"))
+	if fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
+		t.Fatalf("err = %+v, want unreachable and retryable", fe)
+	}
+	if fe.Reason != fleet.ReasonRuntimeSilent {
+		t.Errorf("Reason = %q, want %q — the runtime behind the session did not take the request",
+			fe.Reason, fleet.ReasonRuntimeSilent)
+	}
+	if !strings.Contains(fe.Message, "connection refused") {
+		t.Errorf("Message = %q, want the underlying cause kept", fe.Message)
+	}
+
+	hung, cancelHung := context.WithCancel(context.Background())
+	cancelHung()
+	if fe2 := d.nothingSentError(hung, "ses_x", nil); fe2.Reason != "" {
+		t.Errorf("Reason = %q, want empty — the caller hung up, which says nothing about the runtime", fe2.Reason)
 	}
 }

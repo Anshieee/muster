@@ -1091,17 +1091,20 @@ func (d *Driver) Shutdown() error {
 	}
 	d.seen = make(map[string]knownSession)
 	d.mu.Unlock()
-	// Before the servers are paused: no sweep may be listing or removing
-	// directories while they are being stopped (muster #419).
-	d.stopDirSweep()
-	d.stopIdleSweep()   // muster #421: a park in progress finishes first
-	d.stopMemorySweep() // muster #534: and so does a stop for memory
-	d.wedgeWG.Wait()    // muster #513: and so does a replacement in progress
-	// muster #670: a detached send holds a request slot on a server about to be
-	// paused; cancel it and wait for it, so none outlives the driver.
+	// muster #670: cancel the detached sends FIRST. A send holds a request slot on
+	// a server about to be paused and its post goroutine can hold the session's
+	// lifecycle lock; a sweep or a replacement step that waits on either would
+	// otherwise block Shutdown for up to the full sendPostBound (muster #670
+	// rework). Cancelling here also makes a send that arrives mid-shutdown refuse.
 	if d.sends != nil {
 		d.sends.shutdown()
 	}
+	// Before the servers are paused: no sweep may be listing or removing
+	// directories while they are being stopped (muster #419).
+	d.stopDirSweep()
+	d.stopIdleSweep()      // muster #421: a park in progress finishes first
+	d.stopMemorySweep()    // muster #534: and so does a stop for memory
+	d.wedgeWG.Wait()       // muster #513: and so does a replacement in progress
 	d.stopCatalogRefresh() // muster #496: and so does the start-up read, with the server it may have started
 	d.endSubscriptions()
 	if d.grantCancel != nil {

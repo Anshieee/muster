@@ -1636,8 +1636,11 @@ landed starts its own turn — three attempts, three turns, one intended message
 So such a send is answered `200 { "outcome": "unknown" }` (the receipt's own
 rule, api.md §3.2) and a repeat of the same text from the same sender joins the
 first send rather than reaching the runtime again. A runtime that **cannot be
-connected to at all** — nothing was written — is still the plain `unreachable`
-here: the caller's remedy really is to try again.
+connected to at all** — nothing was written — is still `unreachable` (504,
+`retryable: true`) here: nothing reached the runtime, so the caller's remedy
+really is to try again, and it carries the same `reason: "runtime-silent"` as
+above (the machine is up; that session's runtime is not taking the request),
+absent only when the caller hung up.
 
 A create that fails before the runtime ever runs is answered the same way
 (muster #479): there was no port or credential to be had, the sandbox's command

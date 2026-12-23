@@ -56,11 +56,23 @@ type fakeServer struct {
 	promptHold chan struct{}
 	// promptStatus, when set, makes prompt_async answer that status instead of 204.
 	promptStatus int
+	// promptDrop, when true, makes prompt_async record the prompt and then close the
+	// connection without answering — a runtime that read the message and vanished
+	// (muster #670, T9).
+	promptDrop bool
 	// getHoldOnce, when non-nil, makes the FIRST GET /session/{id} wait until it is
 	// closed before answering; later reads pass through. It is how a session read is
 	// stalled while a close of the same session runs (muster #673).
 	getHoldOnce chan struct{}
 	getHeld     bool
+	// getHoldAll, when non-nil, makes EVERY GET /session/{id} wait until it is
+	// closed before answering, so a test can fill the runtime's request slots and
+	// have the next read wait for a place (muster #673, R3).
+	getHoldAll chan struct{}
+	// messagesStall, when non-nil, makes GET /session/{id}/message write its headers
+	// and then wait until it is closed before the body — a runtime that answered and
+	// stalled the body, not one that never answered at all (muster #673, R4).
+	messagesStall chan struct{}
 	// createStatus, when set, makes POST /session answer that status with a body
 	// that names a directory and an address, as a runtime's own error text can
 	// (muster #477).
@@ -388,10 +400,20 @@ func (f *fakeServer) handleGet(w http.ResponseWriter, r *http.Request) {
 	if hold != nil && first {
 		f.getHeld = true
 	}
+	holdAll := f.getHoldAll
 	f.mu.Unlock()
 	if hold != nil && first {
 		select {
 		case <-hold:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if holdAll != nil {
+		// Every read waits here until the gate is closed: a test holds all of the
+		// runtime's request slots, so the next read waits for a place (muster #673, R3).
+		select {
+		case <-holdAll:
 		case <-r.Context().Done():
 			return
 		}
@@ -574,10 +596,23 @@ func (f *fakeServer) handlePromptAsync(w http.ResponseWriter, r *http.Request) {
 	if ok {
 		f.prompts = append(f.prompts, decodePrompt(id, raw))
 	}
-	status, hold := f.promptStatus, f.promptHold
+	status, hold, drop := f.promptStatus, f.promptHold, f.promptDrop
 	f.mu.Unlock()
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	// Recorded first, then dropped: the runtime read the message and vanished with
+	// the connection, so the driver cannot tell whether it was stored (muster #670,
+	// T9).
+	if drop {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	// Recorded first, then held: the runtime read the message and is not answering
@@ -673,6 +708,7 @@ func (f *fakeServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	down := f.messagesDown
 	hold := f.messagesHold
+	stall := f.messagesStall
 	f.messagesInflight++
 	if f.messagesInflight > f.messagesPeak {
 		f.messagesPeak = f.messagesInflight
@@ -683,6 +719,20 @@ func (f *fakeServer) handleMessages(w http.ResponseWriter, r *http.Request) {
 		f.messagesInflight--
 		f.mu.Unlock()
 	}()
+	if stall != nil {
+		// Headers first, then the body waits: the runtime answered and stalled, not
+		// one that never answered at all (muster #673, R4).
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-stall:
+		case <-r.Context().Done():
+			return
+		}
+	}
 	if hold != nil {
 		select {
 		case <-hold:

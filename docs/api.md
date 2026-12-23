@@ -1991,9 +1991,10 @@ message. So the service holds the send itself, outlives your deadline, and
 answers the receipt `unknown` (`delivery.route: "module"`) rather than a 504. A
 repeat of the same text, from the same sender to the same session, joins the
 first send instead of reaching the runtime again — the same rule as any module
-`unknown` above. Only a runtime the service **could not reach at all**, where
-nothing was written, is still `unreachable` here; that caller's remedy really is
-to send again.
+`unknown` above. A runtime the service **could not reach at all**, where
+nothing was written, is still `unreachable` (504, `retryable: true`) here,
+carrying `reason: "runtime-silent"`; that caller's remedy really is to send
+again.
 
 **Two refusals worth recognising by their `reason` (#180):**
 
