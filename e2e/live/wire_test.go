@@ -134,8 +134,12 @@ func TestWireRuntimes(t *testing.T) {
 				Runtime: "claude-code",
 				Status:  fleet.RuntimeAvailable,
 				Capabilities: fleet.DriverCapabilities{
-					Sandbox: &fleet.SandboxSupport{Mechanism: "macos-sandbox-exec"},
-					Source:  fleet.CapabilitiesObserved,
+					Sandbox: &fleet.SandboxSupport{
+						Mechanism:    "macos-sandbox-exec",
+						Network:      []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed},
+						PackageCache: []fleet.PackageCacheMode{fleet.PackageCachePrivate},
+					},
+					Source: fleet.CapabilitiesObserved,
 				},
 				Credentials: []fleet.RuntimeCredential{{
 					Provider: "openai",
@@ -173,6 +177,14 @@ func TestWireRuntimes(t *testing.T) {
 	if got.Items[0].Capabilities.Sandbox.Mechanism != "macos-sandbox-exec" {
 		t.Errorf("sandbox = %+v", got.Items[0].Capabilities.Sandbox)
 	}
+	sb := got.Items[0].Capabilities.Sandbox
+	if !got.Items[0].Capabilities.SupportsNetwork(kit.SandboxNetworkOpen) ||
+		!got.Items[0].Capabilities.SupportsNetwork(kit.SandboxNetworkClosed) {
+		t.Errorf("sandbox network = %v", sb.Network)
+	}
+	if !got.Items[0].Capabilities.SupportsPackageCache(kit.PackageCachePrivate) {
+		t.Errorf("sandbox packageCache = %v (a list decoded as an object would fail here)", sb.PackageCache)
+	}
 	if got.Items[1].Capabilities.SandboxUnavailable != "seatbelt denies sandbox-exec" {
 		t.Errorf("sandboxUnavailable = %q (an object here would fail to decode)",
 			got.Items[1].Capabilities.SandboxUnavailable)
@@ -186,6 +198,153 @@ func TestWireRuntimes(t *testing.T) {
 	}
 	if cred[0].Account == nil || cred[0].Account.Email != "person@example.com" {
 		t.Errorf("credential account = %+v (a bare string copy would fail to decode)", cred[0].Account)
+	}
+}
+
+// TestWireRuntimePostureAndSandboxPolicy checks the two fields #643 reads a
+// runtime row for: `posture` (what it can enforce) and `sandboxPolicy` (the
+// operator's rules as they reach it, each with an `appliesTo` object).
+func TestWireRuntimePostureAndSandboxPolicy(t *testing.T) {
+	coll, err := fleet.NewCollection(
+		[]fleet.RuntimeInfo{{
+			Machine: "self",
+			Runtime: "claude-code",
+			Status:  fleet.RuntimeAvailable,
+			Capabilities: fleet.DriverCapabilities{
+				Sandbox: &fleet.SandboxSupport{Mechanism: "macos-sandbox-exec"},
+				Source:  fleet.CapabilitiesObserved,
+			},
+			Posture: &fleet.PostureSupport{
+				Unattended:          true,
+				Files:               true,
+				Network:             []fleet.SandboxNetwork{fleet.SandboxNetworkOpen, fleet.SandboxNetworkClosed},
+				IsolatedEnvironment: true,
+				PackageCache:        []fleet.PackageCacheMode{fleet.PackageCachePrivate},
+				PackageManagers:     []fleet.PackageManager{"npm"},
+			},
+			SandboxPolicy: []fleet.RuntimeSandboxPolicy{
+				{
+					Mode:      "required",
+					Network:   fleet.SandboxNetworkClosed,
+					AppliesTo: &fleet.RuntimePolicyScope{Agents: []string{"claude-code"}, Markers: []string{"m1"}},
+					ReadPaths: []fleet.AbsolutePath{"/w"},
+					WritePaths: []fleet.AbsolutePath{
+						"/w",
+					},
+					Enforceable: true,
+				},
+				{Mode: "default", Network: fleet.SandboxNetworkOpen, Enforceable: false},
+			},
+		}},
+		[]fleet.SourceStatus{{Machine: "self", Status: fleet.SourceOK}},
+	)
+	if err != nil {
+		t.Fatalf("NewCollection: %v", err)
+	}
+
+	var got kit.Runtimes
+	wireDecode(t, wireJSON(t, coll), &got)
+	if len(got.Items) != 1 {
+		t.Fatalf("items = %+v", got.Items)
+	}
+	row := got.Items[0]
+	if row.Posture == nil {
+		t.Fatalf("posture is nil (an omitted object would read as unknown)")
+	}
+	if !row.Posture.Unattended || !row.Posture.Files || !row.Posture.IsolatedEnvironment {
+		t.Errorf("posture = %+v", row.Posture)
+	}
+	if len(row.Posture.Network) != 2 || row.Posture.PackageCache[0] != "private" {
+		t.Errorf("posture network/cache = %v/%v", row.Posture.Network, row.Posture.PackageCache)
+	}
+	if !row.Posture.UnattendedEnforceable() {
+		t.Errorf("UnattendedEnforceable() = false on an unattended posture")
+	}
+	if len(row.SandboxPolicy) != 2 {
+		t.Fatalf("sandboxPolicy = %+v", row.SandboxPolicy)
+	}
+	req := row.SandboxPolicy[0]
+	if !req.SandboxRequired() || req.Mode != "required" || !req.Enforceable {
+		t.Errorf("rule[0] = %+v", req)
+	}
+	if req.AppliesTo == nil || len(req.AppliesTo.Agents) != 1 || len(req.AppliesTo.Markers) != 1 {
+		t.Errorf("rule[0] appliesTo = %+v (an object decoded as a list would fail here)", req.AppliesTo)
+	}
+	if len(req.WritePaths) != 1 || req.WritePaths[0] != "/w" || req.Network != "closed" {
+		t.Errorf("rule[0] paths/network = %v/%q", req.WritePaths, req.Network)
+	}
+	// A scoped rule does not reach a plain create, so it is not the N-skip rule.
+	if kit.UnscopedSandboxPolicy(row.SandboxPolicy) != nil {
+		t.Errorf("a scoped rule was read as reaching every create")
+	}
+	// An unscoped required rule is the one that turns an N session's negatives
+	// into skips.
+	unscoped := []kit.RuntimeSandboxPolicy{{Mode: "required", Network: "closed", Enforceable: false}}
+	if p := kit.UnscopedSandboxPolicy(unscoped); p == nil || p.Mode != "required" {
+		t.Errorf("an unscoped required rule was not found: %+v", p)
+	}
+}
+
+// TestWireSessionSandboxAndEnvironment checks the two reads a sandbox case
+// makes about a RUNNING session: `state.sandbox` (the profile actually in force)
+// and `environment.names` (variable NAMES, never values).
+func TestWireSessionSandboxAndEnvironment(t *testing.T) {
+	sess := fleet.Session{
+		SessionRef: fleet.SessionRef{Machine: "self", ID: "s1"},
+		Runtime:    "claude-code",
+		State: fleet.SessionState{
+			Status:     fleet.StatusWorking,
+			Confidence: fleet.ConfidenceObserved,
+			Sandbox: &fleet.SandboxState{
+				Mechanism:  "macos-sandbox-exec",
+				Denies:     []fleet.SandboxDeny{fleet.SandboxDenyFiles, fleet.SandboxDenyUnixSockets},
+				Network:    fleet.SandboxNetworkClosed,
+				ReadPaths:  []fleet.AbsolutePath{"/w"},
+				WritePaths: []fleet.AbsolutePath{"/w"},
+				PackageCache: &fleet.SandboxPackageCacheState{
+					Mode: fleet.PackageCachePrivate, Path: "/c", Managers: []fleet.PackageManager{"npm"},
+				},
+			},
+		},
+	}
+	var got kit.Session
+	wireDecode(t, wireJSON(t, sess), &got)
+	if got.State.Sandbox == nil {
+		t.Fatalf("state.sandbox is nil (an absent object would read as unconfined)")
+	}
+	if got.State.Sandbox.Mechanism != "macos-sandbox-exec" || got.State.Sandbox.Network != kit.SandboxNetworkClosed {
+		t.Errorf("sandbox = %+v", got.State.Sandbox)
+	}
+	if !got.State.Sandbox.DeniesClass(kit.SandboxDenyFiles) {
+		t.Errorf("denies = %v", got.State.Sandbox.Denies)
+	}
+	if got.State.Sandbox.PackageCache == nil || got.State.Sandbox.PackageCache.Mode != kit.PackageCachePrivate {
+		t.Errorf("packageCache = %+v", got.State.Sandbox.PackageCache)
+	}
+
+	env := fleet.SessionEnvironment{
+		Known:        true,
+		Shell:        "/bin/zsh",
+		Login:        true,
+		Interactive:  false,
+		Names:        []string{"PATH", "MUSTER_PACKAGE_CACHE"},
+		Path:         []string{"/usr/bin", "/bin"},
+		ServiceNames: []string{"MUSTER_SESSION_ID"},
+		ServicePath:  []string{"/usr/bin"},
+	}
+	var gotEnv kit.Environment
+	wireDecode(t, wireJSON(t, env), &gotEnv)
+	if !gotEnv.Known || !gotEnv.HasName("MUSTER_PACKAGE_CACHE") {
+		t.Errorf("environment = %+v", gotEnv)
+	}
+	if gotEnv.HasName("MUSTER_ABSENT") {
+		t.Errorf("HasName found an unset variable")
+	}
+	if len(gotEnv.ServiceNames) != 1 || gotEnv.ServiceNames[0] != "MUSTER_SESSION_ID" {
+		t.Errorf("service names = %v", gotEnv.ServiceNames)
+	}
+	if len(gotEnv.Path) != 2 || gotEnv.Path[0] != "/usr/bin" {
+		t.Errorf("path = %v", gotEnv.Path)
 	}
 }
 
@@ -394,5 +553,17 @@ func TestWireErrorEnvelope(t *testing.T) {
 	}
 	if reason := kit.ErrorReason(raw); reason != "credential holds no send here" {
 		t.Errorf("reason = %q", reason)
+	}
+	// The machine-readable reason a sandbox refusal is judged by, not the prose.
+	refusal := fleet.ErrorEnvelope{Error: fleet.Error{
+		Kind:   fleet.ErrorUnsupported,
+		Reason: string(fleet.ReasonSandboxRequired),
+	}}
+	refusalRaw := wireJSON(t, refusal)
+	if code := kit.ErrorReasonCode(refusalRaw); code != string(fleet.ReasonSandboxRequired) {
+		t.Errorf("reason code = %q, want %q", code, fleet.ReasonSandboxRequired)
+	}
+	if kind := kit.ErrorKind(refusalRaw); kind != string(fleet.ErrorUnsupported) {
+		t.Errorf("refusal kind = %q, want %q", kind, fleet.ErrorUnsupported)
 	}
 }

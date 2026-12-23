@@ -48,6 +48,24 @@ func TestRemoveGuard(t *testing.T) {
 	}
 }
 
+// TestTeardownDirsKeysByMachineAndPath is the ship review's finding 3: the
+// canary root must be queued once per machine, not once per path. Two machines
+// that report the same home path must both get their root, or teardown leaves
+// the second machine's canary behind.
+func TestTeardownDirsKeysByMachineAndPath(t *testing.T) {
+	const root = "/home/user/.cache/muster-e2e/canary/20261223T000000Z-run"
+	var d TeardownDirs
+	if !d.Queue("machine-a", root) {
+		t.Fatal("the first machine's root was not queued")
+	}
+	if !d.Queue("machine-b", root) {
+		t.Fatal("the second machine's root was not queued: the set is keyed by path, not machine and path")
+	}
+	if d.Queue("machine-a", root) {
+		t.Error("the same machine and path was queued twice")
+	}
+}
+
 func TestHostLocal(t *testing.T) {
 	h := NewHost("machine-a", "")
 	if h.Remote() {

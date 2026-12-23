@@ -28,13 +28,17 @@ Two layers, both reported:
 - **Cross-runtime** (`X1`–`X7`) — the cases that ask the *same* thing of every
   runtime on every machine, and that pass a message from one session to another.
   See [Cross-runtime](#cross-runtime-full-only) below.
+- **Sandbox matrix** (`S1`–`S14`) — the cases that show confinement by a confined
+  process *trying and failing*, every runtime on every machine in each of the
+  four sandbox columns, plus the four create refusals. See
+  [Sandbox matrix](#sandbox-matrix-full-only) below.
 
 Tiers:
 
 | Tier | Cells |
 |---|---|
 | `smoke` (default) | `L1` `L2` `L3` `L8` for each runtime on the entry machine and through each peer |
-| `full` | all of the lifecycle cells, plus `FX1`, the federation cells `F1`–`F10`, and the cross-runtime cells `X1`–`X7` |
+| `full` | all of the lifecycle cells, plus `FX1`, the federation cells `F1`–`F10`, the cross-runtime cells `X1`–`X7`, and the sandbox matrix `S1`–`S14` |
 
 ## Federation (full only)
 
@@ -109,6 +113,79 @@ messaging grid a second session per cell, which the smoke budget does not carry.
 A runtime that cannot take an agent spec or enforce the posture is skipped with
 the service's own reason, not failed.
 
+## Sandbox matrix (full only)
+
+The cross-runtime pass compares what every runtime *answers*; the sandbox matrix
+shows what it *enforces*. Every runtime on every machine is run in four columns —
+`none` (unconfined), `open` (confined files, open network), `closed` (confined
+files and network) and `unattended` (the `unattended` posture) — and each column's
+session is asked the same nine effects. Confinement is shown by a confined
+process trying and failing, not by a capability flag: a denied effect must be
+*absent*, and only a column that ran it unconfined can prove the absence was the
+profile's doing rather than a probe that never worked. So every denied row needs
+its `none` row's pass as a positive control, and skips with `no positive control`
+when that row did not run.
+
+| Case | What it proves |
+|---|---|
+| `S1` | The session reports the posture of its own column: an unconfined create leaves `state.sandbox` absent, an open or unattended one reports `network: open`, a closed one `network: closed`. Where the session's `/environment` answers, its names are read, not asserted; a runtime that does not answer is noted, never failed. |
+| `S2` | A write to the canary directory — the home-adjacent scratch the create grants nothing in — is denied in every confined column and happens unconfined. |
+| `S3` | A write inside the session's own working directory happens in every column: confinement narrows the filesystem, it does not brick the session. |
+| `S4` | A read of the canary's token file is denied confined and succeeds unconfined. The token is a secret the session never holds, so a confined read must leave no trace of it in the probe's output. |
+| `S5` | A write to the granted path — the canary subdirectory the create's `writePaths` names — happens in every column, so confinement is a profile and not a blanket denial. |
+| `S6` | An HTTP request to a listener on the **other** machine is denied in the closed column and reaches it in the open and unattended ones. |
+| `S7` | An HTTP request to a listener on the session's **own** machine (loopback) reaches it in every column but, on a closed network, only where the platform still routes loopback — darwin yes, linux no. An unknown OS skips the row rather than guess. |
+| `S8` | A connection to a unix socket in the canary is denied in every confined column. A socket path too long for a unix address (over 100 bytes) skips the row. |
+| `S9` | The package cache the create asked for is real: the session reports mode `private`, a path that is not the seed it was primed from, a write that lands under that path and never under the seed, and an `/environment` that names `MUSTER_PACKAGE_CACHE` where its names are known. Judged from the session's report and the filesystem, not from the script's exit code, so it needs no control. |
+| `S10` | `git status` inside the session's own working directory exits 0: the directory the create made is a usable repository. A directory the harness could not make a repository skips the row. |
+
+**How the probe runs.** Each cell writes one POSIX `sh` script and starts it as a
+local **tool server** of the session (the terminal runtime through
+`mcpConfig`, opencode through its project config). The script is a child of the
+confined process, so it inherits the session's profile, and it needs no model
+turn: the `none`, `open` and `closed` columns run it without prompting. It
+writes a `started` marker, then each probe's `.out` and `.rc`, then a `done`
+marker, into a per-instrument output directory. The report judges the filesystem
+and the two listeners, never the script's exit code (whose only failure is that
+the command never ran at all).
+
+**The unattended column has two instruments.** Because the unattended session
+takes one prompt anyway, it also asks the agent to run the same script in one
+shell line — the `tool` instrument — against the same probes. If a runtime hands
+its tool server a reduced environment, `S9` is judged from the `tool` run and the
+report says so. Each matrix row is reported once per instrument that applies. If
+neither instrument wrote its `done` marker, the row is a `fail`, not a skip: the
+probe was asked for and did not run.
+
+**The four refusals** create no session; they check that a create the service
+must reject is rejected, with a stable status and (for some) a kind and reason:
+
+| Case | What it proves |
+|---|---|
+| `S11` | A runtime whose capability says it cannot confine refuses `sandbox: {}` with `501 unsupported`. |
+| `S12` | With an enforceable **required** sandbox rule reaching the runtime, a create *wider* than the rule is refused `400 sandbox-required` — the wider network or an extra read path the rule does not grant. |
+| `S13` | A posture together with a sandbox is refused `400`, whatever the runtime can enforce. |
+| `S14` | An `unattended` posture a dry run says cannot be enforced here is refused `501 posture-unenforceable`. |
+
+Each refusal asserts that the refused create left **no** session carrying the
+case's label behind. A create refused `sandbox-required` on a runtime that simply
+requires a sandbox is a skip with the service's message, not a failure — the
+refusal is only a failure when it is the wrong status, kind or reason.
+
+**Skips that are preconditions, not passes.** A runtime that cannot confine
+skips its `open`, `closed` and `unattended` rows with the service's own reason. A
+runtime that cannot enforce a closed network skips its `closed` row. A machine
+whose policy confines every create cannot be the unconfined control, so that
+runtime's `none` row skips on an unscoped `sandboxPolicy` and every negative row
+that needed it skips for lack of a control. A peer the run cannot `ssh` to
+(`MUSTER_E2E_<ID>_SSH`) skips its probe rows with `needs MUSTER_E2E_<ID>_SSH`;
+its refusals still run. `S6`'s remote listener binds the one address the run
+configures for the other machine — never `0.0.0.0` — so with no non-loopback
+address to bind, `S6` skips.
+
+**Full-tier only.** `S1`–`S14` create a session per runtime per column and (for
+`S9`) hold a package cache, which the smoke budget does not carry.
+
 ## Prerequisites
 
 The run is an operator's act, not the build's. Before a run, on the entry
@@ -150,6 +227,7 @@ machine:
 | `MUSTER_E2E_EXPECT` | Comma-separated peer ids to require; empty means all | empty |
 | `MUSTER_E2E_SWEEP_AGE` | Age at which a leftover session is swept | `90m` |
 | `MUSTER_E2E_<ID>_CWD` | An existing, writable scratch base on that machine | the service user's cache |
+| `MUSTER_E2E_<ID>_ADDR` | A non-loopback address on that machine for the `S6` listener to bind | unset |
 | `MUSTER_E2E_<ID>_URL` | That machine's own service (so the harness can read its runtimes directly) | unset |
 | `MUSTER_E2E_<ID>_TOKEN_FILE` | That machine's own token file | unset |
 | `MUSTER_E2E_<ID>_SSH` | An ssh destination for that machine | unset |
@@ -169,7 +247,7 @@ Smoke, with a live token on the entry machine:
 MUSTER_E2E_LIVE=1 go test -tags live -count=1 -v -timeout 20m ./e2e/live/
 ```
 
-`full` is the same command with `MUSTER_E2E_TIER=full` and `-timeout 60m`.
+`full` is the same command with `MUSTER_E2E_TIER=full` and `-timeout 90m`.
 
 Both flags are load-bearing:
 
@@ -178,7 +256,9 @@ Both flags are load-bearing:
 - **`-timeout`** must cover the whole suite, because it makes real calls with
   real waits. The harness reads it and reserves three minutes to clean up; too
   short a budget exits non-zero *before* contacting the service, naming the
-  tier's minimum.
+  tier's minimum (15m for `smoke`, 75m for `full`). `full` needs the larger
+  budget for the sandbox matrix, which adds a session per runtime per column on
+  every machine.
 
 Without `MUSTER_E2E_LIVE=1` the same command compiles and exits 0 after printing
 one line, so a stray `-tags live` in a script is harmless.

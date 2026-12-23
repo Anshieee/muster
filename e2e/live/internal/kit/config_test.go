@@ -75,6 +75,7 @@ func TestLoadConfigReadsPerMachineKeys(t *testing.T) {
 		"MUSTER_E2E_MACHINE_A_CWD=/tmp/scratch",
 		"MUSTER_E2E_MACHINE_A_OS=darwin",
 		"MUSTER_E2E_MACHINE_A_TOKEN_FILE=/etc/tok",
+		"MUSTER_E2E_MACHINE_A_ADDR=10.0.0.1:9000",
 		"MUSTER_E2E_MODEL_CLAUDE_CODE=haiku",
 		"MUSTER_E2E_VERSION_MACHINE_A_CLAUDE_CODE=2.0",
 	}, cfgNow)
@@ -83,7 +84,8 @@ func TestLoadConfigReadsPerMachineKeys(t *testing.T) {
 	}
 	mc := cfg.Machine("machine-a")
 	if mc.URL != "http://10.0.0.1:8787" || mc.SSH != "user@10.0.0.1" ||
-		mc.CWD != "/tmp/scratch" || mc.OS != "darwin" || mc.TokenFile != "/etc/tok" {
+		mc.CWD != "/tmp/scratch" || mc.OS != "darwin" || mc.TokenFile != "/etc/tok" ||
+		mc.Addr != "10.0.0.1:9000" {
 		t.Errorf("machine config = %+v", mc)
 	}
 	if m, ok := cfg.Model("claude-code"); !ok || m != "haiku" {
@@ -113,6 +115,47 @@ func TestLoadConfigDoesNotReadEntryKeysAsMachines(t *testing.T) {
 	}
 	if len(cfg.machines) != 0 {
 		t.Errorf("entry keys leaked into machines: %+v", cfg.machines)
+	}
+}
+
+func TestConfigSensitiveStringsCoversAddresses(t *testing.T) {
+	cfg, err := LoadConfig([]string{
+		"MUSTER_E2E_URL=http://entry.invalid:8787",
+		"MUSTER_E2E_TOKEN_FILE=/tok/entry",
+		"MUSTER_E2E_MACHINE_A_URL=http://10.0.0.1:8787",
+		"MUSTER_E2E_MACHINE_A_SSH=user@10.0.0.1",
+		"MUSTER_E2E_MACHINE_A_CWD=/scratch/a",
+		"MUSTER_E2E_MACHINE_A_TOKEN_FILE=/tok/a",
+		"MUSTER_E2E_MACHINE_A_ADDR=10.0.0.1:9000",
+		"MUSTER_E2E_MACHINE_B_URL=http://10.0.0.2:8787",
+		"MUSTER_E2E_MACHINE_B_ADDR=10.0.0.1:9000", // same as A: must appear once
+	}, cfgNow)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	secrets := cfg.SensitiveStrings()
+	seen := map[string]int{}
+	for _, s := range secrets {
+		seen[s]++
+	}
+	for _, want := range []string{
+		"http://entry.invalid:8787", "/tok/entry",
+		"http://10.0.0.1:8787", "user@10.0.0.1", "/scratch/a", "/tok/a",
+		"10.0.0.1:9000", "http://10.0.0.2:8787",
+	} {
+		if seen[want] == 0 {
+			t.Errorf("%q missing from %v", want, secrets)
+		}
+	}
+	if seen["10.0.0.1:9000"] != 1 {
+		t.Errorf("a repeated address was not de-duplicated: %v", secrets)
+	}
+	if _, ok := seen[""]; ok {
+		t.Errorf("an empty value reached the secrets: %v", secrets)
+	}
+	var nilCfg *Config
+	if nilCfg.SensitiveStrings() != nil {
+		t.Errorf("a nil config produced secrets")
 	}
 }
 

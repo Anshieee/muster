@@ -2958,9 +2958,14 @@ somebody's work. Without it the write gets the weaker guarantee of the id alone.
 opaque. But when it **accepts new input** for the session it clears `done` and announces
 `session.labels` with the resulting map, like any other label change. "Accepts" is the outcome set
 `submitted`, `queued`, `delivered` and `deferred` (below): a refusal, a stall, an `unknown` or an
-`ended` accepted nothing and leaves `done` in place — new input means new work. A send relayed to a
-peer is cleared by the machine that owns the session, never by the relay; a driver-internal send (a
-title sync, finishing a stranded delivery, remote control) is not caller input and clears nothing.
+`ended` accepted nothing and leaves `done` in place — new input means new work. A held send is
+accepted input twice over: when the service takes the text (`deferred`) and again when the hold is
+released with an accepted outcome (`submitted`, `queued` or `delivered`) — releasing it clears `done`
+exactly as the original input did (muster #683). A hold that ends `refused`, `expired`, `cancelled`,
+`ended` or `unknown` delivered nothing and leaves the label where it was. The clear event carries the
+session's `startedAt` when the record knows it, as every other `session.labels` does. A send relayed
+to a peer is cleared by the machine that owns the session, never by the relay; a driver-internal send
+(a title sync, finishing a stranded delivery, remote control) is not caller input and clears nothing.
 The client-side half of the contract — when a sweep may act on `done` — is session-abstraction.md
 §2.1.
 
@@ -3282,8 +3287,10 @@ is bound to the composer as it is now (`submit: false`, `resumeIfStranded`,
 `delivered` or `deferred` means the service took the caller's text as new work, so it clears `done`
 on that session and announces `session.labels` with the resulting map (the labels route above;
 session-abstraction.md §2.1). `refused`, `stalled`, `unknown` and `ended` accepted nothing and leave
-the label where it was. A send relayed to a peer is cleared on the machine that owns the session,
-never by the relay.
+the label where it was. **The release of a held send is accepted input too** (muster #683): a hold
+that ends as `submitted`, `queued` or `delivered` clears `done` the same way and announces
+`session.labels`, while one that ends `refused`, `expired`, `cancelled`, `unknown` or `ended` leaves
+it. A send relayed to a peer is cleared on the machine that owns the session, never by the relay.
 
 Each session has **one FIFO queue**, and a send to a session with an open hold
 goes behind it even when the session could take it now. The service releases the

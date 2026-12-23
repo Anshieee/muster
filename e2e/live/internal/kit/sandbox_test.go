@@ -138,4 +138,35 @@ func TestPostureByName(t *testing.T) {
 	if body["network"] != "closed" {
 		t.Errorf("confined posture network = %v, want closed", body["network"])
 	}
+	// #643's two `files: {}` forms, and the rule that every posture names its
+	// network so a machine policy cannot change what a dry-run lowered.
+	if len(Postures) != 5 {
+		t.Errorf("Postures has %d entries, want 5", len(Postures))
+	}
+	for _, name := range []string{PostureUnattended, PostureConfined, PostureOpen, PostureConfinedOpen, PostureConfinedClosed} {
+		b, ok := PostureByName(name)
+		if !ok {
+			t.Errorf("PostureByName(%q) not found", name)
+			continue
+		}
+		if b["attendance"] != "unattended" {
+			t.Errorf("%s attendance = %v", name, b["attendance"])
+		}
+		if _, files := b["files"]; files && b["network"] == nil {
+			t.Errorf("%s confines files but names no network", name)
+		}
+	}
+	open, _ := PostureByName(PostureConfinedOpen)
+	if _, ok := open["files"]; !ok || open["network"] != "open" {
+		t.Errorf("confined-open = %v, want files:{} and network open", open)
+	}
+	closed, _ := PostureByName(PostureConfinedClosed)
+	if _, ok := closed["files"]; !ok || closed["network"] != "closed" {
+		t.Errorf("confined-closed = %v, want files:{} and network closed", closed)
+	}
+	if _, named := PostureByName(PostureUnattended); !named {
+		t.Error("the unattended posture was lost")
+	} else if b, _ := PostureByName(PostureUnattended); b["network"] != nil {
+		t.Errorf("unattended posture names a network: %v", b)
+	}
 }

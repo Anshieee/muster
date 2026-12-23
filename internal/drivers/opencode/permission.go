@@ -126,6 +126,20 @@ import (
 // relative to the session directory.
 var permissionConfigRel = filepath.Join("xdg", "config", "opencode", "opencode.json")
 
+// runtimeDataRel is the 2.x runtime's own data directory, relative to a session's
+// directory: the environment points XDG_DATA_HOME at <dir>/xdg/data (env_unix.go,
+// scopedEnv) and the runtime appends its own name.
+var runtimeDataRel = filepath.Join("xdg", "data", "opencode")
+
+// runtimeOutputSubdirs are the directories under runtimeDataRel where the 2.x
+// runtime saves a tool result too large to show inline and reads it back itself
+// (muster #725). A read of a saved result names a path outside the session's
+// working directory, so the catch-all ask #709 writes would park the session on
+// its own output; these two are allowed after it. They are the only part of the
+// data directory that is: the directory itself also holds the session's
+// credentials and its conversation database, which stay behind the ask.
+var runtimeOutputSubdirs = []string{"shell", "tool-output"}
+
 // pureFlag keeps the USER's plugins out of a pre-approved session: a plugin
 // loaded from the user's own package list would run with every tool already
 // approved. It does NOT keep a project's own plugins out on the 1.x line (muster
@@ -275,8 +289,9 @@ func withReadRoots(roots ...string) configOption {
 // withOutsideAskDefault makes a session that is not pre-approved carry its own ask
 // for a path outside the working directory (muster #709). The 2.x line has no such
 // default, so without this an unapproved session would write outside its directory
-// without asking. The rule is written ahead of the read roots so the last-match-wins
-// order lets a named read root still be allowed.
+// without asking. The catch-all ask is written ahead of the surrounding narrowings
+// — the runtime's own tool-output directories (muster #725) and any named read root
+// (muster #509) — so the last-match-wins order lets each still be allowed.
 func withOutsideAskDefault() configOption {
 	return func(c *configExtras) { c.outsideAskDefault = true }
 }
@@ -291,7 +306,8 @@ func withOutsideAskDefault() configOption {
 // A session that is not pre-approved writes no tool posture, but it DOES carry an
 // `external_directory` entry: the 2.x line has no default ask for a write outside
 // the working directory (muster #709), so the caller asks for a catch-all ask with
-// withOutsideAskDefault, ahead of any read root it names (muster #509). The 1.x
+// withOutsideAskDefault, followed by an allow for the runtime's own tool-output
+// directories (muster #725) and then any read root it names (muster #509). The 1.x
 // line has its own default ask, so nothing is written for it and the file is what
 // it always was, which a test pins. The operator's agents (operatoragents.go,
 // muster #396) go under `agent`, a key nothing else here writes; none configured
@@ -342,14 +358,32 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 		// its working directory, and parks on the ask. On the 2.x line that ask is
 		// not the runtime's own default — there is none (muster #709) — so the
 		// catch-all ask is written first and the runtime's last-match-wins order lets
-		// the rules after it narrow it. A definition's knowledge home is one such
-		// narrowing: it is named by the caller as somewhere the agent reads, so it is
-		// allowed in advance. On the 1.x line with no outsideAskDefault the catch-all
-		// is not written and the runtime's own default ask stays in force; only a
-		// read root, if any, narrows it.
+		// the rules after it narrow it. Two narrowings come before a read root:
+		// the runtime's own tool-output directories, which it reads back itself and
+		// would otherwise park on (muster #725, below), and a definition's knowledge
+		// home, named by the caller as somewhere the agent reads (muster #509). On
+		// the 1.x line with no outsideAskDefault the catch-all is not written and the
+		// runtime's own default ask stays in force; only a read root, if any, narrows
+		// it.
 		rules := externalDirectoryRules{}
 		if extras.outsideAskDefault {
 			rules = append(rules, externalDirectoryRule{pattern: "*", action: "ask"})
+			// muster #725: the runtime reads a tool result too large to show inline
+			// back from its own data directory, and a read of it names a path outside
+			// the working directory, so the catch-all ask above parks an ordinary
+			// session on its own output. Allow exactly the two directories it saves
+			// to and NOT the data directory itself: the session's credentials and its
+			// conversation database live there and stay behind the ask. A root with a
+			// glob metacharacter is left out, the same as a read root below.
+			for _, sub := range runtimeOutputSubdirs {
+				root := filepath.Join(dir, runtimeDataRel, sub)
+				if root == "" || root == string(filepath.Separator) || strings.ContainsAny(root, "*?") {
+					continue
+				}
+				rules = append(rules, externalDirectoryRule{
+					pattern: strings.TrimRight(root, string(filepath.Separator)) + "/*", action: "allow",
+				})
+			}
 		}
 		for _, root := range extras.readRoots {
 			if root == "" || root == string(filepath.Separator) || strings.ContainsAny(root, "*?") {

@@ -211,21 +211,28 @@ func (ls *labelStore) merge(runtime fleet.RuntimeId, id string, startedAt *fleet
 	return fleet.CopyLabels(next), nil
 }
 
-// clear deletes one key from a session's record, returning the resulting map
-// and whether anything changed. It is the one-lock form of a merge with a nil
-// value, for the service's own clear-on-input (muster #609): a key the record
-// does not carry is left alone, and nothing is written or announced. A record
-// that is not found changes nothing either — there is no label to clear.
-func (ls *labelStore) clear(runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp, key string) (map[string]string, bool) {
+// clear deletes one key from a session's record, returning the resulting map,
+// the record's own start time and whether anything changed. It is the one-lock
+// form of a merge with a nil value, for the service's own clear-on-input
+// (muster #609): a key the record does not carry is left alone, and nothing is
+// written or announced. A record that is not found changes nothing either —
+// there is no label to clear.
+//
+// The start time comes back from here (muster #683) because a record whose only
+// label was the one cleared is DELETED: after that there is no record to read
+// the start time from, and the clear event has to carry it so a subscriber can
+// still tell a recycled id apart. It is nil when the record never knew one.
+func (ls *labelStore) clear(runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp, key string) (map[string]string, *fleet.Timestamp, bool) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	k, r := ls.findLocked(runtime, id, startedAt)
 	if r == nil {
-		return map[string]string{}, false
+		return map[string]string{}, nil, false
 	}
 	if _, ok := r.Labels[key]; !ok {
-		return fleet.CopyLabels(r.Labels), false
+		return fleet.CopyLabels(r.Labels), r.StartedAt, false
 	}
+	recordedAt := r.StartedAt
 	next := fleet.CopyLabels(r.Labels)
 	delete(next, key)
 	switch {
@@ -236,7 +243,7 @@ func (ls *labelStore) clear(runtime fleet.RuntimeId, id string, startedAt *fleet
 		r.UpdatedAt = time.Now()
 	}
 	ls.saveLocked()
-	return next, true
+	return next, recordedAt, true
 }
 
 // labelled is one stored record, copied out for a caller that must not hold
