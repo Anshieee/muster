@@ -1514,11 +1514,16 @@ GET /v1/machines/{machine}/input-audit?session=&sha256=&since=&until=&principal=
 → 200 {records[], truncated?, coveredFrom, durable}
 ```
 
-One record per `input` call that reached a driver (muster #330): `id`, `at`,
+One record per `input` call that reached a driver (muster #330), and one per
+create that carried a `prompt` (muster #743, written under the id of the session
+it made): `id`, `at`,
 `principal`, `machine`, `session`, `sha256` and `bytes` of the delivered text
 (never the text), `humanRelay`, `route`, `direction`, `outcome`, and, when the
 caller named the person it acted for, `person` or `personDropped` (§5, *Acting
-person*). It exists so a
+person*). A create's `outcome` is its initial prompt's own `promptDelivery`; its
+`route` and `direction` are the create's; and a proof it carries names `verb`
+`create` and targets the request's `Idempotency-Key`, not a session, because the
+session has no id yet (§3.3). It exists so a
 client can show that a prompt in a session was, or was not, sent by an agent
 principal: the engine's transcript marks every user turn alike, and the sender
 controls any label in the text.
@@ -1530,7 +1535,7 @@ controls any label in the text.
 - `via` names the path that made the call a human relay — `proof`, `grant`,
   `list` or `peer` — and is empty when the call was labelled. `issuer` and
   `proofRefused` belong to a signed human proof (§3.3); both are absent
-  otherwise (muster #565, #566).
+  otherwise (muster #565, #566, #743).
 - `direction` is `local`, `relayed-out` or `relayed-in`. A relayed call is
   recorded on both ends; the machine it entered holds the original principal.
   `finished` (muster #589) marks the record of a stranded delivery the service
@@ -1539,7 +1544,12 @@ controls any label in the text.
 - A record is appended **before** the driver is asked to deliver and completed
   after. A call the process died in the middle of reads `outcome: "unknown"`; a
   driver failure after the attempt reads `error`. A request refused for its own
-  shape never reached a driver and leaves no record.
+  shape never reached a driver and leaves no record. **A create is the one
+  exception to "appended before": its record's session id exists only after the
+  driver returns, so it is written once, after, under the new session's id
+  (muster #743)** — a create whose prompt never reached a driver still writes it
+  only when the driver answered; a create refused for its own shape (a missing
+  `Idempotency-Key`, a prompt over the cap, an unresolvable runtime) leaves none.
 - `coveredFrom` is the earliest instant the record is complete for. An empty
   answer to a window that begins before it is **not** an absence proof. It moves
   forward with retention, with a record cap, and with any write the service
@@ -1715,6 +1725,22 @@ Idempotency-Key: <caller-supplied, required>
 rejected with `invalid`. The rationale is §10: a timed-out federated create
 that gets retried produces two agents writing to the same working directory,
 and the caller cannot detect it afterwards.
+
+**A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
+#743).** The header is read and judged exactly as it is on `input` — the same
+checks in the same order — with two values of the create's own. `verb` is
+`create`, not `input`, and the two never stand in for each other: a proof minted
+for an `input` is refused here (`verb-mismatch`, recorded as `proofRefused`), and
+one minted for a create is refused on an `input`. `target` is **this request's
+`Idempotency-Key`** — a create has no session id yet — so a proof whose `target`
+is a session id never matches; `bodyHash` covers the exact `prompt` bytes. A
+valid proof makes the prompt the user's own turn and writes the input-audit
+record above (`via: "proof"`, `person`, `issuer`); a missing or invalid proof
+**never fails the create** — the prompt is delivered exactly as it is without
+one, and only the record differs (`proofRefused: <code>`). Across a relay the
+header is forwarded unchanged and the machine that will own the session judges
+it against its own trust list and its own id, as for `input`. A replay of a
+spent `Idempotency-Key` writes no second record and spends no second proof.
 
 **A replay whose recorded session has since ended is `409`, not the ordinary
 `201` (muster #234).** Before this, a same-key-same-body replay answered
@@ -4540,7 +4566,7 @@ the only one, which is why the list has no `since=`.
   id, ts, nonce, and the values (empty when absent) of `Fleet-On-Behalf-Of`,
   `Fleet-Human-Relay`, `Fleet-Remote-Control`, `Fleet-Acting-Person`,
   `Fleet-Acting-Issuer`, and then, **only when the request carries one**, the value
-  of `Fleet-Human-Proof` (#565) as a further line. An absent proof adds no line, so
+  of `Fleet-Human-Proof` (#565, #743) as a further line. An absent proof adds no line, so
   a request without one is signed exactly as before the header existed. A verifier MUST refuse, with `401 unauthorized` and
   without performing the request: a ts more than 60 s from its own clock in
   either direction; a nonce already used by that sender within the window (a

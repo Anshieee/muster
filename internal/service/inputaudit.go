@@ -93,6 +93,22 @@ const (
 	inputOutcomeError = "error"
 )
 
+// createPromptOutcome is the delivery outcome recorded for a create's initial
+// prompt (muster #743). A create's prompt is delivered asynchronously — the
+// driver answers 201 as soon as the session exists, while the prompt reaches a
+// composer later (see fleet.PromptDelivery) — so at the moment the record is
+// written the receipt is usually still pending. It reads the same vocabulary an
+// input's outcome does.
+func createPromptOutcome(sess fleet.Session) string {
+	if sess.PromptDelivery == nil {
+		return inputOutcomeUnknown
+	}
+	if sess.PromptDelivery.Outcome == nil {
+		return inputOutcomePending
+	}
+	return string(*sess.PromptDelivery.Outcome)
+}
+
 // InputRecord is one audited /input call.
 //
 // Nothing here is taken from the caller's say-so except the text hash and the
@@ -447,6 +463,52 @@ func (a *inputAuditStore) finish(id, outcome string) {
 	}
 	r.Outcome = outcome
 	a.appendLocked(*r, false, a.now())
+}
+
+// createRecordID is the deterministic input-audit id for a create's prompt
+// (muster #743): the machine that made the create and its Idempotency-Key,
+// hashed. It is deterministic so a replay of the same create folds to one
+// record — unlike begin's epoch+sequence id, which is fresh every call — and its
+// "create-" prefix keeps it from ever colliding with an input's id.
+func createRecordID(machine fleet.MachineId, key string) string {
+	sum := sha256.Sum256([]byte(string(machine) + "\x00" + key))
+	return "create-" + hex.EncodeToString(sum[:])
+}
+
+// hasRecord reports whether this store already holds a record with id. A create
+// asks this before it judges a proof, so a replay spends no second proof.
+func (a *inputAuditStore) hasRecord(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.byID[id]
+	return ok
+}
+
+// recordOnce writes a create's prompt record under a caller-chosen id and
+// reports whether it wrote anything (false when the id is already present).
+//
+// The id is derived from the create's own identity (see createRecordID), so this
+// is the Idempotency-Key dedupe for the audit stream: a replay must not write a
+// second record. The write is synced for the same reason begin's is — a record
+// that exists only in the page cache is not a record of a session that already
+// exists. at is when the service accepted the call, so the record's time is the
+// call's, not the moment its idempotency was resolved.
+func (a *inputAuditStore) recordOnce(id string, rec InputRecord, at time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, ok := a.byID[id]; ok {
+		return false
+	}
+	now := a.now()
+	if at.IsZero() {
+		at = now
+	}
+	rec.ID = id
+	rec.At = at.UTC()
+	a.adoptLocked(rec)
+	a.appendLocked(rec, true, now)
+	a.pruneLocked(now)
+	return true
 }
 
 // appendLocked writes one record line. A failure is logged and moves

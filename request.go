@@ -57,6 +57,20 @@ type Request struct {
 	// reaches that resolution is for the remote driver to carry it. Empty means
 	// the call goes out exactly as it would have before this field existed.
 	RuntimeHint RuntimeId
+
+	// HumanProof is a signed human proof the caller carried for this operation
+	// (muster #743; ADR 565), the value of the Fleet-Human-Proof header. It is
+	// set for a create whose initial prompt must be judged as the user's own
+	// turn, exactly as that header already is on an input, and it travels
+	// unchanged to the machine that owns the session: that machine, not this
+	// one, checks it against its own key list and its own audience.
+	//
+	// It is caller-side context, not a fact about the target, which is why it
+	// is here and not in SessionSpec: SessionSpec is the model of the session
+	// being created, and a proof names nothing about that session — it vouches
+	// for the CALLER. Empty means the call carries no proof, which is every
+	// call made before this field existed.
+	HumanProof string
 }
 
 // Expectation is the caller's own observation of the target, supplied so a

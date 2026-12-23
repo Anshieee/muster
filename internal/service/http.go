@@ -1455,6 +1455,29 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			return
 		}
 
+		// muster #743: a create's initial prompt carries a human proof exactly
+		// as an input does, judged with the same checks in the same order and
+		// before any driver is resolved. Its target is the request's own
+		// Idempotency-Key — a session has no id yet — and the proof only decides
+		// whether the audit record reads as the user's own turn; it never fails
+		// the create.
+		//
+		// The record's id is derived from the machine and the key, so it is
+		// deterministic: a replay of the same create finds the record already
+		// present and judges no proof, spending none. Nothing is written until
+		// the create has succeeded, which is where the record's session id comes
+		// from.
+		auditID := ""
+		var createProof proofDecision
+		var auditAt time.Time
+		if body.Prompt != "" {
+			auditID = createRecordID(machine, key)
+			auditAt = time.Now()
+			if !svc.inputAudit.hasRecord(auditID) {
+				createProof = svc.humanProofForCreate(r, string(machine), key, body.Prompt)
+			}
+		}
+
 		if ferr := rejectOverLength("prompt", body.Prompt, machine, svc.MaxInputBytes()); ferr != nil {
 			writeError(w, ferr)
 			return
@@ -1728,12 +1751,19 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
 
+		// muster #743: a proof for this create's prompt is forwarded unchanged
+		// when the session is another machine's — this machine does not judge
+		// it, the owner does. Empty on every create that carried none.
+		req := requestFrom(r)
+		if createProof.Forward {
+			req.HumanProof = createProof.Header
+		}
 		// muster #450: the phases a slow create can be explained by. `create` is
 		// the driver's whole Create — starting the runtime, or the round trip to
 		// the peer that does — and a driver notes the steps inside it under the
 		// same context (tmux: `terminal`, which is NESTED inside `create`).
 		createStart := time.Now()
-		sess, err := d.Create(ctx, requestFrom(r), key, spec)
+		sess, err := d.Create(ctx, req, key, spec)
 		driver.NotePhase(r.Context(), "create", createStart)
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
@@ -1790,6 +1820,25 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			if added {
 				svc.publishLabels(svc.Self(), sess)
 			}
+		}
+		// muster #743: a create that carried a prompt is written to the input
+		// audit exactly as an input is, under the deterministic id derived above
+		// so a replay writes no second record. A relayed create records here that
+		// it forwarded the call; the machine that OWNS the session records there
+		// what it concluded about the proof (as with an input, both machines
+		// write their own log).
+		if auditID != "" {
+			rec := InputRecord{
+				Principal:  svc.auditPrincipal(r),
+				Machine:    machine,
+				Session:    sess.ID,
+				SHA256:     textSHA256(body.Prompt),
+				Bytes:      len(body.Prompt),
+				HumanRelay: createProof.Valid,
+				Direction:  svc.directionOf(r, machine),
+				Outcome:    createPromptOutcome(sess),
+			}.withActing(actingOf(r)).withProof(createProof)
+			svc.inputAudit.recordOnce(auditID, rec, auditAt)
 		}
 		writeJSON(w, http.StatusCreated, sess)
 	}
