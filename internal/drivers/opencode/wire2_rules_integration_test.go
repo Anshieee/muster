@@ -822,6 +822,124 @@ func v2ReadPrompt(t *testing.T, path string) string {
 	return "TOOL:read " + string(raw)
 }
 
+// v2ListMessage is one entry of the /message list, decoded as far as reading a
+// tool call needs. The route returns newest-first entries, each with a `type`
+// (`user`, `assistant`, `idle`); a `user` entry carries the prompt `text`, and an
+// assistant entry's `content` holds text parts and tool-call parts.
+type v2ListMessage struct {
+	Type    string          `json:"type"`
+	Text    string          `json:"text"`
+	Content []v2ListContent `json:"content"`
+}
+
+// v2ListContent is one part of a v2ListMessage: a text part carries `text`; a
+// tool-call part carries `name` and a `state` whose `content` holds the result.
+// `state.error` is a RawMessage because the runtime writes it as `""` on success
+// but as an object ({"type":…,"message":…}) when the tool fails.
+type v2ListContent struct {
+	Type  string `json:"type"`
+	Text  string `json:"text"`
+	Name  string `json:"name"`
+	State struct {
+		Status  string          `json:"status"`
+		Error   json.RawMessage `json:"error"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"state"`
+}
+
+// v2StateClean reports whether a tool state's `error` field is absent or empty:
+// the runtime writes "" (or omits it) on success and an object on failure.
+func v2StateClean(e json.RawMessage) bool {
+	s := strings.TrimSpace(string(e))
+	return s == "" || s == "null" || s == `""`
+}
+
+// v2AddLines adds each non-empty trimmed line of s to seen.
+func v2AddLines(seen map[string]bool, s string) {
+	for _, ln := range strings.Split(s, "\n") {
+		if ln = strings.TrimSpace(ln); ln != "" {
+			seen[ln] = true
+		}
+	}
+}
+
+// v2AssertReadReturnedFreshContent fails unless a file-reading tool call made
+// AFTER the read prompt completed without error and returned at least one line
+// that is in no prompt and nowhere in the shell result. The list is newest-first,
+// so "after the prompt" is a smaller index than the read prompt's. The read tool
+// numbers every line it returns ("2000: 2000"), a shape no prompt and no shell
+// result carries, so such a line is exactly the read's own text.
+//
+// This is the check #725's grade asked for: a plain
+// strings.Contains(wholeList, "60000") is satisfied by the first prompt ("seq 1
+// 60000") and by the shell result, and stays satisfied even when the read is
+// pointed at a file that does not exist — that read completes with status
+// "error", which this rejects.
+func v2AssertReadReturnedFreshContent(t *testing.T, raw []byte) {
+	t.Helper()
+	var body struct {
+		Data []v2ListMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("the message list did not decode: %v\n%s", err, truncate(raw, 2000))
+	}
+	promptAt := -1
+	for i, m := range body.Data {
+		if m.Type == "user" && strings.HasPrefix(m.Text, "TOOL:read") {
+			promptAt = i
+			break
+		}
+	}
+	if promptAt < 0 {
+		t.Fatalf("the message list has no read prompt:\n%s", truncate(raw, 2000))
+	}
+	readOut, sawRead := "", false
+	for i := 0; i < promptAt; i++ {
+		for _, part := range body.Data[i].Content {
+			if part.Type != "tool" || part.Name != "read" {
+				continue
+			}
+			if part.State.Status != "completed" || !v2StateClean(part.State.Error) {
+				t.Fatalf("the read call after the read prompt did not complete cleanly: status=%q error=%s\n%s",
+					part.State.Status, part.State.Error, truncate(raw, 2000))
+			}
+			for _, c := range part.State.Content {
+				if c.Type == "text" {
+					readOut += c.Text
+				}
+			}
+			sawRead = true
+		}
+	}
+	if !sawRead {
+		t.Fatalf("no completed read call after the read prompt:\n%s", truncate(raw, 2000))
+	}
+	seen := map[string]bool{}
+	for _, m := range body.Data {
+		if m.Type == "user" {
+			v2AddLines(seen, m.Text)
+		}
+		for _, part := range m.Content {
+			if part.Type == "tool" && part.Name == "shell" {
+				for _, c := range part.State.Content {
+					if c.Type == "text" {
+						v2AddLines(seen, c.Text)
+					}
+				}
+			}
+		}
+	}
+	for _, ln := range strings.Split(readOut, "\n") {
+		if ln = strings.TrimSpace(ln); ln != "" && !seen[ln] {
+			return // a line only the read produced: the read really returned it
+		}
+	}
+	t.Fatalf("the read of the session's own saved output returned only text already in the session, so the read proved nothing:\n%s", truncate(raw, 3000))
+}
+
 // TestV2Wire_ASessionReadsItsOwnSavedOutputWithoutAsking is muster #725. An
 // ordinary (not pre-approved) 2.x session runs a command whose output is too large
 // to show inline; the runtime saves it under its own data directory and reads it
@@ -886,14 +1004,15 @@ func TestV2Wire_ASessionReadsItsOwnSavedOutputWithoutAsking(t *testing.T) {
 			t.Fatalf("the shell result was saved outside the runtime's own shell directory (%s), so the session config the driver wrote did not govern it", saved)
 		}
 
-		// The read of the session's OWN saved output must not park: it goes idle
-		// and the content comes back. A silent denial would also go idle, so the
-		// content check is what says the read actually ran.
+		// The read of the session's OWN saved output must not park: it goes idle,
+		// and the read tool's own result comes back. Checking the whole list for
+		// "60000" would prove nothing (that number is in the first prompt and in
+		// the shell result), so the check is on the read call itself: newer than
+		// the read prompt, completed with no error, and carrying a numbered line
+		// ("2000: 2000") that is in no prompt and nowhere in the shell result.
 		p.prompt(t, id, v2ReadPrompt(t, saved))
 		p.waitIdle(t, id, 90*time.Second)
-		if msgs := p.messages(t, id); !strings.Contains(string(msgs), "60000") {
-			t.Fatalf("the read of the session's own saved output returned no content; the session never read its saved output:\n%s", truncate(msgs, 3000))
-		}
+		v2AssertReadReturnedFreshContent(t, p.messages(t, id))
 
 		// The narrowing is only the runtime's own output: a write to another path
 		// outside the working directory still parks on the ask and does not happen.
