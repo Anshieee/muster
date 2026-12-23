@@ -36,12 +36,32 @@ poll loop no longer carries a `context.WithTimeout`. It keeps polling for as
 long as the session exists, and stops only on one of three real events:
 
 - the prompt is delivered (unchanged from `7e19a6a`);
-- the driver's own pre-write guard refuses it outright (unchanged);
+- the driver's own pre-write guard refuses it for a cause waiting cannot fix
+  (amended by #711 — see below);
 - the session itself is confirmed **gone** — absent from this driver's own
   enumeration, or present with its process already exited (tmux's own `dead`
   flag) — over `sessionGoneConfirmations` (2) consecutive polls, so a single
   listing race (already a documented, transient shape elsewhere in this file)
   is not mistaken for a closed session.
+
+**Amendment (#711): a pre-write refusal is a stop only when waiting cannot
+fix it.** The original decision listed "the driver's own pre-write guard
+refuses it outright" as terminal without qualification. That is wrong when
+the refusal's cause is one this same loop already waits out: `Send` reads the
+screen and refuses before writing anything when it is not ready to receive
+input — a startup dialog on screen, no composer painted yet, other text in the
+composer — and that screen can change between `settleNewSession`'s own
+readiness read and `Send`'s. Measured on #661: the prompt was refused with the
+selection-menu reason, the create record said `refused`, and when the dialog
+was answered the session went idle with nothing in it. So `deliverInitialPrompt`
+now re-reads readiness after a refusal and, when the cause is one of those
+three wait classes (`fleet.WaitingPrompt`, `fleet.WaitingStarting`,
+`fleet.WaitingUnsentInput`), records the prompt **pending** with that reason
+and returns to the poll loop instead of resolving it. A refusal for any other
+cause — the session gone, the target never there, a transport fault — stays
+terminal exactly as before, and `unknown` keeps its single retry unchanged.
+The check is on readiness's machine-readable class, never on the refusal's
+prose.
 
 "The session's own lifetime" was the implementer's own suggestion in the
 issue, and it fits this driver exactly: it already knows how to tell a live

@@ -6899,7 +6899,19 @@ func (d *Driver) settleNewSession(req fleet.Request, ref fleet.SessionRef, spec 
 			}
 		case check.ready:
 			if spec.Prompt != "" {
-				d.deliverInitialPrompt(ctx, req, ref, spec.Prompt)
+				if resolved, wait := d.deliverInitialPrompt(ctx, req, ref, spec.Prompt); !resolved {
+					// #711: the screen changed under the delivery — Send
+					// refused before writing anything, and the cause is one
+					// this loop already waits out (a dialog drawn after this
+					// very readiness read, a composer that has not painted,
+					// other text in it). deliverInitialPrompt has already
+					// recorded the reason as pending; carry it as
+					// lastEvidence so the next poll does not write it again,
+					// and fall through to the sleep and poll again. `break`
+					// leaves the switch, not the loop.
+					lastEvidence = wait.reason
+					break
+				}
 			}
 			return
 		default:
@@ -7002,7 +7014,7 @@ func (d *Driver) settleNewSession(req fleet.Request, ref fleet.SessionRef, spec 
 // caller who is not subscribed and never will be — an operator asking
 // afterwards "did this happen, how often" — which is exactly the shape #9
 // describes wanting and not having.
-func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, ref fleet.SessionRef, prompt string) {
+func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, ref fleet.SessionRef, prompt string) (resolved bool, wait readinessCheck) {
 	// #368: `auto`, so a lane that is live right now carries the launch prompt
 	// and the terminal does only when it is not (see "Which path carries the
 	// first attempt" above). LiveLaneOnly stays false on purpose (#257): a lane
@@ -7014,7 +7026,30 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		// resolved as unknown, not refused — nothing declined this delivery,
 		// the attempt itself failed.
 		d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown, err.Error())
-		return
+		return true, readinessCheck{}
+	}
+	if receipt.Outcome == fleet.OutcomeRefused {
+		// #711: Send refuses the prompt before writing anything when the
+		// screen is not ready to receive it — a startup dialog, no composer
+		// painted yet, other text already in the composer. That refusal is
+		// not a decision about the prompt: it is the very not-ready state
+		// promptReadiness already reports, observed a few milliseconds later,
+		// because the screen can change between settleNewSession's own
+		// readiness read and Send's. Re-read readiness and, when the cause is
+		// one this loop already waits out, leave the prompt PENDING with that
+		// reason and let the poll loop deliver it once the session is ready,
+		// rather than recording a refusal that was really "not yet".
+		//
+		// The refusal's prose is never matched: readiness is the
+		// machine-readable source, and re-reading it covers a refusal from
+		// either delivery path (the terminal and the live lane both go
+		// through Send). A refusal for any OTHER cause — the session gone,
+		// the target never there, a transport fault — is not waitable, falls
+		// through below, and is recorded final exactly as before.
+		if w := d.promptReadiness(ctx, ref.ID); w.checked && w.present && !w.ready && waitablePromptRefusal(w.waitingOn) {
+			d.notePromptPending(ref.ID, w.waitingOn, w.reason)
+			return false, w
+		}
 	}
 	if receipt.Outcome != fleet.OutcomeUnknown {
 		// Delivered and confirmed, or refused outright — not this call's
@@ -7026,7 +7061,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 			evidence = "the driver confirmed the agent received the create-time prompt"
 		}
 		d.notePromptDelivered(ref.ID, receipt.Outcome, evidence)
-		return
+		return true, readinessCheck{}
 	}
 
 	if module := receipt.ModuleOf(); module != "" {
@@ -7039,7 +7074,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		log.Printf("tmux: initial prompt written to delivery module %q's lane and not confirmed session=%s machine=%s",
 			module, ref.ID, d.machine)
 		d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown, receipt.Reason)
-		return
+		return true, readinessCheck{}
 	}
 
 	d.counters.incr(counterInitialPromptRetried)
@@ -7060,7 +7095,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		// than reporting it identically.
 		d.notePromptDelivered(ref.ID, fleet.OutcomeQueued,
 			"delivered on the second attempt; the first could not be confirmed in time")
-		return
+		return true, readinessCheck{}
 	}
 
 	// Still sitting there after the one retry the measured pattern earns it.
@@ -7088,6 +7123,29 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown,
 		"the create-time prompt could not be confirmed delivered after one retry. The first "+
 			"attempt answered unknown: "+receipt.Reason+" — and "+why)
+	return true, readinessCheck{}
+}
+
+// waitablePromptRefusal reports whether a pre-write refusal of the create-time
+// prompt is one settleNewSession's poll loop can wait out, rather than a final
+// answer to record and stop on (muster #711).
+//
+// Send refuses the prompt before writing anything when the screen is not ready
+// to receive it. Three of promptReadiness's not-ready classes are states this
+// loop already waits through — a dialog on screen (fleet.WaitingPrompt), no
+// composer painted yet (fleet.WaitingStarting), other text already in the
+// composer (fleet.WaitingUnsentInput) — so a refusal carrying one of them is
+// not a decision, it is the wait observed a few milliseconds later. Anything
+// else (a dead session, a target that is not there, a transport fault) is
+// terminal: no further waiting turns it into a delivery, and recording it
+// pending would leave the create record waiting on a state that never arrives.
+func waitablePromptRefusal(w fleet.WaitingReason) bool {
+	switch w {
+	case fleet.WaitingPrompt, fleet.WaitingStarting, fleet.WaitingUnsentInput:
+		return true
+	default:
+		return false
+	}
 }
 
 // consentableKinds maps each boot question a caller may consent to onto the
