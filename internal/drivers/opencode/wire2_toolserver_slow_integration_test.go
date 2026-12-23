@@ -103,7 +103,7 @@ func TestV2Wire_ASessionWithASlowToolServerSurvivesTheMoveFrom1x(t *testing.T) {
 func TestV2Wire_AToolServerThatNeverAnswersIsRefused(t *testing.T) {
 	bin := requireV2Probe(t)
 	defs, err := ParseOperatorToolServers(json.RawMessage(
-		`{"hungsrv":{"type":"local","command":["/bin/sh","-c","exec cat >/dev/null"]}}`))
+		`{"hungsrv":{"type":"local","command":["/bin/sh","-c","while read -r line; do :; done"]}}`))
 	if err != nil {
 		t.Fatalf("parsing the operator tool server: %v", err)
 	}
@@ -114,8 +114,9 @@ func TestV2Wire_AToolServerThatNeverAnswersIsRefused(t *testing.T) {
 	_, err = d.Create(context.Background(), testReq, "hung-tool-server", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())})
 	took := time.Since(started)
 	t.Logf("refused after %s: %v", took, err)
-	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "hungsrv") {
-		t.Fatalf("Create = %v, want an unsupported refusal naming hungsrv", err)
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "hungsrv") ||
+		!strings.Contains(err.Error(), "still reports it pending after waiting") {
+		t.Fatalf("Create = %v, want the time-out refusal naming hungsrv as pending", err)
 	}
 	if took >= defaultDeadlineMs*time.Millisecond {
 		t.Errorf("the refusal took %s, past the request's deadline", took)
