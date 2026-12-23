@@ -107,6 +107,11 @@ func TestAgentSpecCreate_ARuntimeThatCannotTranslateRefusesWithTheReason(t *test
 	if code != http.StatusNotImplemented || e.Kind != fleet.ErrorUnsupported || e.Reason != fleet.ReasonAgentSpecUnsupported || e.Retryable {
 		t.Fatalf("%d %s; want 501 unsupported, reason agent-spec-unsupported, not retryable", code, raw)
 	}
+	// muster #631: with a plugin named there is nothing to fall back to.
+	code, e, raw = specCreate(t, srv, "k-none-guarded", "none", specBody+`,"plugins":["guard"]}`)
+	if code != http.StatusNotImplemented || e.Kind != fleet.ErrorUnsupported || e.Reason != "" || strings.Contains(e.Message, "instead") {
+		t.Fatalf("%d %s; want 501 unsupported with no reason and no other way offered", code, raw)
+	}
 	if len(none.specs) != 0 {
 		t.Fatal("the driver was asked to create after the refusal")
 	}
@@ -373,10 +378,20 @@ func TestAgentSpecCreate_AnUndeclaredPartIsRefusedNamingIt(t *testing.T) {
 	for name, part := range parts {
 		i++
 		code, e, raw := specCreate(t, srv, "k-part-"+string(rune('a'+i)), "confined", specBody+`,`+part+`}`)
-		if code != http.StatusNotImplemented || e.Kind != fleet.ErrorUnsupported || e.Reason != fleet.ReasonAgentSpecUnsupported ||
-			!strings.Contains(e.Message, name) || e.Retryable {
-			t.Errorf("%s: %d %s; want 501 agent-spec-unsupported naming the part", name, code, raw)
+		// A plugin refused must not tell the client to go on without it.
+		reason, offered := fleet.ReasonAgentSpecUnsupported, true
+		if name == "agentSpec.plugins" {
+			reason, offered = "", false
 		}
+		if code != http.StatusNotImplemented || e.Kind != fleet.ErrorUnsupported || e.Reason != reason ||
+			!strings.Contains(e.Message, name) || strings.Contains(e.Message, "without it (#631)") != offered || e.Retryable {
+			t.Errorf("%s: %d %s; want 501 unsupported naming the part, reason %q", name, code, raw, reason)
+		}
+	}
+	// Another part refused, on a definition that also names a plugin: the same.
+	code, e, raw := specCreate(t, srv, "k-part-both", "confined", specBody+`,"commands":[{"name":"r","prompt":"p"}],"plugins":["guard"]}`)
+	if code != http.StatusNotImplemented || e.Reason != "" || strings.Contains(e.Message, "send the definition") {
+		t.Errorf("commands and a plugin: %d %s; want no reason", code, raw)
 	}
 	if len(conf.specs) != 0 {
 		t.Fatal("the driver was asked to create after the refusal")

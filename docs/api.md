@@ -650,13 +650,17 @@ answered, not that the peer cannot.
 
 **`supportsAgentSpec`** (#509) is declared the same way: `true` means the runtime translates a
 portable agent definition (`agentSpec`, create above), `false` means every create carrying one is `501`
-with `reason: "agent-spec-unsupported"`, and absent means not declared (an older peer, or one not
-reached). Both local runtimes declare `true` where they can (the terminal runtime needs a state
-directory and its default command builder; opencode not in shared mode).
+with `reason: "agent-spec-unsupported"` — except one whose definition names a plugin, which carries no
+reason (below) — and absent means not declared (an older peer, or one not reached). Both local runtimes
+declare `true` where they can (the terminal runtime needs a state directory and its default command
+builder; opencode not in shared mode).
 
 **`agentSpecParts`** (#631) says which of a definition's optional parts that runtime translates:
 `{"commands": bool, "mcpServers": bool, "plugins": bool}`. A create that uses a part declared `false`
-is `501` with `reason: "agent-spec-unsupported"`, naming the part, before anything is started.
+is `501` `unsupported`, naming the part, before anything is started. It carries
+`reason: "agent-spec-unsupported"` only when the definition names no plugin: **no refusal of a
+definition that names a plugin carries that reason**, whichever part or runtime refused it, and none
+advises leaving something out, because the session would then start without its plugin.
 **Absent means a build that predates the parts**, and such a build does not refuse a part: it ignores
 the field and starts the session without it. So send a part only where it is declared `true`.
 `opencode` (not in shared mode) declares `commands` and `mcpServers`, and `plugins` on the 1.x line; the
@@ -1652,7 +1656,8 @@ and model the person picks:
   the selector does not, and a server the selector gives a session is there whether or not it is named.
   At most 32 names (letters, digits, `-` and `_`, 1 to 64), none twice.
 - **`commands`** (#631) are `{"name": …, "prompt": …}`: text the agent follows when a message starts
-  with `/<name>`; the rest of the message is its argument. The name has the same shape as a server's.
+  with `/<name>`; the rest of the message is its argument. The name is 1 to 64 lower-case letters,
+  digits and hyphens, not starting or ending with a hyphen — not the shape of a server's or a plugin's.
   The prompts become one instruction file, never the runtime's own command configuration, so nothing in
   them is expanded or run. **`/<name>` is ordinary input on the opencode runtime**: the leading-slash
   refusal described elsewhere on this page is the terminal runtime's. At most 32 commands, 64 KiB each;
@@ -1664,7 +1669,9 @@ and model the person picks:
   (or a `bypass` `permissionMode`), the 2.x runtime line, a sandbox with a closed network, a file that
   cannot be read or that the session could replace, or a plugin that did not report it loaded. These
   refusals carry **no** `agent-spec-unsupported` reason: do not answer them by dropping the
-  definition. A relay to a peer declaring `plugins: false` is refused before anything is sent.
+  definition. A relay to a peer declaring `plugins: false` is refused before anything is sent; for a
+  definition that names a plugin the peer is asked for its capabilities on every create, not judged
+  from a cached answer. Naming a plugin needs no `send` grant: the operator chooses which plugins exist.
 - **`access`** is how much the session may do unattended: `ask` (the runtime's ordinary posture),
   `allow` (acts without asking, **unconfined**) or `sandboxed` (acts without asking, inside the
   operating-system sandbox). `allow` and `sandboxed` need `send` on top of `create`. They are lowered
@@ -1684,8 +1691,9 @@ and model the person picks:
 definition's `access` or the fields, not both). `isolateEnvironment` and `isolateConfiguration` go
 alongside. **A runtime that does not translate a definition answers `501` with
 `reason: "agent-spec-unsupported"`** — `capabilities.supportsAgentSpec` in `/v1/runtimes` says so before
-you ask: **fall back to `agent` by name** on a declared `false`, or on that reason. Absent is *not
-declared*, never "cannot". Across a peer, the definition travels untouched and the machine that runs
+you ask: **fall back to `agent` by name** on a declared `false`, or on that reason. **Not for a
+definition that names a plugin**: an agent started by name is started without it, so the refusal then
+carries no reason; tell the person instead. Absent is *not declared*, never "cannot". Across a peer, the definition travels untouched and the machine that runs
 the session applies its own policy; a peer that predates the field is never sent one. A `resume` does
 not carry the definition forward: send it again.
 

@@ -349,10 +349,20 @@ func TestAgentSpec_TheOptionalPartsAreDeclaredAbsentAndRefused(t *testing.T) {
 		def := fleet.AgentSpec{Name: "researcher"}
 		mutate(&def)
 		_, err := d.Create(context.Background(), testCaller, "k-"+name, fleet.SessionSpec{Name: "n", Cwd: "/work/x", AgentSpec: &def})
-		var fe *fleet.Error
-		if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != fleet.ReasonAgentSpecUnsupported || !strings.Contains(fe.Message, name) {
-			t.Errorf("%s: err = %v, want agent-spec-unsupported naming it", name, err)
+		reason := fleet.ReasonAgentSpecUnsupported
+		if name == "agentSpec.plugins" {
+			reason = "" // no falling back to a session without the plugin (muster #631)
 		}
+		var fe *fleet.Error
+		if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != reason || !strings.Contains(fe.Message, name) {
+			t.Errorf("%s: err = %v, want unsupported naming it, reason %q", name, err, reason)
+		}
+	}
+	// A driver that translates no definition at all says the same of a plugin.
+	err := (&Driver{}).checkAgentSpec(fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{Name: "r", Plugins: []string{"guard"}}})
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != "" || strings.Contains(fe.Message, "instead") {
+		t.Errorf("no definitions here: err = %v, want no reason and no other way offered", err)
 	}
 	if newSessionArgv(f) != nil {
 		t.Error("a refused create started a session")

@@ -23,9 +23,13 @@ server) stands.
    the runtime also opens the file's parent directory and is refused, so no plugin would
    load); listing the operator's file in the configuration (a failed load is silent).
 4. **Refuse rather than degrade.** A part a runtime does not declare
-   (`agentSpecParts`) is refused by the service, the peer relay and the driver. A plugin
-   refusal carries no `agent-spec-unsupported` reason, because the documented answer to
-   that reason is to start by agent name, which would run the session without its guard.
+   (`agentSpecParts`) is refused by the service, the peer relay and the driver. **No
+   refusal of a definition that names a plugin carries the `agent-spec-unsupported`
+   reason or advises leaving something out**, whichever part was refused: the documented
+   answer to that reason is to start by agent name, which would run the session without
+   its guard. This overrides the plan, which asked for the reason on an undeclared part.
+   For the same reason a relay asks the peer what it translates on every create that
+   names a plugin, instead of trusting a cached answer.
 5. **A definition that uses a part is stored as `definition-parts.json`**, so a build that
    predates the parts finds no definition and refuses the relaunch.
 
@@ -34,8 +38,9 @@ server) stands.
 - A guard plugin is not a boundary against the project the session works in (#692), nor
   against a session set on defeating it: its own directory holds the copy, the loader and
   the stored definition, and a session with a shell holds its server credential (#514).
-- Naming a plugin needs no grant beyond `create`. The operator lists only plugins every
-  caller may have. If that changes, it is one condition in `agentSpecNeedsSend`.
+- Naming a plugin needs no grant beyond `create` (ruled at review): the operator chooses
+  which plugins exist, and a caller can already leave one out. So the operator must not
+  list a plugin that approves permission requests by itself.
 - No plugins on the 2.x runtime line: its plugin interface is another one.
 
 ## A note for the next test

@@ -518,6 +518,8 @@ type DriverCapabilities struct {
 	// NOT DECLARED (an older peer, or one not reached), never "cannot", so a
 	// client falls back to `agent` by name only on a declared false and on an
 	// answer of `unsupported` with ReasonAgentSpecUnsupported, never on silence.
+	// A refusal of a definition that names a plugin carries no reason, so no such
+	// client drops the plugin (AgentSpec.UnsupportedRefusal).
 	// A create carrying an agentSpec to a runtime that has not declared true is
 	// refused `unsupported`.
 	SupportsAgentSpec *bool `json:"supportsAgentSpec,omitempty"`

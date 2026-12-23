@@ -242,3 +242,19 @@ func TestAgentSpecParts_Missing(t *testing.T) {
 		t.Fatalf("a definition with no parts misses nothing, got %v", got)
 	}
 }
+
+// muster #631: the reason on a refusal tells a client to start an agent by name,
+// which starts it without the definition's plugins. So a definition that names one
+// is refused with neither the reason nor the caller's advice.
+func TestAgentSpec_ARefusalOfADefinitionNamingAPluginCarriesNoReason(t *testing.T) {
+	const advice = "name an agent with `agent` instead"
+	plain := AgentSpec{Name: "r", McpServers: []string{"cards"}, Commands: []AgentCommand{{Name: "c", Prompt: "p"}}}
+	if reason, then := plain.UnsupportedRefusal(advice); reason != ReasonAgentSpecUnsupported || then != advice {
+		t.Errorf("no plugin: reason %q, then %q", reason, then)
+	}
+	guarded := plain
+	guarded.Plugins = []string{"guard"}
+	if reason, then := guarded.UnsupportedRefusal(advice); reason != "" || strings.Contains(then, "`agent`") || !strings.Contains(then, "plugin") {
+		t.Errorf("a plugin: reason %q, then %q", reason, then)
+	}
+}

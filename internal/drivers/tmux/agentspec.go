@@ -121,11 +121,11 @@ func (d *Driver) checkAgentSpec(spec fleet.SessionSpec) error {
 		if _, w := d.agentSpecRoot(); w != "" {
 			why = w
 		}
+		reason, then := a.UnsupportedRefusal("name an agent the CLI already knows with `agent` instead (#509)")
 		return &fleet.Error{
-			Kind:   fleet.ErrorUnsupported,
-			Reason: fleet.ReasonAgentSpecUnsupported,
-			Message: "create: this driver cannot translate an agentSpec (" + why + "); " +
-				"name an agent the CLI already knows with `agent` instead (#509)",
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  reason,
+			Message: "create: this driver cannot translate an agentSpec (" + why + "); " + then,
 			Machine: d.machine,
 		}
 	}
@@ -140,11 +140,11 @@ func (d *Driver) checkAgentSpec(spec fleet.SessionSpec) error {
 	}
 	// muster #631: this runtime translates none of the optional parts.
 	if missing := terminalAgentSpecParts().Missing(*a); len(missing) > 0 {
+		reason, then := a.UnsupportedRefusal("send the definition without it (#631)")
 		return &fleet.Error{
-			Kind:   fleet.ErrorUnsupported,
-			Reason: fleet.ReasonAgentSpecUnsupported,
-			Message: "create: this driver does not translate " + strings.Join(missing, ", ") +
-				"; send the definition without it (#631)",
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  reason,
+			Message: "create: this driver does not translate " + strings.Join(missing, ", ") + "; " + then,
 			Machine: d.machine,
 		}
 	}
@@ -173,7 +173,8 @@ func (d *Driver) prepareAgentSpec(spec fleet.SessionSpec, name string, built *fl
 	def := *spec.AgentSpec
 	root, why := d.agentSpecRoot()
 	if why != "" {
-		return nil, &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: fleet.ReasonAgentSpecUnsupported, Message: "create: " + why, Machine: d.machine}
+		reason, _ := def.UnsupportedRefusal("")
+		return nil, &fleet.Error{Kind: fleet.ErrorUnsupported, Reason: reason, Message: "create: " + why, Machine: d.machine}
 	}
 	var index []byte
 	if def.Knowledge != nil {

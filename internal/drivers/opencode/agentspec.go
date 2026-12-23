@@ -154,11 +154,11 @@ func (d *Driver) checkAgentSpec(spec fleet.SessionSpec) error {
 		return nil
 	}
 	if d.shared != nil {
+		reason, then := a.UnsupportedRefusal("name an agent the runtime already knows with `agent` instead (#509)")
 		return &fleet.Error{
-			Kind:   fleet.ErrorUnsupported,
-			Reason: fleet.ReasonAgentSpecUnsupported,
-			Message: "create: shared mode runs one runtime for every session, so a definition cannot be given to one of them; " +
-				"name an agent the runtime already knows with `agent` instead (#509)",
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  reason,
+			Message: "create: shared mode runs one runtime for every session, so a definition cannot be given to one of them; " + then,
 			Machine: d.machine,
 		}
 	}
@@ -170,11 +170,11 @@ func (d *Driver) checkAgentSpec(spec fleet.SessionSpec) error {
 	}
 	// muster #631: a part this driver does not declare is refused, never dropped.
 	if missing := d.agentSpecParts().Missing(*a); len(missing) > 0 {
+		reason, then := a.UnsupportedRefusal("send the definition without it (#631)")
 		return &fleet.Error{
-			Kind:   fleet.ErrorUnsupported,
-			Reason: fleet.ReasonAgentSpecUnsupported,
-			Message: "create: this driver does not translate " + strings.Join(missing, ", ") +
-				" here; send the definition without it (#631)",
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  reason,
+			Message: "create: this driver does not translate " + strings.Join(missing, ", ") + " here; " + then,
 			Machine: d.machine,
 		}
 	}

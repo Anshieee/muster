@@ -1191,8 +1191,10 @@ none.
   stored definition can drop the plugin's name before its next relaunch; a session with a shell holds
   its own server credential (#514) and can ask the runtime to reload. Where that matters, confine the
   session with a sandbox and do not give it what it must not touch.
-- List only plugins you would give to every caller who may create a session: naming one needs no grant
-  of its own.
+- **Do not list a plugin that approves permission requests by itself.** That would give any caller who
+  may `create` what `access: allow` needs the `send` grant for.
+- **Naming a plugin needs no `send` grant.** You choose which plugins exist, so list only ones every
+  caller who may create a session may have; a caller can always leave one out.
 - The service logs only how many plugins are configured, never a name or a path.
 
 ### A ChatGPT subscription for every opencode session

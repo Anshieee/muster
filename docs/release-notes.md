@@ -72,7 +72,9 @@ every entry sits under the release that actually carries it.
   `opencode` runtime). `agentSpec.mcpServers` requires servers the operator has configured;
   `agentSpec.commands` carries text the agent follows when a message starts with `/<name>`;
   `agentSpec.plugins` loads files the operator lists in the new `opencode.plugins` setting, or refuses
-  the session (1.x runtime line only). Read `capabilities.agentSpecParts` first: a build without it
+  the session (1.x runtime line only). No refusal of a definition that names a plugin carries the
+  `agent-spec-unsupported` reason: do not answer one by starting the agent by name, which would run it
+  without the plugin. Read `capabilities.agentSpecParts` first: a build without it
   ignores all three fields. A session created with any of them is stored so that an older build
   refuses to relaunch it rather than start it without them. See `docs/api.md` and `docs/install.md`.
 

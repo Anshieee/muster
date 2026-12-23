@@ -94,22 +94,23 @@ func (s *Service) applyAgentSpec(r *http.Request, machine fleet.MachineId, runti
 		return nil
 	}
 	if caps.SupportsAgentSpec == nil || !*caps.SupportsAgentSpec {
+		reason, then := spec.UnsupportedRefusal("name an agent it already knows with `agent` instead (#509)")
 		return &fleet.Error{
-			Kind:   fleet.ErrorUnsupported,
-			Reason: fleet.ReasonAgentSpecUnsupported,
-			Message: fmt.Sprintf("create: runtime %q cannot translate an agentSpec into its own form; "+
-				"name an agent it already knows with `agent` instead (#509)", string(runtime)),
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  reason,
+			Message: fmt.Sprintf("create: runtime %q cannot translate an agentSpec into its own form; %s", string(runtime), then),
 			Machine: machine,
 		}
 	}
 	// muster #631: each optional part is declared on its own, and one the runtime
 	// does not declare refuses the create rather than being dropped.
 	if missing := caps.AgentSpecParts.Missing(*spec); len(missing) > 0 {
+		reason, then := spec.UnsupportedRefusal("send the definition without it (#631)")
 		return &fleet.Error{
 			Kind:   fleet.ErrorUnsupported,
-			Reason: fleet.ReasonAgentSpecUnsupported,
-			Message: fmt.Sprintf("create: runtime %q does not translate %s here; send the definition without it (#631)",
-				string(runtime), strings.Join(missing, ", ")),
+			Reason: reason,
+			Message: fmt.Sprintf("create: runtime %q does not translate %s here; %s",
+				string(runtime), strings.Join(missing, ", "), then),
 			Machine: machine,
 		}
 	}

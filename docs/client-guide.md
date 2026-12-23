@@ -164,7 +164,9 @@ a permanently incapable one in your UI.
 **A client that keeps its own agent definitions reads one more: `supportsAgentSpec`** (#509). On a
 declared `true` send the definition with the create (`agentSpec`, docs/api.md) and write no agent file
 on the host; on a declared `false`, or on a `501` with `reason: "agent-spec-unsupported"`, fall back to
-naming an agent the runtime already has with `agent`. Absent is *not declared*: do not conclude the
+naming an agent the runtime already has with `agent`. **Never do that for a definition that names a
+plugin**: the agent would run without it. A refusal of such a definition carries no
+`agent-spec-unsupported` reason; show it to the person. Absent is *not declared*: do not conclude the
 runtime cannot, and do not send a definition to a peer you have not read it from.
 
 **Before sending a definition's `mcpServers`, `commands` or `plugins` (#631), read `agentSpecParts`**

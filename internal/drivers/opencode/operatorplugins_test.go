@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -286,8 +287,35 @@ func TestOperatorPlugins_A2xRuntimeDeclaresNoPluginsAndRefuses(t *testing.T) {
 	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "agentSpec.plugins") {
 		t.Fatalf("err = %v, want unsupported naming the part", err)
 	}
+	assertNoWayAroundThePlugin(t, err)
 	if entries, _ := os.ReadDir(root); len(entries) != 0 {
 		t.Errorf("a refused create left %v", entries)
+	}
+}
+
+// assertNoWayAroundThePlugin is that a refusal tells no client to start the
+// session without its plugin: no reason to fall back on, no advice to leave
+// something out.
+func assertNoWayAroundThePlugin(t *testing.T, err error) {
+	t.Helper()
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Reason != "" || strings.Contains(fe.Message, "instead") ||
+		strings.Contains(fe.Message, "send the definition") {
+		t.Errorf("err = %v, want no reason and no way around the plugin", err)
+	}
+}
+
+func TestOperatorPlugins_ASharedDriverRefusesAPluginWithNoWayAround(t *testing.T) {
+	d := bareDriver(OperatorToolServers{})
+	d.shared = &server{}
+	err := d.checkAgentSpec(fleet.SessionSpec{AgentSpec: guarded()})
+	if kindOfErr(err) != fleet.ErrorUnsupported {
+		t.Fatalf("err = %v, want unsupported", err)
+	}
+	assertNoWayAroundThePlugin(t, err)
+	var fe *fleet.Error
+	if err := d.checkAgentSpec(fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{Name: "r"}}); !errors.As(err, &fe) || fe.Reason != fleet.ReasonAgentSpecUnsupported {
+		t.Errorf("a definition with no plugin lost its reason: %v", err)
 	}
 }
 

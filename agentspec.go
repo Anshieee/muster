@@ -32,8 +32,29 @@ const (
 // ReasonAgentSpecUnsupported is the machine-readable reason on the `unsupported`
 // answer to a create carrying an agentSpec the runtime cannot translate
 // (DriverCapabilities.SupportsAgentSpec is not true). A client falls back to
-// `agent` by name on it.
+// `agent` by name on it, so no refusal of a definition that names a plugin carries
+// it (AgentSpec.UnsupportedRefusal).
 const ReasonAgentSpecUnsupported = "agent-spec-unsupported"
+
+// pluginRefusalAdvice replaces the advice of a refusal when the definition names a
+// plugin: nothing that leaves the plugin out is offered.
+const pluginRefusalAdvice = "nothing was started: a session is not started without a plugin its definition names (#631)"
+
+// UnsupportedRefusal is what a refusal to translate this definition, or a part of
+// it, ends with: the machine-readable reason, and what the message tells the caller
+// to do (advice, the sentence the refusing place would give).
+//
+// A definition that names a plugin gets neither (muster #631). The reason tells a
+// client to start an agent by name, and the advice to leave something out of the
+// definition; either would start the session without the guard it asked for. Every
+// place that refuses a definition goes through here, so that no new one can offer
+// that by accident.
+func (a AgentSpec) UnsupportedRefusal(advice string) (reason, message string) {
+	if len(a.Plugins) > 0 {
+		return "", pluginRefusalAdvice
+	}
+	return ReasonAgentSpecUnsupported, advice
+}
 
 // Bounds on an AgentSpec. They are honest limits rather than incidental ones: a
 // definition is rendered into files and a runtime's own configuration, so an
@@ -101,7 +122,8 @@ var agentPartNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // A driver that cannot do all of that refuses the create `unsupported` with
 // ReasonAgentSpecUnsupported — DriverCapabilities.SupportsAgentSpec says so in
 // advance — and never starts a session that follows less of the definition than
-// the client sent.
+// the client sent. The exception to the reason is a definition that names a
+// plugin (UnsupportedRefusal).
 //
 // # Commands, tool servers and plugins (muster #631)
 //
