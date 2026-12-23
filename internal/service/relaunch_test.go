@@ -1110,6 +1110,38 @@ func TestRelaunch_AFirstMomentRestartLeavesAWaitingEnvironmentSessionAlone(t *te
 	}
 }
 
+// A settling session already runs with its environment: the values being gone
+// after a restart does not matter to it.
+func TestRelaunch_ASettlingEnvironmentSessionIsResumedAfterARestart(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.create("s01", `"env":{"TOKEN":"secret"}`)
+	r.d.reset()
+	var dir string
+	var left *rlDriver
+	r.d.onStart = func(_ string, st *fleet.SessionState) {
+		*st = fleet.ObservedState(fleet.StatusStarting, "fake", nil)
+	}
+	r.d.stateRead = func(name string) {
+		if s := r.d.sessions[name]; dir == "" && s != nil && s.state.Status == fleet.StatusStarting {
+			dir, left = pictureOf(t, r)
+			s.state = idleState()
+		}
+	}
+	id := r.start(`{"env":{"s01":{"TOKEN":"secret"}}}`).ID
+	r.finish(id)
+	if dir == "" {
+		t.Fatal("the session was never settling")
+	}
+	for _, s := range left.sessions {
+		s.state = idleState()
+	}
+	r2 := bootRlRig(t, dir, left, r.clock, r.cwd, tokenCfg())
+	run := r2.finish(id)
+	if row := rowOf(t, run, "s01"); row.State != fleet.RelaunchRowResumed {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
 func TestRelaunch_EnvironmentValuesNeverReachTheDisk(t *testing.T) {
 	r := newRlRig(t, tokenCfg())
 	r.create("s01", `"env":{"TOKEN":"first-secret-value"}`)

@@ -4377,6 +4377,12 @@ session and says why:
   text and no held send (`working`, `unsent-input`, `prompt`, `input-pending`,
   `state-unread`). The close quotes the listed `startedAt`.
 
+**What these checks cannot see.** Work the agent left running in the
+background under an idle screen is not visible in the session's state, and is
+**lost with the close**. So is what a person is typing into an attached terminal
+between the last read and the close: the mark holds back calls to this service,
+not a keyboard. Leave such a session out with `exclude`.
+
 Under `when: "now"` a session that is busy is skipped; under `"at-idle"` it stays
 `waiting` until it passes or the run expires (`expired`). A rename during the run
 is followed (same start and conversation, in a complete listing); a different

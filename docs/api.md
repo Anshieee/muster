@@ -2773,7 +2773,9 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/runtimes/$RUNTIME/relaunch/rl_â
 Needs `close`, `create` and `send`. A session is closed only when it can be
 brought back and closing it loses nothing: idle or blocked on quota, no prompt, no
 unsent text, no held send, a conversation with something in it, and a launch this
-service can repeat. Every other row says why it was left alone. A session created
+service can repeat. Every other row says why it was left alone. **Background work
+under an idle screen cannot be seen and is lost with the close**; put such a
+session in `exclude`. A session created
 with its own environment needs `env` for it in the request; the values are held in
 memory only. The request fields, the run, the row states and reasons, the pacing
 and the restart rules are in [`docs/spec/api-http.md`](spec/api-http.md),
