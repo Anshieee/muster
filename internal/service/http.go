@@ -1734,18 +1734,14 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// the record reads as the user's own turn; it never fails the create.
 		//
 		// The claim is taken HERE, immediately before the driver is asked to do
-		// anything and after every cheap 400 above: claiming judges (so spends)
-		// the proof and writes a synced pending record — except a replay of a key
-		// whose exact create was already judged, which folds into that record —
-		// so neither may happen for a request this machine was always going to
-		// refuse. A session another machine owns is not judged here — the header
-		// is forwarded untouched and the OWNING machine checks it against its own
-		// id (finding 1's relay path); this machine records, on success, only
-		// that it relayed the call.
+		// anything and after every cheap 400 above: it judges (so spends) the
+		// proof and writes a synced pending record, neither of which may happen
+		// for a request this machine was always going to refuse. A session
+		// another machine owns is not judged here — the header is forwarded
+		// untouched and the OWNING machine checks it against its own id; this
+		// machine records, on success, only that it relayed the call.
 		//
-		// The record follows the DRIVER'S DELIVERY, not the key: a replay folds
-		// into the key's record, and a key whose memory lapsed (or that was
-		// reused for new text and started a new session) gets its own.
+		// The record follows the DRIVER'S DELIVERY, not the key (createaudit.go).
 		auditAt := time.Now()
 		ownClaim, haveClaim := createClaim{}, false
 		var relayRec InputRecord
@@ -1802,7 +1798,11 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			// an input would. A relayed create records nothing here — whether
 			// the peer delivered is the peer's to say, and it does.
 			if haveClaim {
-				svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, "", false)
+				// An ended session's replay is a refusal that handed nothing
+				// over; any other failure may have.
+				var fe *fleet.Error
+				ended := errors.As(err, &fe) && fe.Reason == fleet.ReasonReplayOfEndedSession
+				svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, "", ended)
 			}
 			writeDriverError(w, machine, deadline, err)
 			return

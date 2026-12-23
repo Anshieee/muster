@@ -1521,9 +1521,9 @@ it made): `id`, `at`,
 (never the text), `humanRelay`, `route`, `direction`, `outcome`, and, when the
 caller named the person it acted for, `person` or `personDropped` (§5, *Acting
 person*). A create's `outcome` is its initial prompt's own `promptDelivery` as
-the driver reported it at the `201`: `pending` on the terminal runtime (never
-revised when the prompt later settles) and `unknown` on `opencode` even when the
-prompt was delivered; its
+the driver reported it at the `201`: `pending` on the terminal runtime (not
+updated when the prompt later settles, and read as `unknown` after a restart) and
+`unknown` on `opencode` even when the prompt was delivered; its
 `route` and `direction` are the create's; and a proof it carries names `verb`
 `create` and targets the request's `Idempotency-Key`, not a session, because the
 session has no id yet (§3.3). It exists so a
@@ -1549,14 +1549,17 @@ controls any label in the text.
   driver failure after the attempt reads `error`. A request refused for its own
   shape never reached a driver and leaves no record. A create that carries a
   `prompt` follows the same two phases (muster #743): it is written before the
-  prompt is handed over, under the id derived from the request's
-  `Idempotency-Key` (a session has no id yet), and completed with the new
+  prompt is handed over (the key's first create under an id derived from the
+  request's `Idempotency-Key`, since a session has no id yet; a later one under
+  a fresh id), and completed with the new
   session's id and the initial prompt's `promptDelivery` as the driver reported
   it at the `201` — `pending` on the terminal runtime and `unknown` on
   `opencode`, the record not updated when the prompt later settles — so
   a create whose prompt never reached a driver still leaves a record (`error` if
-  the driver failed after the attempt, `unknown` if the process died), and a
-  replay of a spent key writes no new one. A create refused for its own shape (a
+  the driver failed after the attempt, `unknown` if the process died). A replay
+  of a spent key hands nothing over and leaves no new record; a replay by an
+  exact retry of a failed create completes that create's record with the session
+  and the outcome the replay reports (§3.3). A create refused for its own shape (a
   missing `Idempotency-Key`, a prompt over the cap, an unresolvable runtime)
   never reaches a driver and leaves none.
 - **A relayed create is thinner than a relayed `input`.** On the entry machine
@@ -1754,14 +1757,19 @@ record above (`via: "proof"`, `person`, `issuer`); a missing or invalid proof
 **never fails the create** — the prompt is delivered exactly as it is without
 one, and only the record differs (`proofRefused: <code>`). Across a relay the
 header is forwarded unchanged and the machine that will own the session judges
-it against its own trust list and its own id, as for `input`. A replay of a
-spent `Idempotency-Key` writes no second record and spends no second proof: the
-record is written before the prompt is handed to the driver, keyed by the
-`Idempotency-Key`, and completed with the new session's id and the initial
-prompt's `promptDelivery` as the driver reported it at the `201` (`pending` on
-the terminal runtime, `unknown` on `opencode`; not updated when the prompt later
-settles), so a create that fails after the
-handover still leaves an `error` record. A peer that verifies signed relays but
+it against its own trust list and its own id, as for `input`. The record is
+written before the prompt is handed to the driver and completed with the new
+session's id and the initial prompt's `promptDelivery` as the driver reported it
+at the `201` (`pending` on the terminal runtime, `unknown` on `opencode`; not
+updated when the prompt later settles), so a create that fails after the
+handover still leaves an `error` record. A replay of a spent `Idempotency-Key`
+hands nothing over and leaves no second record. An **exact retry** of the key's
+first create (same text, same proof header, no other create for the key since,
+nothing seen delivered) takes the first use's decision where the verifier would
+answer that the proof's id is spent; an expired header is still refused as
+expired. If such a retry is a replay, it completes the failed create's record
+with the session and outcome the replay reports. Both are forgotten at a restart
+of the service. A peer that verifies signed relays but
 predates #565 refuses a relayed create that carries the header (401, the header
 read as an unauthenticated assertion); a peer that has #565 but not #743 accepts
 it and ignores the header. The owning machine is the caller's to know, and the

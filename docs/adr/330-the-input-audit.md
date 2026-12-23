@@ -52,17 +52,21 @@ record of that finding.
 6. **Retention** is 14 days by default (`inputAuditRetentionDays`), capped at
    100000 records.
 7. **A create's initial prompt is recorded too (#743).** A create that carries a
-   `prompt` takes the same two phases as an `input`, under an id derived from the
-   request's `Idempotency-Key` — a session has no id yet — and completed with the
-   new session's id and the initial prompt's `promptDelivery` as the driver
-   reported it at the `201` (`pending` on the terminal runtime, `unknown` on
-   `opencode`; the record is not updated when the prompt later settles). The
-   record follows the delivery, not the key: a replay of a spent key (the driver
-   hands nothing over) adds nothing, while a key whose memory has lapsed and
-   started a new session gets its own record under a fresh id. A create's proof
-   is judged with `verb: "create"` and targets the `Idempotency-Key`; a retry
-   that carries the exact header already judged reuses that decision instead of
-   spending the single-use proof again. A relayed create is recorded on the
+   `prompt` takes the same two phases as an `input`, completed with the new
+   session's id and the initial prompt's `promptDelivery` as the driver reported
+   it at the `201` (`pending` on the terminal runtime, read as `unknown` after a
+   restart; `unknown` on `opencode`; the record is not updated when the prompt
+   later settles). A session has no id before the create, so the key's first
+   create is recorded under an id derived from the request's `Idempotency-Key`
+   and every later one under a fresh id. The record follows the delivery, not the
+   key: every create writes its own pending record before the driver runs, and it
+   is dropped only when the driver says it replayed the key and handed nothing
+   over. A create's proof is judged with `verb: "create"` and targets the
+   `Idempotency-Key`. Only an exact retry of the key's first create, while none
+   of its attempts is seen to deliver, may take that first decision in place of
+   "this proof's id is spent", and only such a retry, when replayed, completes
+   the first record with the session it did not learn. Both rest on memory the
+   service does not keep across a restart. A relayed create is recorded on the
    owning machine, and on the entry machine only once, on success: a relayed
    create the peer refused, and a key whose memory has lapsed on the peer, leave
    no entry-machine record — the limit of "both ends" on this path. The create

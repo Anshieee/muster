@@ -996,15 +996,21 @@ reads `<asserted principal> via <peer>`), `machine`, `session`, `sha256` and
 `direction` and `outcome`, and — when the caller named the person it acted
 for — `person` or `personDropped` (below). For a create, `outcome` is the initial
 prompt's own delivery as the driver reported it when the session was created, and
-it is never revised afterwards: on the terminal runtime that is `pending` (the
-opening prompt is handed over asynchronously), and on `opencode` it is `unknown`
-even when the prompt was delivered. And — because a create has no
+it is not updated when the prompt later settles: on the terminal runtime that is
+`pending` (the opening prompt is handed over asynchronously), which reads
+`unknown` after a restart of the service, and on `opencode` it is `unknown` even
+when the prompt was delivered. And — because a create has no
 session id yet — a proof it carries names `verb: "create"` and targets the
 request's `Idempotency-Key`, not a session. A create's record is written before
 its prompt is handed to the driver and completed with the new session's id once
 the driver answers, so a create that fails after the handover still leaves an
 `error` record — the same two-phase rule an `input` follows. An
-`Idempotency-Key` replay writes no second record and spends no second proof.
+`Idempotency-Key` replay hands nothing over, so it leaves no second record. It can
+change one that is there: an exact retry (same text, same proof header) of a
+create that failed gives that record the session and the outcome the replay
+reports. It takes the first use's decision on the proof instead of spending it
+again, and only until that create is delivered. Neither happens after a restart
+of the service.
 
 - **`person`** (#349) is the human the caller said it acted for, `<id>@<issuer>`,
   recorded only when the claim was honoured (see *Acting person*). Read it with
@@ -1071,11 +1077,11 @@ Records are kept for `inputAuditRetentionDays` (config file, default 14), in
 `input-audit.jsonl` in the state directory, up to 100000 of them. The log is
 written before the driver is asked to deliver and completed after, so a crash
 mid-delivery leaves an `unknown` record rather than none. A create that carried a
-`prompt` is written the same way — before its prompt is handed to the driver,
-under the id derived from its `Idempotency-Key`, and completed with the new
+`prompt` is written the same way — before its prompt is handed to the driver
+(the key's first create under an id derived from its `Idempotency-Key`), and completed with the new
 session's id and the prompt's own delivery (muster #743) — so a create that fails
 after the handover still leaves an `error` record; a replay of a spent key adds
-nothing. The session is
+no record. The session is
 recorded under the id the caller used; a query uses the same id.
 
 ### `GET /v1/machines/{machine}/sessions/{id}/turns`

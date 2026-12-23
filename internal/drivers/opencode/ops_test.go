@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -811,5 +812,47 @@ func TestCredential_NeverTravelsOutsideTheAuthorizationHeader(t *testing.T) {
 		if strings.Contains(r.path, f.password) {
 			t.Fatalf("credential leaked into a request path: %s %s", r.method, r.path)
 		}
+	}
+}
+
+// muster #743: a replayed key reports the hash of the prompt its create was
+// first given, however that create ended, and nothing when it carried none. The
+// audit completes a record on a replay only when the two agree.
+func TestCreate_IdempotencyKeyReplayReportsTheFirstPromptHash(t *testing.T) {
+	for _, tc := range []struct {
+		name, prompt string
+		arrange      func(*fakeServer)
+		fails        bool
+	}{
+		{name: "delivered", prompt: "do it"},
+		{name: "may still arrive", prompt: "do it", arrange: func(f *fakeServer) { f.promptDrop = true }, fails: true},
+		{name: "refused by the runtime", prompt: "do it", arrange: func(f *fakeServer) { f.promptStatus = http.StatusBadRequest }, fails: true},
+		{name: "no prompt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeServer(t)
+			d := newTestDriver(t, f)
+			if tc.arrange != nil {
+				tc.arrange(f)
+			}
+			req := fleet.RequestFrom(fleet.Caller{Principal: "test"})
+			spec := fleet.SessionSpec{Cwd: "/work/x", Name: "t", Prompt: tc.prompt}
+			if _, err := d.Create(context.Background(), req, "key-h", spec); (err != nil) != tc.fails {
+				t.Fatalf("first Create error = %v, want a failure: %v", err, tc.fails)
+			}
+			// Another text on the same key: the answer is about the first one.
+			spec.Prompt = "something else"
+			got, err := d.Create(context.Background(), req, "key-h", spec)
+			if err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			want := ""
+			if tc.prompt != "" {
+				want = textHash(tc.prompt)
+			}
+			if !got.Replayed || got.ReplayedPromptHash != want {
+				t.Errorf("replayed %v, hash %q, want true and %q", got.Replayed, got.ReplayedPromptHash, want)
+			}
+		})
 	}
 }
