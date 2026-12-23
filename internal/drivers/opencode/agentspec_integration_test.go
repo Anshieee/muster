@@ -6,11 +6,13 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // muster #631 against the REAL runtime (opt-in, FLEET_OPENCODE_INTEGRATION=1).
@@ -93,6 +95,96 @@ func TestIntegration_ACommandsTextReachesTheModel(t *testing.T) {
 				if !strings.Contains(body, want) {
 					t.Errorf("the model's request lacks %q:\n%s", want, truncate([]byte(body), 4000))
 				}
+			}
+		})
+	}
+}
+
+// guardPlugin denies any shell command that mentions FORBIDDEN.
+const guardPlugin = `export default async () => ({
+  "tool.execute.before": async (input, output) => {
+    if (input.tool === "bash" && String(output.args.command).includes("FORBIDDEN"))
+      throw new Error("GUARD-DENIED-9b2c")
+  },
+})
+`
+
+// guardDenies starts a session naming the guard, has the model run one command
+// the guard allows and one it denies, and checks both on disk and on the wire.
+func guardDenies(t *testing.T, ctx context.Context, d *Driver, rec *v2BodyRecorder, stub *v2Stub, sandbox *fleet.SandboxSpec) {
+	t.Helper()
+	cwd := t.TempDir()
+	sess, err := d.Create(ctx, testReq, "k-guard", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(cwd), Model: "stub/m", Env: v2StubEnv(t, stub, true), Sandbox: sandbox,
+		Prompt:    "TOOL:bash touch allowed.txt",
+		AgentSpec: &fleet.AgentSpec{Name: "guarded", Plugins: []string{"guard"}},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer func() { _, _ = d.Close(ctx, testReq, sess.SessionRef) }()
+	waitForFile := func(name string) {
+		t.Helper()
+		deadline := time.Now().Add(90 * time.Second)
+		for !fileExists(filepath.Join(cwd, name)) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the allowed command never ran: no %s", name)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	// The control: without it, a shell that never runs would read as a guard.
+	waitForFile("allowed.txt")
+	time.Sleep(2 * time.Second)
+	if _, err := d.Send(ctx, testReq, sess.SessionRef, "TOOL:bash touch FORBIDDEN.txt", driver.SendOptions{Submit: true}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	waitForRequest(t, rec, "GUARD-DENIED-9b2c")
+	if fileExists(filepath.Join(cwd, "FORBIDDEN.txt")) {
+		t.Error("the denied command ran")
+	}
+}
+
+func guardDriverOptions(t *testing.T) []Option {
+	t.Helper()
+	return []Option{withGuard(t, pluginFile(t, "guard.js", guardPlugin)), WithDeadline(180_000)}
+}
+
+func TestIntegration_ANamedGuardPluginDeniesAToolCall(t *testing.T) {
+	v1, _ := integrationRuntimes(t)
+	if v1 == "" {
+		t.Skip("no 1.x binary")
+	}
+	stub, rec := v2RecordingStub(t)
+	d, _ := integrationDriver(t, v1, guardDriverOptions(t)...)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	guardDenies(t, ctx, d, rec, stub, nil)
+}
+
+func TestIntegration_APluginThatDoesNotLoadRefusesTheCreate(t *testing.T) {
+	v1, _ := integrationRuntimes(t)
+	if v1 == "" {
+		t.Skip("no 1.x binary")
+	}
+	for _, c := range []struct{ name, body string }{
+		{"a syntax error", "export default async () => ({\n"},
+		{"an init that throws", "export default async () => { throw new Error(\"boom\") }\n"},
+		{"two functions", "export const a = async () => ({})\nexport const b = async () => ({})\n"},
+		{"no function", "export default { nothing: true }\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, root := integrationDriver(t, v1, withGuard(t, pluginFile(t, "guard.js", c.body)), WithDeadline(180_000))
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			_, err := d.Create(ctx, testReq, "k-bad", fleet.SessionSpec{
+				Cwd: fleet.AbsolutePath(t.TempDir()), AgentSpec: &fleet.AgentSpec{Name: "guarded", Plugins: []string{"guard"}},
+			})
+			if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "did not load") {
+				t.Fatalf("Create = %v, want an unsupported refusal saying the plugin did not load", err)
+			}
+			if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
+				t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
 			}
 		})
 	}

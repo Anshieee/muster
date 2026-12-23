@@ -985,6 +985,11 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	if _, err := opencode.ParseOperatorToolServers(cfg.operatorToolServers()); err != nil {
 		return err
 	}
+	// The operator's plugin files (muster #631): names and paths are judged here; a
+	// file is judged by the session start that reads it.
+	if _, err := opencode.ParseOperatorPlugins(cfg.operatorPlugins()); err != nil {
+		return err
+	}
 	// Declared model lists (muster #400): the shape is judged here so the start,
 	// the doctor and a reload agree.
 	if err := validateModelsConfig(cfg.Models); err != nil {

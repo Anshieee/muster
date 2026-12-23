@@ -1149,6 +1149,52 @@ authority than starting a session).
 - The service logs only how many servers are configured, never a name, a command or an
   address. Claude sessions are unchanged.
 
+### Plugins an agent definition may name: `opencode.plugins`
+
+A runtime plugin is code the runtime runs inside itself, with a say over every tool call: a guard that
+denies what one agent must never do, say. An operator lists the files a definition may name (#631):
+
+```json
+{
+  "opencode": {
+    "plugins": { "guard": "/etc/fleet/plugins/guard.js" }
+  }
+}
+```
+
+The name is 1 to 64 letters, digits, `-` and `_`; the value is the absolute path of one `.js`, `.mjs`
+or `.ts` file of at most 1 MiB. A session loads a plugin **only** when its `agentSpec.plugins` names
+it; listing one here changes nothing for any other session. The setting is read at start (a change
+needs a restart), and each file is read at every session start and relaunch, so editing a file needs
+none.
+
+- **Keep the list the same on every machine.** A client sends the same definition wherever it runs, so
+  the names of allowed tool servers and plugins are one standard list.
+- **The contract.** The file exports exactly one function, which the runtime's plugin interface calls
+  and which returns its hooks. The session is given a copy and a small loader written by this service;
+  the loader reports that the function returned, and a start that gets no report is refused and its
+  process stopped. A syntax error, a function that throws, two exported functions or none all end
+  there. A plugin must be self-contained: an import of a file beside it is not copied with it.
+- **Where the file may live.** Outside every directory a session works in or may write: its working
+  directory, a writable knowledge home, a sandbox's write paths and a shared package cache. A file the
+  session could replace, directly or through a symbolic link on the way, refuses the start.
+- **What refuses.** A `bypass` session (the runtime is started with `--pure`, which keeps the plugin
+  out), the 2.x runtime line, a sandbox with a closed network, and a file that is missing or
+  unreadable.
+- **The package registry must be reachable on a session's first start**: the runtime fetches the
+  package plugins are built against into the session's own directory, about 64 MB of disk per session
+  that has a plugin. Setting `npm_config_audit=true` for sessions brings back a long wait in that
+  step.
+- **What it is not.** A guard here is not a boundary against the project the session works in, whose own
+  plugins load too (#692), nor against a session set on defeating it: the session can write its own
+  directory, where the copy, the loader and the stored definition are, and a session that edits the
+  stored definition can drop the plugin's name before its next relaunch; a session with a shell holds
+  its own server credential (#514) and can ask the runtime to reload. Where that matters, confine the
+  session with a sandbox and do not give it what it must not touch.
+- List only plugins you would give to every caller who may create a session: naming one needs no grant
+  of its own.
+- The service logs only how many plugins are configured, never a name or a path.
+
 ### A ChatGPT subscription for every opencode session
 
 An operator can sign this machine in to a ChatGPT subscription (Plus or Pro) **once**,

@@ -203,6 +203,14 @@ part that is not declared `true` is refused `unsupported`, reason `agent-spec-un
 part. Names are judged against the operator's current settings at the create **and at every
 relaunch**: a server or plugin removed since then stops the relaunch, which keeps the session.
 
+**A named plugin is there or the session is not** (muster #631). A plugin has a say over every tool
+call, so a definition names one to be bound by it, and each of these refuses the start `unsupported`:
+a pre-approved session (`access` `allow` or `sandboxed`, an unattended posture); a runtime line that
+loads none; a sandbox that allows loopback only; a file that cannot be read; a file the session
+itself could replace; a plugin that did not report it loaded. The refusal carries no
+`agent-spec-unsupported` reason, so a client does not answer it by starting the session without the
+definition.
+
 `agentSpec` and `agent` together are refused `invalid`, as are `agentSpec.model` together with the
 top-level `model`, and `agentSpec.access` together with `permissionMode`, `posture`, `sandbox`,
 `isolateEnvironment` or `isolateConfiguration`: each pair answers one question in two ways. `access`

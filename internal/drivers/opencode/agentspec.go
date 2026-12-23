@@ -131,12 +131,13 @@ type renderedAgentSpec struct {
 
 // agentSpecParts is which optional parts of a definition this driver translates
 // (muster #631). Commands and tool server names are carried by the session's own
-// configuration on both wire lines. Shared mode translates no definition at all.
+// configuration on both wire lines; plugins load on the 1.x line only
+// (operatorplugins.go). Shared mode translates no definition at all.
 func (d *Driver) agentSpecParts() *fleet.AgentSpecParts {
 	if d.shared != nil {
 		return &fleet.AgentSpecParts{}
 	}
-	return &fleet.AgentSpecParts{Commands: true, McpServers: true}
+	return &fleet.AgentSpecParts{Commands: true, McpServers: true, Plugins: d.declaresPlugins()}
 }
 
 // agentSpecInvalid is a refusal of the request itself.
@@ -243,10 +244,10 @@ func (d *Driver) checkNamedToolServers(def fleet.AgentSpec, chosen toolServerCon
 		switch {
 		case given[name]:
 		case !configured[name]:
-			return d.agentSpecInvalid("agentSpec.mcpServers names %q, which this machine's operator has not configured (#631)", name)
+			return d.agentSpecInvalid("agentSpec.mcpServers names %q, which this machine's operator has not configured", name)
 		default:
 			return d.agentSpecInvalid("agentSpec.mcpServers names %q, whose appliesTo selector does not include this session "+
-				"(its runtime, agent, marker or permission mode) (#631)", name)
+				"(its runtime, agent, marker or permission mode)", name)
 		}
 	}
 	return nil

@@ -659,8 +659,8 @@ directory and its default command builder; opencode not in shared mode).
 is `501` with `reason: "agent-spec-unsupported"`, naming the part, before anything is started.
 **Absent means a build that predates the parts**, and such a build does not refuse a part: it ignores
 the field and starts the session without it. So send a part only where it is declared `true`.
-`opencode` (not in shared mode) declares `commands` and `mcpServers`; the terminal runtime declares all
-three `false`; no runtime translates `plugins` yet.
+`opencode` (not in shared mode) declares `commands` and `mcpServers`, and `plugins` on the 1.x line; the
+terminal runtime declares all three `false`.
 
 The terminal runtime, with its record root configured, declares all four yes
 (`respond` lists every kind and `unclassified: true`; `permissionModeChange` is
@@ -1657,7 +1657,14 @@ and model the person picks:
   them is expanded or run. **`/<name>` is ordinary input on the opencode runtime**: the leading-slash
   refusal described elsewhere on this page is the terminal runtime's. At most 32 commands, 64 KiB each;
   the prompts count toward the definition's 256 KiB.
-- **`plugins`** (#631) names runtime plugins. No runtime translates it yet (`agentSpecParts`).
+- **`plugins`** (#631) **names** plugin files this machine's operator has configured
+  (`opencode.plugins`, docs/install.md); at most 8, none twice. A plugin has a say over every tool
+  call, so a session that names one is started with it loaded or not at all: `400` for a name that is
+  not configured, and `501` `unsupported`, saying which and why, for `access` `allow` or `sandboxed`
+  (or a `bypass` `permissionMode`), the 2.x runtime line, a sandbox with a closed network, a file that
+  cannot be read or that the session could replace, or a plugin that did not report it loaded. These
+  refusals carry **no** `agent-spec-unsupported` reason: do not answer them by dropping the
+  definition. A relay to a peer declaring `plugins: false` is refused before anything is sent.
 - **`access`** is how much the session may do unattended: `ask` (the runtime's ordinary posture),
   `allow` (acts without asking, **unconfined**) or `sandboxed` (acts without asking, inside the
   operating-system sandbox). `allow` and `sandboxed` need `send` on top of `create`. They are lowered

@@ -410,15 +410,18 @@ func partsServer(t *testing.T, appliesTo string) string {
 	return `{"cards":{"type":"local","command":[` + jsonString(executable(t)) + `]` + appliesTo + `}}`
 }
 
-func TestAgentSpec_ServerAndCommandAreRendered(t *testing.T) {
+func TestAgentSpec_ServerCommandAndPluginAreAllRendered(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
-	d, _ := toolServerDriver(t, partsServer(t, ""))
+	d, _ := toolServerDriver(t, partsServer(t, ""), withGuard(t, pluginFile(t, "g.js", guardSource)))
 	sess := mustCreate(t, d, "k1", fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{
 		Name: "researcher", Instructions: []string{"First rule."},
-		McpServers: []string{"cards"},
-		Commands:   []fleet.AgentCommand{{Name: "review", Prompt: "Review the diff."}, {Name: "ship", Prompt: "Ship it.\n"}},
+		McpServers: []string{"cards"}, Plugins: []string{"guard"},
+		Commands: []fleet.AgentCommand{{Name: "review", Prompt: "Review the diff."}, {Name: "ship", Prompt: "Ship it.\n"}},
 	}})
 	cfg := sessionConfigOf(t, d, sess.ID)
+	if got := pluginListOf(cfg); len(got) != 1 || !strings.HasSuffix(got[0], "/01.js") {
+		t.Errorf("plugin = %v, want the one loader", got)
+	}
 	if got := mcpNamesIn(cfg); len(got) != 1 || got[0] != "cards" {
 		t.Errorf("mcp = %v, want the named server", got)
 	}
@@ -467,6 +470,12 @@ func TestAgentSpec_AnUnknownServerOrPluginNameRefusesBeforeAnyDirectory(t *testi
 	})
 	if kindOfErr(err) != fleet.ErrorInvalid || !strings.Contains(err.Error(), `"nobody"`) || !strings.Contains(err.Error(), "has not configured") {
 		t.Fatalf("err = %v, want invalid naming the unknown server", err)
+	}
+	_, err = d.Create(context.Background(), testReq, "k-unknown-plugin", fleet.SessionSpec{
+		Cwd: fleet.AbsolutePath(t.TempDir()), AgentSpec: &fleet.AgentSpec{Name: "r", Plugins: []string{"nobody"}},
+	})
+	if kindOfErr(err) != fleet.ErrorInvalid || !strings.Contains(err.Error(), `"nobody"`) || !strings.Contains(err.Error(), "has not configured") {
+		t.Fatalf("err = %v, want invalid naming the unknown plugin", err)
 	}
 	if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
 		t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
@@ -559,8 +568,8 @@ func TestAgentSpec_ARelaunchJudgesTheStoredNames(t *testing.T) {
 func TestAgentSpec_ThePartsThisDriverDeclares(t *testing.T) {
 	d, _ := newIsolatedDriver(t)
 	got := d.Capabilities().AgentSpecParts
-	if got == nil || !got.Commands || !got.McpServers {
-		t.Errorf("isolated agentSpecParts = %+v, want commands and mcpServers", got)
+	if got == nil || !got.Commands || !got.McpServers || !got.Plugins {
+		t.Errorf("isolated agentSpecParts = %+v, want all three", got)
 	}
 	shared := newTestDriver(t, newFakeServer(t)).Capabilities().AgentSpecParts
 	if shared == nil || *shared != (fleet.AgentSpecParts{}) {

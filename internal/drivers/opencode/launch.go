@@ -191,9 +191,14 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	}
 	// muster #631: the names are judged here, against the definition this start
 	// read and never against spec.AgentSpec, which at a relaunch holds only the name
-	// and the access. No directory or process exists yet.
+	// and the access. No directory or process exists yet. The named plugins' files
+	// are read here too.
+	var plugins []startPlugin
 	if agentDef != nil {
 		if err := d.checkNamedToolServers(agentDef.def, toolServers); err != nil {
+			return nil, err
+		}
+		if plugins, err = d.namedPlugins(agentDef.def, spec, wire); err != nil {
 			return nil, err
 		}
 	}
@@ -262,6 +267,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 			cleanup()
 			return nil, err
 		}
+		if err := d.checkPluginsSandbox(plugins, plan); err != nil {
+			cleanup()
+			return nil, err
+		}
 		// muster #484: where the toolchain behind `git` is, when the one the host
 		// selected is not readable. Set here, with the other variables the plan
 		// decides, and owned so a create cannot name it.
@@ -301,6 +310,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		return nil, d.invalidStart(err)
 	}
 	var configOpts []configOption
+	var pluginsLoaded *pluginCheck
 	if len(toolServers.rendered) > 0 {
 		configOpts = append(configOpts, withToolServers(toolServers.rendered))
 	}
@@ -318,6 +328,18 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		withDef[agentDef.def.Name] = entry
 		agents = withDef
 		instructionPaths = append(instructionPaths, defPaths...)
+		// muster #631: after writeAgentSpecFiles, which rebuilds the directory the
+		// copies and receipts go in.
+		var pluginURLs []string
+		pluginURLs, pluginsLoaded, err = writePlugins(dir, string(spec.Cwd), plugins)
+		if err != nil {
+			driver.NotePhase(ctx, phaseConfig, configuring)
+			cleanup()
+			return nil, d.invalidStart(err)
+		}
+		if len(pluginURLs) > 0 {
+			configOpts = append(configOpts, withPlugins(pluginURLs))
+		}
 		if k := agentDef.def.Knowledge; k != nil {
 			configOpts = append(configOpts, withReadRoots(string(k.Home)))
 		}
@@ -404,6 +426,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		if startLoadsProjectPlugins(bypass, wire) {
 			addReadinessPluginHint(err, string(spec.Cwd))
 		}
+		addNamedPluginHint(err, plugins)
 		return nil, d.startFailure(err)
 	}
 	if spec.PermissionMode == fleet.PermissionModeBypass {
@@ -415,6 +438,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	}
 	srv.credential = cred.kind
 	srv.toolServers = toolServers.names()
+	srv.plugins = pluginsLoaded
 	srv.dir = dir
 	// muster #696: the marker afterStart will wait for. startServerWire already
 	// put the wire on srv.
@@ -465,6 +489,13 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 // configuration window has to be closed for any of them — and a hook that fails
 // stops the start.
 func (d *Driver) afterStart(ctx context.Context, srv *server, kind fleet.CredentialKind, dir string) error {
+	// muster #631: a session whose definition names a plugin is not answered until
+	// the plugin has said it loaded.
+	if srv != nil {
+		if err := d.checkPlugins(ctx, srv); err != nil {
+			return err
+		}
+	}
 	if srv != nil && srv.wire == wire2 {
 		// muster #696: a 2.x server answers HTTP before it has loaded this start's
 		// configuration, so a create or a turn sent now would race the window. Wait

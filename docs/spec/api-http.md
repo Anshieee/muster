@@ -221,7 +221,7 @@ GET /v1/runtimes
                                        "supportsAgentSpec": true,      ← absent = NOT DECLARED too (#509)
                                        "agentSpecParts": { "commands": true,    ← which parts of a definition are
                                                            "mcpServers": true,     translated; absent = none may be
-                                                           "plugins": false },     used (#631)
+                                                           "plugins": true },      used (#631)
                                        "reportsConversation": true,    recordFormat is present exactly when
                                                                        readsRecord is true
                                        "revives": true,             ← POST …/revive can bring back a session a
@@ -2140,7 +2140,9 @@ create using a part it does not declare `true` is refused `unsupported`, reason
 same way and nothing is sent. Server and plugin names refer to what the serving machine's operator
 configured: an unknown one is refused `invalid`, as is a tool server whose selector does not include
 the session. A client calling a build that predates the parts must read `agentSpecParts` first: that
-build ignores the fields and starts a session without them.
+build ignores the fields and starts a session without them. A named plugin that cannot be given to the
+session, or that did not load, is `unsupported` with **no** `agent-spec-unsupported` reason
+(session-abstraction.md §2.1).
 
 **A machine's operator may give `sandbox` a default or require it** (muster #438). The `createPolicy` of
 the machine's configuration (docs/install.md) may carry a `sandbox` rule — `mode` `default` or `required`,
