@@ -7744,6 +7744,11 @@ type quotaAccount struct {
 	// (quotaBlockedState) the same way every other "how do we know this" note in
 	// this driver already lives in prose rather than in a new structured field.
 	sinceObserved bool
+	// raisedBy is the session whose notice gave an undated block.Since (#715):
+	// the only one whose record may move it back (mayBackdate). Nobody when the
+	// block is record-dated, when more than one session's notices gave it that
+	// time, and for a block an older build saved without it.
+	raisedBy quotaRaiser
 	// served is the newest time any session on this credential had a runtime
 	// record showing it serving a real turn, as this driver has read it (#489).
 	// A block or a refusal dated before it is history. Memory only: a restarted
@@ -7834,6 +7839,7 @@ func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint 
 		if a.block != nil {
 			a.block = nil
 			a.sinceObserved = false
+			a.raisedBy = quotaRaiser{}
 			d.saveQuotaLocked()
 		}
 	case ev.refusalObserved && (a.block == nil || !a.sinceObserved || ev.refusal.After(a.block.Since)):
@@ -7850,6 +7856,7 @@ func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint 
 		}
 		a.block = &fleet.QuotaBlock{Credential: credential, Since: ev.refusal, ResetHint: resetHint}
 		a.sinceObserved = true
+		a.raisedBy = quotaRaiser{}
 		d.saveQuotaLocked()
 	case recordRefusal && !ev.refusalObserved && a.block == nil && ev.sawLimit && !screenWorking:
 		// A notice no record could date, and no session on the credential is
@@ -7860,11 +7867,17 @@ func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint 
 		// this account is blocking work.
 		a.block = &fleet.QuotaBlock{Credential: credential, Since: ev.refusal, ResetHint: hint}
 		a.sinceObserved = false
+		a.raisedBy = ev.raiser
 		d.saveQuotaLocked()
 	case recordRefusal && !ev.refusalObserved && a.block != nil && ev.refusal.After(a.block.Since):
 		// A newer undated notice takes the block to the notice's own time and
 		// leaves it undated, so an answer that predates the notice cannot end it
-		// (#621 ship-grade finding 1).
+		// (#621 ship-grade finding 1). The raiser stays only when it is the same
+		// session's notice again: moved by another's, the block rests on two,
+		// and neither alone may move it back (#715).
+		if !a.raisedBy.is(ev.raiser) {
+			a.raisedBy = quotaRaiser{}
+		}
 		a.block.Since = ev.refusal
 		a.sinceObserved = false
 		d.saveQuotaLocked()
@@ -7926,6 +7939,7 @@ func (d *Driver) noteRefusal(credential string, refused, working []string, serve
 		if retried || (changed && served) {
 			a.block = nil
 			a.sinceObserved = false
+			a.raisedBy = quotaRaiser{}
 			a.generation = time.Time{}
 			a.ignored = make(map[string]bool, len(nowOn))
 			for id := range nowOn {
@@ -7952,6 +7966,7 @@ func (d *Driver) noteRefusal(credential string, refused, working []string, serve
 	}
 	a.block = &fleet.QuotaBlock{Credential: credential, Since: since, Cause: fleet.QuotaCauseCredentialRefused}
 	a.sinceObserved = false
+	a.raisedBy = quotaRaiser{}
 	a.generation = time.Time{}
 	if g := d.credentialGeneration(); g != nil {
 		a.generation = *g
@@ -8095,6 +8110,11 @@ type quotaPersistedBlock struct {
 	// without them is a usage limit, as every block before them was.
 	Cause      fleet.QuotaCause `json:"cause,omitempty"`
 	Generation time.Time        `json:"generation,omitzero"`
+	// RaisedBy and RaisedByCreated name the session whose notice gave an
+	// undated Since (#715). A file without them names nobody, so no record moves
+	// that block back; an answer dated after it ends it.
+	RaisedBy        string    `json:"raisedBy,omitempty"`
+	RaisedByCreated time.Time `json:"raisedByCreated,omitzero"`
 }
 
 func (d *Driver) saveQuotaLocked() {
@@ -8112,6 +8132,7 @@ func (d *Driver) saveQuotaLocked() {
 		p.Credentials[credential] = quotaPersistedBlock{
 			Since: a.block.Since, ResetHint: a.block.ResetHint, SinceObserved: a.sinceObserved,
 			Cause: a.block.Cause, Generation: a.generation,
+			RaisedBy: a.raisedBy.id, RaisedByCreated: a.raisedBy.created,
 		}
 	}
 	for id, c := range d.cutOffs {
@@ -8150,6 +8171,7 @@ func (d *Driver) loadQuota() {
 		a.block = &fleet.QuotaBlock{Credential: credential, Since: b.Since, ResetHint: b.ResetHint, Cause: b.Cause}
 		a.sinceObserved = b.SinceObserved
 		a.generation = b.Generation
+		a.raisedBy = quotaRaiser{id: b.RaisedBy, created: b.RaisedByCreated}
 	}
 	if len(p.CutOffs) > 0 {
 		d.mu.Lock()
