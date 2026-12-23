@@ -257,11 +257,14 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 		spec := strings.TrimSpace(last[strings.Index(last, "TOOL:")+len("TOOL:"):])
 		name, arg, _ := strings.Cut(spec, " ")
 		var args any = map[string]any{"command": arg, "description": "probe"}
-		if name == "question" || name == "subagent" || name == "write" {
+		if name == "question" || name == "subagent" || name == "write" || name == "read" {
 			// These call a tool whose arguments are JSON (a question's options, a
 			// subagent's agent/description/prompt, the file-writing tool's
-			// path/content), so the marker after `TOOL:name ` is the whole
-			// argument object, not one shell word.
+			// path/content, the file-reading tool's path/offset/limit), so the
+			// marker after `TOOL:name ` is the whole argument object, not one shell
+			// word. The read tool's path key is `path` on 2.6.6, measured, not
+			// `filePath`: a wrong name would make a read test pass without proving
+			// anything (muster #725).
 			var q map[string]any
 			_ = json.Unmarshal([]byte(arg), &q)
 			args = q
