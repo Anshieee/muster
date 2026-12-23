@@ -353,7 +353,7 @@ func TestLiveCaptureCarriesThePaneHeight(t *testing.T) {
 		t.Errorf("a composer inside the visible pane read %v, want found", scan)
 	}
 
-	_, captures, err := d.enumerate(ctx)
+	_, captures, err := d.enumerateScreens(ctx, driver.PassOther)
 	if err != nil {
 		t.Fatalf("enumerate: %v", err)
 	}

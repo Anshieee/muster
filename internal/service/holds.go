@@ -597,7 +597,8 @@ func (s *Service) releaseHolds() {
 func (s *Service) attemptRelease(h holdRecord) bool {
 	hs := s.holds
 	machine := s.self
-	ctx := context.Background()
+	// #730: every pane pass made for a release is counted as the hold loop's.
+	ctx := driver.WithPassReason(context.Background(), driver.PassHold)
 	req := fleet.Request{Caller: fleet.Caller{Principal: h.Principal}}
 	// A runtime can register late, when it is retried in the background. Until it
 	// has, its sessions cannot be read.

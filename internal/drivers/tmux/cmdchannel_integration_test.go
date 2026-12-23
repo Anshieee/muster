@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // cmdLiveRig is a private multiplexer server behind a wrapper that logs every
@@ -120,7 +122,7 @@ func TestIdleExecRateLiveLinux(t *testing.T) {
 	ctx := context.Background()
 	// The first calls start the clients and are answered by exec meanwhile.
 	for i := 0; i < 5; i++ {
-		_, _, _ = d.enumerate(ctx)
+		_, _, _ = d.enumerateScreens(ctx, driver.PassOther)
 	}
 	r.waitChannel(d)
 	// Both clients: one more attempt each is allowed to land in the window.
@@ -131,7 +133,7 @@ func TestIdleExecRateLiveLinux(t *testing.T) {
 	end := time.Now().Add(window)
 	calls := 0
 	for time.Now().Before(end) {
-		rows, caps, err := d.enumerate(ctx)
+		rows, caps, err := d.enumerateScreens(ctx, driver.PassOther)
 		if err != nil || len(rows) != 30 || len(caps) != 30 {
 			t.Fatalf("enumerate: %d rows, %d captures, %v", len(rows), len(caps), err)
 		}
@@ -159,7 +161,7 @@ func TestChannelStallLiveLinux(t *testing.T) {
 	d := New("h", WithBinary(r.wrapper), WithCommandChannel(), WithDeadline(3*time.Second))
 	t.Cleanup(d.CloseCommandChannel)
 	ctx := context.Background()
-	_, _, _ = d.enumerate(ctx)
+	_, _, _ = d.enumerateScreens(ctx, driver.PassOther)
 	r.waitChannel(d)
 
 	pidOut, err := exec.Command(r.wrapper, "display-message", "-p", "#{pid}").Output()
@@ -186,7 +188,7 @@ func TestChannelStallLiveLinux(t *testing.T) {
 
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	start := time.Now()
-	_, _, _ = d.enumerate(cctx)
+	_, _, _ = d.enumerateScreens(cctx, driver.PassOther)
 	cancel()
 	if took := time.Since(start); took > 6*time.Second {
 		t.Fatalf("a call against a stalled server took %v, want to end near its 3s deadline", took)
@@ -197,7 +199,7 @@ func TestChannelStallLiveLinux(t *testing.T) {
 	resume()
 
 	if !cmdWaitFor(10*time.Second, func() bool {
-		rows, caps, err := d.enumerate(ctx)
+		rows, caps, err := d.enumerateScreens(ctx, driver.PassOther)
 		return err == nil && len(rows) == 5 && len(caps) == 5
 	}) {
 		t.Fatalf("the channel never recovered; counters %v", d.counters.Snapshot())

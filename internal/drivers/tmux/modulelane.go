@@ -250,7 +250,8 @@ func (d *Driver) initModules() {
 	if len(h.order) == 0 {
 		return
 	}
-	h.ctx, h.cancel = context.WithCancel(context.Background())
+	// #730: every pass the lanes make on their own is the lanes'.
+	h.ctx, h.cancel = context.WithCancel(driver.WithPassReason(context.Background(), driver.PassLane))
 	var f lanesFile
 	if d.store != nil {
 		if _, err := d.store.Load(lanesFileName, &f); err != nil {
@@ -930,7 +931,7 @@ func (h *moduleHost) launched(id string) {
 func (h *moduleHost) paneRows(ctx context.Context) (map[string]paneRow, bool) {
 	ctx, cancel := h.d.bounded(ctx)
 	defer cancel()
-	rows, _, err := h.d.enumerate(ctx)
+	rows, err := h.d.enumerateRows(ctx, driver.PassLane)
 	if err != nil {
 		return nil, false
 	}

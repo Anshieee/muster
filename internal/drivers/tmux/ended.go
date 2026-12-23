@@ -6,6 +6,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // A delivery whose session's process exits while the delivery is being
@@ -100,7 +101,7 @@ func (d *Driver) recentExit(id string) (fleet.SessionExit, bool) {
 // during it. The receipt says exactly that and nothing about whether the text
 // was read.
 func (d *Driver) endedReceipt(ctx context.Context, ref fleet.SessionRef) (fleet.DeliveryReceipt, bool) {
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassSend)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, false
 	}

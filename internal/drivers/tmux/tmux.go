@@ -155,7 +155,7 @@ const (
 	//
 	// Below either cap, a fleet still costs exactly one spawn — the cost
 	// model docs/internals.md measured (22 sessions, 18ms) is unchanged.
-	// Above it, enumerate() issues additional invocations rather than
+	// Above it, a pass issues additional invocations rather than
 	// letting the whole batch come back empty and misclassifying every
 	// session in it as a driver malfunction, which is what muster#141
 	// reported: 85 sessions (1020 args) past the wall, 22 sessions
@@ -625,6 +625,9 @@ type Driver struct {
 	// otherwise related to session state, and sharing a lock would only
 	// make counting something contend with it for no reason.
 	counters counterSet
+	// metrics is where listing passes are counted and timed (#730): the
+	// process-wide registry, unless a test gives the driver its own.
+	metrics *telemetry.Registry
 
 	// exitedMu guards exitedPending — muster #235: what reapExited
 	// captured about a session's own process exit, waiting for DrainExits to
@@ -1025,6 +1028,10 @@ func (d *Driver) SeedTrustRoots() (TrustSeedResult, error) {
 // withExec injects a fake multiplexer. Unexported: tests only.
 func withExec(f execFunc) Option { return func(d *Driver) { d.run = f } }
 
+// withMetrics gives the driver its own registry to count passes into (#730).
+// Unexported: tests only, so one test's passes are not another's.
+func withMetrics(r *telemetry.Registry) Option { return func(d *Driver) { d.metrics = r } }
+
 // WithPSBinary sets the process-table query executable muster #116's
 // process-identity resolution shells out to. Default "/bin/ps" — an
 // absolute path, not a bare name, for the reason session-identity.md's
@@ -1067,6 +1074,7 @@ func withNonce(f func() string) func(*Driver)    { return func(d *Driver) { d.no
 func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d := &Driver{
 		machine:          machine,
+		metrics:          telemetry.Default(),
 		runtime:          DefaultRuntime,
 		bin:              "tmux",
 		deadline:         defaultDeadlineMs * time.Millisecond,
@@ -1473,57 +1481,104 @@ type paneRow struct {
 	sig      string
 }
 
-// enumerate performs the whole fleet read in one subprocess: one metadata
-// listing followed by one screen capture per session, delimited by a
-// per-call nonce.
+// paneSelect says which of the listed panes a pass reads the screen of. A nil
+// one reads them all. The listing itself is always the whole fleet: identity
+// checks and dead-pane handling read every row, so selecting narrows the screen
+// captures and nothing else (muster #727, #729).
+type paneSelect func(paneRow) bool
+
+func (s paneSelect) selects(r paneRow) bool { return s == nil || s(r) }
+
+// noPane selects nothing: a listing that runs no capture.
+func noPane(paneRow) bool { return false }
+
+// onlySession selects the one session's pane.
+func onlySession(id string) paneSelect { return func(r paneRow) bool { return r.session == id } }
+
+// selectRows returns the rows want selects, in listing order.
+func selectRows(rows []paneRow, want paneSelect) []paneRow {
+	if want == nil {
+		return rows
+	}
+	var out []paneRow
+	for _, r := range rows {
+		if want(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// enumerateRows is the listing for a caller whose answer is the rows: one
+// metadata listing and no screen capture at all (muster #727).
 //
-// This entry point is for callers whose answer is the ROWS and who discard the
-// captures (`rows, _, err := d.enumerate(ctx)`). A chunk whose invocation was
-// killed at its slice gets the one same-size retry and nothing more: spending
-// the call's deadline on smaller chunks nobody will read would be waste
-// (muster#428). Callers that classify from the captures use enumerateScreens.
-func (d *Driver) enumerate(ctx context.Context) ([]paneRow, map[string]paneCapture, error) {
-	return d.enumerateWith(ctx, false, false)
+// The def argument of this and of the three below is the reason the pass is
+// recorded under when the context carries none (driver.PassReason, #730).
+func (d *Driver) enumerateRows(ctx context.Context, def driver.PassReason) ([]paneRow, error) {
+	rows, _, err := d.enumerateWith(ctx, def, noPane, false)
+	return rows, err
 }
 
-// enumerateScreens is enumerate for a caller that classifies from the
-// captures. A chunk whose invocation was killed at its slice and left panes
-// unread has those panes re-read in smaller chunks, down to one pane, under a
-// bounded share of the call's budget (recoverUnreadPanes, muster#428), instead
-// of reading every unread pane as a driver malfunction from that one answer.
-func (d *Driver) enumerateScreens(ctx context.Context) ([]paneRow, map[string]paneCapture, error) {
-	return d.enumerateWith(ctx, true, false)
+// enumerateScreens is a pass for a caller that classifies from the captures: the
+// listing, then one batched screen capture per chunk, delimited by a per-call
+// nonce. A chunk whose invocation was killed at its slice and left panes unread
+// has those panes re-read in smaller chunks, down to one pane, under a bounded
+// share of the call's budget (recoverUnreadPanes, muster#428), instead of reading
+// every unread pane as a driver malfunction from that one answer.
+func (d *Driver) enumerateScreens(ctx context.Context, def driver.PassReason) ([]paneRow, map[string]paneCapture, error) {
+	return d.enumerateWith(ctx, def, nil, false)
 }
 
-// enumerateScreensReusing is enumerateScreens for the periodic read (List): a pane
-// whose activity fingerprint has not moved since its last capture is served from
-// that capture instead of being read again (capturereuse.go, muster #449). With
-// reuse off it is enumerateScreens. A verb that acts on a screen must not call
-// this one.
-func (d *Driver) enumerateScreensReusing(ctx context.Context) ([]paneRow, map[string]paneCapture, error) {
-	return d.enumerateWith(ctx, true, true)
+// enumerateScreenOf is enumerateScreens for a caller that asked about one
+// session: every row, and the screen of that session's pane only (muster #729).
+func (d *Driver) enumerateScreenOf(ctx context.Context, def driver.PassReason, id string) ([]paneRow, map[string]paneCapture, error) {
+	return d.enumerateWith(ctx, def, onlySession(id), false)
 }
 
-// enumerateWith is the body of all three. rereadUnread selects what happens to a
-// chunk whose invocation expired its own slice with panes unread; reuseIdle lets a
-// pane that has produced no output keep its last capture.
-func (d *Driver) enumerateWith(ctx context.Context, rereadUnread, reuseIdle bool) ([]paneRow, map[string]paneCapture, error) {
-	defer telemetry.Loop("tmux.enumerate")() // #555
+// enumerateScreensReusing is the pass for the periodic read (List): a selected
+// pane whose activity fingerprint has not moved since its last capture is served
+// from that capture instead of being read again (capturereuse.go, muster #449).
+// With reuse off it reads every selected pane. A verb that acts on a screen must
+// not call this one.
+func (d *Driver) enumerateScreensReusing(ctx context.Context, def driver.PassReason, want paneSelect) ([]paneRow, map[string]paneCapture, error) {
+	return d.enumerateWith(ctx, def, want, true)
+}
+
+// The two figures a pass is recorded under (muster #730): every pass under
+// loopPass, and again under loopPassReason filed by who asked, so the second's
+// rows add up to the first.
+const (
+	loopPass       = "tmux.enumerate" // #555
+	loopPassReason = "tmux.pass"
+)
+
+// enumerateWith is the body of all four, and the one place a pass is counted.
+// want selects the panes whose screens are read; reuseIdle lets a pane that has
+// produced no output keep its last capture.
+func (d *Driver) enumerateWith(ctx context.Context, def driver.PassReason, want paneSelect, reuseIdle bool) (rows []paneRow, caps map[string]paneCapture, err error) {
+	start := time.Now()
+	captured := 0
+	defer func() {
+		took := time.Since(start)
+		d.metrics.ObservePanes(telemetry.KindLoop, loopPass, "", took, err != nil, captured)
+		d.metrics.ObservePanes(telemetry.KindLoop, loopPassReason,
+			string(driver.PassReasonOf(ctx, def)), took, err != nil, captured)
+	}()
 	if d.server == "" {
-		return d.enumerateServer(ctx, rereadUnread, reuseIdle)
+		return d.enumerateServer(ctx, want, reuseIdle, &captured)
 	}
 	// muster #545: the named server first, then the default server while it
 	// still holds sessions from before the move. A server with no session is a
 	// complete answer (a machine with none is an empty machine), so the default
 	// server is read until it answers that once, and never again.
-	rows, caps, err := d.enumerateServer(withServerTag(ctx, tagNamed), rereadUnread, reuseIdle)
+	rows, caps, err = d.enumerateServer(withServerTag(ctx, tagNamed), want, reuseIdle, &captured)
 	if err != nil {
 		return nil, nil, err
 	}
 	if d.def.drained.Load() {
 		return rows, caps, nil
 	}
-	drows, dcaps, derr := d.enumerateServer(withServerTag(ctx, tagDefault), rereadUnread, reuseIdle)
+	drows, dcaps, derr := d.enumerateServer(withServerTag(ctx, tagDefault), want, reuseIdle, &captured)
 	if derr != nil {
 		return nil, nil, derr
 	}
@@ -1553,7 +1608,8 @@ func (d *Driver) enumerateWith(ctx context.Context, rereadUnread, reuseIdle bool
 
 // enumerateServer is enumerateWith for one server: the one the context is
 // tagged for, or the only one there is.
-func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bool) ([]paneRow, map[string]paneCapture, error) {
+// The screens it reads from the multiplexer are added to captured.
+func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle bool, captured *int) ([]paneRow, map[string]paneCapture, error) {
 	nonce := d.nonce()
 	sep := nonce + "F"
 	mark := nonce + "P"
@@ -1689,24 +1745,21 @@ func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bo
 	// expired is retried with a fresh slice. Everything still derives from the
 	// caller's context: no call runs longer than it did before.
 	//
-	// muster#428 refines "retried": for a caller that classifies from the
-	// captures (enumerateScreens), the retry reads the UNREAD panes of that
+	// muster#428 refines "retried": the retry reads the UNREAD panes of that
 	// chunk in smaller chunks, halving down to one pane, under half of the call's
 	// remaining budget (recoverUnreadPanes). It also fires for a chunk that came
 	// back SHORT, not only empty, because a killed invocation hands back what it
-	// printed before the kill. A caller that discards the captures
-	// (`rows, _, err := d.enumerate`) keeps the single same-size retry and
-	// nothing more.
+	// printed before the kill.
 	//
 	// muster #449: with reuse on, the rows whose activity fingerprint says nothing
 	// happened since their last capture are not read at all. capRows is what is
-	// read (all of rows when reuse is off), and every index below is an index into
-	// it; reused hands the rest back from the cache.
-	capRows := rows
+	// read (every selected row when reuse is off), and every index below is an
+	// index into it; reused hands the rest back from the cache.
+	capRows := selectRows(rows, want)
 	var decision reuseDecision
 	reusing := reuseIdle && d.reuse.enabled()
 	if reusing {
-		decision = d.reuse.split(rows, listedAt)
+		decision = d.reuse.split(rows, want, listedAt)
 		d.noteReuseVerdicts(decision)
 		capRows = decision.capture
 	}
@@ -1766,12 +1819,10 @@ func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bo
 		chunkCaptures, att := d.captureChunk(ctx, chunkRows, mark, pending)
 		// muster#428: an invocation killed at its OWN slice leaves panes unread,
 		// either all of the chunk or only part of it (a killed invocation hands
-		// back what it printed first). For a caller that classifies from the
-		// captures, read the unread ones again in smaller chunks. Same trigger
-		// and same one-per-enumeration limit as the same-size retry it replaces:
-		// a stall across the whole server must not spend the deadline chunk by
-		// chunk.
-		if rereadUnread && retryUnused && att.cause == captureSliceExpired {
+		// back what it printed first). Read the unread ones again in smaller
+		// chunks. Once per enumeration: a stall across the whole server must not
+		// spend the deadline chunk by chunk.
+		if retryUnused && att.cause == captureSliceExpired {
 			if unread := unreadRows(chunkRows, chunkCaptures); len(unread) > 0 {
 				retryUnused = false
 				d.recoverUnreadPanes(ctx, chunkCaptures, chunkRows, unread, att, mark,
@@ -1807,59 +1858,20 @@ func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bo
 					"cause: %s; exit error: %v",
 					roundMs(att.wall), roundMs(att.slice), roundMs(att.remaining), roundMs(listWall),
 					att.cause, att.err)
-				// muster#546: the same-size retry below can be the invocation the
-				// caller leaves during, so the retry's own cause decides what this
-				// chunk was — the way recoverUnreadPanes decides its pass. When it
-				// is caller-cancelled the chunk is an abandonment: it is counted
-				// on its own, logged as what it was, and counted as neither
-				// chunk_failed nor retry_failed.
-				abandoned := false
-				retryNote := ""
-				switch {
-				case att.cause != captureSliceExpired:
-					// Retrying is only useful when this invocation hit its OWN
-					// slice. If the caller has gone away or the call's budget is
-					// used up, nobody is waiting for the answer. A multiplexer
-					// exit is its own answer, and asking again gets the same one.
-					retryNote = "not attempted (" + att.cause + " is not a slice expiry)"
-				case !retryUnused:
+				// A slice expiry reaches here only once the one recovery pass
+				// above has been spent. Anything else is not worth asking again:
+				// if the caller has gone away or the call's budget is used up,
+				// nobody is waiting for the answer, and a multiplexer exit is its
+				// own answer.
+				retryNote := "not attempted (" + att.cause + " is not a slice expiry)"
+				if att.cause == captureSliceExpired {
 					retryNote = "not attempted (this enumeration's one retry is already spent)"
-				default:
-					retryUnused = false
-					retryCaptures, retry := d.captureChunk(ctx, chunkRows, mark, len(chunks)-chunkIdx)
-					if len(retryCaptures) > 0 {
-						d.counters.incr(counterCaptureRetryRecovered)
-						log.Printf("tmux: batched capture came back empty for %d pane(s) "+
-							"(chunk %d/%d of this enumeration), %s; retry recovered %d/%d pane(s) in %v",
-							len(chunkRows), chunkIdx+1, len(chunks), detail,
-							len(retryCaptures), len(chunkRows), roundMs(retry.wall))
-						chunkCaptures = retryCaptures
-						break
-					}
-					if retry.cause == captureCallerCancelled {
-						d.counters.incr(counterCaptureAbandoned)
-						log.Printf("tmux: batched capture abandoned for %d pane(s) "+
-							"(chunk %d/%d of this enumeration) — the caller went away during the retry "+
-							"before they could be read, so those sessions are left unread, not counted as "+
-							"a capture failure; retry wall %v of %v slice (cause: %s)",
-							len(chunkRows), chunkIdx+1, len(chunks),
-							roundMs(retry.wall), roundMs(retry.slice), retry.cause)
-						abandoned = true
-						break
-					}
-					d.counters.incr(counterCaptureRetryFailed)
-					retryNote = fmt.Sprintf("failed after %v of %v slice (cause: %s; exit error: %v)",
-						roundMs(retry.wall), roundMs(retry.slice), retry.cause, retry.err)
 				}
-				if !abandoned {
-					d.counters.incr(counterCaptureChunkFailed)
-					if retryNote != "" {
-						log.Printf("tmux: batched capture returned nothing parseable for %d pane(s) "+
-							"(chunk %d/%d of this enumeration) — every session in this chunk will "+
-							"classify as a driver malfunction, not as an observation; %s; retry: %s",
-							len(chunkRows), chunkIdx+1, len(chunks), detail, retryNote)
-					}
-				}
+				d.counters.incr(counterCaptureChunkFailed)
+				log.Printf("tmux: batched capture returned nothing parseable for %d pane(s) "+
+					"(chunk %d/%d of this enumeration) — every session in this chunk will "+
+					"classify as a driver malfunction, not as an observation; %s; retry: %s",
+					len(chunkRows), chunkIdx+1, len(chunks), detail, retryNote)
 			}
 		} else if att.err == nil {
 			d.noteSlowInvocation(fmt.Sprintf("capture chunk %d/%d", chunkIdx+1, len(chunks)),
@@ -1873,6 +1885,7 @@ func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bo
 	for i, r := range capRows {
 		if c, ok := byIndex[strconv.Itoa(i)]; ok {
 			captures[r.paneID] = c
+			*captured++
 		}
 	}
 	if reusing {
@@ -2112,7 +2125,7 @@ const (
 	// the multiplexer answering, not the clock.
 	captureMultiplexerExit = "multiplexer-exit"
 	// captureNoOutput: exited cleanly and still produced nothing
-	// parseable. This is the marker-corruption shape described in enumerate.
+	// parseable. This is the marker-corruption shape described in enumerateServer.
 	captureNoOutput = "no-output"
 )
 
@@ -2265,7 +2278,7 @@ type indexedPaneRow struct {
 // back as a single chunk, preserving the one-spawn cost this file's package
 // doc measured.
 //
-// The byte estimate here mirrors the shape enumerate() actually builds
+// The byte estimate here mirrors the shape captureChunk actually builds
 // (display-message + its marker + capture-pane's fixed flags + the pane id)
 // closely enough to budget correctly; it does not need to be exact, only
 // conservative, and captureChunkMaxBytes already carries a ~2x safety
@@ -2418,18 +2431,25 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	// caller that asked for its phases (the startup reconcile does). A context with
 	// no recorder makes every note below a no-op.
 	phase := time.Now()
-	rows, captures, err := d.enumerateScreensReusing(ctx)
+	// muster #729: a caller that names one session pays for that session's screen
+	// only. Every row is still listed; the ones not asked about are left exactly as
+	// this driver last saw them (no observation, no miss, no reap).
+	var want paneSelect
+	if filter.ID != "" {
+		want = onlySession(filter.ID)
+	}
+	rows, captures, err := d.enumerateScreensReusing(ctx, driver.PassList, want)
 	if err != nil {
 		// §5.7: a failed read is never an empty result. Report the source
 		// as unreachable and let the envelope carry the failure.
 		//
-		// This is now genuinely "no response": enumerate only returns an
-		// error when the LISTING call itself failed (see enumerate's own
+		// This is now genuinely "no response": a pass only returns an
+		// error when the LISTING call itself failed (see enumerateServer's own
 		// comment — a capture-side failure is folded into the per-session
 		// "unknown" path below instead). Unreachable is the right word
 		// exactly because nothing about this machine answered at all.
 		// A multiplexer that answered "there is no server" did answer, and
-		// enumerate returns that as zero rows rather than as an error
+		// the pass returns that as zero rows rather than as an error
 		// (#157), so it never reaches this branch.
 		src := fleet.SourceStatus{
 			Machine:    d.machine,
@@ -2459,7 +2479,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	// record instead.
 	driver.NotePhase(ctx, "list.enumerate", phase)
 	phase = time.Now()
-	rows = d.reapDeadRows(ctx, rows, captures)
+	rows = d.reapDeadRows(ctx, rows, captures, want)
 	d.sweepSandbox(rows)       // muster #345: private directories nobody owns any more
 	d.sweepAgentSpecs(rows)    // muster #509: and agent definitions
 	d.sweepStatusLines(rows)   // muster #577: and status line figures
@@ -2468,14 +2488,18 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	phase = time.Now()
 
 	// A pane can have vanished between the listing and the capture (see
-	// enumerate's own comment and #29): that row survives — it is still a
+	// enumerateServer's own comment and #29): that row survives — it is still a
 	// real session this machine reported — but its screen was not read, and
 	// captures simply has no entry for it. Count that here, once, rather
 	// than at each of the sites below that read captures: this is the one
 	// place that gets to decide what a miss says about the SOURCE, as
 	// opposed to what it says about the one session that missed.
-	missed := 0
+	missed, asked := 0, 0
 	for _, r := range rows {
+		if !want.selects(r) {
+			continue
+		}
+		asked++
 		if _, ok := captures[r.paneID]; !ok {
 			missed++
 		}
@@ -2552,6 +2576,11 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	phase = time.Now()
 	d.mu.Lock()
 	for _, r := range rows {
+		// #729: a pane nobody asked about was not read, which is not the same as
+		// failing to read it. Nothing about it is classified or recorded.
+		if !want.selects(r) {
+			continue
+		}
 		c, captured := captures[r.paneID]
 		young := now.Sub(r.created) < startingWindow
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead, young, d.memoryLocked(r.session), now)
@@ -2868,7 +2897,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 				"(a pane vanished between listing and capture, or the capture "+
 				"invocation otherwise failed for it); each reports its own "+
 				"state as unknown rather than a guess",
-			missed, len(rows))
+			missed, asked)
 	}
 	if !agentsOK {
 		// muster #301: the process table could not be read, so no session in
@@ -2985,7 +3014,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassState, ref.ID)
 	if err != nil {
 		return fleet.SessionState{}, err
 	}
@@ -3113,6 +3142,7 @@ func (d *Driver) sendAllowing(ctx context.Context, req fleet.Request, ref fleet.
 	// send whose own record is not written yet still ends the entry.
 	started := d.now()
 	var note routeNote
+	ctx = driver.WithPassReason(ctx, driver.PassSend) // #730: its state reads are the send's
 	receipt, err := d.send(ctx, req, ref, text, opts, &note, allowCmd)
 	// #184: every Send is counted under route.* exactly once, whichever return
 	// below produced it.
@@ -3416,7 +3446,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx)
+	rows, captures, err := d.enumerateScreens(ctx, driver.PassSend)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
@@ -4316,7 +4346,7 @@ func (d *Driver) Interrupt(ctx context.Context, req fleet.Request, ref fleet.Ses
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassVerb)
 	if err != nil {
 		return fleet.Ack{}, err
 	}
@@ -4366,7 +4396,7 @@ func (d *Driver) Close(ctx context.Context, req fleet.Request, ref fleet.Session
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassVerb)
 	if err != nil {
 		return fleet.Ack{}, err
 	}
@@ -4480,7 +4510,7 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx)
+	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
 	if err != nil {
 		return fleet.Ack{}, err
 	}
@@ -4663,7 +4693,7 @@ func (d *Driver) Composer(ctx context.Context, req fleet.Request, ref fleet.Sess
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx)
+	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
 	if err != nil {
 		return fleet.ComposerRead{}, err
 	}
@@ -5317,7 +5347,7 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		return fleet.RenameAck{}, fmt.Errorf("rename: %q is reserved for the service's own sign-in sessions", to)
 	}
 
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassVerb)
 	if err != nil {
 		return fleet.RenameAck{}, err
 	}
@@ -5488,10 +5518,10 @@ func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fl
 // Best-effort: a kill that fails leaves the row exactly where it was for the
 // next List to find and retry — nothing is reported until the kill lands, so
 // a retry can never double-report the same exit.
-func (d *Driver) reapDeadRows(ctx context.Context, rows []paneRow, captures map[string]paneCapture) []paneRow {
+func (d *Driver) reapDeadRows(ctx context.Context, rows []paneRow, captures map[string]paneCapture, want paneSelect) []paneRow {
 	hasReapable := false
 	for _, r := range rows {
-		if r.dead && r.managed {
+		if r.dead && r.managed && want.selects(r) {
 			hasReapable = true
 			break
 		}
@@ -5501,7 +5531,9 @@ func (d *Driver) reapDeadRows(ctx context.Context, rows []paneRow, captures map[
 	}
 	kept := make([]paneRow, 0, len(rows))
 	for _, r := range rows {
-		if !r.dead || !r.managed {
+		// #729: a dead session nobody asked about has no capture here; reaping it
+		// now would lose its exit screen, so it waits for the next full listing.
+		if !r.dead || !r.managed || !want.selects(r) {
 			kept = append(kept, r)
 			continue
 		}
@@ -5601,6 +5633,7 @@ func (d *Driver) DrainExits() []driver.CapturedExit {
 func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
+	ctx = driver.WithPassReason(ctx, driver.PassCreate) // #730
 
 	if key == "" {
 		return fleet.Session{}, errors.New("create: idempotency key is required (§10)")
@@ -6526,7 +6559,7 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx)
+	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
@@ -7389,7 +7422,7 @@ type readinessCheck struct {
 func (d *Driver) promptReadiness(ctx context.Context, id string) readinessCheck {
 	callCtx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, captures, err := d.enumerateScreens(callCtx)
+	rows, captures, err := d.enumerateScreens(callCtx, driver.PassCreate)
 	if err != nil {
 		return readinessCheck{}
 	}

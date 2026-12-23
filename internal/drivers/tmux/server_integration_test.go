@@ -199,7 +199,7 @@ func TestSessionsOnTheDefaultServerSurviveTheMove(t *testing.T) {
 	}
 
 	// Panes: each server's first pane is %0; the driver tells them apart.
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassOther)
 	if err != nil {
 		t.Fatal(err)
 	}

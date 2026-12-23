@@ -37,6 +37,14 @@ func WritePrometheus(w io.Writer, s Snapshot, gauges []Gauge) error {
 			fmt.Fprintf(&b, "muster_work_errors%s %d\n", labels(r, win.name), win.w.Errors)
 		}
 	}
+	b.WriteString("# HELP muster_work_panes Pane screens read by a loop in a window, for the loops that read screens.\n# TYPE muster_work_panes gauge\n")
+	for _, r := range s.Rows {
+		for _, win := range windows(r) {
+			if win.w.Panes != nil {
+				fmt.Fprintf(&b, "muster_work_panes%s %d\n", labels(r, win.name), *win.w.Panes)
+			}
+		}
+	}
 	b.WriteString("# HELP muster_work_seconds Latency of a route or loop in a window: quantile 0.5 and 0.95 (estimated to within about 41%), and max (exact).\n# TYPE muster_work_seconds gauge\n")
 	for _, r := range s.Rows {
 		for _, win := range windows(r) {

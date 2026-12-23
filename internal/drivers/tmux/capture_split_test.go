@@ -205,9 +205,9 @@ func TestCaptureSplitRetriesAOnePaneChunkAsIs(t *testing.T) {
 	assertDeadlinesInside(t, b, callStart, 1)
 }
 
-// A caller that throws the captures away must not pay for recovering them: it
-// keeps exactly the single same-size retry it had.
-func TestEnumerateRowsOnlyCallersKeepTheSingleSameSizeRetry(t *testing.T) {
+// A caller that only needs the rows runs no capture at all (muster #727), so
+// there is nothing for it to retry or recover, however slow the captures are.
+func TestEnumerateRowsOnlyCallersRunNoCapture(t *testing.T) {
 	captureLog(t)
 	f := bigFleet(200)
 	b := &budgetMux{fakeMux: f, stall: func(int) bool { return true }}
@@ -216,18 +216,15 @@ func TestEnumerateRowsOnlyCallersKeepTheSingleSameSizeRetry(t *testing.T) {
 
 	ctx, cancel := d.bounded(context.Background())
 	defer cancel()
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassOther)
 	if err != nil {
-		t.Fatalf("enumerate: %v", err)
+		t.Fatalf("enumerateRows: %v", err)
 	}
 	if len(rows) != len(f.sessions) {
 		t.Errorf("the rows are the point of this caller and must all be there, got %d/%d", len(rows), len(f.sessions))
 	}
-	if got, want := b.paneCounts(), []int{64, 64, 64, 64, 10}; !equalInts(got, want) {
-		t.Errorf("capture invocations named %v pane(s), want %v (each chunk once, and the first chunk once more)", got, want)
-	}
-	if c := d.Counters(); c[counterCaptureSplitInvocation] != 0 {
-		t.Errorf("a rows-only caller started %d recovery invocations", c[counterCaptureSplitInvocation])
+	if got := b.paneCounts(); len(got) != 0 {
+		t.Errorf("capture invocations named %v pane(s), want none", got)
 	}
 }
 
