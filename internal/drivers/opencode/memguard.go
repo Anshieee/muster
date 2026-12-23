@@ -4,7 +4,12 @@ import (
 	"context"
 	"fmt"
 	"github.com/futurelastic/muster/internal/telemetry"
+	"os"
+	"path"
+	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,7 +34,11 @@ import (
 //     is reported as not enforced.
 //   - A runtime the kernel killed for memory is told from one that died for another
 //     reason by two facts together: it ended on SIGKILL while nothing here was stopping
-//     it, and the service's cgroup counted one more oom_kill than when the server started.
+//     it, and its control group counted one more oom_kill than when the server started:
+//     the service's own group, or, for a runtime started in the session slice, the
+//     slice (muster #706). The count is the group's, not the process's: an OOM kill of
+//     anything else in it (another session, or a terminal pane where those share the
+//     slice) between the start and a hand `kill -9` reads as this one's.
 //     It is then treated as a stop for memory, not as a death: the same record, so a
 //     service restart leaves it stopped instead of starting it with every other session.
 //     A SIGKILL with no such evidence (an operator's `kill -9`) stays a death.
@@ -88,11 +97,43 @@ func (d *Driver) measureRSS(pgid int) (int64, bool) {
 	return groupRSS(pgid)
 }
 
-func (d *Driver) countOOMKills() (int64, bool) {
+func (d *Driver) countOOMKills(dir string) (int64, bool) {
 	if d.oomKills != nil {
 		return d.oomKills()
 	}
-	return ownOOMKills()
+	if dir == "" {
+		return 0, false
+	}
+	return readOOMKills(dir)
+}
+
+// countingGroup is the control group, by its cgroup v2 path, where a memory kill
+// of a runtime in group child is still counted after the kill, given the group the
+// service itself is in (muster #706). A scope other than the service's own group
+// is gone once it empties, so its parent is the one to read; any other group is
+// read itself.
+func countingGroup(own, child string) string {
+	if child != own && strings.HasSuffix(child, ".scope") {
+		return path.Dir(child)
+	}
+	return child
+}
+
+// readOOMKills is the oom_kill figure of the control group mounted at dir: how
+// many processes in it, or in any group under it, the kernel has killed for
+// memory.
+func readOOMKills(dir string) (int64, bool) {
+	raw, err := os.ReadFile(filepath.Join(dir, "memory.events"))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "oom_kill "); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			return n, err == nil
+		}
+	}
+	return 0, false
 }
 
 // watchOOM notes the cgroup's OOM count at the server's start and, once the process is
@@ -109,7 +150,11 @@ func (d *Driver) watchOOM(srv *server) {
 	if d.shared != nil || d.store == nil || srv == nil || srv.proc == nil {
 		return
 	}
-	srv.oomBase, srv.oomBaseOK = d.countOOMKills()
+	// The runtime is up, so where it was placed is final (muster #706): read it
+	// now, from the process itself, so a start that fell back to a plain one is
+	// counted where it really is.
+	dir, _ := oomCountDir(srv.proc.pid())
+	srv.oomBase, srv.oomBaseOK = d.countOOMKills(dir)
 	if !srv.oomBaseOK {
 		return // nothing to tell an OOM kill from another SIGKILL by
 	}
@@ -120,7 +165,7 @@ func (d *Driver) watchOOM(srv *server) {
 		if srv.stopping.Load() || srv.stoppedOnPurpose() || !srv.proc.killedBy(syscall.SIGKILL) {
 			return
 		}
-		now, ok := d.countOOMKills()
+		now, ok := d.countOOMKills(dir)
 		if !ok || now <= srv.oomBase {
 			return
 		}

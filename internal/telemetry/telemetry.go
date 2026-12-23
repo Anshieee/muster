@@ -90,6 +90,10 @@ type bucket struct {
 	sum    time.Duration
 	max    time.Duration
 	bins   [numBins]int32
+	// panes is how many screens the measured work read, for work that reads
+	// screens; counted says it does, so a zero is a figure and not an absence.
+	panes   int64
+	counted bool
 }
 
 // series is one key's ring of buckets, indexed by (unix 5-minute slot) mod ring
@@ -126,6 +130,16 @@ func Default() *Registry { return defaultRegistry }
 // a loop pass that returned an error) so the summary can say how many of the
 // count did not go well. An empty principal is filed as "-".
 func (r *Registry) Observe(kind, name, principal string, d time.Duration, failed bool) {
+	r.observe(kind, name, principal, d, failed, 0, false)
+}
+
+// ObservePanes is Observe for a unit of work that reads pane screens, with how
+// many it read (muster #730).
+func (r *Registry) ObservePanes(kind, name, principal string, d time.Duration, failed bool, panes int) {
+	r.observe(kind, name, principal, d, failed, panes, true)
+}
+
+func (r *Registry) observe(kind, name, principal string, d time.Duration, failed bool, panes int, counted bool) {
 	if r == nil {
 		return
 	}
@@ -164,6 +178,8 @@ func (r *Registry) Observe(kind, name, principal string, d time.Duration, failed
 		s.slot[i] = slot
 	}
 	b.count++
+	b.panes += int64(panes)
+	b.counted = b.counted || counted
 	b.sum += d
 	if d > b.max {
 		b.max = d
@@ -194,6 +210,9 @@ type Window struct {
 	P95Ms  float64 `json:"p95Ms"`
 	MaxMs  float64 `json:"maxMs"`
 	MeanMs float64 `json:"meanMs"`
+	// Panes is how many pane screens the work read in the window. Present only
+	// on rows that count them (muster #730).
+	Panes *int64 `json:"panes,omitempty"`
 }
 
 // Row is one key's summary over both windows.
@@ -219,10 +238,14 @@ type merged struct {
 	count, errors int64
 	sum, max      time.Duration
 	bins          [numBins]int64
+	panes         int64
+	counted       bool
 }
 
 func (m *merged) add(b *bucket) {
 	m.count += b.count
+	m.panes += b.panes
+	m.counted = m.counted || b.counted
 	m.errors += b.errors
 	m.sum += b.sum
 	if b.max > m.max {
@@ -267,6 +290,10 @@ func (m *merged) window() Window {
 	if m.count > 0 {
 		w.MeanMs = ms(m.sum / time.Duration(m.count))
 	}
+	if m.counted {
+		panes := m.panes
+		w.Panes = &panes
+	}
 	return w
 }
 
@@ -290,6 +317,8 @@ func (r *Registry) Snapshot() Snapshot {
 				continue
 			}
 			day.add(b)
+			// So an hour with no samples still says zero panes, not nothing.
+			hour.counted = hour.counted || b.counted
 			if age < hourSlots {
 				hour.add(b)
 			}

@@ -6,7 +6,7 @@ package opencode
 // /proc and cgroup v2 files; elsewhere nothing measures (muster #534).
 func groupRSS(pgid int) (int64, bool) { return 0, false }
 
-func ownOOMKills() (int64, bool) { return 0, false }
+func oomCountDir(pid int) (string, bool) { return "", false }
 
 // rssAvailable reports whether the state reaches this build: the figure is read
 // from Linux's /proc, so elsewhere it never arrives (muster #535).

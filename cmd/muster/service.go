@@ -1326,6 +1326,15 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 		return fmt.Errorf("--tmux %q is not an absolute path to an executable file", s.Tmux)
 	}
 
+	// The session slice (muster #706), Linux only: a limit this command could not
+	// write is refused here, before the first write.
+	slice := sliceSettingsFrom(s.Carried)
+	if e.GOOS == "linux" {
+		if err := checkSliceLimits(slice.Quota, slice.Memory); err != nil {
+			return err
+		}
+	}
+
 	// A copy in gui/<uid> that cannot be moved is refused here, with nothing written
 	// yet, and not later at the load: by then the installed binary is the new one,
 	// and a restart of that copy (its KeepAlive) runs the new build in the desktop
@@ -1411,6 +1420,13 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 		}
 	}
 
+	// Before doctor, whose runtime.slice row reads it, and before the service is
+	// started, whose first session is placed in it.
+	sliceChanged, err := e.writeSessionSlice(p, slice, rep)
+	if err != nil {
+		return fmt.Errorf("writing the session slice: %w", err)
+	}
+
 	// doctor, as the unit will run: its environment and nothing else.
 	args := []string{"doctor", "--offline"}
 	if e.GOOS == "darwin" {
@@ -1463,7 +1479,9 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 			return err
 		}
 	}
-	if e.GOOS == "linux" && (unitChanged || adopted != nil) {
+	// A slice that changed needs a reload and no restart: the reload applies it
+	// to the slice that is running (muster #706).
+	if e.GOOS == "linux" && (unitChanged || sliceChanged || adopted != nil) {
 		if out, err := e.run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
 			return e.managerErr("systemctl --user daemon-reload", out, err)
 		}
@@ -2040,6 +2058,9 @@ func svcUninstall(ctx context.Context, e svcEnv, purge bool) error {
 		fmt.Fprintf(e.Out, "unit      removed    %s\n", p.Unit)
 	} else {
 		fmt.Fprintf(e.Out, "unit      absent     %s\n", p.Unit)
+	}
+	if err := e.removeSessionSlice(ctx, p); err != nil {
+		return err
 	}
 	if !purge {
 		fmt.Fprintf(e.Out, "kept      %s (configuration and tokens), %s (state), %s\n          --purge deletes them\n", p.ConfigDir, p.StateDir, p.Bin)

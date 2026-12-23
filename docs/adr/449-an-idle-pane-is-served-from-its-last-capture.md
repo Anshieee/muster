@@ -87,8 +87,35 @@ always did; the composition root turns it on.
   pass, as before.
 - Callers that want only the rows (`enumerate`) still read and discard every
   screen. They run at startup, on reattach, and per request, not on a cycle, so
-  they were left alone.
+  they were left alone. Changed by the amendment below: several of them do run on
+  a cycle.
 - Proven against a real multiplexer (`TestLiveActivityFingerprintMatchesOutput`,
   opt-in with `FLEET_TMUX_INTEGRATION=1`): a quiet pane's fingerprint holds and its
   listings read nothing; the first listing after it prints reads it once and
   reports what it printed.
+
+## Amendment (#727, #729) — a pass reads only the screens somebody asked for
+
+The listing is still whole: every pass lists every pane, and identity checks,
+dead-pane handling and the drain of the old server read every row. What changed is
+which panes' screens are read.
+
+- A caller that needs only the rows runs no capture (#727). The working-directory
+  lookup, process identity, the lane pass, title sync, the ended check, stream
+  attach and the rest used to capture every pane and throw the screens away.
+- A read of one session — a listing filtered by id, or a state read — reads that
+  session's pane only (#729).
+
+This is narrower than "re-read only some panes", which the decision above rejects.
+That path would have answered for panes it had not read, from a second route
+through the classifier. A narrowed read answers only for the pane it was asked
+about: the other rows are not classified, no observation is recorded for them, they
+are not counted as unread and a dead one is not reaped, so what the driver
+remembers of them is what it was. The next full listing reads them.
+
+The cache keeps its shape: a narrowed listing consults and refreshes the entry of
+the pane it was asked about, keeps every other listed pane's entry, and settles
+the pending suspects from all the rows it listed.
+
+How many passes and screens each caller costs is on `GET /v1/metrics`
+(`tmux.pass`, #730).

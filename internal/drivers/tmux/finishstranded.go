@@ -38,6 +38,7 @@ func (d *Driver) FinishStranded(ctx context.Context, req fleet.Request, ref flee
 	if !d.holdsDeliveryMemory(ref.ID) {
 		return fleet.DeliveryReceipt{}, false, nil
 	}
+	ctx = driver.WithPassReason(ctx, driver.PassSend) // #730: finishing a delivery
 	st, err := d.State(ctx, req, ref)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, false, nil // a session that cannot be read has nothing to finish
@@ -79,7 +80,7 @@ func (d *Driver) holdsDeliveryMemory(id string) bool {
 func (d *Driver) provenStrandedText(ctx context.Context, ref fleet.SessionRef) (string, bool) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassSend)
 	if err != nil {
 		return "", false
 	}

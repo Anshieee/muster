@@ -11,6 +11,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/createpolicy"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
@@ -460,5 +461,22 @@ func TestRelaunch_WatchingAMenuWritesNothing(t *testing.T) {
 	}
 	if len(r.d.responds) != 1 || !os.SameFile(before, after) {
 		t.Fatalf("responds=%d rewritten=%v row=%+v", len(r.d.responds), !os.SameFile(before, after), rowOf(t, r.get(id), "s01"))
+	}
+}
+
+// Every listing, read, close and create a run makes is counted as the run's, the
+// listing that starts it included.
+func TestRelaunch_ItsPassesAreNamedAsItsOwn(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.sessions(2)
+	r.d.onStart = func(_ string, st *fleet.SessionState) { *st = menuState("n") }
+	r.d.mu.Lock()
+	r.d.reasons = nil
+	r.d.mu.Unlock()
+	r.finish(r.start(`{}`).ID)
+	r.d.mu.Lock()
+	defer r.d.mu.Unlock()
+	if len(r.d.reasons) != 1 || r.d.reasons[driver.PassRelaunch] == 0 {
+		t.Fatalf("passes by reason = %v, want every one relaunch", r.d.reasons)
 	}
 }

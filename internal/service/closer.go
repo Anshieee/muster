@@ -10,6 +10,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // The closer — muster #694.
@@ -540,6 +541,7 @@ func (s *Service) closerCandidates(doneIdle time.Duration) []closerCandidate {
 
 // closerPass makes one pass and returns how many sessions it still follows.
 func (s *Service) closerPass(ctx context.Context) int {
+	ctx = driver.WithPassReason(ctx, driver.PassCloser) // #730
 	c := s.closer
 	c.mu.Lock()
 	doneIdle, now := c.doneIdle, c.now()

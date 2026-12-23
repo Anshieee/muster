@@ -31,6 +31,7 @@ import (
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/service"
 	"github.com/futurelastic/muster/internal/sessionenv"
+	"github.com/futurelastic/muster/internal/sessionslice"
 	"github.com/futurelastic/muster/internal/trustseed"
 )
 
@@ -471,6 +472,20 @@ func runChecks(ctx context.Context, env doctorEnv) []doctorRow {
 		c.add(checkOpencodeSessions(getenv("FLEET_RUNTIME_OPENCODE") == "1", getenv("FLEET_STATE_DIR"), now(), unknownSessions))
 	}
 
+	// --- the slice session runtimes start in (#706) --------------------------------
+	// On Linux it starts a scope to see whether one can be, so a row named in
+	// --skip is not computed at all.
+	if c.skipped("runtime.slice") {
+		c.add(doctorRow{ID: "runtime.slice"})
+	} else {
+		_, sliceSet := os.LookupEnv("FLEET_SESSION_SLICE")
+		if env.Environ != nil {
+			sliceSet = envNames(env.Environ(), sessionslice.EnvName)
+		}
+		c.add(judgeSessionSlice(doctorSessionSlice(ctx, getenv, sliceSet),
+			getenv("FLEET_SESSION_CPU_QUOTA"), getenv("FLEET_SESSION_MEMORY_HIGH")))
+	}
+
 	// --- the sandbox this host can offer (#457) ------------------------------------
 	// Beside the runtime rows because it is the host's half of what the runtime
 	// capability declares. On Linux it starts a child to confine, so a row named in
@@ -853,6 +868,16 @@ func envOverrideSummary(escapes, retired, unknown int) string {
 		parts = append(parts, fmt.Sprintf("%d unrecognised", unknown))
 	}
 	return "FLEET_* variables to review: " + strings.Join(parts, ", ")
+}
+
+// envNames reports whether environ (NAME=value) carries name, empty or not.
+func envNames(environ []string, name string) bool {
+	for _, kv := range environ {
+		if k, _, _ := strings.Cut(kv, "="); k == name {
+			return true
+		}
+	}
+	return false
 }
 
 type checker struct {

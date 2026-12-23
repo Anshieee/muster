@@ -22,6 +22,7 @@ import (
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/procgroup"
 	"github.com/futurelastic/muster/internal/sandbox"
+	"github.com/futurelastic/muster/internal/sessionslice"
 )
 
 // defaultProbeTimeout bounds `opencode --version`. It is the bound on a
@@ -346,7 +347,8 @@ type server struct {
 	// that a model request is out.
 	upstream upstreamTrack
 
-	// oomBase is how many processes the service's cgroup had had killed for memory when
+	// oomBase is how many processes the runtime's control group (memguard.go,
+	// countingGroup) had had killed for memory when
 	// this server started, and oomBaseOK whether that could be read (muster #534;
 	// memguard.go). A server that dies of SIGKILL with the figure higher was killed
 	// for memory. Written once, before the server is tracked.
@@ -557,12 +559,27 @@ func startServer(ctx context.Context, bin, workdir, username string, env []strin
 // against what the readiness route says when the line reports one; empty means
 // no check (the 1.x line, whose readiness route reports no version).
 func startServerWire(ctx context.Context, wire wireProtocol, wantVersion, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, error) {
+	return startServerPlaced(ctx, nil, wire, wantVersion, bin, workdir, username, env, launch, extraArgs...)
+}
+
+// startServerPlaced is startServerWire that starts the runtime in the session
+// slice (muster #706), when slice can place it; a nil slice places nothing.
+//
+// A slice that turns a start down must cost the session nothing, and nothing
+// systemd-run prints is read to find out that it did: once a placed attempt has
+// ended before the runtime answered, the last attempt is a plain one.
+func startServerPlaced(ctx context.Context, slice *sessionslice.Launcher, wire wireProtocol, wantVersion, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, error) {
 	var lastErr error
+	placedExited := false
 	for attempt := 0; attempt < startAttempts; attempt++ {
+		place := slice
+		if (placedExited && attempt == startAttempts-1) || !place.Ready(ctx) {
+			place = nil
+		}
 		// Each attempt notes its own two phases, so a start that took three
 		// attempts shows three of each on the audit line (muster #476).
 		begun := time.Now()
-		s, wrap, err := spawnServerWire(wire, bin, workdir, username, env, launch, extraArgs...)
+		s, wrap, placed, err := spawnServerWire(place, wire, bin, workdir, username, env, launch, extraArgs...)
 		driver.NotePhase(ctx, phaseStart, begun)
 		if err != nil {
 			return nil, err
@@ -586,6 +603,7 @@ func startServerWire(ctx context.Context, wire wireProtocol, wantVersion, bin, w
 				}
 			}
 			lastErr = err
+			placedExited = placedExited || placed
 			if name := logs.errorName(time.Time{}); name != "" {
 				// The runtime's own name for why it died (muster #284), not its log.
 				lastErr = fmt.Errorf("%w (the runtime logged %s)", err, name)
@@ -612,45 +630,60 @@ func startServerWire(ctx context.Context, wire wireProtocol, wantVersion, bin, w
 // ran, so none of them is a request the caller got wrong, and the driver's
 // startFailure answers each by its cause (muster #479).
 func spawnServer(bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, []string, error) {
-	return spawnServerWire(wire1, bin, workdir, username, env, launch, extraArgs...)
+	s, wrap, _, err := spawnServerWire(nil, wire1, bin, workdir, username, env, launch, extraArgs...)
+	return s, wrap, err
 }
 
 // spawnServerWire is spawnServer for a server on w (muster #696): the argv is
-// built for that line and the wire is put on the server it returns.
-func spawnServerWire(wire wireProtocol, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (*server, []string, error) {
+// built for that line and the wire is put on the server it returns. placed reports
+// that the process was started through the session slice (muster #706), which is
+// outermost: systemd-run, then the sandbox's launcher, then the runtime, because
+// what is confined may not reach the user manager.
+func spawnServerWire(slice *sessionslice.Launcher, wire wireProtocol, bin, workdir, username string, env []string, launch launchFunc, extraArgs ...string) (_ *server, wrap []string, placed bool, _ error) {
 	port, err := freePort()
 	if err != nil {
-		return nil, nil, spawnFailed(spawnStepPort, err)
+		return nil, nil, false, spawnFailed(spawnStepPort, err)
 	}
 	cred, err := generateCredential()
 	if err != nil {
-		return nil, nil, spawnFailed(spawnStepCredential, err)
+		return nil, nil, false, spawnFailed(spawnStepCredential, err)
 	}
 	// The prefix is asked for per attempt: on Linux the one port a confined
 	// session may bind is this attempt's.
-	var wrap []string
 	if launch != nil {
 		wrap, err = launch(port)
 		if err != nil {
-			return nil, nil, spawnFailed(spawnStepSandbox, fmt.Errorf("opencode: preparing the sandbox: %w", err))
+			return nil, nil, false, spawnFailed(spawnStepSandbox, fmt.Errorf("opencode: preparing the sandbox: %w", err))
 		}
 	}
-	cmd := buildServeCmdFor(wire, bin, workdir, port, username, cred, env, wrap, extraArgs...)
 	logs := newLogCapture()
-	cmd.Stderr = logs
-	// A tool the session ran can hold the stderr pipe open after the server
-	// itself is gone; without a bound, Wait would then not return and the
-	// process would read as still running.
-	cmd.WaitDelay = 2 * time.Second
-	if err := cmd.Start(); err != nil {
-		return nil, nil, spawnFailed(spawnStepStart, fmt.Errorf("opencode: starting server: %w", err))
+	build := func() *exec.Cmd {
+		cmd := buildServeCmdFor(wire, bin, workdir, port, username, cred, env, wrap, extraArgs...)
+		cmd.Stderr = logs
+		// A tool the session ran can hold the stderr pipe open after the server
+		// itself is gone; without a bound, Wait would then not return and the
+		// process would read as still running.
+		cmd.WaitDelay = 2 * time.Second
+		return cmd
+	}
+	cmd := build()
+	placed = slice.Wrap(cmd, "muster opencode runtime")
+	err = cmd.Start()
+	if err != nil && placed {
+		// systemd-run itself did not start. Nothing ran, so the plain command is
+		// started in its place (muster #706).
+		cmd, placed = build(), false
+		err = cmd.Start()
+	}
+	if err != nil {
+		return nil, nil, false, spawnFailed(spawnStepStart, fmt.Errorf("opencode: starting server: %w", err))
 	}
 	// Attach before anything else can fail or wait: where the platform
 	// creates the child suspended it only runs once it is under control, and
 	// a failed Attach has already ended and reaped it.
 	group, err := procgroup.Attach(cmd)
 	if err != nil {
-		return nil, nil, spawnFailed(spawnStepAttach, fmt.Errorf("opencode: starting server: %w", err))
+		return nil, nil, false, spawnFailed(spawnStepAttach, fmt.Errorf("opencode: starting server: %w", err))
 	}
 	p := &process{cmd: cmd, group: group, done: make(chan struct{}), started: time.Now()}
 	go func() {
@@ -666,7 +699,7 @@ func spawnServerWire(wire wireProtocol, bin, workdir, username string, env []str
 		wire:     wire,
 		proc:     p,
 		logs:     logs,
-	}, wrap, nil
+	}, wrap, placed, nil
 }
 
 // errExitedBeforeReady is waitReady's answer when the child died before it

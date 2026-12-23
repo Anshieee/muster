@@ -27,6 +27,9 @@ type closerDriver struct {
 
 	lists      atomic.Int64
 	stateReads atomic.Int64
+
+	// stateReason is the pass reason the latest state read arrived with (#730).
+	stateReason driver.PassReason
 }
 
 func newCloserDriver() *closerDriver {
@@ -41,6 +44,7 @@ func (d *closerDriver) List(ctx context.Context, req fleet.Request, f driver.Lis
 func (d *closerDriver) State(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
 	d.stateReads.Add(1)
 	d.cm.Lock()
+	d.stateReason = driver.PassReasonOf(ctx, driver.PassState)
 	st, ok := d.states[ref.ID]
 	d.cm.Unlock()
 	if ok {
@@ -147,6 +151,12 @@ func TestCloser_DoneAndQuietIsClosedWithReason(t *testing.T) {
 	r.pass()
 	if got := r.drv.closedIDs(); len(got) != 1 || got[0] != id {
 		t.Fatalf("closed = %v, want [%s]", got, id)
+	}
+	r.drv.cm.Lock()
+	reason := r.drv.stateReason
+	r.drv.cm.Unlock()
+	if reason != driver.PassCloser { // #730
+		t.Errorf("the closer's state read arrived as %q, want closer", reason)
 	}
 
 	// The frame the driver publishes for it carries why, and who.

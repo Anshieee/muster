@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // TestLiveActivityFingerprintMatchesOutput runs the premise of capture reuse against
@@ -69,7 +71,7 @@ func TestLiveActivityFingerprintMatchesOutput(t *testing.T) {
 	}
 	list := func() ([]paneRow, map[string]paneCapture) {
 		t.Helper()
-		rows, caps, err := d.enumerateScreensReusing(ctx)
+		rows, caps, err := d.enumerateScreensReusing(ctx, driver.PassOther, nil)
 		if err != nil {
 			t.Fatalf("enumerate: %v", err)
 		}

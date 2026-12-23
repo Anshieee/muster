@@ -410,7 +410,7 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// user it was started with; the 1.x line uses the driver's own name. The
 	// name the process is started with and the one presented are the same.
 	user := usernameForWire(wire, d.username)
-	srv, err := startServerWire(ctx, wire, wantVersion, d.bin, string(spec.Cwd), user, d.buildEnvFor(wire, dir, extra), launch, args...)
+	srv, err := startServerPlaced(ctx, d.slice, wire, wantVersion, d.bin, string(spec.Cwd), user, d.buildEnvFor(wire, dir, extra), launch, args...)
 	if err != nil {
 		cleanup()
 		// muster #722: when the readiness wait is what ran out and this start

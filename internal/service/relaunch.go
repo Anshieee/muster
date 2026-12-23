@@ -459,6 +459,7 @@ func (s *Service) relaunchStep(ctx context.Context) {
 	rr := s.relaunch
 	rr.stepMu.Lock()
 	defer rr.stepMu.Unlock()
+	ctx = driver.WithPassReason(ctx, driver.PassRelaunch) // #730
 	if reconciling, _ := s.Reconciling(); reconciling {
 		return
 	}

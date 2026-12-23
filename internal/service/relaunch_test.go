@@ -96,6 +96,8 @@ type rlDriver struct {
 	// hooks run at the effect of a call, with the driver unlocked, so a test can
 	// take a picture of what is on disk at that moment.
 	beforeClose, afterClose, beforeCreate, afterCreate func(name string)
+	// reasons collects the pass reason of every call made to the driver.
+	reasons map[driver.PassReason]int
 	// stateRead runs after each state read, so a test can change a session
 	// between two of them.
 	stateRead func(name string)
@@ -130,13 +132,24 @@ func (d *rlDriver) EnvironmentNeedsMarker(spec fleet.SessionSpec) bool {
 	return d.envMarker != "" && spec.Marker == d.envMarker
 }
 
+// saw notes the pass reason ctx carries; a call that names none counts as "".
+func (d *rlDriver) saw(ctx context.Context) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.reasons == nil {
+		d.reasons = map[driver.PassReason]int{}
+	}
+	d.reasons[driver.PassReasonOf(ctx, "")]++
+}
+
 func idleState() fleet.SessionState {
 	st := fleet.ObservedState(fleet.StatusIdle, "fake", nil)
 	st.PermissionMode = fleet.PermissionModeDefault
 	return st
 }
 
-func (d *rlDriver) Create(_ context.Context, _ fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error) {
+func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error) {
+	d.saw(ctx)
 	if d.beforeCreate != nil {
 		d.beforeCreate(spec.Name)
 	}
@@ -196,7 +209,8 @@ func (d *rlDriver) Create(_ context.Context, _ fleet.Request, key string, spec f
 	return sess, nil
 }
 
-func (d *rlDriver) List(context.Context, fleet.Request, driver.ListFilter) (fleet.Collection[fleet.Session], error) {
+func (d *rlDriver) List(ctx context.Context, _ fleet.Request, _ driver.ListFilter) (fleet.Collection[fleet.Session], error) {
+	d.saw(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	items := make([]fleet.Session, 0, len(d.sessions))
@@ -213,7 +227,8 @@ func (d *rlDriver) List(context.Context, fleet.Request, driver.ListFilter) (flee
 	return fleet.NewCollection(items, []fleet.SourceStatus{src})
 }
 
-func (d *rlDriver) State(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
+func (d *rlDriver) State(ctx context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
+	d.saw(ctx)
 	d.mu.Lock()
 	s, ok := d.sessions[ref.ID]
 	var st fleet.SessionState
@@ -230,7 +245,8 @@ func (d *rlDriver) State(_ context.Context, _ fleet.Request, ref fleet.SessionRe
 	return st, nil
 }
 
-func (d *rlDriver) Close(_ context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
+func (d *rlDriver) Close(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
+	d.saw(ctx)
 	if d.beforeClose != nil {
 		d.beforeClose(ref.ID)
 	}
@@ -253,7 +269,8 @@ func (d *rlDriver) Close(_ context.Context, req fleet.Request, ref fleet.Session
 	return fleet.Ack{Accepted: true}, nil
 }
 
-func (d *rlDriver) Record(_ context.Context, _ fleet.Request, ref fleet.SessionRef, q fleet.RecordQuery) (fleet.RecordPage, error) {
+func (d *rlDriver) Record(ctx context.Context, _ fleet.Request, ref fleet.SessionRef, q fleet.RecordQuery) (fleet.RecordPage, error) {
+	d.saw(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	s, ok := d.sessions[ref.ID]
@@ -264,7 +281,8 @@ func (d *rlDriver) Record(_ context.Context, _ fleet.Request, ref fleet.SessionR
 	return fleet.RecordPage{Messages: make([]fleet.RecordMessage, n)}, nil
 }
 
-func (d *rlDriver) Respond(_ context.Context, _ fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
+func (d *rlDriver) Respond(ctx context.Context, _ fleet.Request, ref fleet.SessionRef, resp fleet.Response) (fleet.DeliveryReceipt, error) {
+	d.saw(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.responds = append(d.responds, rlRespond{id: ref.ID, choice: resp.Choice, nonce: resp.Nonce, at: d.clock.now()})

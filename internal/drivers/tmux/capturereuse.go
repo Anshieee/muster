@@ -190,14 +190,16 @@ type reuseDecision struct {
 	switchedOff bool
 }
 
-// split decides, for every listed row, whether its screen is read or reused. now is
-// the time the listing was taken, not the time of this call.
-func (c *captureReuse) split(rows []paneRow, now time.Time) reuseDecision {
+// split decides, for every row want selects, whether its screen is read or reused.
+// now is the time the listing was taken, not the time of this call. The suspects
+// are settled from every listed row, selected or not: the listing fingerprinted
+// them all, and a narrowed read must not drop another pane's suspicion unjudged.
+func (c *captureReuse) split(rows []paneRow, want paneSelect, now time.Time) reuseDecision {
 	dec := reuseDecision{reused: map[string]paneCapture{}, verify: map[string]cachedCapture{}}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.resolveSuspects(rows, &dec)
-	for _, r := range rows {
+	for _, r := range selectRows(rows, want) {
 		e, have := c.entries[r.paneID]
 		switch {
 		case c.distrusted[r.paneID],

@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // Reading back what a session's agent wrote (muster #258).
@@ -125,7 +126,7 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 // and the record must be identifiable (ErrNoTurnRecord). Turns and Record share
 // it so the two routes cannot drift on what "this session's record" means.
 func (d *Driver) sessionRecordSource(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (transcriptSource, *paneRow, error) {
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassRecord)
 	if err != nil {
 		return transcriptSource{}, nil, err
 	}

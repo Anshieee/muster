@@ -13,6 +13,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // The routes of the paced relaunch (muster #714). The run itself is relaunch.go.
@@ -162,6 +163,7 @@ func activeRunRefusal(machine fleet.MachineId, id string) *fleet.Error {
 
 // startRelaunch records a new run over the sessions the runtime lists now.
 func (s *Service) startRelaunch(ctx context.Context, rt fleet.RuntimeId, key, principal string, body relaunchStartBody) (fleet.RelaunchRun, *fleet.Error) {
+	ctx = driver.WithPassReason(ctx, driver.PassRelaunch) // #730
 	machine := s.Self()
 	rr := s.relaunch
 	rr.mu.Lock()

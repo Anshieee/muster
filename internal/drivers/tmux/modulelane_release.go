@@ -65,6 +65,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // laneReleaseSettle is how long an unconfirmed lane write must have been
@@ -105,7 +106,7 @@ func quietStatus(s fleet.Status) bool {
 func (d *Driver) laneTranscript(ctx context.Context, ref fleet.SessionRef) (transcriptSource, bool) {
 	ctx, cancel := context.WithTimeout(ctx, laneSourceBound)
 	defer cancel()
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassLane)
 	if err != nil {
 		return transcriptSource{}, false
 	}

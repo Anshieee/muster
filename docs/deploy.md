@@ -232,9 +232,13 @@ carries the same figure. It needs `FLEET_STATE_DIR`, and it measures on Linux on
 log says so elsewhere). A session left stopped this way stays stopped across a service
 restart whatever the idle bound is; one created with caller-supplied environment cannot
 wait for an input, so it is listed `unknown` and its caller brings it back with a
-revive. A runtime the kernel killed for memory (SIGKILL while the service's cgroup
-counted one more `oom_kill`) is treated the same way instead of as a death, so a restart
-no longer starts it with every other session. This is a guard, not a fix for growth.
+revive. A runtime the kernel killed for memory (SIGKILL while the cgroup that counts its
+kills counted one more `oom_kill`) is treated the same way instead of as a death, so a
+restart no longer starts it with every other session. This is a guard, not a fix for
+growth. The counting cgroup is the session slice where the runtime runs in one (muster
+#706, `install.md`), and the service's own group where it does not. The slice holds
+every session's processes, the terminal sessions' included, so a `kill -9` sent by
+hand in the same moment as another session's out-of-memory kill can be read as one.
 
 `FLEET_OPENCODE_MEMORY_BUDGET` (#554) bounds all the opencode sessions together. The
 per-session limit cannot help when many sessions each stay under it: a quarter of a
@@ -256,12 +260,23 @@ below the per-session limit is allowed, and the startup log says that one sessio
 then reach it alone. It needs `FLEET_STATE_DIR` and measures on Linux only, like the
 limit. It is not an admission control: a create is never refused for it. A kernel cap
 (for instance `MemoryHigh=` on the service's unit) would also bound the sessions
-together, but the kernel picks what to reclaim from and does nothing on macOS.
+together, but the kernel picks what to reclaim from and does nothing on macOS. Put
+such a cap on the session slice (`FLEET_SESSION_MEMORY_HIGH`, muster #706): where the
+runtimes run in the slice, a cap on the service's unit no longer covers them.
 
 The unit `muster service install` writes on Linux sets `OOMPolicy=continue`. systemd's
 default, `stop`, ends the whole service when any process in its cgroup is killed for
 memory, and with it every other session; an older unit keeps the default until
-`muster service install` is run again.
+`muster service install` is run again. The scope each runtime runs in (muster #706) is
+given the same policy, where systemd is 253 or newer, so one tool killed for memory does
+not take its runtime, or the multiplexer server, with it.
+
+**After an upgrade to a release with the session slice (muster #706), run
+`muster service install` once.** A rebuilt binary that is only restarted places new
+runtimes in the slice, but the slice has no unit file yet, so it has the default weight
+and no limit. If the service's unit has a `MemoryHigh=`, `MemoryMax=` or `CPUQuota=`,
+move it to `FLEET_SESSION_MEMORY_HIGH` / `FLEET_SESSION_CPU_QUOTA` first
+(`install.md`).
 
 `FLEET_OPENCODE_IDLE_STOP` (#421) stops an opencode session's server when it has had
 nothing to do for that long, to give its memory back (several hundred megabytes

@@ -339,7 +339,9 @@ day. Needs the **`read`** grant. JSON by default; `?format=prometheus` (or
 segment and is never relayed: it reports the process that answered, and every
 figure resets on a restart. The fields — rows, process stats, the engines'
 memory, and how `p50`/`p95` are read — are defined in
-[`metrics.md`](metrics.md), not repeated here.
+[`metrics.md`](metrics.md), not repeated here. The pane passes of a runtime that
+reads screens are also filed by who asked for them, each row carrying how many
+screens were read (`panes`, #730).
 
 ### `GET /v1/whoami`
 

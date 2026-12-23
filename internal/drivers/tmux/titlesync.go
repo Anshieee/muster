@@ -61,6 +61,7 @@ import (
 func (d *Driver) SyncTitle(ctx context.Context, req fleet.Request, ref fleet.SessionRef) fleet.TitleSync {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
+	ctx = driver.WithPassReason(ctx, driver.PassVerb) // #730: its send is the title sync's
 
 	name := ref.ID
 	if name == "" || strings.ContainsFunc(name, unicode.IsControl) {
@@ -70,7 +71,7 @@ func (d *Driver) SyncTitle(ctx context.Context, req fleet.Request, ref fleet.Ses
 	}
 	text := "/rename " + name
 
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassVerb)
 	if err != nil {
 		d.counters.incr(counterTitleSyncFailed)
 		return fleet.TitleSyncFailed("could not enumerate sessions to sync the title on: "+err.Error(), nil)
