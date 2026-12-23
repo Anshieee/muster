@@ -89,6 +89,125 @@ var AssertionHeaders = []string{
 	"Fleet-Human-Proof",
 }
 
+// ReplyRequestHeader carries, across a peer relay, the id of the request a send
+// records on the sending machine (muster #638).
+const ReplyRequestHeader = "Fleet-Reply-Request"
+
+// ExtensionHeaders are the headers that carry their own signature (muster #638).
+//
+// Adding a header to AssertionHeaders changes the signed text, and a peer built
+// before it computes the text without the header and refuses the request, so the
+// message is lost. A header listed here instead stays outside the request's
+// signed text and carries a signature of its own over the same request: an older
+// peer does not know it, ignores it and delivers the message.
+//
+// The value reads `v=<base64url>`, and from a signing peer `v=<base64url>;
+// sig=<base64url>`. The signature covers ExtensionMessage, which holds the
+// request's time and nonce, so the header cannot be moved to another request,
+// machine or header name.
+var ExtensionHeaders = []string{ReplyRequestHeader}
+
+// MaxExtensionBytes bounds the decoded value of an extension header.
+const MaxExtensionBytes = 2048
+
+// extensionVersion opens the text an extension header's signature covers. It
+// keeps that text apart from the request's own signed text.
+const extensionVersion = "muster-ext-v1"
+
+// EncodeExtension renders a value as an extension header carries it, unsigned.
+// Signer.Sign adds the signature.
+func EncodeExtension(value []byte) string {
+	return "v=" + base64.RawURLEncoding.EncodeToString(value)
+}
+
+// splitExtension reads a header value into its encoded and decoded value and its
+// signature, which is nil when it carries none.
+func splitExtension(header string) (encoded string, value, sig []byte, err error) {
+	head, tail, signed := strings.Cut(header, "; ")
+	encoded, ok := strings.CutPrefix(head, "v=")
+	if !ok || len(encoded) > base64.RawURLEncoding.EncodedLen(MaxExtensionBytes) {
+		return "", nil, nil, ErrMalformed
+	}
+	value, err = base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", nil, nil, ErrMalformed
+	}
+	if signed {
+		s, ok := strings.CutPrefix(tail, "sig=")
+		if !ok {
+			return "", nil, nil, ErrMalformed
+		}
+		sig, err = base64.RawURLEncoding.DecodeString(s)
+		if err != nil || len(sig) != ed25519.SignatureSize {
+			return "", nil, nil, ErrMalformed
+		}
+	}
+	return encoded, value, sig, nil
+}
+
+// ParseExtension returns an extension header's value without judging any
+// signature. It is how a peer that authenticates with a bearer token is read,
+// trusted as far as the relay is, like its other relay headers.
+func ParseExtension(header string) ([]byte, error) {
+	_, value, _, err := splitExtension(header)
+	return value, err
+}
+
+// ExtensionMessage is the text an extension header's signature covers.
+func ExtensionMessage(name, encoded, target, sender string, ts int64, nonce string) []byte {
+	var b strings.Builder
+	b.WriteString(extensionVersion + "\n")
+	for _, f := range []string{name, encoded, target, sender, strconv.FormatInt(ts, 10), nonce} {
+		b.WriteString(f)
+		b.WriteByte('\n')
+	}
+	return []byte(b.String())
+}
+
+// signExtensions adds this request's signature to each extension header it
+// carries, replacing one a previous signing of the same request left.
+func signExtensions(req *http.Request, key ed25519.PrivateKey, target, sender string, ts int64, nonce string) error {
+	for _, name := range ExtensionHeaders {
+		header := req.Header.Get(name)
+		if header == "" {
+			continue
+		}
+		encoded, _, _, err := splitExtension(header)
+		if err != nil {
+			return fmt.Errorf("signing a peer request: the %s header is not an extension value", name)
+		}
+		sig := ed25519.Sign(key, ExtensionMessage(name, encoded, target, sender, ts, nonce))
+		req.Header.Set(name, "v="+encoded+"; sig="+base64.RawURLEncoding.EncodeToString(sig))
+	}
+	return nil
+}
+
+// CheckExtensions judges the extension headers of a request whose own signature
+// has ALREADY verified, with key, the same key that verified it, and self, the
+// verifying machine. values holds the headers that pass; failed names the
+// present headers that do not: a missing or wrong signature, a repeated header
+// or a malformed value. A failed header is dropped, never a refused request.
+func CheckExtensions(h Header, r *http.Request, self string, key ed25519.PublicKey) (values map[string]string, failed []string) {
+	for _, name := range ExtensionHeaders {
+		present := r.Header.Values(name)
+		if len(present) == 0 {
+			continue
+		}
+		if len(present) == 1 && len(key) == ed25519.PublicKeySize {
+			encoded, value, sig, err := splitExtension(present[0])
+			if err == nil && sig != nil && ed25519.Verify(key, ExtensionMessage(name, encoded, self, h.Machine, h.TS, h.Nonce), sig) {
+				if values == nil {
+					values = map[string]string{}
+				}
+				values[name] = string(value)
+				continue
+			}
+		}
+		failed = append(failed, name)
+	}
+	return values, failed
+}
+
 // legacyAssertions is how many of AssertionHeaders every build signs, present or
 // not. A header after them signs only when it is on the request, so a request
 // without it has the canonical string it had before the header existed and a peer
@@ -296,7 +415,7 @@ func (s *Signer) Sign(req *http.Request, body []byte, target string) error {
 	sig := ed25519.Sign(key, Canonical(req.Method, req.URL.RequestURI(), digest, target, s.self, ts, nonce, assertionsOf(req.Header)))
 	req.Header.Set("Authorization", fmt.Sprintf("%s %s machine=%s, ts=%d, nonce=%s, sig=%s",
 		Scheme, Version, s.self, ts, nonce, base64.RawURLEncoding.EncodeToString(sig)))
-	return nil
+	return signExtensions(req, key, target, s.self, ts, nonce)
 }
 
 // Header is a parsed signature Authorization header.

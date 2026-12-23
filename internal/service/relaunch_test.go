@@ -698,7 +698,7 @@ func TestRelaunch_NothingIsClosedThatWouldLoseSomething(t *testing.T) {
 		"text nobody submitted": {fleet.RelaunchUnsentInput, func(r *rlRig) { r.d.setState("s01", unsent) }},
 		"a prompt":              {fleet.RelaunchPrompt, func(r *rlRig) { r.d.setState("s01", menuState("n")) }},
 		"a held send": {fleet.RelaunchInputPending, func(r *rlRig) {
-			r.svc.holds.add(holdRecord{ID: "h1", Session: "s01", Runtime: rlKind, ExpiresAt: time.Now().Add(time.Hour)})
+			r.svc.holds.add(holdRecord{ID: "h1", Session: "s01", Runtime: rlKind, ExpiresAt: time.Now().Add(time.Hour)}, time.Now())
 		}},
 		"a call in progress": {fleet.RelaunchInputPending, func(r *rlRig) {
 			release, ok := r.svc.relaunch.admit("s01", rlKind)
@@ -1436,5 +1436,28 @@ func TestRelaunch_TodaysPolicyApplies(t *testing.T) {
 		if wantCache := c.spec.Name == "s01"; (sb.PackageCache != nil) != wantCache {
 			t.Errorf("%s package cache = %+v, want one: %v", c.spec.Name, sb.PackageCache, wantCache)
 		}
+	}
+}
+
+// The reply route names a request, not a session, so the mark is checked where
+// the handler resolves who the reply goes to.
+func TestRelaunch_AReplyToAMarkedSessionIsRefused(t *testing.T) {
+	one, _ := chatPair(t, false)
+	alice := one.join(t, "alice")
+	bob := one.join(t, "bob")
+	one.send(t, alice, one, "bob", "ping")
+
+	if !one.svc.relaunch.mark("fake", "alice") {
+		t.Fatal("mark refused")
+	}
+	if a := one.replyTool(t, bob, 1, "pong"); !a.isError {
+		t.Fatalf("a reply to a marked session = %+v, want refused", a)
+	}
+	if got := one.d.got("alice"); len(got) != 0 {
+		t.Fatalf("something was typed into a marked session: %+v", got)
+	}
+	one.svc.relaunch.unmark("fake", "alice")
+	if a := one.replyTool(t, bob, 1, "pong"); a.isError {
+		t.Fatalf("after the mark is gone: %+v", a)
 	}
 }

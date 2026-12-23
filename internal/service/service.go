@@ -138,6 +138,9 @@ type Service struct {
 	holds *holdStore
 	// relaunch holds the paced relaunch runs and the sessions they hold (muster #714).
 	relaunch *relaunchRunner
+	// requests keeps what a session's sends asked to have answered, and the
+	// numbers the receiving sessions answer by (muster #638) — see requests.go.
+	requests *requestStore
 	// strands finishes this service's own stranded deliveries (muster #589) — see strands.go.
 	strands *strandStore
 	// closer closes a session that is done or past its idle lease (muster #694)
@@ -349,6 +352,10 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if err := svc.peerKeys.load(st); err != nil {
 		return nil, err
 	}
+	// Before the holds: ending an interrupted one reads and writes a request.
+	if err := svc.requests.load(st); err != nil {
+		return nil, err
+	}
 	interrupted, err := svc.holds.load(st)
 	if err != nil {
 		return nil, err
@@ -359,9 +366,8 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 		svc.finishHold(h, fleet.HoldReleased, fleet.OutcomeUnknown,
 			"the service stopped while this text was being delivered; it may have reached the session and is not sent again")
 	}
-	if len(svc.holds.recs) > 0 {
-		svc.kickHolds()
-	}
+	// The rest wait for StartHolds.
+	svc.holds.restored = len(svc.holds.recs) > 0
 	// muster #714: a run left by the last process. Its marks are in force from
 	// here; the loop starts when ResumeRelaunches is called, after the drivers
 	// are registered and reconciled.
@@ -399,7 +405,7 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 
 func newService(self fleet.MachineId) *Service {
 	now := time.Now()
-	return &Service{
+	svc := &Service{
 		self: self,
 		// epoch identifies this service's event sequence (§7.3). A service
 		// without durable state gets a new one on every start, which is what
@@ -430,6 +436,8 @@ func newService(self fleet.MachineId) *Service {
 		// field's own doc comment.
 		maxInputBytes: defaultMaxInputBytes,
 	}
+	svc.requests = newRequestStore()
+	return svc
 }
 
 // Close is the graceful end of a service: it makes the persisted cursor the
@@ -876,6 +884,39 @@ func (s *Service) ListSessions(ctx context.Context, req fleet.Request, scope Sco
 // that no driver could have changed, and a snapshot may keep a listing that
 // carries one (see listsnapshot.go) but never one a driver failed to answer.
 func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Scope, filter driver.ListFilter, callerDeadline time.Duration) (col fleet.Collection[fleet.Session], driversOK bool, err error) {
+	return s.listNarrowed(ctx, req, "", scope, filter, callerDeadline)
+}
+
+// reconcileRuntime lists one local runtime, which ends or moves the credential
+// records of its sessions that are gone or renamed. It returns the rows it got,
+// and whether the listing was complete: only then does it say anything about a
+// session that is not among them. Another runtime that cannot list has no say
+// here. Nothing is listed, and nothing is known, while the startup reconcile is
+// still running.
+func (s *Service) reconcileRuntime(ctx context.Context, req fleet.Request, runtime fleet.RuntimeId, deadline time.Duration) (rows []fleet.Session, complete bool) {
+	if reconciling, _ := s.Reconciling(); reconciling || !s.hasLocalDriver(runtime) {
+		return nil, false
+	}
+	col, ok, err := s.listNarrowed(ctx, req, runtime, ScopeLocal, driver.ListFilter{}, deadline)
+	if err != nil {
+		return nil, false
+	}
+	return col.Items(), ok
+}
+
+// hasLocalDriver reports whether runtime has registered; "" asks for any.
+func (s *Service) hasLocalDriver(runtime fleet.RuntimeId) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if runtime == "" {
+		return len(s.local) > 0
+	}
+	_, ok := s.local[runtime]
+	return ok
+}
+
+// listNarrowed is listSessions narrowed to one local runtime when only is set.
+func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only fleet.RuntimeId, scope Scope, filter driver.ListFilter, callerDeadline time.Duration) (col fleet.Collection[fleet.Session], driversOK bool, err error) {
 	var items []fleet.Session
 	var sources []fleet.SourceStatus
 
@@ -888,6 +929,14 @@ func (s *Service) listSessions(ctx context.Context, req fleet.Request, scope Sco
 	}
 	pending := s.retryingRuntimesLocked()
 	s.mu.RUnlock()
+	if only != "" {
+		for rt := range local {
+			if rt != only {
+				delete(local, rt)
+			}
+		}
+		pending = nil
+	}
 	// ?machine= names the one source to read (muster #574): a machine other
 	// than this one is not asked of this machine's drivers, and this machine is
 	// not asked of any peer. Skipping is the point — a filter applied to what

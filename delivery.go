@@ -182,6 +182,13 @@ type DeliveryReceipt struct {
 	// every other receipt.
 	HoldID string `json:"holdId,omitempty"`
 
+	// Reply says how the receiving session can answer this message (muster
+	// #638). Set only on a send a session made with its own credential that was
+	// meant to be answered: it names the request recorded and the number the
+	// receiver was given, or why there is none. Absent on every other receipt,
+	// and on the receipt of a reply.
+	Reply *ReplyReceipt `json:"reply,omitempty"`
+
 	// ClearsByItself is a DRIVER's statement to its own service, never to a
 	// caller: this refusal's only cause is a session state that clears without
 	// anyone acting on this send, so the service may hold the text and deliver it
@@ -189,6 +196,21 @@ type DeliveryReceipt struct {
 	// hop reads as an ordinary refusal here, because the machine that owns the
 	// session is the one that holds.
 	ClearsByItself bool `json:"-"`
+}
+
+// ReplyReceipt is what a send's receipt says about being answered (muster
+// #638): either Request and Number, or Reason.
+type ReplyReceipt struct {
+	// Request is the id of the request the sending machine recorded.
+	Request string `json:"request,omitempty"`
+
+	// Number is the number the receiving session answers it by. It is what that
+	// session's label shows, and it is valid only in that session.
+	Number int `json:"number,omitempty"`
+
+	// Reason says why the message carries no number, so no reply by number can
+	// come back. The message itself is delivered all the same.
+	Reason string `json:"reason,omitempty"`
 }
 
 // Clearing returns r marked as a refusal whose cause clears by itself.
@@ -285,12 +307,13 @@ func (r *DeliveryReceipt) UnmarshalJSON(b []byte) error {
 			Route  Route  `json:"route"`
 			Module string `json:"module,omitempty"`
 		} `json:"delivery,omitempty"`
+		Reply *ReplyReceipt `json:"reply,omitempty"`
 	}
 	var w wire
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, HoldID: w.HoldID}
+	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, HoldID: w.HoldID, Reply: w.Reply}
 	if w.Delivery != nil && w.Delivery.Route.IsPath() {
 		switch {
 		case w.Delivery.Route == RouteModule && w.Delivery.Module != "":

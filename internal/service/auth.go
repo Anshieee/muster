@@ -5,11 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/peerkey"
 )
 
 // Per-principal authorization (§6).
@@ -324,6 +326,11 @@ type Principal struct {
 	// signedRetired is set when the signature verified only against a retired
 	// key still in its grace period.
 	signedRetired bool
+	// extensions holds, on a signed request, the values of the headers that
+	// carry their own signature and passed it (muster #638), and
+	// failedExtensions names the present ones that did not. Never configured.
+	extensions       map[string]string
+	failedExtensions []string
 	// Grants is what it may do. Absent means read-only is not implied:
 	// absent means nothing is permitted, because §6's default is denied.
 	Grants []Grant
@@ -639,6 +646,42 @@ func (svc *Service) remoteControl(r *http.Request) bool {
 		return r.Header.Get(remoteControlHeader) == "1" && p.Allows(GrantRemoteControl)
 	}
 	return p.Allows(GrantRemoteControl)
+}
+
+// extensionState says what became of a self-signed relay header (muster #638).
+type extensionState int
+
+const (
+	extensionAbsent extensionState = iota
+	extensionHonoured
+	extensionUnverified
+)
+
+// relayExtension reads a header that carries its own signature, and is the only
+// way a handler reads one. A signed request yields only the value that passed
+// the check in authenticateSigned, never the raw header. A peer with a bearer
+// token signs nothing, and its value is read as its other relay headers are:
+// the caller decides whether this request's relay is trusted (relayTrusted).
+func relayExtension(r *http.Request, name string) (string, extensionState) {
+	if p, ok := principalOf(r); ok && p.signed {
+		if v, ok := p.extensions[name]; ok {
+			return v, extensionHonoured
+		}
+		if slices.Contains(p.failedExtensions, name) {
+			return "", extensionUnverified
+		}
+		return "", extensionAbsent
+	}
+	present := r.Header.Values(name)
+	if len(present) == 0 {
+		return "", extensionAbsent
+	}
+	if len(present) == 1 {
+		if v, err := peerkey.ParseExtension(present[0]); err == nil {
+			return string(v), extensionHonoured
+		}
+	}
+	return "", extensionUnverified
 }
 
 // The acting person (muster #349) travels as two headers: an opaque id and the

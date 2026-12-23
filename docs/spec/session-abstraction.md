@@ -1115,6 +1115,13 @@ DeliveryReceipt {
   holdId? : string           // deferred only: the hold the service keeps the text under (api-http.md §3.3)
   delivery? : DeliveryPath
   sessionIds? : string[]     // refused only: the address was a conversation id, and these are the live sessions holding it (api-http.md §2)
+  reply?  : ReplyReceipt     // only on a session's own send that expects an answer (muster #638)
+}
+
+ReplyReceipt {               // either request and number, or reason
+  request? : string          // the id of the request the sending machine recorded
+  number?  : integer         // what the receiving session answers it by
+  reason?  : string          // why the message carries no number; it is delivered all the same
 }
 
 DeliveryPath {
@@ -1159,7 +1166,8 @@ Input delivery is **not** fire-and-forget, and not a boolean.
   waits in the session's queue and the service writes it when the session can
   take it. **Nothing has been written yet, and the caller must not send it
   again**: a repeat while the hold is open (the same principal, session and text,
-  or the same `Idempotency-Key`) is answered with the same hold. `holdId` names
+  or the same `Idempotency-Key`; a reply is a repeat only of a reply to the same
+  request) is answered with the same hold. `holdId` names
   it; `reason` is the cause. The hold ends as the receipt it would have got
   (`queued`, `submitted`, `delivered`, …) or as `ended`, `expired` or
   `cancelled`, each announced on the session's event stream (api-http.md §3.3,

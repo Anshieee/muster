@@ -144,6 +144,11 @@ type pendingDoc = []*record
 type Identity struct {
 	Runtime fleet.RuntimeId
 	ID      string
+	// Handle names the record itself (muster #638): a random value that stays
+	// the same across a rename and a restart and ends with the session. It is
+	// how one exact session is remembered, where an id is only a name a later
+	// session may take.
+	Handle string
 }
 
 // Open prepares the store under st's directory: it loads the state document and
@@ -364,10 +369,94 @@ func (s *Store) Lookup(token string) (Identity, bool) {
 	defer s.mu.Unlock()
 	for _, r := range s.recs {
 		if subtle.ConstantTimeCompare([]byte(r.Hash), []byte(want)) == 1 {
-			return Identity{Runtime: r.Runtime, ID: r.ID}, true
+			return Identity{Runtime: r.Runtime, ID: r.ID, Handle: r.File}, true
 		}
 	}
 	return Identity{}, false
+}
+
+// HandleOf returns the handle of the session now at (rt, id): the newest settled
+// record, else the newest open one (a create still running). It reports false
+// when the session holds no credential.
+func (s *Store) HandleOf(rt fleet.RuntimeId, id string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var best *record
+	for _, r := range s.recs {
+		if r.Runtime != rt || r.ID != id {
+			continue
+		}
+		switch {
+		case best == nil, best.open && !r.open:
+			best = r
+		case best.open == r.open && r.ClaimedAt.After(best.ClaimedAt):
+			best = r
+		}
+	}
+	if best == nil {
+		return "", false
+	}
+	return best.File, true
+}
+
+// Resolve returns the session a handle names, with the id it has now. It reports
+// false once the record has ended: that session is closed.
+func (s *Store) Resolve(handle string) (Identity, bool) {
+	if s == nil || handle == "" {
+		return Identity{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.recs {
+		if r.File == handle {
+			return Identity{Runtime: r.Runtime, ID: r.ID, Handle: r.File}, true
+		}
+	}
+	return Identity{}, false
+}
+
+// Shows reports whether rows hold the very session a handle names: a row under
+// the record's id with the record's start time. Such a row is proof that the
+// session is open whatever else the listing is missing. A record with no start
+// time is shown by no row.
+func (s *Store) Shows(handle string, rows []fleet.Session) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.recs {
+		if r.File != handle || r.StartedAt == nil {
+			continue
+		}
+		for _, row := range rows {
+			if row.ID == r.ID && row.StartedAt != nil && row.StartedAt.Equal(*r.StartedAt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasStartTime reports whether a handle's record holds its session's start time,
+// which is what lets a later listing follow it through a rename made outside this
+// service and end it when another session takes its id. A complete listing fills
+// it in (Retain).
+func (s *Store) HasStartTime(handle string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.recs {
+		if r.File == handle {
+			return r.StartedAt != nil
+		}
+	}
+	return false
 }
 
 // PathFor returns the path of the settled record with the newest claim time at

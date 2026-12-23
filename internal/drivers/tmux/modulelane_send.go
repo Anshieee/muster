@@ -548,7 +548,7 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 	if res.Receipt.Outcome == fleet.OutcomeUnknown {
 		snap, _ := h.snapshot(ref.ID)
 		entry := unconfirmedEntry{
-			Key: deliveryKey(text, opts.From, person), Cwd: snap.Cwd,
+			Key: deliveryKey(text, opts.From, person, opts.ReplyTo), Cwd: snap.Cwd,
 			Module: name, LaneKey: tr.laneKey, SendID: tr.sendID, Partial: tr.lost,
 		}
 		if srcOK {

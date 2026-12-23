@@ -199,17 +199,26 @@ func (d *Driver) nothingSentError(ctx context.Context, id string, cause error) *
 // (From's agent, session and machine), and the text itself. Two callers that
 // differ in any of these are two senders, and each one's "continue" is
 // delivered; a caller repeating itself matches its own earlier entry.
-func sendKey(id string, caller fleet.Caller, from *fleet.MessageFrom, text string) string {
+//
+// replyTo (muster #638) is the request a reply answers, and is part of the key
+// only when there is one: the same words answering two requests are two
+// messages. The text is the caller's own, never the labelled form that is posted,
+// so a reply number can never make a repeat look like a new message.
+func sendKey(id string, caller fleet.Caller, from *fleet.MessageFrom, text, replyTo string) string {
 	agent, session, machine := "", "", ""
 	if from != nil {
 		agent = from.Agent
 		session = from.Session
 		machine = string(from.Machine)
 	}
-	return strings.Join([]string{
+	parts := []string{
 		"send", id, caller.Principal, personID(caller),
 		agent, session, machine, textHash(text),
-	}, "\x00")
+	}
+	if replyTo != "" {
+		parts = append(parts, "request", replyTo)
+	}
+	return strings.Join(parts, "\x00")
 }
 
 // openingSendKey is the identity of a create's opening prompt, which has no
@@ -235,7 +244,20 @@ func textHash(text string) string {
 // send is Send's entry point: it joins an existing entry or starts one, and
 // waits for its answer under ctx (the caller's own bounded context).
 func (l *sendLedger) send(ctx context.Context, req fleet.Request, id, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
-	return l.submit(ctx, id, text, sendKey(id, req.Caller, opts.From, text), openingSendKey(id, req.Caller, text))
+	// A reply is never answered from a create's opening prompt with the same
+	// words: that prompt answered no request.
+	openKey := openingSendKey(id, req.Caller, text)
+	if opts.ReplyTo != "" {
+		openKey = ""
+	}
+	// muster #158, #638: the message opens with its sender's label, carrying the
+	// reply number when it records a request. Only the post reads the labelled
+	// text; both keys come from the caller's.
+	posted := text
+	if line := driver.FromLine(opts.From, opts.ReplyNumber); line != "" {
+		posted = line + "\n" + text
+	}
+	return l.submit(ctx, id, posted, sendKey(id, req.Caller, opts.From, text, opts.ReplyTo), openKey)
 }
 
 // opening is Create's opening prompt: an opening entry keyed by the session, the

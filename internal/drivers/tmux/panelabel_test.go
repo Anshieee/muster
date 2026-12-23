@@ -61,10 +61,10 @@ func TestSend_PaneCarriesTheSenderLabelAsFirstLine(t *testing.T) {
 
 // Unlabelled pane sends are unchanged by #158.
 func TestPaneLabelled_NilFromIsIdentity(t *testing.T) {
-	if got := paneLabelled("hello", nil, ""); got != "hello" {
-		t.Errorf("paneLabelled(nil) = %q, want the text unchanged", got)
+	if got := paneLabelled("hello", nil, "", 0); got != "hello" {
+		t.Errorf("paneLabelled(nil, 0) = %q, want the text unchanged", got)
 	}
-	if got := paneLabelled("hello", &fleet.MessageFrom{Agent: "‍​"}, ""); got != "hello" {
+	if got := paneLabelled("hello", &fleet.MessageFrom{Agent: "‍​"}, "", 0); got != "hello" {
 		t.Errorf("a label that normalises to nothing added a line: %q", got)
 	}
 }
@@ -73,13 +73,13 @@ func TestPaneLabelled_NilFromIsIdentity(t *testing.T) {
 // the text carries no sender label. The person value is already reduced by the
 // caller, so it is used as given.
 func TestPaneLabelled_PersonLine(t *testing.T) {
-	if got := paneLabelled("hello", nil, "Ada Lovelace"); got != "[person: Ada Lovelace]\nhello" {
+	if got := paneLabelled("hello", nil, "Ada Lovelace", 0); got != "[person: Ada Lovelace]\nhello" {
 		t.Errorf("paneLabelled with a person = %q, want the person line first", got)
 	}
 	// A sender label wins: a labelled send is never also given a person line
 	// (#604, decision 7).
 	from := &fleet.MessageFrom{Agent: "agent-a", Session: "s-1"}
-	got := paneLabelled("hello", from, "Ada Lovelace")
+	got := paneLabelled("hello", from, "Ada Lovelace", 0)
 	if !strings.HasPrefix(got, "[from: agent-a · s-1]") {
 		t.Errorf("a labelled send got a person line: %q", got)
 	}
@@ -87,7 +87,7 @@ func TestPaneLabelled_PersonLine(t *testing.T) {
 		t.Errorf("a labelled send was also given a person line: %q", got)
 	}
 	// No person, no line.
-	if got := paneLabelled("hello", nil, ""); got != "hello" {
+	if got := paneLabelled("hello", nil, "", 0); got != "hello" {
 		t.Errorf("an empty person added a line: %q", got)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -202,6 +203,14 @@ func (svc *Service) authenticateSigned(cfg Config, r *http.Request, deferBody bo
 		return refuse("signature does not verify")
 	}
 	p.signed = true
+	// muster #638: the headers that carry their own signature are judged with
+	// the key that verified the request, and only what passes is kept on the
+	// principal. A failed one is dropped, not a 401: the message still arrives.
+	p.extensions, p.failedExtensions = peerkey.CheckExtensions(h, r, string(svc.Self()), keys[matched])
+	if len(p.failedExtensions) > 0 {
+		log.Printf("peer %q: ignored %q on %s %q: its own signature is missing or does not verify",
+			p.Name, strings.Join(p.failedExtensions, ", "), r.Method, r.URL.Path)
+	}
 	// A key past the first is a retired one still in its grace period. It may
 	// make requests, but may not rotate (handleRotatePeerKey).
 	p.signedRetired = matched > 0

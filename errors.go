@@ -236,6 +236,29 @@ const ReasonLocalOnly = "local-only"
 // carries the session prefix but is no longer a live session's.
 const ReasonSessionCredential = "session-credential"
 
+// ReasonSessionOnly is the reason on the unauthorized (401) answer of a route
+// that serves a session acting as itself and nothing else (muster #638, the MCP
+// endpoint). The credential was valid and belongs to an operator or a peer, not
+// to a session. ReasonSessionCredential means the opposite: the caller IS a
+// session, and may not.
+const ReasonSessionOnly = "session-only"
+
+// ReasonNotLoopback is the reason on the refusal of a request that did not
+// arrive from, and name, this machine's loopback address (muster #638, the MCP
+// endpoint). Its kind is unauthorized and its status is 403, which the MCP
+// transport asks for on a bad origin.
+const ReasonNotLoopback = "not-loopback"
+
+// ReasonNoSuchRequest is the reason on the not_found answer to a reply naming a
+// request this caller has no right to answer, or that no record holds (muster
+// #638).
+const ReasonNoSuchRequest = "no-such-request"
+
+// ReasonSenderClosed is the reason on the not_found answer to a reply whose
+// sending session has closed (muster #638). A new session that took its name is
+// not the sender, and never receives the reply.
+const ReasonSenderClosed = "sender-closed"
+
 // ReasonRecordOff is the reason on the unsupported answer to a call on the
 // record route (`GET …/record`, muster #441) when this machine's operator has
 // set "refuseRecordReads" in its configuration file. No grant would help, and

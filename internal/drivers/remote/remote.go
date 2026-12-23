@@ -346,6 +346,12 @@ func WithSigner(s *peerkey.Signer) Option {
 	return func(d *Driver) { d.signer = s }
 }
 
+// ActsAsItself reports whether this driver holds a credential of this
+// machine's own for its peer, rather than only forwarding its caller's. A
+// session's credential is accepted only on the machine that minted it, so a
+// session's message can cross to the peer only when this is true (muster #638).
+func (d *Driver) ActsAsItself() bool { return d.signer != nil || d.identity != "" }
+
 // WithSelf names this machine, so the probe can ask the peer whether it lists
 // this machine back (muster #154).
 func WithSelf(machine fleet.MachineId) Option {
@@ -2031,6 +2037,18 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	var out fleet.DeliveryReceipt
 	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/input",
 		url.PathEscape(string(d.machine)), url.PathEscape(ref.ID))
+	var payload any = body
+	// muster #638: a reply names no session. The peer owns the request it
+	// answers and resolves the session that sent it, whatever that session is
+	// called by now.
+	if opts.ReplyTo != "" {
+		path = fmt.Sprintf("/v1/machines/%s/requests/%s/input",
+			url.PathEscape(string(d.machine)), url.PathEscape(opts.ReplyTo))
+		payload = struct {
+			Text string             `json:"text"`
+			From *fleet.MessageFrom `json:"from,omitempty"`
+		}{Text: text, From: opts.From}
+	}
 	// #180 L3: a human relay established on this machine travels to the
 	// owning one as an assertion; the owner trusts it only as far as it
 	// trusts this machine as a relay.
@@ -2064,8 +2082,20 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 		}
 		headers["Fleet-Remote-Control"] = "1"
 	}
-	path = withRuntimeHint(req, path)
-	if err := d.doWithHeaders(ctx, req, http.MethodPost, path, headers, body, &out); err != nil {
+	// muster #638: the request this send records here. It travels in a header
+	// and not in the body, because a peer built before it refuses an unknown
+	// body field and would refuse the whole message. A signing peer's header
+	// carries its own signature (peerkey.ExtensionHeaders).
+	if opts.ReplyRequest != "" {
+		if headers == nil {
+			headers = map[string]string{}
+		}
+		headers[peerkey.ReplyRequestHeader] = peerkey.EncodeExtension([]byte(opts.ReplyRequest))
+	}
+	if opts.ReplyTo == "" {
+		path = withRuntimeHint(req, path)
+	}
+	if err := d.doWithHeaders(ctx, req, http.MethodPost, path, headers, payload, &out); err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
 	return out, nil

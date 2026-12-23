@@ -80,7 +80,7 @@ unless a case documents one. Two cases do today:
   again cannot deliver twice. The request was well formed — never `invalid`.
 - `relaunching` on a `conflict` (muster #714) — a call that would change a
   session while a paced relaunch is closing and resuming that session
-  (§3.2, *The paced relaunch*). `retryable: true`. Reads are answered. Nothing
+  (§3.5). `retryable: true`. Reads are answered. Nothing
   was done; ask again once the session's row has ended.
 - `runtime-unavailable` on an `unreachable` or an `unsupported` (muster #297)
   — a call named, or was routed to, a runtime the operator enabled and that has
@@ -1685,7 +1685,8 @@ landed. Answering `unreachable` there invites a retry, and every retry that
 landed starts its own turn — three attempts, three turns, one intended message.
 So such a send is answered `200 { "outcome": "unknown" }` (the receipt's own
 rule, api.md §3.2) and a repeat of the same text from the same sender joins the
-first send rather than reaching the runtime again. A runtime that **cannot be
+first send rather than reaching the runtime again; a reply is a repeat only of a
+reply to the same request (§3.4). A runtime that **cannot be
 connected to at all** — nothing was written — is still `unreachable` (504,
 `retryable: true`) here: nothing reached the runtime, so the caller's remedy
 really is to try again, and it carries the same `reason: "runtime-silent"` as
@@ -2626,6 +2627,10 @@ be read as an empty send. The defined fields are exactly those in the shape
 above. A `resumeIfStranded` retry repeats the same text and so needs no
 exception.
 
+The session id in the path is at most 512 bytes (muster #638). A longer one is
+`400` `invalid` before anything is recorded, audited or relayed, on this route
+and on every call served as it (§3.4).
+
 **`submit` (muster #257) defaults to `true`.** An absent (or `null`) `submit`
 means the text is submitted; only an explicit `false` stages it in the
 composer without submitting. Before #257 an absent `submit` read as `false`.
@@ -2758,8 +2763,10 @@ the receiving session as follows:
 
 - **On the terminal path** the label goes on as one short first line,
   `[from: …]`, added after the runtime-syntax guard has judged the caller's own
-  text. The name in it is normalised to a single printable line; a name that
-  normalises to nothing adds no line at all.
+  text. The name in it is normalised to a single printable line with no bracket
+  other than round ones (muster #638); a name that normalises to nothing adds no
+  line at all. A message that records a request reads `[from #<number>: …]`
+  (§3.4). A lane and the `opencode` runtime carry the same first line.
 - **A proven turn may name its person (muster #604).** When the input is a
   valid `Fleet-Human-Proof` (§3.3), it is delivered with no `[from: …]` line; on
   a machine whose host has said more than one person holds sessions there
@@ -3327,14 +3334,16 @@ falls through to the peer's own answer for it.
 
 ```
 POST /v1/machines/{machine}/sessions/{id}/input?runtime=
-{ "text": "..." }                      (submit defaults to true: §3.3)
+{ "text": "...",                       (submit defaults to true: §3.3)
+  "expectsReply"?: false }             (a session's own send only: §3.4)
 
 → 200 { "outcome": "submitted" | "queued" | "refused" | "unknown" | "stalled" | "ended" | "deferred",
         "holdId"?: "<hold id>",                  (deferred only)
         "reason": "prompt holds unsent input",
         "delivery": { "route": "terminal" | "module",
                       "module"?: "<name>" },
-        "sessionIds"?: ["<session id>", ...] }   (refused: `{id}` was a conversation id, §2)
+        "sessionIds"?: ["<session id>", ...],    (refused: `{id}` was a conversation id, §2)
+        "reply"?: { "request"?: "<id>", "number"?: 3, "reason"?: "..." } }   (§3.4)
 ```
 
 **`stalled` (muster #391) says the session reads `working` and has drawn nothing
@@ -3397,8 +3406,11 @@ ends as the receipt it would have got (`queued`, `submitted`, `delivered`, or
 `cancelled`. Holds are persisted: a restart keeps the queue, and a hold whose
 delivery was in flight when the service stopped reads `unknown` and is not sent
 again. **At most once**: a repeat while a hold is open — the same principal,
-session and text, or the same `Idempotency-Key` header — is answered with that
-hold's receipt and queues nothing. Across a peer relay the machine that owns the
+session and text (and, for a reply, the same request: §3.4), or the same
+`Idempotency-Key` header — is answered with that hold's receipt and queues
+nothing. A hold follows its session through a rename made through this API, and
+is never ended because a rename is in progress. A hold that carries a reply
+number is bound to the session it was sent to, not to its name (§3.4). Across a peer relay the machine that owns the
 session holds the send and answers `deferred` to the relaying machine.
 
 ```
@@ -3438,13 +3450,15 @@ acknowledgement from the agent, so it is never `submitted`. A module that wrote
 the message and cannot say whether it landed answers `unknown`, and **the message
 is not sent again on any path**: for `strandedRetention` (30 minutes), or until
 the module confirms it, every further send of the same text from the same sender
-to the same session is answered with the same `unknown`. The hold also lets go (#491) when the session's own transcript proves the
-write never arrived: the module could not say, the write was whole, 15 seconds have
-passed since the module's wait ended, the session reads idle, `waiting_input` (not on
-a prompt) or `quota_blocked` — no turn is running — and the transcript from before the
-write holds the text in no entry. A resend then goes out as a first send. Any doubt
-keeps the hold, and a restart of the service forgets the text it would look for. A
-receipt naming `module` with no module name reads as absent.
+to the same session is answered with the same `unknown` (a reply is a repeat only
+of a reply to the same request, §3.4). The hold also lets go (#491) when the
+session's own transcript proves the write never arrived: the module could not
+say, the write was whole, 15 seconds have passed since the module's wait ended,
+the session reads idle, `waiting_input` (not on a prompt) or `quota_blocked` —
+no turn is running — and the transcript from before the write holds the text in
+no entry. A resend then goes out as a first send. Any doubt keeps the hold, and
+a restart of the service forgets the text it would look for. A receipt naming
+`module` with no module name reads as absent.
 
 **Reserved outcome values (muster #119).** `delivered` | `held` | `denied` |
 `expired` | `dropped` remain in session-abstraction.md §2.4 as values a receipt
@@ -4179,7 +4193,112 @@ bare id (no `?runtime=`) is resolved to the runtime whose own record holds it, e
 when that runtime cannot be read — "could not be confirmed against all of them"
 remains the answer only when no runtime holds the id and one could not be asked.
 
-### The paced relaunch (muster #714)
+### 3.4 Request numbers, replies and the MCP endpoint (muster #638)
+
+A session that holds its own credential (§5) can be **answered**: the message it
+sends carries a number, and the receiver answers by that number without knowing
+any address.
+
+**Which sends record a request.** `POST …/input` made with a session's own
+credential, submitted, and not a person's own turn (`human-relay`), unless the
+body says `"expectsReply": false`. A reply records none. A send by any other
+principal records none.
+
+**The number.** The sending machine records the request, on disk, before the
+message goes anywhere, under a random id. The machine that owns the receiving
+session gives it a number: one counter for the whole machine, kept across
+restarts and never given twice, and the same for the same request however often
+it is sent. A conversation that is resumed still shows its old numbers under a
+new credential; answering one is `no-such-request`. The message's first line reads `[from #<number>: <sender>]`. Only that
+first line is the service's: a similar line further down is text the sender
+wrote. The receipt's `reply` field carries `request` and `number`, or a `reason`
+why there is none (the receiving session has no credential of its own; no reply
+could be sent back to the peer, or accepted from it; the peer runs a build that
+records no requests; the record could not be saved). **A message with no number
+is delivered all the same.** A repeat of a send that no attempt confirmed
+(submitted, queued or delivered) is the same request and keeps its number; once
+confirmed, the same text is a new request.
+
+A record holds the two sessions, the target and a hash of the text, never the
+text. It is kept 30 days, at most 200 per session each way. When a session's
+records are full, those from the same sender (for a relayed request, the same
+peer) go first, answered ones before the rest.
+
+**A held message that carries a number stays with its session.** The release
+checks, listing only that session's runtime, that the session it was sent to is
+still there: renamed, the hold moves with it; closed or replaced by another
+under the same name, the hold ends `ended`; not verifiable right now, it waits.
+The session's own row, with the start time on record, is verification enough even
+when the rest of the listing could not be read; only a session that is not in the
+listing needs a complete one. The same holds for the session a reply goes to.
+After a restart, no listing is made for this check until the startup reconcile
+has finished.
+With session credentials switched off the check cannot be made, and the text is
+delivered by name without a number.
+
+**Across a relay** the relaying machine sends the request id in the
+`Fleet-Reply-Request` header, `v=<base64url>`, and a peer that signs its requests
+adds `; sig=<base64url>` (§5). A peer built before the header ignores it and
+delivers the message without a number. The owning machine honours it only on a
+relayed call from a principal holding `relay` whose stamped sender is one of its
+configured peers — with a principal table, the very peer that made the call — and
+only when that machine could send the reply back.
+
+```
+POST /v1/machines/{machine}/requests/{request}/input
+{ "text": "...", "from"?: {…} }
+
+→ 200 a DeliveryReceipt, as for …/input, with no "reply"
+→ 404 not_found  reason "no-such-request"   nothing recorded under that id for this caller
+→ 404 not_found  reason "sender-closed"     the session that sent it has closed
+→ 504 unreachable, retryable                whether it is still open could not be checked
+```
+
+`{machine}` is the machine the request came from. The reply goes to the session
+that sent it, under the name it has **now**, and reaches no other: a session that
+closed stays closed even if a new one takes its name. It is delivered as
+`…/input` would deliver it — held, refused and audited the same way, always
+submitted, always labelled with its sender — and needs the `send` grant (`relay`
+for a peer, as §5 says). `route`, `submit`, the resume and replace flags,
+`expect`, the human-relay assertion and a human proof are not read.
+
+A session credential may call it only for a request that session received. A
+peer may call it only for a request that was addressed to that peer. On a machine
+with no principal table any other holder of the token who knows the id may
+answer it, as it could address the sender directly.
+
+A hold of a reply is a repeat only of a reply to the **same request**: the same
+words answering two requests are two messages. A held reply ends `ended` when the
+session it answers closes. An accepted reply marks the request answered; the
+request stays answerable.
+
+**`POST /v1/mcp`** serves three tools over the Model Context Protocol's
+streamable HTTP transport, for a session to use from inside its own runtime.
+
+- **Loopback only.** The request's remote address, the address it was accepted
+  on, `Host`, and `Origin` if present, must all name loopback; otherwise `403`
+  with kind `unauthorized`, reason `not-loopback`. This is the one refusal whose
+  status departs from its kind's. It adds no listener.
+- **A live session credential only.** Any other valid credential is `401`,
+  reason `session-only`.
+- Each request is one JSON-RPC 2.0 message and each answer one
+  `application/json` body; there is no stream and no `Mcp-Session-Id`, and `GET`
+  and `DELETE` are `405`. Protocol revisions `2025-06-18` and `2025-11-25` are
+  spoken; an unsupported `MCP-Protocol-Version` header is `400`. Methods:
+  `initialize`, `ping`, `tools/list`, `tools/call`; a notification is `202`;
+  batches are refused.
+- `list_sessions()`, `send_message(session, text, machine?, expectsReply?)`,
+  `reply(number, text)`.
+
+A tool call is served as the request it stands for — `GET /v1/sessions`,
+`POST …/sessions/{id}/input` or the reply route — with the caller's own
+credential, so the grants, holds, labels and audit of that route apply. Only the
+credential and `Fleet-Deadline-Ms` are carried over: no header of the MCP request
+can assert a person or a relayed caller. A delivery receipt of any outcome is an
+ordinary tool result; an error answer is a tool result with `isError`, carrying
+`kind`, `reason`, `message` and `machine`.
+
+### 3.5 The paced relaunch (muster #714)
 
 Closes and resumes every session of one runtime **of the machine that answers**, a
 few at a time, as one run the service owns. The routes name no machine and are
@@ -4272,6 +4391,11 @@ leaves it alone.
 is launched the way it was first launched; a model or effort switched since then
 wins, as does the permission mode by the resume carry (§3.3). A runtime that gives
 it another id ends the row `failed` `name-taken`, naming the new one.
+
+The new session has a **new credential**. A numbered message (§3.4) the old one
+sent cannot be replied to afterwards (`sender-closed`), and one it received
+cannot be answered by the new one (`no-such-request`). While a row holds a
+session, a reply to it is refused `relaunching` like any other send.
 
 **The new session is watched** until it reads `idle`, `working` or
 `quota_blocked` with no prompt (`resumed`); a resume the runtime did not honour
@@ -4640,7 +4764,7 @@ the only one, which is why the list has no `since=`.
   configuration in which authentication is off — not for loopback, not for
   development.
 - Permissions are **per verb, per machine**. `list` and `state` may be granted
-  broadly; `create` (which also gates `revive`, muster #427; a paced relaunch, §3.2, needs `close`, `create` and `send` together), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
+  broadly; `create` (which also gates `revive`, muster #427; a paced relaunch, §3.5, needs `close`, `create` and `send` together), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
   `label`, `remote-control`, `model`, `effort`, `push-list`, `debug`, `record`, `credentials` and `acting-person` are granted per peer and default to denied. That default is deliberate
   and applies to a fresh deployment as much as an established one — no grant is
   implied by anything else, including a runtime advertising the capability the
@@ -4765,6 +4889,16 @@ the only one, which is why the list has no `since=`.
   sender is the principal named by `machine`, with that principal's grants; a
   request is judged exactly as one authenticated by token. It does not encrypt
   and does not authenticate responses.
+- **A header that signs itself** (muster #638: `Fleet-Reply-Request`) is **not**
+  in that signed text, so that a peer built before it still verifies the request
+  and delivers the message. Its value reads `v=<base64url>; sig=<base64url>`,
+  the signature being over `muster-ext-v1`, then one per line: the header's name,
+  the encoded value, the receiving machine's id, the sender's id, and the
+  request's ts and nonce. A receiver MUST drop — not refuse the request over — a
+  header whose signature is missing or does not verify with the key that
+  verified the request, or that is repeated or malformed. A hop that removes it
+  is not detected; the cost is a message delivered without a number. From a
+  token peer the header is unsigned and trusted as far as the relay is.
 - **A route that must judge the caller before it reads the body** (muster #352,
   `PUT /v1/machine-list` only) verifies a signed request from its headers: the
   signature is over the digest the sender **claims** in `Fleet-Content-Digest`,
@@ -4787,8 +4921,10 @@ the only one, which is why the list has no `since=`.
   value is an owner-only **file path** — the token itself is in no environment,
   argv or staged file. A request presenting it authenticates as
   `session:<machine>/<id>` and may reach exactly `GET /v1/sessions`,
-  `POST /v1/machines/{machine}/sessions/{id}/input` and `GET /v1/whoami`; every
-  other route answers `401 unauthorized`, `reason: "session-credential"`. The
+  `POST /v1/machines/{machine}/sessions/{id}/input`, `GET /v1/whoami`,
+  `POST /v1/mcp`, and `POST /v1/machines/{machine}/requests/{request}/input` for
+  a request it received (muster #638, §3.4); every other route answers
+  `401 unauthorized`, `reason: "session-credential"`. The
   credential holds no token for a peer: a send across a relay travels under the
   relaying machine's own identity, with the session asserted in
   `Fleet-On-Behalf-Of`, and no session token reaches the peer. On a machine with
