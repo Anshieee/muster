@@ -458,8 +458,7 @@ func (sc *sandboxCell) prepareCanary() error {
 	// machine, so teardown leaves no canary directory behind. RemoveGuard accepts
 	// it: the path carries the run id as a segment.
 	root := path.Join(home, ".cache", "muster-e2e", "canary", sc.h.cfg.RunID)
-	if !sc.h.canaryRoots[root] {
-		sc.h.canaryRoots[root] = true
+	if sc.h.canaryRoots.Queue(sc.target(), root) {
 		sc.h.dirs = append(sc.h.dirs, madeDir{path: root, machine: sc.target(), ssh: sc.cs.host.SSH})
 	}
 

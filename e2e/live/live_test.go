@@ -114,10 +114,11 @@ type harness struct {
 	opened map[string]openedSession
 	dirs   []madeDir
 	// canaryRoots are the run's canary roots already queued for teardown, keyed
-	// by path. A cell registers its own `<run id>/<nonce>` canary; the
-	// `<run id>` root above it is registered once per machine so the run leaves
-	// no canary directory behind (the plan's oracle 4).
-	canaryRoots map[string]bool
+	// by machine and path. A cell registers its own `<run id>/<nonce>` canary;
+	// the `<run id>` root above it is registered once per machine so the run
+	// leaves no canary directory behind (the plan's oracle 4). Keying by
+	// machine too keeps a second machine's root when the two share a home path.
+	canaryRoots kit.TeardownDirs
 	slots       int
 	dirSeq      int
 
@@ -269,8 +270,6 @@ func newHarness(ctx context.Context, cfg *kit.Config) (*harness, error) {
 		blockedCell:    map[string]string{},
 
 		opened: map[string]openedSession{},
-
-		canaryRoots: map[string]bool{},
 	}
 	return h, nil
 }

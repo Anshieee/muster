@@ -80,6 +80,35 @@ func isAbs(p string) bool {
 	return len(p) >= 2 && p[1] == ':'
 }
 
+// TeardownDirs tracks the directories a run has queued for teardown, keyed by
+// the machine and the path together. The same path on two machines is two
+// entries: each is removed on its own machine, so a path-only key would drop
+// the second machine's copy. The zero value is ready to use.
+type TeardownDirs struct {
+	seen map[teardownKey]bool
+}
+
+// teardownKey is one queued directory: a path on one machine.
+type teardownKey struct {
+	machine MachineID
+	path    string
+}
+
+// Queue records (machine, path) and reports whether it is new. A path already
+// queued on the same machine is not queued again; the same path on another
+// machine is.
+func (d *TeardownDirs) Queue(machine MachineID, path string) bool {
+	if d.seen == nil {
+		d.seen = map[teardownKey]bool{}
+	}
+	k := teardownKey{machine: machine, path: path}
+	if d.seen[k] {
+		return false
+	}
+	d.seen[k] = true
+	return true
+}
+
 // MkdirAll creates a directory tree on the host.
 func (h *Host) MkdirAll(path string) error {
 	if !h.Remote() {
