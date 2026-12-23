@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **On Linux, session runtimes start in a low-weight systemd slice** (muster #706):
+  `muster_sessions.slice`, CPU and IO weight 20, so work inside a session cannot take
+  the CPU the service needs to answer. It applies to runtimes started after the
+  upgrade; running ones are left where they are. **What to do:** run
+  `muster service install` once, which writes the slice's unit file. A `MemoryHigh=`,
+  `MemoryMax=` or `CPUQuota=` on the service's unit no longer covers the sessions:
+  move it to `FLEET_SESSION_MEMORY_HIGH` or `FLEET_SESSION_CPU_QUOTA`, both unset by
+  default. `FLEET_SESSION_SLICE=` (empty) turns the slice off. Where `systemd-run`
+  cannot be used, sessions start as before. A new `doctor` row, `runtime.slice`, says
+  which of these holds. See `docs/install.md`.
+
 - **A session is answered by request number, and can list, send and reply over MCP**
   (muster #638): `POST /v1/mcp` and `POST …/requests/{request}/input` are new, and a
   session's own credential may reach them (the second only for a request it

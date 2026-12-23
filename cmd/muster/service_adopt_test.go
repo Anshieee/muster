@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/futurelastic/muster/internal/sessionslice"
 )
 
 // muster #492: a machine that serves federation peers runs muster under a unit an
@@ -174,10 +176,11 @@ func TestAdoptTakesOverAFederationHubUnit(t *testing.T) {
 					t.Errorf("install did not say %q:\n%s", want, out)
 				}
 			}
-			// Only one muster unit file is left beside the login item.
+			// Only one muster unit file is left beside the login item (the session
+			// slice's file is not a unit that runs anything; muster #706).
 			ents, _ := os.ReadDir(filepath.Dir(f.p.Unit))
 			for _, ent := range ents {
-				if ent.Name() != filepath.Base(f.p.Unit) && ent.Name() != filepath.Base(f.p.LoginUnit) {
+				if ent.Name() != filepath.Base(f.p.Unit) && ent.Name() != filepath.Base(f.p.LoginUnit) && ent.Name() != sessionslice.DefaultName {
 					t.Errorf("a second unit file is left: %s", ent.Name())
 				}
 			}

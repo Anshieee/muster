@@ -84,6 +84,7 @@ import (
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/sessioncred"
+	"github.com/futurelastic/muster/internal/sessionslice"
 	"github.com/futurelastic/muster/internal/state"
 	"github.com/futurelastic/muster/internal/trustseed"
 )
@@ -357,9 +358,12 @@ type Driver struct {
 	// argument, for the calls meant for the default server while sessions from
 	// before the move are still on it; def is what is known of that server
 	// (server.go, muster #545).
-	server       string
-	rawRun       execFunc
-	def          defaultServerState
+	server string
+	rawRun execFunc
+	def    defaultServerState
+	// slice places the multiplexer server this driver starts in the machine's
+	// session slice (sessionslice.go, muster #706). Nil places nothing.
+	slice        *sessionslice.Launcher
 	deadline     time.Duration
 	captureLines int
 	// stallAfter is how long a `working` session's screen must hold still
@@ -6164,7 +6168,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #717: a context that has already ended asks the multiplexer
 	// nothing, so a failure after it cannot have started a session.
 	asked := ctx.Err() == nil
-	_, newSessionErr := d.run(ctx, d.bin, args...)
+	_, newSessionErr := d.newSession(ctx, name, args)
 	driver.NotePhase(ctx, "terminal", terminalStart)
 	if newSessionErr != nil {
 		// The reservation is released, so a retry is not answered with a

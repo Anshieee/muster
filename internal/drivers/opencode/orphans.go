@@ -50,6 +50,10 @@ type serverProc struct {
 // the one the server was started on.
 var serveArgs = regexp.MustCompile(`\sserve --port ([0-9]+) --hostname 127\.0\.0\.1(?:\s|$)`)
 
+// IsServerCommand reports whether a command line is that of a server this
+// driver starts, for a caller that has a process list of its own (muster #706).
+func IsServerCommand(cmdline string) bool { return serveArgs.MatchString(cmdline) }
+
 // servePort reports the port in line when line is an opencode server's command
 // line, or any text that begins with one (a `ps -E` line carries the environment
 // after the arguments).

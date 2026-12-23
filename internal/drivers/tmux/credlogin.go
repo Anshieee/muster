@@ -550,7 +550,7 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 	argv := loginWrap(d.loginShell(), "", envPath, cwd, d.signInArgv())
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", att.name, "-c", cwd, "--"}, argv...)
 	args = append(args, ";", "set-option", "-t", att.name, "remain-on-exit", "on")
-	if _, err := d.run(ctx, d.bin, args...); err != nil {
+	if _, err := d.newSession(ctx, att.name, args); err != nil {
 		if envPath != "" {
 			_ = os.Remove(envPath)
 		}
@@ -748,7 +748,7 @@ func (d *Driver) runInContext(ctx context.Context, argv []string, env map[string
 	name := reservedSignInPrefix + d.nonce()
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", name, "-c", dir, "--"}, wrapped...)
 	args = append(args, ";", "set-option", "-t", name, "remain-on-exit", "on")
-	if _, err := d.run(ctx, d.bin, args...); err != nil {
+	if _, err := d.newSession(ctx, name, args); err != nil {
 		return nil, 0, err
 	}
 	defer d.killSignInSession(context.Background(), name)

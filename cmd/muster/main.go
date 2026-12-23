@@ -633,6 +633,10 @@ func main() {
 	for _, line := range retiredKeyWarnings(os.Getenv) {
 		log.Print(line)
 	}
+	// muster #706: on Linux, every session runtime starts in one low-weight
+	// systemd slice, so this service keeps its CPU under load. One launcher for
+	// both runtimes, so what it finds out is said once.
+	sessionSlice := newSessionSlice(hostOS(), os.LookupEnv, log.Printf)
 	switch runtimeName {
 	case runtimeTmux:
 		// FLEET_TMUX_BIN exists because a non-interactive ssh session gets a
@@ -641,7 +645,7 @@ func main() {
 		// prefix that differs by architecture. Relying on PATH resolution
 		// here fails only under remote invocation, which is precisely how
 		// this service gets deployed.
-		opts := []tmux.Option{tmux.WithState(store)}
+		opts := []tmux.Option{tmux.WithState(store), tmux.WithSessionSlice(sessionSlice)}
 		// #637: the credential a session acts as itself with, minted at create.
 		opts = append(opts, tmux.WithSessionCredentials(sessionCreds))
 		// #272/#275: the remote-control (or human-relay) grant for /rc and
@@ -989,6 +993,7 @@ func main() {
 			Build: func(ctx context.Context, attempt int) (driver.Driver, error) {
 				opts := []opencode.Option{
 					opencode.WithBinary(bin),
+					opencode.WithSessionSlice(sessionSlice),
 					// #637: the credential a session acts as itself with, minted at
 					// create and handed over in MUSTER_SESSION_TOKEN_FILE.
 					opencode.WithSessionCredentials(sessionCreds),
