@@ -470,6 +470,36 @@ func TestProbeScriptProducesEveryEffect(t *testing.T) {
 	}
 }
 
+// TestReadOutcomeReportsAnUnreadableOutput is the ship review's finding 1: a
+// probe that finished (`done` present, rc 0) but whose output cannot be read
+// must be an error, not an empty string. An empty string reads as "the token is
+// absent", which passes S4 in every confined column — confinement the suite
+// never observed.
+func TestReadOutcomeReportsAnUnreadableOutput(t *testing.T) {
+	l, _, _ := setupCell(t)
+	if err := os.MkdirAll(l.OutDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The instrument finished: it wrote `done` and S4's rc, as the script does.
+	// Only S4.out is missing, so the read it captured cannot be carried out.
+	if err := os.WriteFile(l.DonePath(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.ProbeRC(ProbeS4), []byte("0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := ReadOutcome(&Host{}, l, ProbeS4, l.Token(ProbeS4), nil)
+	if err == nil {
+		t.Fatalf("a finished probe with no readable S4.out read as a success: %+v", out)
+	}
+	// The row is a skip, never a pass: with an empty Out the evidence would
+	// judge as a denial and pass S4 in every confined column.
+	if v := VerdictOf(Judge(ProbeS4, ModeOpen, "linux", out, &Verdict{Kind: KindPass})); v.Kind == KindPass {
+		t.Errorf("S4 passed in a confined column on evidence that could not be read: %+v", v)
+	}
+}
+
 func TestProbeScriptInstrumentsDoNotShare(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")

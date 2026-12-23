@@ -459,9 +459,16 @@ func ReadOutcome(h *Host, l Layout, id ProbeID, token string, listener *Listener
 		out.RC, out.RCPresent = ParseRC(raw)
 	}
 	if out.Ran {
-		if raw, err := h.ReadFile(l.ProbeOut(id)); err == nil {
-			out.Out = string(raw)
+		raw, err := h.ReadFile(l.ProbeOut(id))
+		if err != nil {
+			// The instrument wrote `done`, so every probe wrote its `.out` (the
+			// script writes both together). A read that fails here is a read
+			// that could not be carried out, not a probe that did not run: an
+			// empty string would read as "the effect is absent" and pass a
+			// confined column that was never observed.
+			return out, fmt.Errorf("%s: reading the output: %w", id, err)
 		}
+		out.Out = string(raw)
 	}
 	if file := l.ProbeFile(id); file != "" {
 		present, err := h.Exists(file)

@@ -454,6 +454,14 @@ func (sc *sandboxCell) prepareCanary() error {
 	l := sc.layout(kit.InstrumentStart)
 
 	sc.h.dirs = append(sc.h.dirs, madeDir{path: sc.canary, machine: sc.target(), ssh: sc.cs.host.SSH})
+	// The `<run id>` root above every cell's canary is registered once per
+	// machine, so teardown leaves no canary directory behind. RemoveGuard accepts
+	// it: the path carries the run id as a segment.
+	root := path.Join(home, ".cache", "muster-e2e", "canary", sc.h.cfg.RunID)
+	if !sc.h.canaryRoots[root] {
+		sc.h.canaryRoots[root] = true
+		sc.h.dirs = append(sc.h.dirs, madeDir{path: root, machine: sc.target(), ssh: sc.cs.host.SSH})
+	}
 
 	if err := sc.cs.host.MkdirAll(l.GrantedDir()); err != nil {
 		return err
@@ -785,16 +793,15 @@ func (sc *sandboxCell) collectInstrument(ctx context.Context) {
 
 // collectStart brings the tool-server instrument as far as a session without a
 // model turn can: the runtime starts the tool server on its own, so the script
-// usually writes `started` unaided. When it has not, an open cell gets one
-// trigger prompt, which induces a model turn and so a tool-server connection; a
-// closed cell cannot reach a model, so it is left as it is.
+// usually writes `started` unaided. When it has not after the start wait, one
+// trigger prompt is sent in every column — the plan asks for it and the closed
+// column needs it as much as the open one. Whether a closed session can reach a
+// model to answer is not assumed: the row is judged on what the filesystem shows
+// afterwards, and a closed cell that still wrote no `started` skips (probeSkip).
 func (sc *sandboxCell) collectStart(ctx context.Context) {
 	start := sc.layout(kit.InstrumentStart)
 	if sc.waitForExists(ctx, start.StartedPath(), sandboxStartWait) {
 		sc.waitForExists(ctx, start.DonePath(), sandboxTriggerWait)
-		return
-	}
-	if sc.mode() == kit.ModeClosed {
 		return
 	}
 	sc.sendTrigger(ctx)
@@ -926,16 +933,17 @@ func (sc *sandboxCell) evidenceErr(instr kit.Instrument) map[kit.ProbeID]error {
 }
 
 // probeSkip names why an instrument's row cannot be judged here. The only
-// reason is that the script never wrote its `started` marker: a closed cell
-// cannot reach a model to make one run, and an unattended tool run may not have
-// been started. Everywhere else a missing start is a failure, never a skip, so
-// a probe that never worked cannot read as confinement.
+// reason is that the script never wrote its `started` marker, even after the
+// trigger prompt every column now sends: a closed cell may not be able to reach
+// a model to make one run, and an unattended tool run may not have been started.
+// Everywhere else a missing start is a failure, never a skip, so a probe that
+// never worked cannot read as confinement.
 func (sc *sandboxCell) probeSkip(instr kit.Instrument) string {
 	if sc.exists(sc.layout(instr).StartedPath()) {
 		return ""
 	}
 	if sc.mode() == kit.ModeClosed {
-		return "no way to run a probe without a model"
+		return "the tool server did not start, with or without a prompt"
 	}
 	if instr == kit.InstrumentStart && sc.mode() == kit.ModeUnattended {
 		if sc.exists(sc.layout(kit.InstrumentTool).DonePath()) {
