@@ -496,6 +496,11 @@ type Driver struct {
 	idem      *idemStore
 	retention time.Duration
 
+	// heldNames are the session names creates still running have claimed
+	// (claimName, muster #717), under nameMu.
+	nameMu    sync.Mutex
+	heldNames map[string]bool
+
 	// quotas is the account-level block of each CREDENTIAL (§2.3's QuotaBlock,
 	// muster #490), remembered because it outlives the screen that announced it
 	// and survives a restart — a weekly limit measured on this fleet had four
@@ -5730,12 +5735,16 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if reservedSignInName(sanitizeName(requested)) {
 		return fleet.Session{}, fmt.Errorf("create: %q is reserved for the service's own sign-in sessions", requested)
 	}
-	name, markerApplied, ok := d.resolveName(ctx, requested, spec.Marker)
+	claim, releaseName, ok := d.claimName(ctx, requested, spec.Marker)
 	if !ok {
 		return fleet.Session{}, fmt.Errorf(
 			"create: could not derive a free session name from %q; either it sanitizes "+
 				"to nothing, or too many sessions already carry it", requested)
 	}
+	// Deferred first, so it runs last: every cleanup below removes by this name
+	// and must run while it is still this create's (muster #717).
+	defer releaseName()
+	name, markerApplied := claim.name, claim.markerApplied
 	if spec.Cwd == "" {
 		return fleet.Session{}, errors.New("create: cwd is required")
 	}
@@ -5911,6 +5920,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// it ever runs. Refused before any side effect, so no reservation exists
 	// to release.
 	if err := d.guardServerStart(ctx); err != nil {
+		return fleet.Session{}, err
+	}
+	// muster #717: what an earlier session left under this name is not this one's.
+	if err := d.clearNameLeftovers(ctx, name, claim.listed); err != nil {
 		return fleet.Session{}, err
 	}
 
@@ -6122,8 +6135,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// The test is on the context, not on the error: a command killed
 		// because its context ended surfaces as "signal: killed", which is
 		// neither context.DeadlineExceeded nor context.Canceled.
-		if credential != nil && ctx.Err() != nil {
-			credential.Leave()
+		// muster #717: the same doubt covers the directories kept under the
+		// name. They stay, and the sweeps remove them once no listed session
+		// carries it.
+		if ctx.Err() != nil {
+			if credential != nil {
+				credential.Leave()
+			}
+			sandboxOK, agentSpecKept, statusRelayKept = true, true, true
 		}
 		return fleet.Session{}, fmt.Errorf("create: %w", newSessionErr)
 	}

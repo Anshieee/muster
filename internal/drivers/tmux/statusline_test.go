@@ -267,7 +267,7 @@ func TestStatusLine_ASandboxedSessionMayRunTheRelayAndWriteItsOwnDirectory(t *te
 func TestStatusLine_ASessionThatNeverStartsLeavesNothingBehind(t *testing.T) {
 	f := twoSessions()
 	f.failCreate = true
-	d, stateDir := relayDriver(t, f, testRelayExe, true)
+	d, stateDir := relayDriver(t, f, testRelayExe, true, liveDeadline())
 	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "doomed", Cwd: "/work/x"}); err == nil {
 		t.Fatal("the create succeeded although the multiplexer refused it")
 	}

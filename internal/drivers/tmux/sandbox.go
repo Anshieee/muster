@@ -692,7 +692,8 @@ func copySandboxState(st *fleet.SandboxState) *fleet.SandboxState {
 
 // sweepSandbox removes private directories no live session owns: a session that
 // ended without Close (its process exited and was reaped by another path, the
-// service was down). A directory is kept for a grace period so a session created
+// service was down), or a create whose outcome was never learned and that turns
+// out not to have started one (muster #717). A directory is kept for a grace period so a session created
 // a moment ago, not yet in the multiplexer's listing, is not swept from under
 // its own launch.
 func (d *Driver) sweepSandbox(rows []paneRow) {

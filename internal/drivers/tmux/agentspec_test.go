@@ -231,7 +231,7 @@ func TestAgentSpec_TheCapabilityIsDeclaredWhereTheDriverTranslates(t *testing.T)
 func TestAgentSpec_ASessionThatNeverStartsLeavesNothingBehind(t *testing.T) {
 	f := twoSessions()
 	f.failCreate = true
-	d, stateDir := specDriver(t, f)
+	d, stateDir := specDriver(t, f, liveDeadline())
 	def, _ := defWithMemory(t, "x")
 	if _, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{Name: "doomed", Cwd: "/work/x", AgentSpec: &def}); err == nil {
 		t.Fatal("the create succeeded although the multiplexer refused it")

@@ -2,9 +2,15 @@ package tmux
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
 	"strconv"
 	"strings"
 	"unicode"
+
+	fleet "github.com/futurelastic/muster"
 )
 
 // Session naming, owned by this driver.
@@ -284,6 +290,13 @@ func dropReservedRows(rows []paneRow) []paneRow {
 // noteAssertedName, so the NEXT resolveName for this same string can answer
 // markerStateFor exactly instead of guessing again.
 func (d *Driver) resolveName(ctx context.Context, requested, marker string) (name string, applied bool, ok bool) {
+	return d.pickName(requested, marker, d.liveNames(ctx), nil)
+}
+
+// pickName is resolveName's decision over names already read: live is what the
+// multiplexer holds (nil when it could not be read) and held is what creates
+// still running have claimed. Either makes a name taken.
+func (d *Driver) pickName(requested, marker string, live, held map[string]bool) (name string, applied bool, ok bool) {
 	marker = sanitizeName(marker)
 	sanitized := sanitizeName(requested)
 	known := d.markerStateFor(sanitized, marker)
@@ -292,15 +305,114 @@ func (d *Driver) resolveName(ctx context.Context, requested, marker string) (nam
 	if name == "" {
 		return "", false, false
 	}
-	taken := d.liveNames(ctx)
-	if taken == nil {
-		return name, applied, true
-	}
 	for n := 1; n <= maxNameAttempts; n++ {
 		candidate := numberedName(name, n)
-		if !taken[candidate] {
+		if !live[candidate] && !held[candidate] {
 			return candidate, applied, true
 		}
 	}
 	return "", false, false
+}
+
+// nameClaim is the name one create holds until it ends.
+type nameClaim struct {
+	name          string
+	markerApplied bool
+	// listed is whether the live names were read. When false, nothing says the
+	// name is free.
+	listed bool
+}
+
+// claimName is resolveName for a create: the name it returns is held until
+// release is called, so a second create asking meanwhile numbers around it
+// (muster #717).
+//
+// Reading the live names holds nothing, so two creates could resolve one name
+// before either had started its session. Every directory this driver keeps for a
+// session is named after it: the second create rewrote the first one's, the
+// sandbox profile it launches under included, and removed them when the
+// multiplexer refused the duplicate.
+//
+// nameMu covers the listing as well as the hold, so a create cannot read the
+// names before another's session is up and claim after that one let go.
+func (d *Driver) claimName(ctx context.Context, requested, marker string) (claim nameClaim, release func(), ok bool) {
+	d.nameMu.Lock()
+	defer d.nameMu.Unlock()
+	live := d.liveNames(ctx)
+	name, applied, ok := d.pickName(requested, marker, live, d.heldNames)
+	if !ok {
+		return nameClaim{}, nil, false
+	}
+	if d.heldNames == nil {
+		d.heldNames = map[string]bool{}
+	}
+	d.heldNames[name] = true
+	release = func() {
+		d.nameMu.Lock()
+		defer d.nameMu.Unlock()
+		delete(d.heldNames, name)
+	}
+	return nameClaim{name: name, markerApplied: applied, listed: live != nil}, release, true
+}
+
+// clearNameLeftovers removes what is still kept under name from an earlier
+// session, before a create that holds the name uses it (muster #717). A create
+// whose outcome was never learned leaves its directories to the sweeps, and the
+// next session of that name must not be read as theirs: an unconfined one would
+// be reported as confined for as long as it lived.
+//
+// listed is nameClaim.listed. When the names could not be read, the leftovers
+// may be a live session's, so it looks before removing anything and refuses the
+// create where it finds one or cannot tell.
+func (d *Driver) clearNameLeftovers(ctx context.Context, name string, listed bool) error {
+	if !listed {
+		if !d.hasNameLeftovers(name) {
+			return nil
+		}
+		live, err := d.sessionLive(ctx, name)
+		if err != nil {
+			return &fleet.Error{
+				Kind: fleet.ErrorUnreachable,
+				Message: fmt.Sprintf("create: the session names could not be read, and files are still kept under %q; "+
+					"refusing rather than write over what a live session may be using: %v", name, err),
+				Machine:   d.machine,
+				Retryable: true,
+			}
+		}
+		if live {
+			return &fleet.Error{
+				Kind:    fleet.ErrorConflict,
+				Message: fmt.Sprintf("create: a session named %q is already running", name),
+				Machine: d.machine,
+			}
+		}
+	}
+	d.dropSandbox(name)
+	d.dropAgentSpec(name)
+	d.dropStatusLine(name)
+	return nil
+}
+
+// hasNameLeftovers is whether any per-session directory may exist under name. A
+// stat that fails for another reason than absence counts as one: unknown is not
+// "nothing there".
+func (d *Driver) hasNameLeftovers(name string) bool {
+	var dirs []string
+	if d.sandboxCfg != nil {
+		if root, why := d.sandboxRoot(); why == "" {
+			dirs = append(dirs, newSandboxLayout(root, name).dir)
+		}
+	}
+	if root, why := d.agentSpecRoot(); why == "" {
+		dirs = append(dirs, agentSpecDirFor(root, name))
+	}
+	if root, why := d.statusLineRoot(); why == "" {
+		dirs = append(dirs, statusLineDirFor(root, name))
+	}
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
 }
