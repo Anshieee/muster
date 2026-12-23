@@ -577,18 +577,27 @@ func jsonGet(raw []byte, path ...string) any {
 var (
 	v2IDPattern = regexp.MustCompile(`^(ses|msg|per|frm|evt|prj|sh|pty|cred|prt|call)_[0-9A-Za-z]+$`)
 	v2IDInside  = regexp.MustCompile(`\b(ses|msg|per|frm|evt|prj|sh|pty|cred|prt)_[0-9A-Za-z]{8,}`)
-	v2Volatile  = map[string]bool{"created": true, "updated": true, "busy": true, "idle": true, "ran": true,
+	// v2WordStream matches the streaming text the SLOW stub emits: one word of
+	// `w0 w1 …`, each with a trailing space. The abort case's comparison uses it to
+	// read any number of streamed words as the first, so a turn interrupted after one
+	// word and one interrupted after two answer the same (muster #704 finding 1).
+	v2WordStream = regexp.MustCompile(`^(w[0-9]+ )`)
+	v2Volatile   = map[string]bool{"created": true, "updated": true, "busy": true, "idle": true, "ran": true,
 		"completed": true, "firstToken": true, "streamed": true, "started": true, "at": true, "expires": true, "pid": true}
 )
 
 // v2Norm replaces the parts of a recording that differ between two runs of the same
 // steps: ids by their order of appearance, times by 0, the working directory by a
-// word. What is left is the shape and the words the server chose.
+// word. What is left is the shape and the words the server chose. stream marks a
+// case whose streaming text depends on when an interrupt landed rather than on what
+// the turn did (the abort case): accumulated words are read as the first, so the
+// verdict does not turn on how many arrived.
 type v2Norm struct {
-	ids  map[string]string
-	kind map[string]int
-	work string
-	ver  string
+	ids    map[string]string
+	kind   map[string]int
+	work   string
+	ver    string
+	stream bool
 }
 
 func newV2Norm(work, ver string) *v2Norm {
@@ -609,6 +618,13 @@ func (n *v2Norm) id(s string) string {
 func (n *v2Norm) str(s string) string {
 	if v2IDPattern.MatchString(s) {
 		return n.id(s)
+	}
+	if n.stream {
+		// The accumulated text of an interrupted turn reads as its first word, so a
+		// turn stopped after one word and one stopped after two agree (see v2WordStream).
+		if m := v2WordStream.FindStringSubmatch(s); m != nil {
+			s = m[1]
+		}
 	}
 	s = strings.ReplaceAll(s, n.work, "<work>")
 	return v2IDInside.ReplaceAllStringFunc(s, n.id)
@@ -758,6 +774,11 @@ func (c *v2Case) idle() []byte {
 func (c *v2Case) finish() v2Fixture {
 	c.t.Helper()
 	time.Sleep(400 * time.Millisecond) // trailing events
+	// A streaming case collapses consecutive deltas to the first per message: how
+	// many words had arrived when the interrupt landed is timing, not the turn's
+	// shape (muster #704 finding 1). Only the first delta is kept, the way the
+	// accumulated text is read as its first word above.
+	seenDelta := map[string]bool{}
 	for _, e := range c.ev.snapshot() {
 		if !(strings.HasPrefix(e.typ, "session.") || strings.HasPrefix(e.typ, "permission.") || strings.HasPrefix(e.typ, "form.")) || v2Skipped[e.typ] {
 			continue
@@ -769,6 +790,13 @@ func (c *v2Case) finish() v2Fixture {
 		_ = json.Unmarshal(e.data, &o)
 		if sid, _ := o.Data["sessionID"].(string); sid != "" && sid != c.sid {
 			continue
+		}
+		if c.norm.stream && o.Type == "session.text.delta" {
+			aid, _ := o.Data["assistantMessageID"].(string)
+			if seenDelta[aid] {
+				continue
+			}
+			seenDelta[aid] = true
 		}
 		c.fx.Events = append(c.fx.Events, map[string]any{"type": o.Type, "data": c.norm.value("data", o.Data)})
 	}
@@ -829,6 +857,11 @@ var v2Cases = []v2CaseDef{
 		c.do("GET", "/api/session/"+c.sid+"/message", nil)
 	}},
 	{"abort", func(c *v2Case) {
+		// How many words had streamed when the interrupt landed is timing, not the
+		// turn: read the accumulated text as its first word and keep only the first
+		// delta, so the comparison does not turn on the interrupt's moment
+		// (muster #704 finding 1).
+		c.norm.stream = true
 		c.create(nil)
 		c.prompt("SLOW go")
 		if _, _, ok := c.ev.waitFor(0, 30*time.Second, func(e v2Event) bool { return e.typ == "session.text.delta" }); !ok {
@@ -1006,13 +1039,14 @@ func TestV2Probe_ToolProcessesDieWithServer(t *testing.T) {
 				t.Fatalf("never ready: %s", readLog(rt.log))
 			}
 			n := 31000 + os.Getpid()%9000 + len(mode)
-			fg, bg, dt := fmt.Sprintf("sleep %d1", n), fmt.Sprintf("sleep %d2", n), fmt.Sprintf("sleep %d3", n)
+			dtArg := fmt.Sprintf("%d3", n)
+			fg, bg, dt := fmt.Sprintf("sleep %d1", n), fmt.Sprintf("sleep %d2", n), "sleep "+dtArg
 			defer func() {
 				for _, m := range []string{fg, bg, dt} {
 					_ = exec.Command("pkill", "-f", m).Run()
 				}
 			}()
-			for _, cmd := range []string{fg, bg + " & echo started", "setsid nohup " + dt + " >/dev/null 2>&1 & echo detached"} {
+			for _, cmd := range []string{fg, bg + " & echo started", detachedCommand("sleep", dtArg) + " & echo detached"} {
 				sid, _ := jsonGet(rt.must("POST", "/api/session", map[string]any{"title": "p", "model": map[string]any{"providerID": "stub", "id": "m"}}), "data", "id").(string)
 				rt.must("POST", "/api/session/"+sid+"/prompt", map[string]any{"text": "TOOL:shell " + cmd})
 			}
@@ -1030,7 +1064,7 @@ func TestV2Probe_ToolProcessesDieWithServer(t *testing.T) {
 			}
 			<-rt.done
 			time.Sleep(2 * time.Second)
-			t.Logf("%s: after the server ended — foreground survives: %v, backgrounded with &: %v, detached with setsid: %v",
+			t.Logf("%s: after the server ended — foreground survives: %v, backgrounded with &: %v, detached: %v",
 				mode, v2Alive(fg), v2Alive(bg), v2Alive(dt))
 			if v2Alive(fg) {
 				t.Errorf("a process the model started in the foreground outlived the server")

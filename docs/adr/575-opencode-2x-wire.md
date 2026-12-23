@@ -164,6 +164,33 @@ the session's credentials and its conversation database stay behind the ask, whi
 pins. The gated test `TestV2Wire_ASessionReadsItsOwnSavedOutputWithoutAsking` covers both the
 parking control and the unparked read.
 
+**The outside-directory ask does not follow a symbolic link, on either line
+(muster #704 finding 2).** The ask judges the path as it is written, so a link
+inside the session's working directory that names a file outside it is read and
+written with **no** ask. The ask is therefore not a boundary between a session and
+the rest of the machine; a sandbox is. Measured on both lines, the same result for
+a link to a file and a link to a directory, and for reads and writes:
+
+| Line | Rule | Outside path, named directly | Through a link in the working directory |
+|---|---|---|---|
+| 1.19.6 | none | ask | **no ask** |
+| 1.19.6 | catch-all ask | ask | **no ask** |
+| 2.6.6 | none | no ask | **no ask** |
+| 2.6.6 | catch-all ask | ask | **no ask** |
+
+Through the driver's own `Create` on 2.6.6, the catch-all ask the driver writes
+holds for a **direct** outside path — reads ask for the runtime's default agent,
+`build`, `plan` and an operator's agent, and a write asks for the default agent —
+but **not** for a link: a read through a link returned the private file with no ask
+for all four agents, also through a link under the session's own `shell/` directory,
+and after a 1.x-origin session was relaunched on 2.6.6; a write through a link
+changed the outside file with no ask. This is **not a regression** on the 2.x line —
+1.19.6 does the same — so it does not block admitting 2.6.6, but no statement that
+such a path "is not exposed here" can stand against it. The gated test
+`TestV2Wire_AnOutsideAskDoesNotFollowASymbolicLink` pins the behaviour through
+`Create`, with a direct-path control, so a runtime that starts resolving links is
+noticed.
+
 ## 3. The mapping
 
 *Routes.* Every 2.x route is under `/api/`, answers `{data: ...}` (a list also carries

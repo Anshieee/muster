@@ -283,6 +283,10 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	}
 	// muster #466: a relaunch applies the operator's tool servers as they are now, and
 	// is not accepted unless the runtime connected every one it was configured with.
+	// muster #704 finding 4: the record keeps the path as the caller gave it, and the
+	// 2.x question asks with that same path — exchangeWire2 resolves it to the real
+	// directory behind any link at the one seam every 2.x request passes; the 1.x
+	// line asks with the path as given, exactly as its create did.
 	if err := d.checkToolServers(ctx, srv, spec.Cwd); err != nil {
 		srv.pauseForShutdown()
 		return nil, nil, err

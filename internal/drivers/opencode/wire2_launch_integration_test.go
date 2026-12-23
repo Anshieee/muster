@@ -934,7 +934,8 @@ func TestV2Wire_NoToolProcessSurvivesAStop(t *testing.T) {
 	n := 31000 + os.Getpid()%9000
 	fg := fmt.Sprintf("sleep %d1", n)
 	bg := fmt.Sprintf("sleep %d2", n)
-	dt := fmt.Sprintf("sleep %d3", n)
+	dtArg := fmt.Sprintf("%d3", n)
+	dt := "sleep " + dtArg
 	t.Cleanup(func() {
 		for _, m := range []string{fg, bg, dt} {
 			_ = exec.Command("pkill", "-f", m).Run()
@@ -943,7 +944,7 @@ func TestV2Wire_NoToolProcessSurvivesAStop(t *testing.T) {
 	// Each prompt is fired without waiting for the turn to go idle: a detached
 	// process keeps its tool call open, so waiting for idle on it would hang, and
 	// the probe measures the stop the same way (only the process table matters).
-	for _, cmd := range []string{fg, bg + " & echo started", "setsid nohup " + dt + " >/dev/null 2>&1 & echo detached"} {
+	for _, cmd := range []string{fg, bg + " & echo started", detachedCommand("sleep", dtArg) + " & echo detached"} {
 		id := v2Create2x(t, srv, cwd)
 		v2Prompt2x(t, srv, id, "TOOL:shell "+cmd)
 	}

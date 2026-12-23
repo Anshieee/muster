@@ -275,19 +275,17 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 		srv = started
 	}
-	// muster #704 finding 4: on the 2.x line every directory-scoped question below
-	// names the real directory behind any symbolic link, matching what the served
-	// process resolved its project to; otherwise the runtime treats the link as a
-	// different project and resolves none of the session's configuration. The 1.x
-	// line keeps the path as given.
-	wireCwd := wire2Workdir(srv.wire, spec.Cwd)
+	// muster #704 finding 4: the directory-scoped questions below name the session's
+	// working directory as the CALLER gave it. On the 2.x line exchangeWire2
+	// rewrites that to the real directory the served process resolves to, at the
+	// one place every request passes; the 1.x line is left as given.
 	// muster #287: a wrong id would otherwise be accepted here and fail at the
 	// first turn, opaquely. muster #293: a runtime with nothing the operator
 	// allows would otherwise answer on whatever it has, so that is a refusal too —
 	// read for every create, with or without a model. Refused before any session
 	// exists, and the process started for it is torn down again.
 	cataloging := time.Now()
-	effortChecked, err := d.checkProviders(ctx, srv, spec.Model, spec.Effort, wireCwd)
+	effortChecked, err := d.checkProviders(ctx, srv, spec.Model, spec.Effort, spec.Cwd)
 	driver.NotePhase(ctx, phaseCatalog, cataloging)
 	if err != nil {
 		d.discardServer(srv)
@@ -296,14 +294,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #362: an agent the runtime does not list would be echoed back by the
 	// create and replaced by a default at the first turn. Refused here, on the same
 	// terms and at the same point as a model outside the catalog.
-	if err := d.checkAgent(ctx, srv, wireCwd, string(spec.Agent)); err != nil {
+	if err := d.checkAgent(ctx, srv, spec.Cwd, string(spec.Agent)); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err
 	}
 	// muster #466: the operator's tool servers this session was configured with must be
 	// connected in its own runtime. Refused here on the same terms: before a session
 	// exists, with the process started for it torn down again.
-	if err := d.checkToolServers(ctx, srv, wireCwd); err != nil {
+	if err := d.checkToolServers(ctx, srv, spec.Cwd); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err
 	}
@@ -323,14 +321,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// already resolves this start's readiness marker (wire2ProveRulesInForce,
 	// ruling condition 1). Nothing rides the 1.x path.
 	if srv.wire == wire2 {
-		if err := d.wire2ProveRulesInForce(ctx, srv, wireCwd, string(spec.Agent)); err != nil {
+		if err := d.wire2ProveRulesInForce(ctx, srv, spec.Cwd, string(spec.Agent)); err != nil {
 			d.discardServer(srv)
 			return fleet.Session{}, err
 		}
 	}
 
 	var sess wireSession
-	path := "/session?directory=" + url.QueryEscape(string(wireCwd))
+	path := "/session?directory=" + url.QueryEscape(string(spec.Cwd))
 	if err := d.do(ctx, srv, "POST", path, body, &sess); err != nil {
 		d.discardServer(srv)
 		return fleet.Session{}, err
@@ -372,10 +370,15 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	startedAt := time.UnixMilli(sess.Time.Created)
 	ref := fleet.SessionRef{Machine: d.machine, ID: sess.ID, Name: sess.Title}
-	cwd := fleet.AbsolutePath(sess.Directory)
-	if cwd == "" {
-		cwd = spec.Cwd
-	}
+	// muster #704 finding 4: this service keeps the working directory the CALLER
+	// gave it, in its record and in every answer, even where the runtime reports a
+	// different form. On the 2.x line the runtime reports the REAL directory behind
+	// any symbolic link (the kernel's getcwd), and the create asked with that form
+	// (exchangeWire2 resolves it on the wire) so the session's configuration
+	// resolved; the record and the answer still name the path as written, so a
+	// caller reads back what it asked for. Every later 2.x request resolves the
+	// path the same way, at that same seam.
+	cwd := spec.Cwd
 	created := knownSession{
 		srv: srv, cwd: cwd, name: sess.Title, agent: sess.Agent, specAgent: string(spec.Agent), specModel: spec.Model,
 		specEffort: spec.Effort, specEffortChecked: effortChecked, startedAt: startedAt,
@@ -799,8 +802,13 @@ func (d *Driver) readState(ctx context.Context, ref fleet.SessionRef) (fleet.Ses
 	// Merged into the entry as it is now, not written back from the copy read above:
 	// the session's server may have been replaced meanwhile (muster #421), and a
 	// session closed meanwhile must not be put back.
+	//
+	// muster #704 finding 4: the working directory is NOT taken from the runtime's
+	// answer here. On the 2.x line that answer is the REAL directory behind any link
+	// (the kernel's getcwd), and this service keeps the path the caller gave it; the
+	// name and the agent are the runtime's, and only those are refreshed.
 	d.refreshSeen(sess.ID, func(k *knownSession) {
-		k.cwd, k.name, k.agent = fleet.AbsolutePath(sess.Directory), sess.Title, sess.Agent
+		k.name, k.agent = sess.Title, sess.Agent
 		k.startedAt = time.UnixMilli(sess.Time.Created)
 	})
 	st := classify(false, wireStatus{})

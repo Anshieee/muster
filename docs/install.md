@@ -850,7 +850,7 @@ queue grows without bound until the process is restarted. Those streams add up t
 the resident-memory growth of a long session. Bun 1.4 also fixed allocator
 retention after very large strings. Any runtime built on Bun 1.4.2 or later has
 both fixes; the 2.x line adds a bounded per-subscriber queue and is supported
-from 2.6.6 on (muster #561, #704).
+at exactly 2.6.6 (muster #561, #704).
 
 The driver **enforces** that set since muster #667: a runtime below 1.19.4, or on
 the 2.x line other than exactly 2.6.6, is refused by name. `GET /v1/runtimes`
@@ -868,8 +868,10 @@ never mistaken for an unsupported build.
 recorded on the 1.x line is relaunched on 2.x the first time the machine's runtime
 is 2.6.6, which is the upgrade this support exists for, but a session recorded on
 the 2.x line is refused on a 1.x runtime and does not move back (its record, and
-the wire it holds, are not read by 1.19.x). Both directions are refused before any
-process exists, and each names the line the record holds and the line installed.
+the wire it holds, are not read by 1.19.x). Only the 2.x to 1.x refusal happens
+before any process exists, and it names the line the record holds and the line
+installed; the 1.x to 2.x move is not refused — it goes ahead at that first
+relaunch.
 
 The statements elsewhere in this page that name opencode 1.18 (how an operator
 agent merges with a project agent, how the instruction files combine) were
@@ -908,7 +910,8 @@ finished, while the packages themselves did arrive, so a start in such a project
 spent longer than the driver's readiness budget (muster #722). The driver starts a
 1.x session with `npm_config_audit=false` (`env.go`), which cured it: the session
 was ready in 5 to 9 s and the plugin ran, where it was not ready without it. The
-2.x line is not measured, so the default is not set there.
+2.x line was then measured on Linux: the plugin-project test passed with 2.6.6, in
+about 2.4 s, so it needs no such setting and the default is not set there.
 
 The default is not an owned variable, so a machine's `sessionEnv` entry or a
 create's own `env` replaces it (set it to `true` to turn the audit back on). It is
@@ -1361,6 +1364,14 @@ the machine's own decision:
   same way; an agent definition's `knowledge.home` is a path grant like any other, so under `required` it
   must lie inside the profile. Containment is on the path as written: a symbolic link inside a granted
   directory is not followed, so keep a directory you grant free of links that leave it.
+- **The runtime's own outside-directory ask is not a boundary.** On both opencode lines the ask the
+  runtime raises for a path outside the session's working directory judges the path as it is written and
+  does **not** follow a symbolic link (muster #704, measured on 1.19.6 and 2.6.6). A link inside the working
+  directory that names a file outside it is read and written with no ask, so that ask confines a session
+  no more than its agent's own rules do. What confines it is the sandbox above (whose containment is on
+  the path as written too): a link inside a granted directory is not followed, so a write through such a
+  link is denied rather than passed. Where a session must be unable to reach the rest of the machine, a
+  sandbox is the boundary, not the ask.
 - **A runtime that cannot enforce a `required` profile refuses the create** `501` `unsupported`, with
   `reason: "sandbox-required"`, and never starts the session weaker or unconfined. That includes a runtime
   with no sandbox on this host (`sandboxUnavailable` in `GET /v1/runtimes` says why), the terminal runtime

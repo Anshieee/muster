@@ -254,6 +254,25 @@ func wire2Workdir(wire wireProtocol, cwd fleet.AbsolutePath) fleet.AbsolutePath 
 	return fleet.AbsolutePath(resolvePath(string(cwd)))
 }
 
+// wire2ResolveDirectory is the directory a 2.x request names, rewritten to the
+// path form the served process resolves it to (muster #704 finding 4). It is the
+// ONE place the resolution happens on the wire: exchangeWire2 (client.go) runs
+// every 2.x request through it, so a caller that forgets — a direct
+// checkToolServers or checkAgent call, say — still names the folder the runtime
+// keys its project by, rather than a link into it a 2.x server treats as a
+// DIFFERENT project. Only the `directory` query is rewritten; a route that names
+// no folder is left exactly as it is, and the service's own records and answers
+// never see this form (only exchangeWire2 does).
+func wire2ResolveDirectory(path string) string {
+	p, q := splitPath(path)
+	dir := q.Get("directory")
+	if dir == "" {
+		return path
+	}
+	q.Set("directory", string(wire2Workdir(wire2, fleet.AbsolutePath(dir))))
+	return p + querySuffix(q)
+}
+
 // wire2ProveRulesInForce is the proof a 2.x create and a relaunch both make before
 // a session exists (muster #697, the #575 ruling's option A). It reads the agent
 // list WITH the session's own directory — the same read checkAgent makes — and
@@ -273,9 +292,9 @@ func wire2Workdir(wire wireProtocol, cwd fleet.AbsolutePath) fleet.AbsolutePath 
 // marker could be in one agent's rules while another — one a subagent could run
 // as — resolved none of the configuration.
 func (d *Driver) wire2ProveRulesInForce(ctx context.Context, srv *server, cwd fleet.AbsolutePath, requiredAgent string) error {
-	// muster #704 finding 4: ask with the real directory the served process
-	// resolves to, not a link into it, or the marker is not found.
-	cwd = wire2Workdir(srv.wire, cwd)
+	// muster #704 finding 4: the agent list below is asked with the session's own
+	// directory as given; exchangeWire2 rewrites it to the real directory the
+	// served process resolves to, at the one place every 2.x request passes.
 	if srv.wireToken == "" {
 		return &wire2NoMarkerError{}
 	}

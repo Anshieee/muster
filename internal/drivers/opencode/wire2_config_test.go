@@ -198,7 +198,7 @@ func TestWire2Config_ReadConfiguredModelMovesTheDirectoryToLocation(t *testing.T
 	if !known || model != "acme/big-one" {
 		t.Errorf("model, known = %q, %v; want acme/big-one, true", model, known)
 	}
-	if len(*seen) != 1 || !strings.HasPrefix((*seen)[0], "/api/config?") || !strings.Contains((*seen)[0], "location[directory]=%2Fwork%2Fx") {
+	if len(*seen) != 1 || !strings.HasPrefix((*seen)[0], "/api/config?") || !strings.Contains((*seen)[0], wire2WantDirectory(fleet.AbsolutePath("/work/x"))) {
 		t.Errorf("the server was asked %v, want /api/config with the directory moved to location[directory]", *seen)
 	}
 }
@@ -265,8 +265,9 @@ func TestWire2Config_MCPArrayBecomesTheStatusMap(t *testing.T) {
 	if err := d.checkToolServers(context.Background(), srv, "/work/x"); err != nil {
 		t.Fatalf("a connected server was refused: %v", err)
 	}
-	// The check's 1.x `?directory=` moves to 2.x's `?location[directory]=` (ADR 575).
-	if len(*seen) == 0 || !strings.HasPrefix((*seen)[0], "/api/mcp?") || !strings.Contains((*seen)[0], "location[directory]=%2Fwork%2Fx") {
+	// The check's 1.x `?directory=` moves to 2.x's `?location[directory]=` (ADR 575),
+	// over the directory the seam resolves it to (muster #704 finding 4).
+	if len(*seen) == 0 || !strings.HasPrefix((*seen)[0], "/api/mcp?") || !strings.Contains((*seen)[0], wire2WantDirectory(fleet.AbsolutePath("/work/x"))) {
 		t.Errorf("the tool-server check asked %v, want /api/mcp with the directory moved to location[directory]", *seen)
 	}
 }
