@@ -454,7 +454,7 @@ func newService(self fleet.MachineId) *Service {
 // the one a caller acts on, and a handle that outlives Close is the OS's to
 // reclaim.
 func (s *Service) Close() error {
-	s.stopRelaunch()
+	s.StopRelaunches()
 	s.stopCloser()
 	s.stopHolds()
 	s.stopStrands()

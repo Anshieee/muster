@@ -266,11 +266,22 @@ func (s *Service) startRelaunch(ctx context.Context, rt fleet.RuntimeId, key, pr
 		defer rr.mu.Unlock()
 		return fleet.RelaunchRun{}, activeRunRefusal(machine, active.ID)
 	}
+	wasDirty := rr.dirty
 	rr.runs = append(rr.runs, run)
 	for i, values := range env {
 		rr.env[relaunchRowRef{run.ID, i}] = values
 	}
-	rr.saveLocked()
+	if err := rr.saveLocked(); err != nil {
+		// A run that is not on disk closes nothing: it is not started.
+		rr.runs = slices.DeleteFunc(rr.runs, func(r *relaunchRun) bool { return r == run })
+		for i := range env {
+			delete(rr.env, relaunchRowRef{run.ID, i})
+		}
+		rr.dirty = wasDirty
+		rr.mu.Unlock()
+		return fleet.RelaunchRun{}, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: machine, Retryable: true,
+			Message: "the run could not be saved, so it was not started"}
+	}
 	view := rr.viewLocked(run)
 	rr.mu.Unlock()
 	s.kickRelaunch()
@@ -303,7 +314,7 @@ func (rr *relaunchRunner) viewLocked(run *relaunchRun) fleet.RelaunchRun {
 		default:
 			out.Counts.InFlight++
 		}
-		if row.Reason == fleet.RelaunchCreateFailed || row.Reason == fleet.RelaunchEnvironmentLost && row.Closed {
+		if row.lost() {
 			out.Counts.Lost++
 		}
 		out.Sessions = append(out.Sessions, fleet.RelaunchRow{
@@ -357,10 +368,15 @@ func handleRelaunchCancel(svc *Service) http.HandlerFunc {
 		rr.mu.Lock()
 		run := rr.runLocked(fleet.RuntimeId(r.PathValue("runtime")), id)
 		var view fleet.RelaunchRun
+		var saveErr error
 		if run != nil {
 			if run.active() {
 				run.Cancel = true
-				rr.saveLocked()
+			}
+			// Asked again, this tries the write again, and says so again if the
+			// disk still refuses it.
+			if run.Cancel {
+				saveErr = rr.saveLocked()
 			}
 			view = rr.viewLocked(run)
 		}
@@ -370,6 +386,11 @@ func handleRelaunchCancel(svc *Service) http.HandlerFunc {
 			return
 		}
 		svc.kickRelaunch()
+		if saveErr != nil {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: svc.Self(), Retryable: true,
+				Message: "the run is cancelled, but that could not be saved: a restart of the service could take it up again"})
+			return
+		}
 		writeJSON(w, http.StatusOK, view)
 	}
 }

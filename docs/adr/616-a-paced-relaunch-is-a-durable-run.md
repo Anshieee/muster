@@ -24,7 +24,8 @@ persisted row by row and walked by one loop.
 1. **A session is closed only when the run can bring it back and closing it loses nothing.** Every
    check runs before the close, and the create is put through this machine's create policies
    first, so a refusal is found while the session is still there.
-2. **Each state is written before the step it names.** After a restart a row says what was about
+2. **Each state is written before the step it names, and a close waits for the write.** A
+   row that cannot be saved keeps its session and stops the run. After a restart a row says what was about
    to happen; the loop looks for the session before it closes or creates anything, so nothing is
    closed twice and a session already started is adopted.
 3. **The session is marked for the time it is being replaced.** A changing call gets a retryable
@@ -32,10 +33,14 @@ persisted row by row and walked by one loop.
    such call is already in progress.
 4. **Pace follows what the runtime shows.** Small first, larger after clean batches; the first
    startup menu puts the batch back to its first size for the rest of the run and the gap only
-   grows. Only that menu is ever answered, with its own option and nonce.
+   grows. Only that menu is ever answered, with its own option and nonce, and never one first
+   seen after a restart of the service: nobody was watching what led to it.
 5. **Environment values are never written.** A run holds them in memory; its document holds the
    names, so a restart knows which sessions it must not close.
-6. **The authority is the starter's, checked at the start.** A run needs `close`, `create` and
+6. **A session never comes back less confined.** The permission mode is asked for by name, the
+   default included, because leaving it out lets the runtime's own configuration decide. Where
+   the mode, the sandbox or a marker-scoped environment cannot be kept, the session is left.
+7. **The authority is the starter's, checked at the start.** A run needs `close`, `create` and
    `send`; it goes on if the principal's grants change while it runs, and `DELETE` stops it.
 
 A rename is found from a complete listing (the same start time and conversation under another

@@ -1,15 +1,18 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"maps"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -127,11 +130,35 @@ type relaunchRow struct {
 	Progress   time.Time `json:"progress,omitzero"`
 	Answers    int       `json:"answers,omitempty"`
 	AnsweredAt time.Time `json:"answeredAt,omitzero"`
+	// NoAnswer marks a session started before the last restart of this service:
+	// a prompt it shows ends the row held, unanswered.
+	NoAnswer bool `json:"noAnswer,omitempty"`
+
+	// Marker is the session-type marker the listing reports, used where no
+	// recipe records one. Sandboxed is that the closed session ran in a sandbox:
+	// it is never created without one. Mode is the permission mode the new
+	// session is asked for.
+	Marker    string `json:"marker,omitempty"`
+	Sandboxed bool   `json:"sandboxed,omitempty"`
+	Mode      string `json:"mode,omitempty"`
 }
 
 func (r *relaunchRow) terminal() bool {
 	switch r.State {
 	case fleet.RelaunchRowResumed, fleet.RelaunchRowHeld, fleet.RelaunchRowFailed, fleet.RelaunchRowSkipped:
+		return true
+	}
+	return false
+}
+
+// lost is a session this run closed and that is not running again.
+func (r *relaunchRow) lost() bool {
+	if !r.Closed || r.State != fleet.RelaunchRowFailed {
+		return false
+	}
+	switch r.Reason {
+	case fleet.RelaunchCreateFailed, fleet.RelaunchEnvironmentLost, fleet.RelaunchExited,
+		fleet.RelaunchSandboxLost, fleet.RelaunchMarkerEnvironment:
 		return true
 	}
 	return false
@@ -170,6 +197,10 @@ type relaunchRunner struct {
 	marks map[labelKey]bool
 	// inflight counts the changing calls in progress per session id.
 	inflight map[string]int
+	// saved is the document as it was last written, so an unchanged one is not
+	// written again; dirty is set while the runs in memory are not on disk.
+	saved []byte
+	dirty bool
 
 	now func() time.Time
 	// manual stops the loop from starting; a test steps it by hand.
@@ -215,6 +246,11 @@ func (rr *relaunchRunner) load(st *state.Store) error {
 		}
 		run.Batch = run.Knobs.FirstBatch
 		for _, row := range run.Rows {
+			// A session already started when the last process ended, at no menu
+			// this run saw: whatever it asks now is not answered.
+			if (row.State == fleet.RelaunchRowSettling || row.State == fleet.RelaunchRowCreating && row.Tries > 0) && row.Answers == 0 {
+				row.NoAnswer = true
+			}
 			switch {
 			case row.inFlight():
 				rr.marks[labelKey{run.Runtime, row.ID}] = true
@@ -232,24 +268,39 @@ func (rr *relaunchRunner) load(st *state.Store) error {
 	return nil
 }
 
-// saveLocked writes the whole document. A failed write is logged and does not
-// stop the run: it is in force for this process either way, and the next write
-// carries it.
-func (rr *relaunchRunner) saveLocked() {
+// saveLocked writes the whole document, unless it is what was last written. A
+// failed write leaves dirty set, so the loop keeps trying; a caller about to do
+// something that must be on disk first reads the error.
+func (rr *relaunchRunner) saveLocked() error {
 	if rr.st == nil {
-		return
+		return nil
 	}
-	if err := rr.st.Save(relaunchStateName, relaunchDoc{Runs: rr.runs}); err != nil {
-		log.Printf("muster: relaunch: could not persist the runs: %v", err)
+	doc := relaunchDoc{Runs: rr.runs}
+	raw, err := json.Marshal(doc)
+	if err == nil && !rr.dirty && bytes.Equal(raw, rr.saved) {
+		return nil
 	}
+	if err == nil {
+		err = rr.st.Save(relaunchStateName, doc)
+	}
+	if err != nil {
+		if !rr.dirty {
+			log.Printf("muster: relaunch: could not persist the runs: %v (#714)", err)
+		}
+		rr.dirty = true
+		return err
+	}
+	rr.saved, rr.dirty = raw, false
+	return nil
 }
 
-// update applies f under the lock and writes the result.
-func (rr *relaunchRunner) update(f func()) {
+// update applies f under the lock and writes the result. f is in force in memory
+// whether or not the write succeeds.
+func (rr *relaunchRunner) update(f func()) error {
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
 	f()
-	rr.saveLocked()
+	return rr.saveLocked()
 }
 
 // ---------------------------------------------------------------------------
@@ -345,7 +396,7 @@ func (s *Service) kickRelaunch() {
 	rr := s.relaunch
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
-	if rr.manual || rr.closed || !rr.anyActiveLocked() {
+	if rr.manual || rr.closed || (!rr.anyActiveLocked() && !rr.dirty) {
 		return
 	}
 	select {
@@ -360,8 +411,10 @@ func (s *Service) kickRelaunch() {
 	go s.relaunchLoop()
 }
 
-// stopRelaunch ends the loop and waits for it, so Close is a real end.
-func (s *Service) stopRelaunch() {
+// StopRelaunches ends the loop of the paced runs and waits for the pass in
+// progress: from here no further session is closed. A process stopping calls it
+// before it takes anything down; Close calls it too.
+func (s *Service) StopRelaunches() {
 	rr := s.relaunch
 	rr.mu.Lock()
 	rr.closed = true
@@ -391,7 +444,7 @@ func (s *Service) relaunchLoop() {
 		}
 		s.relaunchStep(context.Background())
 		rr.mu.Lock()
-		if rr.closed || !rr.anyActiveLocked() {
+		if rr.closed || (!rr.anyActiveLocked() && !rr.dirty) {
 			rr.running = false
 			rr.mu.Unlock()
 			return
@@ -410,6 +463,11 @@ func (s *Service) relaunchStep(ctx context.Context) {
 		return
 	}
 	rr.mu.Lock()
+	if rr.dirty {
+		// A stop or a cancel that did not reach the disk is written as soon as
+		// the disk takes it.
+		_ = rr.saveLocked()
+	}
 	var active []*relaunchRun
 	for _, run := range rr.runs {
 		if run.active() {
@@ -708,6 +766,8 @@ func (s *Service) recordRow(rt fleet.RuntimeId, row *relaunchRow, sess fleet.Ses
 	}
 	row.StartedAt = sess.StartedAt
 	row.Model, row.Effort = sess.Model, sess.Effort
+	row.Marker = sess.Marker
+	row.Sandboxed = row.Sandboxed || sess.State.Sandbox != nil
 	row.Labels = fleet.CopyLabels(s.labels.get(rt, sess.ID, sess.StartedAt))
 	if c := conversationID(sess); c != "" {
 		row.Conversation = c
@@ -722,7 +782,9 @@ func (s *Service) recordRow(rt fleet.RuntimeId, row *relaunchRow, sess fleet.Ses
 func (s *Service) refreshRow(run *relaunchRun, i int, sess fleet.Session) {
 	next := *run.Rows[i]
 	s.recordRow(run.Runtime, &next, sess)
-	s.relaunch.update(func() { *run.Rows[i] = next })
+	if !reflect.DeepEqual(next, *run.Rows[i]) {
+		s.relaunch.update(func() { *run.Rows[i] = next })
+	}
 }
 
 // recipeSkip is why the recorded launch cannot be repeated, or "". A session with
@@ -775,13 +837,21 @@ func (s *Service) armRow(ctx context.Context, run *relaunchRun, d driver.Driver,
 		s.skipRow(run, i, reason, errText)
 		return false
 	}
-	// A cheap read first: under at-idle a busy session is looked at again next
-	// pass, without being marked or having the rest of its checks run each time.
+	// Under at-idle a session the listing already shows busy is left for a later
+	// pass without being read, marked or checked any further. One the listing
+	// says nothing about is read.
+	if run.When == fleet.RelaunchAtIdle {
+		if reason := s.notReady(sess.State, row.ID); reason != "" && reason != fleet.RelaunchStateUnread {
+			s.busy(run, i, reason, "")
+			return false
+		}
+	}
+	// A cheap read before the mark.
 	if reason, errText := s.readReady(ctx, d, run, row); reason != "" {
 		s.busy(run, i, reason, errText)
 		return false
 	}
-	if reason, errText := s.preflight(ctx, run, d, i); reason != "" {
+	if reason, errText := s.preflight(ctx, run, d, i, sess, items); reason != "" {
 		s.skipRow(run, i, reason, errText)
 		return false
 	}
@@ -818,10 +888,12 @@ func (s *Service) busy(run *relaunchRun, i int, reason, errText string) {
 }
 
 // preflight asks, before anything is closed, whether a create of this session
-// would be accepted today: the runtime is up, the folder and every file the
-// launch names are there, and this machine's policies and the authority carried
-// forward accept the request.
-func (s *Service) preflight(ctx context.Context, run *relaunchRun, d driver.Driver, i int) (reason, errText string) {
+// would be accepted today and would be no less confined: no other session holds
+// its conversation, the runtime is up, the folder and every file the launch names
+// are there, the permission mode to ask for is known, this machine's policies and
+// the authority carried forward accept the request, and the new session keeps the
+// sandbox and the marker-scoped environment of the old one. It sets row.Mode.
+func (s *Service) preflight(ctx context.Context, run *relaunchRun, d driver.Driver, i int, sess fleet.Session, items []fleet.Session) (reason, errText string) {
 	row := run.Rows[i]
 	cctx, cancel := s.driverCtx(ctx, d)
 	defer cancel()
@@ -832,6 +904,19 @@ func (s *Service) preflight(ctx context.Context, run *relaunchRun, d driver.Driv
 		return fleet.RelaunchFolderUnusable, err.Error()
 	} else if !info.IsDir() {
 		return fleet.RelaunchFolderUnusable, "not a directory"
+	}
+	if other, ok := holderOf(items, row.Conversation, sess.ID); ok {
+		return fleet.RelaunchConversationLive, "the conversation is also running as session " + other
+	}
+	mode, ok := relaunchMode(row, sess, d.Capabilities().CreatePermissionModes)
+	if !ok {
+		if mode == "" {
+			return fleet.RelaunchModeUnknown, "the session's permission mode was not read and none is recorded"
+		}
+		return fleet.RelaunchModeUnknown, "the session runs in mode " + mode + ", which a create cannot ask for"
+	}
+	if mode != row.Mode {
+		s.relaunch.update(func() { row.Mode = mode })
 	}
 	body := s.relaunchBody(run, i)
 	var files []fleet.AbsolutePath
@@ -849,7 +934,52 @@ func (s *Service) preflight(ctx context.Context, run *relaunchRun, d driver.Driv
 	if _, _, ferr := s.prepareRelaunch(cctx, run, d, i, body); ferr != nil {
 		return fleet.RelaunchCreateRefused, ferr.Message
 	}
+	return s.confinementLost(d, row, body)
+}
+
+// confinementLost is what a create of body would no longer give the session that
+// the one it replaces had: its sandbox, or the machine environment its marker
+// selects.
+func (s *Service) confinementLost(d driver.Driver, row *relaunchRow, body *createSessionBody) (reason, errText string) {
+	if row.Sandboxed && body.Sandbox == nil {
+		return fleet.RelaunchSandboxLost, "the session runs in a sandbox and a create of it today would have none"
+	}
+	if me, ok := d.(driver.MarkerEnvironment); ok && body.Marker != "" && !strings.HasSuffix(row.Name, body.Marker) &&
+		me.EnvironmentNeedsMarker(localSpec(s.self, body)) {
+		return fleet.RelaunchMarkerEnvironment, "this machine's environment for the session depends on the marker " +
+			body.Marker + ", which its name no longer ends with; a create would add it back to the name"
+	}
 	return "", ""
+}
+
+// relaunchMode is the permission mode to ask for, so that the new session does
+// not come back in a wider one than the closed one: the mode the listing reads
+// now, else an ordinary mode its create asked for by name. Nothing older is
+// trusted: a session can have changed mode since it was last read. ok is false
+// when neither is known, or the mode read cannot be asked for. A runtime that
+// takes no mode at create needs none.
+func relaunchMode(row *relaunchRow, sess fleet.Session, createModes []string) (mode string, ok bool) {
+	if len(createModes) == 0 {
+		return "", true
+	}
+	mode = observedMode(sess)
+	if mode == "" && row.Recipe != nil {
+		mode = row.Recipe.PermissionMode
+	}
+	return mode, slices.Contains(createModes, mode)
+}
+
+// holderOf is a listed session other than self that holds conversation.
+func holderOf(items []fleet.Session, conversation, self string) (string, bool) {
+	if conversation == "" {
+		return "", false
+	}
+	for _, it := range items {
+		if it.ID != self && conversationID(it) == conversation {
+			return it.ID, true
+		}
+	}
+	return "", false
 }
 
 // conversationSkip: the conversation must be known and its record must hold
@@ -899,15 +1029,29 @@ func (s *Service) launchRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		s.busy(run, i, reason, errText)
 		return
 	}
+	if reason, errText := s.preflight(ctx, run, d, i, sess, items); reason != "" {
+		s.skipRow(run, i, reason, errText)
+		return
+	}
 	stopped := false
-	rr.update(func() {
-		if run.Cancel || run.Stop {
+	saveErr := rr.update(func() {
+		// closed: the service is stopping, so no further session is closed.
+		if run.Cancel || run.Stop || rr.closed {
 			stopped = true
 			return
 		}
 		row.State, row.Reason, row.Error = fleet.RelaunchRowClosing, "", ""
 		row.ClosedAt = rr.now()
 	})
+	if !stopped && saveErr != nil {
+		// Without the row on disk a restart could not bring the session back.
+		rr.update(func() {
+			row.State, row.ClosedAt = fleet.RelaunchRowWaiting, time.Time{}
+			run.Stop = true
+			run.Warnings = append(run.Warnings, "stopped: the run could not be saved, so no further session is closed")
+		})
+		stopped = true
+	}
 	if stopped {
 		rr.unmark(run.Runtime, row.ID)
 		return
@@ -976,7 +1120,7 @@ func (s *Service) relaunchBody(run *relaunchRun, i int) *createSessionBody {
 	rr.mu.Unlock()
 	rec := row.Recipe
 	if rec == nil {
-		rec = &launchRecipe{Agent: row.Agent}
+		rec = &launchRecipe{Agent: row.Agent, Marker: row.Marker}
 	}
 	body := &createSessionBody{
 		Runtime: run.Runtime,
@@ -999,12 +1143,22 @@ func (s *Service) relaunchBody(run *relaunchRun, i int) *createSessionBody {
 		Env:                  env,
 		Resume:               row.Conversation,
 		Labels:               fleet.CopyLabels(row.Labels),
-	}
-	// A marker the name no longer ends with would be appended to it.
-	if rec.Marker != "" && strings.HasSuffix(row.Name, rec.Marker) {
-		body.Marker = rec.Marker
+		PermissionMode:       row.Mode,
+		// The policies and the recipe see the marker the session was created
+		// with, whatever it has been renamed to; driverSpec takes it away.
+		Marker: rec.Marker,
 	}
 	return body
+}
+
+// driverSpec is what the driver is asked to create: body, without a marker the
+// name no longer ends with, which the create would append to it.
+func driverSpec(machine fleet.MachineId, row *relaunchRow, body *createSessionBody) fleet.SessionSpec {
+	spec := localSpec(machine, body)
+	if !strings.HasSuffix(row.Name, spec.Marker) {
+		spec.Marker = ""
+	}
+	return spec
 }
 
 // relaunchRequest is the request context a run's own calls are made in: the
@@ -1062,6 +1216,13 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 			return
 		}
 	}
+	// Two sessions on one conversation would write over each other.
+	if other, ok := holderOf(items, row.Conversation, ""); ok {
+		rr.update(func() { row.NewID = other })
+		s.endRow(run, i, fleet.RelaunchRowFailed, fleet.RelaunchConversationLive,
+			"the conversation is already running as session "+other+"; no second one was started")
+		return
+	}
 
 	rr.mu.Lock()
 	env := rr.env[relaunchRowRef{run.ID, i}]
@@ -1076,14 +1237,27 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		return
 	}
 
-	rr.update(func() { row.Tries++; row.CreateKey = "relaunch-" + run.ID + "-" + randomHex() })
+	// The session is closed: it is created even if this cannot be saved, and the
+	// conversation check above keeps a restart from starting a second one.
+	rr.update(func() {
+		row.Tries++
+		row.CreateKey = "relaunch-" + run.ID + "-" + randomHex()
+		row.NoAnswer = false
+	})
 	cctx, cancel := s.driverCtx(ctx, d)
 	defer cancel()
 	body := s.relaunchBody(run, i)
 	r, launch, ferr := s.prepareRelaunch(cctx, run, d, i, body)
 	var sess fleet.Session
 	var err error
-	spec := localSpec(s.self, body)
+	if ferr == nil {
+		// The machine's configuration may have changed since the close.
+		if reason, errText := s.confinementLost(d, row, body); reason != "" {
+			s.lostRow(run, i, reason, errText)
+			return
+		}
+	}
+	spec := driverSpec(s.self, row, body)
 	if ferr != nil {
 		err = ferr
 	} else {
@@ -1137,7 +1311,7 @@ func (s *Service) adoptRow(ctx context.Context, run *relaunchRun, d driver.Drive
 	if ferr != nil {
 		log.Printf("muster: relaunch %s: adopted session %q keeps no launch record: %s (#714)", run.ID, sess.ID, ferr.Message)
 	}
-	s.completeCreate(cctx, r, d, &sess, localSpec(s.self, body), run.Runtime, true, launch)
+	s.completeCreate(cctx, r, d, &sess, driverSpec(s.self, run.Rows[i], body), run.Runtime, true, launch)
 	rr.update(func() {
 		row := run.Rows[i]
 		row.State, row.NewID, row.Progress, row.Error = fleet.RelaunchRowSettling, sess.ID, rr.now(), ""
@@ -1183,12 +1357,17 @@ func localSpec(machine fleet.MachineId, body *createSessionBody) fleet.SessionSp
 // ---------------------------------------------------------------------------
 
 // retryOption is the option of the runtime's startup menu that tries again,
-// 1-based, or 0 when p is not that menu. A kindless menu is the menu only with
-// exactly one such option.
+// 1-based, or 0 when p is not that menu. A prompt that offers free text is a
+// question from the agent, never the menu. One with no kind is the menu only
+// with exactly one option that reads "Retry now" and nothing more.
 func retryOption(p *fleet.SessionPrompt) int {
 	choice, count := 0, 0
 	for n, o := range p.Options {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(o)), "retry now") {
+		text := strings.ToLower(strings.TrimSpace(o))
+		if strings.HasPrefix(text, "type something") || strings.HasPrefix(text, "chat about") {
+			return 0
+		}
+		if text == "retry now" || p.Kind != "" && strings.HasPrefix(text, "retry now") {
 			count++
 			if choice == 0 {
 				choice = n + 1
@@ -1244,6 +1423,16 @@ func (s *Service) settleRow(ctx context.Context, run *relaunchRun, d driver.Driv
 
 	if p := st.Prompt; p != nil {
 		choice := retryOption(p)
+		if row.NoAnswer {
+			reason := fleet.RelaunchPrompt
+			if choice != 0 {
+				reason = fleet.RelaunchStartupMenu
+				rr.latch(run)
+			}
+			rr.update(func() { row.PromptKind = p.Kind })
+			s.endRow(run, i, fleet.RelaunchRowHeld, reason, "seen first after a restart of this service, so not answered")
+			return
+		}
 		if choice == 0 {
 			rr.update(func() { row.PromptKind = p.Kind })
 			s.endRow(run, i, fleet.RelaunchRowHeld, fleet.RelaunchPrompt, "")

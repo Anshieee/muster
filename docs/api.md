@@ -2772,8 +2772,10 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/runtimes/$RUNTIME/relaunch/rl_â
 
 Needs `close`, `create` and `send`. A session is closed only when it can be
 brought back and closing it loses nothing: idle or blocked on quota, no prompt, no
-unsent text, no held send, a conversation with something in it, and a launch this
-service can repeat. Every other row says why it was left alone. **Background work
+unsent text, no held send, a conversation with something in it that no other
+session holds, a launch this service can repeat, and a new session that would be
+no less confined (same permission mode, sandbox and marker-scoped environment).
+No session is closed unless the run that can bring it back is saved to disk. Every other row says why it was left alone. **Background work
 under an idle screen cannot be seen and is lost with the close**; put such a
 session in `exclude`. A session created
 with its own environment needs `env` for it in the request; the values are held in

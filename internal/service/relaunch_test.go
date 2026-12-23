@@ -83,8 +83,10 @@ type rlDriver struct {
 	responds []rlRespond
 	keys     int
 
-	partial     bool
-	noRelaunch  bool
+	partial    bool
+	noRelaunch bool
+	// envMarker is a marker this machine's environment is scoped to.
+	envMarker   string
 	createFails func(fleet.SessionSpec) error
 	// onStart sets the state a new session is read in.
 	onStart func(name string, st *fleet.SessionState)
@@ -122,8 +124,16 @@ func (d *rlDriver) Capabilities() fleet.DriverCapabilities {
 	return c
 }
 
+// idleState is an idle session showing the ordinary permission mode, as a
+// runtime that observes its mode reads it.
+func (d *rlDriver) EnvironmentNeedsMarker(spec fleet.SessionSpec) bool {
+	return d.envMarker != "" && spec.Marker == d.envMarker
+}
+
 func idleState() fleet.SessionState {
-	return fleet.ObservedState(fleet.StatusIdle, "fake", nil)
+	st := fleet.ObservedState(fleet.StatusIdle, "fake", nil)
+	st.PermissionMode = fleet.PermissionModeDefault
+	return st
 }
 
 func (d *rlDriver) Create(_ context.Context, _ fleet.Request, key string, spec fleet.SessionSpec) (fleet.Session, error) {
@@ -1222,8 +1232,10 @@ func TestRelaunch_ASessionThatCannotBeCreatedIsReportedAndStopsTheRun(t *testing
 func TestRelaunch_QuotaBlockedSessionsAreAllRelaunched(t *testing.T) {
 	r := newRlRig(t, tokenCfg())
 	r.sessions(12)
+	blocked := fleet.ObservedState(fleet.StatusQuotaBlocked, "fake", nil)
+	blocked.PermissionMode = fleet.PermissionModeDefault
 	for _, name := range r.d.names() {
-		r.d.setState(name, fleet.ObservedState(fleet.StatusQuotaBlocked, "fake", nil))
+		r.d.setState(name, blocked)
 	}
 	r.d.onStart = func(_ string, st *fleet.SessionState) {
 		*st = fleet.ObservedState(fleet.StatusQuotaBlocked, "fake", nil)

@@ -4321,15 +4321,16 @@ POST /v1/runtimes/{runtime}/relaunch            (Idempotency-Key required)
 → 409 conflict, naming the run, while another run of the runtime is running
 → 501 unsupported unless the runtime declares `capabilities.relaunches`, or if
       the service keeps no state directory
-→ 504 unreachable (retryable) if the runtime is not up, or did not list all of
-      its sessions
+→ 504 unreachable (retryable) if the runtime is not up, did not list all of
+      its sessions, or the run could not be saved (no run is started)
 
 GET    /v1/runtimes/{runtime}/relaunch/{id}    → 200 RelaunchRun   (`read`)
 DELETE /v1/runtimes/{runtime}/relaunch/{id}    → 200 RelaunchRun   (`close`)
 ```
 
 `DELETE` leaves alone every session not yet closed; one already closed is still
-brought back. Both answer `404` for a run the machine does not hold. The last
+brought back. It answers `504` (retryable) when the cancel could not be saved:
+the run is cancelled, but a restart of the service could take it up again. Both answer `404` for a run the machine does not hold. The last
 five finished runs are kept.
 
 A pacing value that is not a whole number in its range is **replaced by its
@@ -4356,8 +4357,13 @@ A row's `state` is `waiting` → `closing` → `creating` → `settling`, ending
 `resumed`, `held` (running again, at a prompt that needs a person), `failed` or
 `skipped`.
 
-**What makes a session safe to close.** All of these, or the row keeps its
-session and says why:
+**No session is closed unless the row that can bring it back is on disk.** If a
+write fails at that point the session is left, and the run ends `stopped` with a
+warning; the stop is written as soon as the disk accepts it. Once a session is
+closed it is created again whether or not later writes succeed.
+
+**What makes a session safe to close.** All of these, checked again immediately
+before the close, or the row keeps its session and says why:
 
 - the launch can be repeated: its recorded recipe, or `assumeOrdinaryLaunch`
   where nothing was recorded (`launch-unrecorded`). A session that had a caller
@@ -4371,7 +4377,19 @@ session and says why:
   forward accept it (`create-refused`). Today's sandbox policy applies to the
   sandbox the session's create asked for.
 - its conversation is known and its record holds at least one entry
-  (`conversation-unknown`, `conversation-empty`).
+  (`conversation-unknown`, `conversation-empty`), and no other listed session
+  holds it (`conversation-live`).
+- the new session would be no less confined. The permission mode asked for is
+  the one the listing reads, `default` included, else an explicit `default` the
+  session was created with; a session for which neither is known, or whose mode
+  a create cannot name, is left (`permission-mode-unknown`). A session listed
+  as sandboxed is left when a create of it today would have no sandbox
+  (`sandbox-lost`), whatever `assumeOrdinaryLaunch` says. Policies are applied
+  with the marker the session was created with, even after a rename took it off
+  the name; where this machine's environment for the session depends on that
+  marker, which a create would have to put back on the name, the session is left
+  (`marker-environment`). `sandbox-lost` and `marker-environment` are checked
+  once more before the create, and end a closed row `failed` there.
 - no other changing call is in progress (`input-pending`), and two state reads at
   least 2 s apart both find it `idle` or `quota_blocked` with no prompt, no unsent
   text and no held send (`working`, `unsent-input`, `prompt`, `input-pending`,
@@ -4382,6 +4400,9 @@ background under an idle screen is not visible in the session's state, and is
 **lost with the close**. So is what a person is typing into an attached terminal
 between the last read and the close: the mark holds back calls to this service,
 not a keyboard. Leave such a session out with `exclude`.
+
+Under `"at-idle"` a session the listing shows busy is not read on its own, and a
+pass in which nothing changes writes nothing.
 
 Under `when: "now"` a session that is busy is skipped; under `"at-idle"` it stays
 `waiting` until it passes or the run expires (`expired`). A rename during the run
@@ -4395,8 +4416,12 @@ leaves it alone.
 
 **The session that comes back** has its name, folder, conversation and labels, and
 is launched the way it was first launched; a model or effort switched since then
-wins, as does the permission mode by the resume carry (§3.3). A runtime that gives
-it another id ends the row `failed` `name-taken`, naming the new one.
+wins, and it is asked for the permission mode above (the rest of the resume carry,
+§3.3, applies). One renamed without its marker comes back without the `marker`
+field. A runtime that gives it another id ends the row `failed` `name-taken`,
+naming the new one. If the conversation is already running as another session when
+the create is due, none is made: the row ends `failed` `conversation-live`, with
+that id in `newSession`.
 
 The new session has a **new credential**. A numbered message (§3.4) the old one
 sent cannot be replied to afterwards (`sender-closed`), and one it received
@@ -4409,7 +4434,11 @@ is `conversation-not-resumed`, and 60 s with no answer is `unconfirmed`. The
 runtime's **startup menu** — a prompt of kind `sign-in-required`, or an unnamed
 one with exactly one "Retry now" — is answered through `respond`, at most
 `retryLimit` times, `retryGapSeconds` apart, then the row is `held`
-(`startup-menu`). No other prompt is answered.
+(`startup-menu`). No other prompt is answered. A prompt that offers free text
+(an option beginning "Type something" or "Chat about") is never the menu, an
+unnamed prompt is the menu only when the option reads "Retry now" and nothing
+more, and a session started before a restart of the service that had shown no
+menu until then ends `held` on whatever it shows, unanswered.
 
 **Pace.** A batch of `firstBatch`, then `batchStep` more after each clean batch up
 to `maxBatch`; `gapSeconds` from one batch's last launch to the next, and never
@@ -4422,6 +4451,10 @@ end `held` or `failed`, nothing more is closed and the run ends `stopped`.
 idempotency key and after looking whether an earlier try started it, then ends
 `failed` `create-failed` with `closed: true`, the last error and the conversation
 id, and counts as `lost`.
+
+A stop of the service closes no further session, even in the middle of a batch.
+`counts.lost` is the rows that were closed and are not running: `create-failed`,
+`environment-lost`, `exited`, `sandbox-lost`, `marker-environment`.
 
 **A restart** continues the run from what is on disk: a row caught mid-step is
 looked for before anything is closed or created, the latch and the gap are kept,

@@ -110,6 +110,10 @@ const (
 	RelaunchFileUnreadable      = "file-unreadable"
 	RelaunchConversationUnknown = "conversation-unknown"
 	RelaunchConversationEmpty   = "conversation-empty"
+	RelaunchConversationLive    = "conversation-live"
+	RelaunchSandboxLost         = "sandbox-lost"
+	RelaunchMarkerEnvironment   = "marker-environment"
+	RelaunchModeUnknown         = "permission-mode-unknown"
 	RelaunchWorking             = "working"
 	RelaunchStateUnread         = "state-unread"
 	RelaunchUnsentInput         = "unsent-input"
@@ -149,7 +153,8 @@ type RelaunchCounts struct {
 	Held     int `json:"held"`
 	Failed   int `json:"failed"`
 	Skipped  int `json:"skipped"`
-	// Lost counts sessions closed and not brought back.
+	// Lost counts sessions this run closed that are not running: create-failed,
+	// environment-lost, exited, sandbox-lost, marker-environment.
 	Lost int `json:"lost"`
 }
 

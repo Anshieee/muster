@@ -91,6 +91,11 @@ type launchRecipe struct {
 	// not-repeatable with reason agent-spec, because a relaunch has no definition
 	// to run the session as.
 	AgentSpecSet bool `json:"agentSpecSet,omitempty"`
+
+	// PermissionMode is "default" when the create asked for the ordinary mode by
+	// name (muster #714), and empty otherwise: other modes are on the launch
+	// record, which stores the ordinary one as the absence of a mode.
+	PermissionMode string `json:"permissionMode,omitempty"`
 }
 
 // captureOwnSandbox returns r with a copy of the create's own sandbox on its
@@ -142,7 +147,12 @@ func copySandbox(sb *fleet.SandboxSpec) *fleet.SandboxSpec {
 // ordinary session.
 func (s *Service) buildRecipe(r *http.Request, rt fleet.RuntimeId, body *createSessionBody) *launchRecipe {
 	sb, unknown := s.recipeSandbox(r, rt, body)
+	mode := ""
+	if body.PermissionMode == permissionModeDefaultRequest {
+		mode = permissionModeDefaultRequest
+	}
 	return &launchRecipe{
+		PermissionMode:       mode,
 		Agent:                body.Agent,
 		Model:                body.Model,
 		Effort:               body.Effort,
