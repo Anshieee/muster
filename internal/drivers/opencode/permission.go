@@ -273,6 +273,9 @@ type configExtras struct {
 	// toolServers are the operator's tool servers for this session, rendered, keyed
 	// by name (muster #466). They go under `mcp`, a key nothing else here writes.
 	toolServers map[string]any
+	// plugins are the loaders of the plugins this session's definition names
+	// (muster #631), as file URLs.
+	plugins []string
 }
 
 // withToolServers writes the operator's rendered tool servers under `mcp` (muster
@@ -280,6 +283,10 @@ type configExtras struct {
 // the permission block are computed as they are without it, which a test pins.
 func withToolServers(servers map[string]any) configOption {
 	return func(c *configExtras) { c.toolServers = servers }
+}
+
+func withPlugins(urls []string) configOption {
+	return func(e *configExtras) { e.plugins = urls }
 }
 
 func withReadRoots(roots ...string) configOption {
@@ -338,6 +345,9 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 	}
 	if len(extras.toolServers) > 0 {
 		cfg["mcp"] = extras.toolServers
+	}
+	if len(extras.plugins) > 0 {
+		cfg["plugin"] = extras.plugins
 	}
 	if bypass {
 		perm := make(map[string]any, len(bypassPermissions)+1)

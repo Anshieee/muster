@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,6 +58,25 @@ import (
 // The record keeps only the name and the access (recordedAgentSpec). The rest of
 // the definition is in the session's own directory (definition.json, owner-only),
 // beside the other files a session keeps there, and goes when the directory goes.
+// A definition that uses an optional part (muster #631) is stored as
+// definition-parts.json instead: a build that predates the parts then finds no
+// definition and refuses the relaunch, rather than reading what it understands and
+// starting the session without a part it was created with.
+//
+// # Commands, tool server names (muster #631)
+//
+// A command's prompt is caller text like the rest, so it goes the same way: one
+// instruction file (commands.md) that the runtime reads and never expands. It is
+// deliberately NOT the runtime's own `command` configuration. Measured on 1.19.6:
+// that configuration's template runs a shell substitution even where `bash` is
+// denied, reads an `@path` even where reading is denied, expands `{env:…}` and
+// `{file:…}`, and is replaced by a project command of the same name; and nothing
+// here calls the command route, so it could not be reached anyway. A caller runs a
+// command by sending `/<name>` as ordinary input, which the model follows.
+//
+// A tool server is only NAMED. The operator's selector still decides which servers
+// a session gets (operatortoolservers.go); a name is a requirement that the server
+// is one of them, checked before anything is made.
 //
 // # Names
 //
@@ -69,6 +89,8 @@ import (
 const (
 	agentSpecDirName        = "agentspec"
 	agentSpecDefinitionFile = "definition.json"
+	agentSpecPartsFile      = "definition-parts.json" // muster #631
+	agentSpecCommandsFile   = "commands.md"
 	agentSpecPromptFile     = "prompt.md"
 	agentSpecDescFile       = "description.txt"
 	agentSpecInstructions   = "instructions"
@@ -107,6 +129,17 @@ type renderedAgentSpec struct {
 	index []byte // the knowledge index as it was when this start read it
 }
 
+// agentSpecParts is which optional parts of a definition this driver translates
+// (muster #631). Commands and tool server names are carried by the session's own
+// configuration on both wire lines; plugins load on the 1.x line only
+// (operatorplugins.go). Shared mode translates no definition at all.
+func (d *Driver) agentSpecParts() *fleet.AgentSpecParts {
+	if d.shared != nil {
+		return &fleet.AgentSpecParts{}
+	}
+	return &fleet.AgentSpecParts{Commands: true, McpServers: true, Plugins: d.declaresPlugins()}
+}
+
 // agentSpecInvalid is a refusal of the request itself.
 func (d *Driver) agentSpecInvalid(format string, args ...any) error {
 	return &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: " + fmt.Sprintf(format, args...) + " (#509)", Machine: d.machine}
@@ -121,11 +154,11 @@ func (d *Driver) checkAgentSpec(spec fleet.SessionSpec) error {
 		return nil
 	}
 	if d.shared != nil {
+		reason, then := a.UnsupportedRefusal("name an agent the runtime already knows with `agent` instead (#509)")
 		return &fleet.Error{
-			Kind:   fleet.ErrorUnsupported,
-			Reason: fleet.ReasonAgentSpecUnsupported,
-			Message: "create: shared mode runs one runtime for every session, so a definition cannot be given to one of them; " +
-				"name an agent the runtime already knows with `agent` instead (#509)",
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  reason,
+			Message: "create: shared mode runs one runtime for every session, so a definition cannot be given to one of them; " + then,
 			Machine: d.machine,
 		}
 	}
@@ -134,6 +167,16 @@ func (d *Driver) checkAgentSpec(spec fleet.SessionSpec) error {
 	}
 	if err := a.Validate(); err != nil {
 		return d.agentSpecInvalid("%s", err.Error())
+	}
+	// muster #631: a part this driver does not declare is refused, never dropped.
+	if missing := d.agentSpecParts().Missing(*a); len(missing) > 0 {
+		reason, then := a.UnsupportedRefusal("send the definition without it (#631)")
+		return &fleet.Error{
+			Kind:    fleet.ErrorUnsupported,
+			Reason:  reason,
+			Message: "create: this driver does not translate " + strings.Join(missing, ", ") + " here; " + then,
+			Machine: d.machine,
+		}
 	}
 	for _, b := range builtinAgentNames {
 		if a.Name == b {
@@ -181,11 +224,75 @@ func (d *Driver) agentSpecFor(spec fleet.SessionSpec, existingDir string, agents
 	return r, nil
 }
 
+// checkNamedToolServers refuses a start whose definition names a tool server the
+// session is not being given (muster #631). chosen is what the operator's selectors
+// picked for this start. The answer says which of the two it is: a name nobody
+// configured, or a server that exists and does not apply here.
+func (d *Driver) checkNamedToolServers(def fleet.AgentSpec, chosen toolServerConfig) error {
+	if len(def.McpServers) == 0 {
+		return nil
+	}
+	given := make(map[string]bool, len(chosen.servers))
+	for _, s := range chosen.servers {
+		given[s.name] = true
+	}
+	configured := make(map[string]bool, len(d.toolServers.servers))
+	for _, s := range d.toolServers.servers {
+		configured[s.name] = true
+	}
+	for _, name := range def.McpServers {
+		switch {
+		case given[name]:
+		case !configured[name]:
+			return d.agentSpecInvalid("agentSpec.mcpServers names %q, which this machine's operator has not configured", name)
+		default:
+			return d.agentSpecInvalid("agentSpec.mcpServers names %q, whose appliesTo selector does not include this session "+
+				"(its runtime, agent, marker or permission mode)", name)
+		}
+	}
+	return nil
+}
+
+// commandsNote is the instruction file a definition's commands become.
+func commandsNote(commands []fleet.AgentCommand) string {
+	var b strings.Builder
+	b.WriteString("# Commands\n\nWhen a message starts with /<name>, follow that command's instruction below. " +
+		"The rest of the message is its argument.\n")
+	for _, c := range commands {
+		b.WriteString("\n## /" + c.Name + "\n\n" + c.Prompt)
+		if !strings.HasSuffix(c.Prompt, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// storedDefinitionName is the file a definition is kept in: its own name when it
+// uses an optional part, so that a build which predates the parts finds none.
+func storedDefinitionName(def fleet.AgentSpec) string {
+	if len(def.McpServers) > 0 || len(def.Commands) > 0 || len(def.Plugins) > 0 {
+		return agentSpecPartsFile
+	}
+	return agentSpecDefinitionFile
+}
+
 // loadAgentSpecDefinition reads the definition the first start of a session kept in
-// its directory.
+// its directory: exactly one of the two names it can have.
 func loadAgentSpecDefinition(dir string) (fleet.AgentSpec, error) {
 	var def fleet.AgentSpec
-	f, err := os.Open(filepath.Join(dir, agentSpecDirName, agentSpecDefinitionFile))
+	base := filepath.Join(dir, agentSpecDirName)
+	path := filepath.Join(base, agentSpecDefinitionFile)
+	parts := filepath.Join(base, agentSpecPartsFile)
+	switch _, err := os.Lstat(parts); {
+	case err == nil:
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			return def, errors.New("the session's directory holds two stored definitions")
+		}
+		path = parts
+	case !errors.Is(err, fs.ErrNotExist):
+		return def, err
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return def, err
 	}
@@ -239,7 +346,7 @@ func writeAgentSpecFiles(dir string, r *renderedAgentSpec) (json.RawMessage, []s
 	if err != nil {
 		return nil, nil, fmt.Errorf("opencode: encoding the session's agent definition: %w", err)
 	}
-	if _, err := write(agentSpecDefinitionFile, stored); err != nil {
+	if _, err := write(storedDefinitionName(r.def), stored); err != nil {
 		return nil, nil, err
 	}
 
@@ -266,6 +373,13 @@ func writeAgentSpecFiles(dir string, r *renderedAgentSpec) (json.RawMessage, []s
 	var paths []string
 	for i, text := range r.def.Instructions {
 		p, err := write(filepath.Join(agentSpecInstructions, fmt.Sprintf("%02d-instruction.md", i+1)), []byte(text))
+		if err != nil {
+			return nil, nil, err
+		}
+		paths = append(paths, p)
+	}
+	if len(r.def.Commands) > 0 {
+		p, err := write(agentSpecCommandsFile, []byte(commandsNote(r.def.Commands)))
 		if err != nil {
 			return nil, nil, err
 		}

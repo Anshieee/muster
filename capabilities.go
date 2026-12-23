@@ -518,9 +518,18 @@ type DriverCapabilities struct {
 	// NOT DECLARED (an older peer, or one not reached), never "cannot", so a
 	// client falls back to `agent` by name only on a declared false and on an
 	// answer of `unsupported` with ReasonAgentSpecUnsupported, never on silence.
+	// A refusal of a definition that names a plugin carries no reason, so no such
+	// client drops the plugin (AgentSpec.UnsupportedRefusal).
 	// A create carrying an agentSpec to a runtime that has not declared true is
 	// refused `unsupported`.
 	SupportsAgentSpec *bool `json:"supportsAgentSpec,omitempty"`
+
+	// AgentSpecParts says which of the optional parts of a portable agent
+	// definition this runtime translates (muster #631). Absent means NOT DECLARED (a
+	// runtime or peer built before the parts), and a create that uses a part is sent
+	// only to a runtime that declares that part true: an older build ignores a field
+	// it does not know and would start a session without it.
+	AgentSpecParts *AgentSpecParts `json:"agentSpecParts,omitempty"`
 
 	// ServerContext reports the macOS security-session context this machine's
 	// terminal-multiplexer driver runs in and the context of the multiplexer
@@ -613,4 +622,33 @@ type ServerProcessContext struct {
 	// Context is "Background", "Aqua", another launchd session name, or
 	// "unknown" when the server did not say.
 	Context string `json:"context"`
+}
+
+// AgentSpecParts is which optional parts of a portable agent definition a runtime
+// translates (muster #631). Each is a separate answer: a runtime may carry
+// commands and tool server names and load no plugin.
+type AgentSpecParts struct {
+	Commands   bool `json:"commands"`
+	McpServers bool `json:"mcpServers"`
+	Plugins    bool `json:"plugins"`
+}
+
+// Missing names the parts a definition uses that p does not declare, as they are
+// written in the request (`agentSpec.commands`). A nil p declares none of them.
+func (p *AgentSpecParts) Missing(a AgentSpec) []string {
+	var declared AgentSpecParts
+	if p != nil {
+		declared = *p
+	}
+	var missing []string
+	if len(a.Commands) > 0 && !declared.Commands {
+		missing = append(missing, "agentSpec.commands")
+	}
+	if len(a.McpServers) > 0 && !declared.McpServers {
+		missing = append(missing, "agentSpec.mcpServers")
+	}
+	if len(a.Plugins) > 0 && !declared.Plugins {
+		missing = append(missing, "agentSpec.plugins")
+	}
+	return missing
 }

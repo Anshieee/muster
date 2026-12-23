@@ -413,6 +413,9 @@ type Driver struct {
 	// #466): the definitions are fixed here, each is judged again against a session on
 	// every create and relaunch. Empty means the machine defines none.
 	toolServers OperatorToolServers
+	// plugins are the operator's plugin files by name (muster #631), loaded only
+	// by a session whose definition names one.
+	plugins OperatorPlugins
 
 	// sandbox is what this driver can enforce on this host (nil: nothing) and
 	// sandboxWhy says why not, in words a refused create can quote (muster
@@ -1271,6 +1274,8 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// own opencode.json (agentspec.go). Not in shared mode: one runtime serves
 		// every session there, so a definition could not belong to one of them.
 		SupportsAgentSpec: fleet.Declared(d.shared == nil),
+		// muster #631: and which optional parts of one.
+		AgentSpecParts: d.agentSpecParts(),
 		// respond: a tool-permission ask only. A runtime question is never
 		// reported as a prompt and respond answers it `unsupported` (permission.go),
 		// and an ask carries a kind, so nothing unclassified is answered.

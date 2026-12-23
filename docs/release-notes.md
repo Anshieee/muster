@@ -79,6 +79,15 @@ every entry sits under the release that actually carries it.
 - **Muster closes a session that is `done` or past its idle lease** (muster #694). A session carrying `done` that has been quiet for `FLEET_DONE_IDLE` (default 5m), or `idle-close=<minutes>` and quiet that long, is closed by the service, and `session.closed` says why (`reason: done|idle-lease`, `principal: muster`). Never closed: a `keep` label, input the service holds, a pending prompt, unsent text, a turn in progress, or (for `done`) a turn that ended 15 minutes after the label. It is **on by default and acts only on those two labels**; `FLEET_AUTO_CLOSE=off` turns it off and `dry-run` reports what it would close on `GET /v1/health` and closes nothing. A client that swept for `done` itself may stop; its sweep stays safe alongside this. See `docs/spec/session-abstraction.md` §2.1.
 - **The `opencode` runtime's file watcher is off by default** (muster #682): the driver starts every runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`, because on runtime 1.19.6 the watcher hung about half of first turns. A `sessionEnv` entry or a create's `env` that sets the variable to `0` turns it back on. See `docs/install.md`.
 - **A retired `FLEET_*` key that is still set warns at start-up** (muster #677). #600 stopped reading `FLEET_INBOX_INDEX` and stopped warning about it, so a unit that still set it went silent. A retired key now warns for at least one release, driven from the binary's own key table (`cmd/muster/envkeys.go`) so every future retirement gets the same warning for free: `muster: FLEET_X is set but ignored since vY (#N) — remove it from the unit`. The line names the key, the release that dropped it and the issue that retired it, and never its value. See `docs/deploy.md`.
+- **An agent definition can name tool servers, carry commands and name plugins** (muster #631,
+  `opencode` runtime). `agentSpec.mcpServers` requires servers the operator has configured;
+  `agentSpec.commands` carries text the agent follows when a message starts with `/<name>`;
+  `agentSpec.plugins` loads files the operator lists in the new `opencode.plugins` setting, or refuses
+  the session (1.x runtime line only). No refusal of a definition that names a plugin carries the
+  `agent-spec-unsupported` reason: do not answer one by starting the agent by name, which would run it
+  without the plugin. Read `capabilities.agentSpecParts` first: a build without it
+  ignores all three fields. A session created with any of them is stored so that an older build
+  refuses to relaunch it rather than start it without them. See `docs/api.md` and `docs/install.md`.
 
 ## v0.28.1
 

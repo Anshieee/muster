@@ -96,6 +96,9 @@ var specFieldTypes = map[string]any{
 
 	// #638: what a send's receipt says about being answered.
 	"ReplyReceipt": ReplyReceipt{},
+	// #631: the commands a definition carries, and which parts a runtime translates.
+	"AgentCommand":   AgentCommand{},
+	"AgentSpecParts": AgentSpecParts{},
 
 	// #185: the optional external delivery module surface.
 	"DeliveryPath":         DeliveryPath{},
