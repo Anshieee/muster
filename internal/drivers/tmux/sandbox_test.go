@@ -65,6 +65,8 @@ type sandboxEnv struct {
 	probes   int    // measurements (the enter script)
 	enterArg []string
 	hold     chan struct{} // when set, a measurement waits for it to close
+	// mux, when set, may answer a multiplexer call in the fake's place.
+	mux func(ctx context.Context, args []string) (out []byte, err error, handled bool)
 }
 
 func testHostSupport() *fleet.SandboxSupport {
@@ -128,6 +130,14 @@ func newSandboxEnv(t *testing.T, extra ...Option) *sandboxEnv {
 
 func (e *sandboxEnv) exec(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if name != testShell {
+		e.mu.Lock()
+		mux := e.mux
+		e.mu.Unlock()
+		if mux != nil {
+			if out, err, handled := mux(ctx, args); handled {
+				return out, err
+			}
+		}
 		return e.f.exec(ctx, name, args...)
 	}
 	e.mu.Lock()
