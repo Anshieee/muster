@@ -2696,6 +2696,7 @@ DriverCapabilities {
   recordFormat?   : number    // the RecordPage `format` this runtime's record is read in (§2.16, muster #444); present exactly when `readsRecord` is true; absent = NOT DECLARED (an older peer, one not reached, or a runtime that cannot read a record), never a format of 0
   reportsConversation?: boolean // looks for the runtime's record of a session's conversation (`conversation`, §2.9); absent = not declared; false = an absent `conversation` will never arrive; true = the driver looks, so an absent one is "not yet" (muster #379)
   revives?        : boolean   // POST …/revive can bring back a session a restart left `unknown` for want of its caller's environment (§3, muster #427); absent = not declared; false = every call is `unsupported`; true does not promise any one session can be revived — only one listed `unknown` for that reason, which the call says when it is not (`not-revivable`)
+  relaunches?     : boolean   // a paced relaunch (POST …/relaunch, muster #714) can close this runtime's sessions and resume their conversations; absent = NOT DECLARED and, like false, no run is started
   respond?        : { kinds: PromptKind[], unclassified: boolean } // which prompts `respond` (§3) answers: one whose `kind` is listed, or one carrying NO kind when `unclassified` is true; absent = not declared; {kinds:[],unclassified:false} = answers none (muster #379)
   permissionModeChange?: { live: boolean, via?: string } // whether a RUNNING session's permission mode can be changed: live false = fixed at create (choose it from `createPermissionModes`), live true names the mechanism in `via` (`keys` today: one BTab press advances the mode, read back from `permissionMode`); absent = not declared (muster #379)
   deliveryModules? : DeliveryModuleStatus[]   // optional external delivery modules enabled here (§2.15); absent = none
@@ -3035,6 +3036,11 @@ table above, **absent meaning "as its runtime says"**.
   a remote driver always implements it as a relay, and a driver with no state directory implements
   it where nothing is ever left to revive. It reports what the **runtime's driver** can do for a
   session it holds a record of; a peer's value passes through the relay unchanged.
+- **`relaunches`** (muster #714) follows the same three-valued rule, with one difference in what
+  a caller may do with silence: a run closes sessions, so only a declared **true** starts one. A
+  runtime that cannot resume a conversation declares false, because closing its session would
+  delete what the run meant to keep. It reports what the **runtime's driver** can do; whether one
+  given session can be relaunched is each run row's own answer.
 - **`supportsAgentSpec`**: see §2.1 `agentSpec`. Declared yes: the driver translates a portable agent
   definition into its runtime's own form for one session, and a create carrying one is not refused for
   want of it. Declared no: every such create is refused `unsupported`, reason `agent-spec-unsupported`,

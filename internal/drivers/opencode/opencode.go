@@ -1212,6 +1212,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// remembered, relaunched at start and confirmed by id, and one that cannot
 		// be relaunched faithfully is listed unknown with the reason.
 		SupportsResume: d.store != nil,
+		// muster #714: not a relaunch: closing one of these sessions drops the
+		// conversation with it, so there is nothing a resume could continue.
+		Relaunches: fleet.Declared(false),
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
 			Effort: true,

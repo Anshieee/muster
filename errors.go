@@ -200,6 +200,12 @@ const ReasonRuntimeSilent = "runtime-silent"
 // Retry-After header says when. A call relayed to a peer is not held by this.
 const ReasonReconciling = "reconciling"
 
+// ReasonRelaunching marks the conflict (409, retryable) a call that would change
+// a session gets while a paced relaunch (muster #714) is closing and resuming
+// that session. Nothing in the request was wrong: ask again once the run's row
+// for the session has ended.
+const ReasonRelaunching = "relaunching"
+
 // ReasonSessionNotReady marks the conflict (409, retryable) a send gets when the
 // session was created a moment ago and its delivery lane is still waiting for the
 // agent process to come up, after the service waited a bounded time for it

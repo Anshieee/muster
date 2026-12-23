@@ -23,7 +23,8 @@ open.
 with its own credential and its own list of grants: `read`, `create`, `send`,
 `interrupt`, `close`, `rename`, `discard`, `keys`, `label`, `remote-control`, `model`, `effort`, `relay`,
 `push-list`, `debug`, `record`, `credentials`. (`create` also gates `…/revive`: it starts a process with
-caller-supplied environment, and a bypass-posture session needs `send` as well.)
+caller-supplied environment, and a bypass-posture session needs `send` as well. A paced relaunch needs
+`close`, `create` and `send` together.)
 Every grant defaults to denied. ⚠️ `record` reads a session's **whole record**, and
 nothing implies it — see `GET …/record` below. ⚠️ `keys` is the one that can **escalate** a session (it delivers
 `BTab`, which cycles the permission mode — see `POST …/keys` below), so grant it
@@ -157,6 +158,7 @@ every configured peer, exactly one hop — peers never recurse.
 | `POST` | `…/{id}/effort` | Switch a running session's effort level, to a value the runtime advertises | `effort` | yes |
 | `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` (and `send` for a bypass session) ⚠️ | yes |
 | `DELETE` | `/v1/machines/{machine}/sessions/{id}` | Destroy the session | `close` | yes |
+| `POST` · `GET` · `DELETE` | `/v1/runtimes/{runtime}/relaunch` · `…/relaunch/{id}` | Close and resume every session of a runtime, a few at a time · read the run · cancel what is not closed yet | `close` + `create` + `send` · `read` · `close` | this machine only |
 | `GET` | `/v1/machine-list` | The owner-signed machine list this machine has in force, byte for byte | `read` | this machine only |
 | `PUT` | `/v1/machine-list` | Hand this machine a newer signed machine list; it is written and put in force live | `push-list` | this machine only |
 | `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/api-key` | Link (store, or rotate) · unlink a provider API key for a runtime; the value is passed once and never readable back | `credentials` | this machine only |
@@ -646,6 +648,7 @@ answered, not that the peer cannot.
 | `reportsConversation` | `true`: the driver looks, so `conversation` is an answer when it arrives | `false`: `conversation` will never be set |
 | `respond` | `{"kinds": ["tool-permission"], "unclassified": false}`: `…/respond` answers a prompt whose `kind` is listed, or one with no `kind` when `unclassified` is `true` | `{"kinds": [], "unclassified": false}` |
 | `revives` | `true` (muster #427): `POST …/revive` can bring back a session a restart left `unknown` for want of its caller's environment (a given session can still be `409` `not-revivable`) | `false`: every call is `501` |
+| `relaunches` | `true` (muster #714): `POST …/relaunch` can close this runtime's sessions and resume their conversations | `false`, or absent: every start is `501` |
 | `permissionModeChange` | `{"live": true, "via": "keys"}`: a running session's mode changes through `POST …/keys` `BTab`, read back in `state.permissionMode` | `{"live": false}`: the mode is fixed at create; choose it from `createPermissionModes` |
 
 **`supportsAgentSpec`** (#509) is declared the same way: `true` means the runtime translates a
@@ -2707,6 +2710,30 @@ each one with the values it already holds.
   posture has. A call to a peer additionally needs `relay`, and the peer applies its own `create`
   and `send` to your credential.
 
+### `POST /v1/runtimes/{runtime}/relaunch` (and `GET` / `DELETE …/relaunch/{id}`) (#714)
+
+**Restarts every session of a runtime without stampeding it.** The service closes
+a few sessions, resumes their conversations in new ones, watches them come up, and
+only then takes the next few; it backs off when the runtime shows its startup
+menu, and stops when sessions stop coming back.
+
+```bash
+curl -X POST "$BASE/v1/runtimes/$RUNTIME/relaunch" \
+  -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $(uuidgen)" \
+  -d '{"when":"at-idle","exclude":["keep-me"]}'
+# 202 {"id":"rl_…","status":"running",…}
+curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/runtimes/$RUNTIME/relaunch/rl_…"
+```
+
+Needs `close`, `create` and `send`. A session is closed only when it can be
+brought back and closing it loses nothing: idle or blocked on quota, no prompt, no
+unsent text, no held send, a conversation with something in it, and a launch this
+service can repeat. Every other row says why it was left alone. A session created
+with its own environment needs `env` for it in the request; the values are held in
+memory only. The request fields, the run, the row states and reasons, the pacing
+and the restart rules are in [`docs/spec/api-http.md`](spec/api-http.md),
+*The paced relaunch*.
+
 ### `POST …/{id}/interrupt` and `DELETE …/{id}`
 
 Both express intent and return `202`. Confirmation arrives on the event stream,
@@ -3070,8 +3097,9 @@ other is the absence of one.
 A `conflict` may carry `reason` for finer classification than `kind` alone
 gives — e.g. `create`'s own `"replay-of-ended-session"`, or `revive`'s
 `"not-revivable"` (the session is not one a revive can bring back, and asking
-again will not change that) — plus whatever fields that reason needs; check it
-before parsing `message`.
+again will not change that), or `"relaunching"` (#714: a paced relaunch is
+closing and resuming that session; retryable) — plus whatever fields that reason
+needs; check it before parsing `message`.
 
 An `unreachable` may likewise carry a `reason`. `"runtime-silent"` (#673) means
 the machine answered — it is up and serving its other sessions — but the

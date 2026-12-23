@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A paced relaunch of a runtime's sessions** (muster #714): `POST
+  /v1/runtimes/{runtime}/relaunch` closes and resumes them a few at a time, as a run that
+  survives a restart of the service; `GET` and `DELETE …/relaunch/{id}` read and cancel it.
+  It needs the `close`, `create` and `send` grants together. New in the capabilities:
+  `relaunches`, declared by the terminal runtime when it can read conversations, and declared
+  false by the opencode runtime. New refusal: a call that would change a session while a run
+  holds it is `409` with reason `relaunching`, retryable. See `docs/api.md`.
+
 - **A create that fails or times out no longer touches another session's files** (muster #717,
   terminal runtime). The service now holds a session's name for the whole create, so two creates
   that ask for one name at the same time both succeed, the second as `<name>-2`; before, the second
