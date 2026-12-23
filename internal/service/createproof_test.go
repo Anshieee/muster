@@ -1609,7 +1609,9 @@ func TestCreateProof_AReplayAfterAnotherCreateDoesNotCompleteTheProvenRecord(t *
 	if status != http.StatusBadRequest {
 		t.Fatalf("proofless create status = %d, want 400: %s", status, raw)
 	}
-	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", "key-hc", nil, createPromptBody(prompt))
+	// The proven create again, header and all: it replays the session the
+	// proofless create made.
+	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", "key-hc", proofHeader(proof), createPromptBody(prompt))
 	mustCreated(t, status, raw)
 
 	for _, r := range recordsForPrompt(t, srv, "owner", "auditor-token", prompt) {
