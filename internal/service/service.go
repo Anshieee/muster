@@ -1721,10 +1721,16 @@ func (s *Service) resolveSessionDriver(ctx context.Context, req fleet.Request, m
 // #60 built it to mean.
 //
 // A driver that holds the id in its own record (driver.RecordHolder) is a
-// holder even when State fails (muster #473): its runtime is the thing that is
-// broken, and "inconclusive" would send the caller away from the one driver
-// that knows the session — most visibly for a close, which is the way a broken
-// session is removed.
+// holder, and is taken as one WITHOUT being asked (muster #473, #673). Its
+// runtime is the thing that is broken, so "inconclusive" would send the caller
+// away from the one driver that knows the session — most visibly for a close,
+// which is the way a broken session is removed. Reading the record before asking
+// any runtime also keeps resolving and reading within one caller deadline: a
+// silent driver's State would spend a deadline of its own, and a bare-id read on
+// a machine with several runtimes would then answer a plain `unreachable` that
+// names the machine instead of the runtime (#673). A close racing this probe
+// cannot turn such a driver into "could not be asked": its record is read first,
+// and the read that follows answers not_found.
 //
 // This is read from the returned sentinel rather than from
 // fleet.DriverCapabilities, and that is a real gap rather than a
@@ -1742,7 +1748,17 @@ func (s *Service) probeHolders(ctx context.Context, req fleet.Request, local map
 	holders = make(map[fleet.RuntimeId]driver.Driver)
 	inconclusive = make(map[fleet.RuntimeId]driver.Driver)
 	ref := fleet.SessionRef{Machine: s.self, ID: id}
+	// muster #673: first pass, no runtime asked. A driver whose own record holds
+	// id is the holder; the State probe below runs for the other drivers only.
 	for rt, d := range local {
+		if h, ok := d.(driver.RecordHolder); ok && h.Holds(id) {
+			holders[rt] = d
+		}
+	}
+	for rt, d := range local {
+		if _, known := holders[rt]; known {
+			continue
+		}
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, callerDeadline)
 		callCtx, cancel := context.WithTimeout(ctx, deadline)
 		_, err := d.State(callCtx, req, ref)
@@ -1761,16 +1777,9 @@ func (s *Service) probeHolders(ctx context.Context, req fleet.Request, local map
 			// have never had one of. Belongs to neither set, same as the
 			// case above and for the same reason.
 		default:
-			// muster #473: a driver that holds the id in its own record is the holder
-			// even when the read of the session failed — the runtime of a session
-			// this driver started is the thing that is broken, and "could not be
-			// confirmed" would send the caller away from the one driver that knows
-			// the session. A driver that cannot say stays inconclusive.
-			if h, ok := d.(driver.RecordHolder); ok && h.Holds(id) {
-				holders[rt] = d
-			} else {
-				inconclusive[rt] = d
-			}
+			// muster #473: a driver that answers with a transient failure is
+			// "could not be asked", not evidence of absence.
+			inconclusive[rt] = d
 		}
 	}
 	return holders, inconclusive

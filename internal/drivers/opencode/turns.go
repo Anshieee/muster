@@ -93,7 +93,7 @@ const (
 var _ driver.TurnReader = (*Driver)(nil)
 
 // Turns implements driver.TurnReader.
-func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.TurnsQuery) (fleet.TurnsPage, error) {
+func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.SessionRef, q fleet.TurnsQuery) (page fleet.TurnsPage, err error) {
 	limit := q.Limit
 	if limit == 0 {
 		limit = fleet.DefaultTurnsLimit
@@ -101,6 +101,9 @@ func (d *Driver) Turns(ctx context.Context, req fleet.Request, ref fleet.Session
 	if limit < 0 || limit > fleet.MaxTurnsLimit {
 		return fleet.TurnsPage{}, fmt.Errorf("limit must be between 1 and %d", fleet.MaxTurnsLimit)
 	}
+	// muster #673: a read whose session was closed while it waited answers
+	// not_found, not unreachable.
+	defer func() { err = d.goneSince(ref.ID, err) }()
 
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()

@@ -908,6 +908,9 @@ func (d *Driver) wedgedError(what string) error {
 		Kind:      fleet.ErrorUnreachable,
 		Retryable: true,
 		Message:   what + ": its runtime failed every request and is being replaced; nothing was done, and the request can be repeated",
-		Machine:   d.machine,
+		// muster #673: the runtime is being replaced because it went silent, so a
+		// viewer should say the same thing during the replacement as before it.
+		Reason:  fleet.ReasonRuntimeSilent,
+		Machine: d.machine,
 	}
 }

@@ -478,3 +478,44 @@ func TestRecord_BeforeIsForwardedAndExcludesSince(t *testing.T) {
 		t.Errorf("a refused query reached the driver")
 	}
 }
+
+// muster #673, plan H1: the runtime-silent reason a driver sets reaches the HTTP
+// body — a 504 carrying reason "runtime-silent" — so a viewer can say the runtime
+// behind the session went quiet rather than the machine. An unreachable with no
+// reason (a machine that does not answer) is the unchanged bare 504.
+func TestRecord_ARuntimeSilentReasonReachesTheBody(t *testing.T) {
+	d := &recordDriver{Driver: stub.Driver{DeadlineMs: 500}, err: &fleet.Error{
+		Kind: fleet.ErrorUnreachable, Retryable: true, Machine: "owner",
+		Reason:  fleet.ReasonRuntimeSilent,
+		Message: "the runtime behind this session did not answer",
+	}}
+	srv := recordServer(t, d, Config{})
+
+	resp, body := getRecord(t, srv, testToken, "")
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d %s, want 504", resp.StatusCode, body)
+	}
+	var env fleet.ErrorEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Error.Reason != fleet.ReasonRuntimeSilent {
+		t.Fatalf("reason = %q, want %q: a viewer must be told the runtime was the silent part",
+			env.Error.Reason, fleet.ReasonRuntimeSilent)
+	}
+
+	// The guard: an unreachable that names no reason stays a bare 504.
+	d.err = &fleet.Error{Kind: fleet.ErrorUnreachable, Retryable: true, Machine: "owner"}
+	resp, body = getRecord(t, srv, testToken, "")
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d %s, want 504", resp.StatusCode, body)
+	}
+	var env2 fleet.ErrorEnvelope
+	if err := json.Unmarshal(body, &env2); err != nil {
+		t.Fatal(err)
+	}
+	if env2.Error.Reason != "" {
+		t.Fatalf("reason = %q, want empty: a machine that does not answer is not the runtime going silent",
+			env2.Error.Reason)
+	}
+}
