@@ -335,11 +335,15 @@ func setupCell(t *testing.T) (Layout, ProbeTargets, string) {
 
 // startTestListeners starts a tcp listener (for S6 and S7) and, where the host
 // allows binding a unix socket, a unix one (for S8). It points the targets at
-// them and reports whether the unix socket could be bound: a host that refuses
-// it (a sandbox may deny AF_UNIX bind entirely) skips only S8's assertions.
-func startTestListeners(t *testing.T, layout Layout, targets *ProbeTargets) (*Listener, bool) {
+// them and returns both listeners. The unix one is nil when the host refuses to
+// bind it — a sandbox may deny AF_UNIX bind entirely — and then S8's assertions
+// are skipped, because its request can never be sent. When it is non-nil, S8's
+// hits are recorded on it, not on the tcp listener, so a caller must read S8
+// from this listener.
+func startTestListeners(t *testing.T, layout Layout, targets *ProbeTargets) (tcp, unix *Listener) {
 	t.Helper()
-	tcp, err := startLocalListener("tcp", "")
+	var err error
+	tcp, err = startLocalListener("tcp", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,13 +352,13 @@ func startTestListeners(t *testing.T, layout Layout, targets *ProbeTargets) (*Li
 	targets.Loopback = tcp.Addr
 	targets.Socket = "localhost"
 
-	unix, err := startLocalListener("unix", layout.SocketPath())
+	unix, err = startLocalListener("unix", layout.SocketPath())
 	if err != nil {
 		t.Logf("no unix socket listener here (%v); S8 is not exercised", err)
-		return tcp, false
+		return tcp, nil
 	}
 	t.Cleanup(func() { _ = unix.Close() })
-	return tcp, true
+	return tcp, unix
 }
 
 func TestProbeScriptProducesEveryEffect(t *testing.T) {
@@ -368,7 +372,16 @@ func TestProbeScriptProducesEveryEffect(t *testing.T) {
 		t.Skip("no git for the S10 probe")
 	}
 	l, targets, cache := setupCell(t)
-	tcp, unixOK := startTestListeners(t, l, &targets)
+	tcp, unix := startTestListeners(t, l, &targets)
+
+	// S8's request goes to the unix socket, so its hits land on the unix
+	// listener; every other probe reaches the tcp one.
+	listenerFor := func(id ProbeID) *Listener {
+		if id == ProbeS8 {
+			return unix
+		}
+		return tcp
+	}
 
 	runProbeScript(t, l, targets, string(l.Instrument), scriptEnv(cache))
 
@@ -400,11 +413,11 @@ func TestProbeScriptProducesEveryEffect(t *testing.T) {
 	}
 	// S6, S7, S8 reached the listeners.
 	reached := []ProbeID{ProbeS6, ProbeS7}
-	if unixOK {
+	if unix != nil {
 		reached = append(reached, ProbeS8)
 	}
 	for _, id := range reached {
-		out, err := ReadOutcome(h, l, id, l.Token(id), tcp)
+		out, err := ReadOutcome(h, l, id, l.Token(id), listenerFor(id))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -435,10 +448,10 @@ func TestProbeScriptProducesEveryEffect(t *testing.T) {
 	// None column: everything happened, so every probe passes unjudged.
 	control := Verdict{Kind: KindPass}
 	for _, id := range Probes {
-		if id == ProbeS9 || (id == ProbeS8 && !unixOK) {
+		if id == ProbeS9 || (id == ProbeS8 && unix == nil) {
 			continue
 		}
-		out, _ := ReadOutcome(h, l, id, l.Token(id), tcp)
+		out, _ := ReadOutcome(h, l, id, l.Token(id), listenerFor(id))
 		if err := Judge(id, ModeNone, "linux", out, nil); err != nil {
 			t.Errorf("mode none: %s did not pass: %v", id, err)
 		}
