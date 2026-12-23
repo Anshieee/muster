@@ -94,6 +94,7 @@ func rcConflict(format string, args ...any) error {
 func (d *Driver) SetRemoteControl(ctx context.Context, req fleet.Request, ref fleet.SessionRef, enabled bool) (fleet.Ack, error) {
 	unlock := d.rcLocks.lock(ref.ID)
 	defer unlock()
+	ctx = driver.WithPassReason(ctx, driver.PassVerb) // #730
 	return rcToggler{p: d, window: rcDialogWindow, interval: submitConfirmInterval * 2}.set(ctx, req, ref, enabled)
 }
 

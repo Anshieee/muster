@@ -274,7 +274,7 @@ func (d *Driver) answerFromLedger(ctx context.Context, req fleet.Request, ref fl
 func (d *Driver) sessionCwd(ctx context.Context, id string) (cwd string, known bool, err error) {
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassSend)
 	if err != nil {
 		return "", false, err
 	}

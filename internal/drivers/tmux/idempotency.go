@@ -7,6 +7,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/state"
 )
 
@@ -165,7 +166,7 @@ func (s *idemStore) saveLocked() error {
 // against? A non-nil error means the listing itself failed, not that the
 // session is absent (§5.7) — the caller must not treat the two alike.
 func (d *Driver) sessionLive(ctx context.Context, id string) (bool, error) {
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassCreate)
 	if err != nil {
 		return false, err
 	}
@@ -181,7 +182,7 @@ func (d *Driver) sessionLive(ctx context.Context, id string) (bool, error) {
 // for what it may have started. See this file's doc comment for why both
 // outcomes are safe.
 func (d *Driver) resolvePending(ctx context.Context, key string, rec idemRecord) (fleet.SessionRef, bool) {
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassCreate)
 	if err != nil {
 		return fleet.SessionRef{}, false
 	}

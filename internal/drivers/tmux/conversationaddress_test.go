@@ -130,7 +130,7 @@ func TestSeveralSessionsHoldingOneConversationAreAllListed(t *testing.T) {
 		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
 		WithRecordRoot(root))
 
-	rows, _, err := d.enumerate(context.Background())
+	rows, err := d.enumerateRows(context.Background(), driver.PassOther)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestSeveralSessionsHoldingOneConversationAreAllListed(t *testing.T) {
 	}
 
 	f.sessions[1].dead = true
-	rows, _, err = d.enumerate(context.Background())
+	rows, err = d.enumerateRows(context.Background(), driver.PassOther)
 	if err != nil {
 		t.Fatal(err)
 	}

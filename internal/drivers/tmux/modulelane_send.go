@@ -153,7 +153,7 @@ func (m extModule) Deliver(ctx context.Context, in delivery.Delivery) (delivery.
 func (d *Driver) laneWriteRefusal(ctx context.Context, ref fleet.SessionRef) *fleet.DeliveryReceipt {
 	callCtx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, captures, err := d.enumerateScreens(callCtx)
+	rows, captures, err := d.enumerateScreens(callCtx, driver.PassSend)
 	if err != nil {
 		return nil
 	}

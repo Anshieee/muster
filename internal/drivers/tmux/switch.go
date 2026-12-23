@@ -116,6 +116,7 @@ func (d *Driver) switchSetting(ctx context.Context, req fleet.Request, ref fleet
 
 	unlock := d.switchLocks.lock(ref.ID)
 	defer unlock()
+	ctx = driver.WithPassReason(ctx, driver.PassVerb) // #730
 
 	refuse := func(format string, args ...any) (fleet.DeliveryReceipt, error) {
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: fmt.Sprintf(format, args...)}, nil

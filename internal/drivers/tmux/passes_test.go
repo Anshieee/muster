@@ -1,0 +1,412 @@
+package tmux
+
+// What one listing pass reads, and who it is counted for (muster #730, #727,
+// #729).
+
+import (
+	"context"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/state"
+	"github.com/futurelastic/muster/internal/telemetry"
+)
+
+// batchedCaptures counts the invocations that are a pass's own batched capture:
+// they open with a pane's marker. A verb's capture of one pane it already holds
+// opens with capture-pane and is not one.
+func batchedCaptures(calls [][]string) int {
+	n := 0
+	for _, args := range calls {
+		if len(args) > 0 && args[0] == "display-message" && slices.Contains(args, "capture-pane") {
+			n++
+		}
+	}
+	return n
+}
+
+func listings(calls [][]string) int {
+	n := 0
+	for _, args := range calls {
+		if len(args) > 0 && args[0] == "list-panes" {
+			n++
+		}
+	}
+	return n
+}
+
+type passFigures struct{ passes, panes int64 }
+
+// passesOf reads the registry back: per reason, and the total they must add up to.
+func passesOf(t *testing.T, r *telemetry.Registry) (byReason map[string]passFigures, total passFigures) {
+	t.Helper()
+	byReason = map[string]passFigures{}
+	for _, row := range r.Snapshot().Rows {
+		if row.Name != loopPass && row.Name != loopPassReason {
+			continue
+		}
+		if row.Hour.Panes == nil {
+			t.Fatalf("row %s/%s carries no pane count", row.Name, row.Principal)
+		}
+		f := passFigures{passes: row.Hour.Count, panes: *row.Hour.Panes}
+		if row.Name == loopPass {
+			total = f
+		} else {
+			byReason[row.Principal] = f
+		}
+	}
+	return byReason, total
+}
+
+func assertReasonsAddUp(t *testing.T, byReason map[string]passFigures, total passFigures) {
+	t.Helper()
+	var sum passFigures
+	for _, f := range byReason {
+		sum.passes += f.passes
+		sum.panes += f.panes
+	}
+	if sum != total {
+		t.Errorf("the reasons add up to %+v, the total says %+v (by reason: %+v)", sum, total, byReason)
+	}
+}
+
+func countedDriver(f *fakeMux, reg *telemetry.Registry, opts ...Option) *Driver {
+	return New("testbox", append([]Option{
+		withExec(f.exec),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
+		withMetrics(reg),
+	}, opts...)...)
+}
+
+// #730: a list, a state read and a stream pass are each found under their own
+// reason, with the panes they captured.
+func TestPassesAreCountedByReason(t *testing.T) {
+	reg := telemetry.New()
+	ctls := &ctlRegistry{}
+	d := countedDriver(twoSessions(), reg, withCtlDialer(ctls.dial))
+	ctx := context.Background()
+
+	if _, err := d.List(ctx, testCaller, driver.ListFilter{}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if _, err := d.State(ctx, testCaller, fleet.SessionRef{Machine: "testbox", ID: "beta"}); err != nil {
+		t.Fatalf("State: %v", err)
+	}
+	byReason, total := passesOf(t, reg)
+	want := map[string]passFigures{"list": {1, 2}, "state": {1, 1}}
+	if !reflect.DeepEqual(byReason, want) {
+		t.Errorf("after a list and a state read: %+v, want %+v", byReason, want)
+	}
+	assertReasonsAddUp(t, byReason, total)
+
+	stream, err := d.Subscribe(ctx, testCaller, driver.SubscribeFilter{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	byReason, total = passesOf(t, reg)
+	// The rows-only look for something to attach to, and the seed listing.
+	if got := byReason["stream"]; got.passes < 2 || got.panes != 2 {
+		t.Errorf("stream = %+v, want at least 2 passes and 2 panes", got)
+	}
+	if byReason["list"] != want["list"] || byReason["state"] != want["state"] {
+		t.Errorf("the stream's passes were counted as someone else's: %+v", byReason)
+	}
+	assertReasonsAddUp(t, byReason, total)
+}
+
+// The outermost caller names the pass: a state read made for the hold loop, or
+// for a send, is that caller's.
+func TestTheOutermostCallerNamesThePass(t *testing.T) {
+	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
+
+	reg := telemetry.New()
+	d := countedDriver(twoSessions(), reg)
+	ctx := driver.WithPassReason(context.Background(), driver.PassHold)
+	if _, err := d.State(ctx, testCaller, ref); err != nil {
+		t.Fatalf("State: %v", err)
+	}
+	byReason, _ := passesOf(t, reg)
+	if len(byReason) != 1 || byReason["hold"].passes != 1 {
+		t.Errorf("a state read by the hold loop was counted as %+v", byReason)
+	}
+
+	reg = telemetry.New()
+	d = countedDriver(twoSessions(), reg)
+	if _, err := d.Send(context.Background(), testCaller, ref, "hello", driver.SendOptions{Submit: true}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	byReason, total := passesOf(t, reg)
+	if len(byReason) != 1 || byReason["send"].passes == 0 {
+		t.Errorf("a send's passes were counted as %+v, want all under send", byReason)
+	}
+	assertReasonsAddUp(t, byReason, total)
+}
+
+// A reason outside the closed set is counted, under other.
+func TestAnUnknownPassReasonIsOther(t *testing.T) {
+	ctx := driver.WithPassReason(context.Background(), driver.PassReason("made-up"))
+	if got := driver.PassReasonOf(ctx, driver.PassList); got != driver.PassOther {
+		t.Errorf("PassReasonOf = %q, want %q", got, driver.PassOther)
+	}
+}
+
+// #727: every caller that only needs the rows lists them and captures nothing.
+func TestRowsOnlyCallersRunNoCapture(t *testing.T) {
+	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
+	cases := map[string]struct {
+		call func(ctx context.Context, d *Driver)
+		// captured is how many batched captures the call is entitled to, for a
+		// listing of its own that does read screens.
+		captured int
+	}{
+		"process identity":  {call: func(ctx context.Context, d *Driver) { _, _ = d.ResolveProcessIdentity(ctx, ref) }},
+		"identity coverage": {call: func(ctx context.Context, d *Driver) { _, _, _ = d.ProcessIdentityCoverage(ctx) }},
+		"create replay":     {call: func(ctx context.Context, d *Driver) { _, _ = d.sessionLive(ctx, ref.ID) }},
+		"interrupted create": {call: func(ctx context.Context, d *Driver) {
+			_, _ = d.resolvePending(ctx, "key", idemRecord{Name: "nobody"})
+		}},
+		"lane pass":         {call: func(ctx context.Context, d *Driver) { _, _ = (&moduleHost{d: d}).paneRows(ctx) }},
+		"lane transcript":   {call: func(ctx context.Context, d *Driver) { _, _ = d.laneTranscript(ctx, ref) }},
+		"working directory": {call: func(ctx context.Context, d *Driver) { _, _, _ = d.sessionCwd(ctx, ref.ID) }},
+		"ended check":       {call: func(ctx context.Context, d *Driver) { _, _ = d.endedReceipt(ctx, ref) }},
+		"stranded text":     {call: func(ctx context.Context, d *Driver) { _, _ = d.provenStrandedText(ctx, ref) }},
+		"conversation record": {call: func(ctx context.Context, d *Driver) {
+			_, _, _ = d.sessionRecordSource(ctx, testCaller, ref)
+		}},
+		"interrupt":    {call: func(ctx context.Context, d *Driver) { _, _ = d.Interrupt(ctx, testCaller, ref) }},
+		"close":        {call: func(ctx context.Context, d *Driver) { _, _ = d.Close(ctx, testCaller, ref) }},
+		"rename":       {call: func(ctx context.Context, d *Driver) { _, _ = d.Rename(ctx, testCaller, ref, "gamma") }},
+		"compat probe": {call: func(ctx context.Context, d *Driver) { _, _ = (&compatWorld{d: d}).paneOf(ctx, ref) }},
+		"stream reattach": {call: func(ctx context.Context, d *Driver) {
+			_, _ = (&eventStream{d: d}).reattachLifecycle(ctx)
+		}},
+		// The reconcile's listing classifies; its second read, for start times,
+		// does not.
+		"reconcile": {call: func(ctx context.Context, d *Driver) { _, _ = d.Reconcile(ctx) }, captured: 1},
+		// The stream's first look is rows only; its seed listing classifies.
+		"stream subscribe": {call: func(ctx context.Context, d *Driver) {
+			if s, err := d.Subscribe(ctx, testCaller, driver.SubscribeFilter{}); err == nil {
+				_ = s.Close()
+			}
+		}, captured: 1},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := twoSessions()
+			ctls := &ctlRegistry{}
+			d := countedDriver(f, telemetry.New(), withCtlDialer(ctls.dial),
+				withPSExec(func(context.Context, string, ...string) ([]byte, error) {
+					return []byte("Thu Jul 30 12:00:00 2026\n"), nil
+				}))
+			c.call(context.Background(), d)
+			calls := f.callsSnapshot()
+			if listings(calls) == 0 {
+				t.Fatal("the caller listed nothing, so this proves nothing")
+			}
+			if got := batchedCaptures(calls); got != c.captured {
+				t.Errorf("%d batched capture(s), want %d: %v", got, c.captured, calls)
+			}
+		})
+	}
+}
+
+// The title sync lists for the rows and then delivers, which reads screens of
+// its own: the check is on its first listing.
+func TestTitleSyncFirstListingRunsNoCapture(t *testing.T) {
+	f := twoSessions()
+	d := countedDriver(f, telemetry.New())
+	_ = d.SyncTitle(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: "alpha💬"})
+	calls := f.callsSnapshot()
+	if len(calls) < 2 || calls[0][0] != "list-panes" {
+		t.Fatalf("expected a listing first, got %v", calls)
+	}
+	if batchedCaptures(calls[1:2]) != 0 {
+		t.Errorf("the title sync's own listing captured screens: %v", calls[1])
+	}
+}
+
+// threeSessions is alpha💬 and beta plus a third idle one.
+func threeSessions() *fakeMux {
+	f := twoSessions()
+	f.sessions = append(f.sessions, fakeSession{name: "gamma", paneID: "%3", cwd: "/work/gamma", pid: 300, created: 1785600002, title: "2_1_220"})
+	f.captures["%3"] = idleFixtureFor("gamma")
+	return f
+}
+
+// #729: reading one session captures its pane only, through List and through
+// State; an unfiltered listing reads them all.
+func TestReadingOneSessionCapturesOnlyItsPane(t *testing.T) {
+	ref := fleet.SessionRef{Machine: "testbox", ID: "beta"}
+	reads := map[string]func(d *Driver) error{
+		"list by id": func(d *Driver) error {
+			col, err := d.List(context.Background(), testCaller, driver.ListFilter{ID: ref.ID})
+			if err == nil {
+				if items := col.Items(); len(items) != 1 || items[0].ID != ref.ID || items[0].State.ScreenDigest == "" {
+					t.Errorf("list by id answered %+v, want beta with its screen read", items)
+				}
+				if !col.Complete() {
+					t.Errorf("a pane nobody asked for made the source incomplete: %+v", col.Sources())
+				}
+			}
+			return err
+		},
+		"state": func(d *Driver) error {
+			st, err := d.State(context.Background(), testCaller, ref)
+			if err == nil && st.ScreenDigest == "" {
+				t.Errorf("state = %+v, want beta's screen read", st)
+			}
+			return err
+		},
+	}
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			f := threeSessions()
+			d := countedDriver(f, telemetry.New())
+			if err := read(d); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if got := panesRead(f.callsSnapshot()); !slices.Equal(got, []string{"%2"}) {
+				t.Errorf("read panes %v, want only %%2", got)
+			}
+		})
+	}
+
+	f := threeSessions()
+	d := countedDriver(f, telemetry.New())
+	if _, err := d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got := panesRead(f.callsSnapshot()); !slices.Equal(got, []string{"%1", "%2", "%3"}) {
+		t.Errorf("an unfiltered listing read %v, want all three", got)
+	}
+}
+
+// narrowedRun lists a fleet, lets alpha start working, and lists again much
+// later. With narrowed, reads of beta alone are made in between, after alpha's
+// screen has moved on. It returns what the driver remembers of alpha after them
+// and what the last listing says.
+func narrowedRun(t *testing.T, narrowed bool) (observation, fleet.Session) {
+	t.Helper()
+	f := threeSessions()
+	f.captures["%1"] = fixtureWorking
+	now := time.Unix(1785760000, 0)
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return now }), WithStallAfter(time.Minute))
+	ctx := context.Background()
+	list := func(filter driver.ListFilter) fleet.Collection[fleet.Session] {
+		col, err := d.List(ctx, testCaller, filter)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		return col
+	}
+	list(driver.ListFilter{})
+	before := d.observed["alpha💬"]
+
+	// alpha's screen changes, and nobody asks about it until much later.
+	now = now.Add(10 * time.Minute)
+	if narrowed {
+		f.setCapture("%1", idleFixtureFor("alpha moved on"))
+		list(driver.ListFilter{ID: "beta"})
+		if _, err := d.State(ctx, testCaller, fleet.SessionRef{Machine: "testbox", ID: "beta"}); err != nil {
+			t.Fatalf("State: %v", err)
+		}
+		if got := d.observed["alpha💬"]; !reflect.DeepEqual(got, before) {
+			t.Errorf("reads of beta changed what is remembered of alpha:\n got %+v\nwant %+v", got, before)
+		}
+		f.setCapture("%1", fixtureWorking)
+	}
+	after := d.observed["alpha💬"]
+	for _, s := range list(driver.ListFilter{}).Items() {
+		if s.ID == "alpha💬" {
+			return after, s
+		}
+	}
+	t.Fatal("alpha is missing from the last listing")
+	return observation{}, fleet.Session{}
+}
+
+// #729: after a one-session read, another session's status, since and stall
+// verdict are what they would have been without it.
+func TestNarrowedReadLeavesOtherSessionsAlone(t *testing.T) {
+	wantObs, want := narrowedRun(t, false)
+	gotObs, got := narrowedRun(t, true)
+
+	if want.State.Status != fleet.StatusWorking || want.State.Stalled == nil {
+		t.Fatalf("setup: the control run should read alpha working and stalled, got %+v", want.State)
+	}
+	if !reflect.DeepEqual(gotObs, wantObs) {
+		t.Errorf("observation memory:\n got %+v\nwant %+v", gotObs, wantObs)
+	}
+	if got.State.Status != want.State.Status {
+		t.Errorf("status = %q, want %q", got.State.Status, want.State.Status)
+	}
+	if !got.State.Since.Equal(*want.State.Since) {
+		t.Errorf("since = %v, want %v", got.State.Since, want.State.Since)
+	}
+	if !reflect.DeepEqual(got.State.Stalled, want.State.Stalled) {
+		t.Errorf("stall verdict = %+v, want %+v", got.State.Stalled, want.State.Stalled)
+	}
+}
+
+// #729: a dead session nobody asked about is not reaped by a one-session read,
+// so the next full listing still captures its exit screen.
+func TestNarrowedReadLeavesADeadSessionItsExitCapture(t *testing.T) {
+	f := threeSessions()
+	f.sessions[0].dead, f.sessions[0].deadStatus, f.sessions[0].managed = true, 7, true
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	d := countedDriver(f, telemetry.New(), WithState(st))
+	ctx := context.Background()
+
+	if _, err := d.List(ctx, testCaller, driver.ListFilter{ID: "beta"}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if _, err := d.State(ctx, testCaller, fleet.SessionRef{Machine: "testbox", ID: "beta"}); err != nil {
+		t.Fatalf("State: %v", err)
+	}
+	if exits := d.DrainExits(); len(exits) != 0 {
+		t.Fatalf("a read of beta reaped %+v", exits)
+	}
+	for _, call := range f.callsSnapshot() {
+		if call[0] == "kill-session" {
+			t.Fatalf("a read of beta killed a session: %v", call)
+		}
+	}
+
+	if _, err := d.List(ctx, testCaller, driver.ListFilter{}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	exits := d.DrainExits()
+	if len(exits) != 1 || exits[0].ID != "alpha💬" || exits[0].Exit.Status != 7 || exits[0].Exit.ScreenPath == "" {
+		t.Errorf("the full listing's exits = %+v, want alpha's with its screen", exits)
+	}
+}
+
+// #729: with capture reuse on, a one-session read keeps the other panes' cached
+// screens, so the next full listing does not read them again.
+func TestNarrowedReadKeepsTheOtherCachedScreens(t *testing.T) {
+	r := newReuseRig(t, idleAndBusy(), WithCaptureReuse(testIdleAfter, testMaxAge))
+	r.list()
+	r.advance(time.Second)
+
+	col, err := r.d.List(context.Background(), testCaller, driver.ListFilter{ID: "busy"})
+	if err != nil || len(col.Items()) != 1 {
+		t.Fatalf("List by id: %v %v", col.Items(), err)
+	}
+	r.seen = len(r.f.callsSnapshot())
+	r.advance(time.Second)
+	if _, read := r.list(); !slices.Equal(read, []string{"%2"}) {
+		t.Errorf("the full listing after a one-session read read %v, want only the busy pane", read)
+	}
+}

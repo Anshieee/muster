@@ -485,6 +485,10 @@ type reattachState struct {
 // reports them. Both kinds of notification are triggers for the same
 // enumerate-and-diff.
 func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver.SubscribeFilter) (driver.EventStream, error) {
+	// #730: every pass this stream makes, the seed listing and the engine's
+	// (their context is derived from this one), is the stream's.
+	ctx = driver.WithPassReason(ctx, driver.PassStream)
+
 	// The lifecycle client must attach to *some* session, because there is
 	// no unattached control-mode form that receives notifications. With no
 	// sessions on the machine there is nothing to attach to — and also
@@ -493,7 +497,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 	// Documented rather than papered over; closing it would need a
 	// keep-alive session this driver has no business creating.
 	listCtx, cancelList := d.bounded(ctx)
-	rows, _, err := d.enumerate(listCtx)
+	rows, err := d.enumerateRows(listCtx, driver.PassStream)
 	cancelList()
 	if err != nil {
 		return nil, fmt.Errorf("subscribe: enumerating: %w", err)
@@ -718,7 +722,7 @@ func (s *eventStream) reattachLifecycle(ctx context.Context) (ctlConn, error) {
 			return nil, ctx.Err()
 		}
 		listCtx, cancel := s.d.bounded(ctx)
-		rows, _, err := s.d.enumerate(listCtx)
+		rows, err := s.d.enumerateRows(listCtx, driver.PassStream)
 		cancel()
 		if err == nil {
 			for _, r := range rows {

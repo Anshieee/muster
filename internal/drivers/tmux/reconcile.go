@@ -194,6 +194,7 @@ func (d *Driver) Reconcile(ctx context.Context) (Reconciliation, error) {
 	begun := time.Now()
 	phases := &driver.Phases{}
 	ctx = driver.WithPhases(ctx, phases)
+	ctx = driver.WithPassReason(ctx, driver.PassReconcile) // #730
 	// Read what was remembered BEFORE looking at what exists.
 	//
 	// An ordinary read records the live set when it changes, so enumerating
@@ -245,7 +246,7 @@ func (d *Driver) Reconcile(ctx context.Context) (Reconciliation, error) {
 	phase = time.Now()
 	for attempt := 0; attempt < 2; attempt++ {
 		ctxB, cancel := d.bounded(ctx)
-		rows, _, rowErr = d.enumerate(ctxB)
+		rows, rowErr = d.enumerateRows(ctxB, driver.PassReconcile)
 		cancel()
 		if rowErr == nil || ctx.Err() != nil {
 			break
@@ -473,7 +474,7 @@ type nameDrift struct {
 	rec  sessionRecord
 }
 
-// identityDrift compares what enumerate() just found against what this
+// identityDrift compares what a pass just found against what this
 // driver last asserted, matching by (pane, created) rather than by name so
 // a rename — or a second actor on the machine undoing one — does not make
 // the record unfindable (muster #96/#97). A row with no asserted-name

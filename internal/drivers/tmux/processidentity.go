@@ -101,7 +101,7 @@ func (d *Driver) ResolveProcessIdentity(ctx context.Context, ref fleet.SessionRe
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassProbe)
 	if err != nil {
 		return ProcessIdentity{}, fmt.Errorf("resolving process identity for %q: %w", ref.ID, err)
 	}
@@ -181,7 +181,7 @@ func (d *Driver) ProcessIdentityCoverage(ctx context.Context) (total int, unreso
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, _, err := d.enumerate(ctx)
+	rows, err := d.enumerateRows(ctx, driver.PassProbe)
 	if err != nil {
 		return 0, nil, err
 	}
