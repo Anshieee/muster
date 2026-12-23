@@ -23,6 +23,12 @@ const maxHumanProofBytes = 4096
 // inputVerb is the verb a proof for /input names.
 const inputVerb = "input"
 
+// createVerb is the verb a proof for a create's initial prompt names (muster
+// #743). It is a distinct verb on purpose: a proof minted for an input carries
+// this session's id as its target, which is not what a create has — a create's
+// target is its Idempotency-Key — so the two can never be moved onto each other.
+const createVerb = "create"
+
 // codeProofOff is recorded when a proof arrives on a machine that trusts no key
 // list. It is this service's own code, not the issuer's.
 const codeProofOff = "human-proof-not-configured"
@@ -113,7 +119,8 @@ func (s *Service) personLine(p proofDecision) string {
 	return driver.PersonName(name)
 }
 
-// proofDecision is what this machine concluded about an /input call's proof.
+// proofDecision is what this machine concluded about a call's proof — an input's
+// or a create's.
 type proofDecision struct {
 	// Header is the value as sent ("" when the call carried none).
 	Header string
@@ -132,6 +139,26 @@ type proofDecision struct {
 // text. It never fails the call: a proof that does not verify only means the input
 // is delivered as it would be without one.
 func (s *Service) humanProofOf(r *http.Request, machineID, id, text string) proofDecision {
+	return s.judgeHumanProof(r, machineID, inputVerb, id, text)
+}
+
+// humanProofForCreate judges the proof on a create call on machine (muster
+// #743). Its target is key, the create's Idempotency-Key: a session has no id
+// yet, and the key is the one identifier the request already requires and
+// already names this create by. body is the create's prompt.
+//
+// It never fails the create: a proof that does not verify only means the prompt
+// is delivered exactly as it would be without one, and the audit record says
+// which check it failed.
+func (s *Service) humanProofForCreate(r *http.Request, machineID, key, prompt string) proofDecision {
+	return s.judgeHumanProof(r, machineID, createVerb, key, prompt)
+}
+
+// judgeHumanProof is the one place a Fleet-Human-Proof header is decided,
+// whatever verb carried it. The checks and their order are shared so a create's
+// proof and an input's can never drift: absent, forwarded (another machine owns
+// the target), too large, no verifier here, then the verifier's own answer.
+func (s *Service) judgeHumanProof(r *http.Request, machineID, verb, target, body string) proofDecision {
 	header := r.Header.Get(humanProofHeader)
 	if header == "" {
 		return proofDecision{}
@@ -147,7 +174,7 @@ func (s *Service) humanProofOf(r *http.Request, machineID, id, text string) proo
 		return proofDecision{Header: header, Refused: codeProofOff}
 	}
 	claims, code := v.Verify(header, humanproof.Input{
-		Aud: machineID, Target: id, Verb: inputVerb, Body: text, NowMs: time.Now().UnixMilli(),
+		Aud: machineID, Target: target, Verb: verb, Body: body, NowMs: time.Now().UnixMilli(),
 	})
 	if code != "" {
 		return proofDecision{Header: header, Refused: code}

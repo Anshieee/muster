@@ -1919,6 +1919,14 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Idempotency-Key", key)
+	// muster #743: a proof for a create's initial prompt travels to the owning
+	// machine unchanged, exactly as an input's does in Send. This machine does
+	// not judge it: the owner checks it against its own key list and its own id
+	// as the audience. doWithKey's only caller is Create, so the field is never
+	// set on any other operation.
+	if req.HumanProof != "" {
+		httpReq.Header.Set("Fleet-Human-Proof", req.HumanProof)
+	}
 	announceDeadline(ctx, httpReq.Header)
 
 	started := d.now()
