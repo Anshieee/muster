@@ -58,35 +58,41 @@ func groupRSS(pgid int) (int64, bool) {
 	return total, found
 }
 
-// ownOOMKills is how many processes this service's cgroup (v2) has had killed for
-// memory, by any OOM killer, since it was created. ok is false where the service is not
-// in a readable cgroup v2.
-func ownOOMKills() (int64, bool) {
-	raw, err := os.ReadFile("/proc/self/cgroup")
-	if err != nil {
-		return 0, false
+// cgroupRoot is where cgroup v2 is mounted.
+const cgroupRoot = "/sys/fs/cgroup"
+
+// oomCountDir is the control group whose memory.events counts a kernel memory
+// kill of the runtime pid (muster #534, #706). ok is false where this service is
+// not in a readable cgroup v2.
+//
+// A runtime started in the service's own group is counted there. One started in a
+// slice has a scope of its own, and a scope cannot be read once the kill that
+// emptied it has happened, so it is counted in the slice above it, whose count
+// includes its scopes' and outlives them (countingGroup).
+func oomCountDir(pid int) (string, bool) {
+	own, ok := unifiedGroup("/proc/self/cgroup")
+	if !ok {
+		return "", false
 	}
-	path := ""
+	child, ok := unifiedGroup("/proc/" + strconv.Itoa(pid) + "/cgroup")
+	if !ok {
+		child = own // gone already: the group it most likely was in
+	}
+	return cgroupRoot + countingGroup(own, child), true
+}
+
+// unifiedGroup reads the cgroup v2 path out of a /proc/<pid>/cgroup file.
+func unifiedGroup(file string) (string, bool) {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return "", false
+	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		if rest, ok := strings.CutPrefix(line, "0::"); ok {
-			path = rest
-			break
+		if rest, ok := strings.CutPrefix(line, "0::"); ok && rest != "" {
+			return rest, true
 		}
 	}
-	if path == "" {
-		return 0, false
-	}
-	ev, err := os.ReadFile("/sys/fs/cgroup" + path + "/memory.events")
-	if err != nil {
-		return 0, false
-	}
-	for _, line := range strings.Split(string(ev), "\n") {
-		if v, ok := strings.CutPrefix(line, "oom_kill "); ok {
-			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			return n, err == nil
-		}
-	}
-	return 0, false
+	return "", false
 }
 
 // rssAvailable reports whether the state reaches this build: on Linux the figure
