@@ -18,8 +18,14 @@ import (
 //	PUT    /v1/runtimes/{runtime}/credentials/{provider}/api-key
 //	DELETE /v1/runtimes/{runtime}/credentials/{provider}/api-key
 //	POST   /v1/runtimes/{runtime}/credentials/{provider}/subscription/login
+//	GET    /v1/runtimes/{runtime}/credentials/{provider}/subscription/login
 //	GET    /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}
+//	PUT    /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}
 //	DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription
+//
+// The id-less GET reports the runtime's current sign-in without starting an
+// attempt; the PUT hands the sign-in page's code back to a pending attempt
+// (muster #617).
 //
 // # Why they are a grant of their own, and not a rider on anything
 //
@@ -146,8 +152,12 @@ func credentialAction(r *http.Request) string {
 		return "sign-out"
 	case strings.HasSuffix(path, "/subscription/login") && r.Method == http.MethodPost:
 		return "login-start"
+	case strings.HasSuffix(path, "/subscription/login") && r.Method == http.MethodGet:
+		return "login-current"
 	case strings.Contains(path, "/subscription/login/") && r.Method == http.MethodGet:
 		return "login-status"
+	case strings.Contains(path, "/subscription/login/") && r.Method == http.MethodPut:
+		return "login-code"
 	}
 	return "unknown"
 }
@@ -324,6 +334,103 @@ func handleSignOut(svc *Service) http.HandlerFunc {
 			return
 		}
 		out, err := m.SignOut(provider)
+		if err != nil {
+			writeCredentialError(svc, w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+// credentialLoginCoder resolves the runtime named in the path to a driver that
+// can take a sign-in code (muster #617), or writes the refusal.
+func credentialLoginCoder(svc *Service, w http.ResponseWriter, r *http.Request) (driver.CredentialLoginCoder, string, bool) {
+	d, derr := svc.localDriverFor(fleet.RuntimeId(r.PathValue("runtime")))
+	if derr != nil {
+		writeError(w, derr)
+		return nil, "", false
+	}
+	c, ok := d.(driver.CredentialLoginCoder)
+	if !ok {
+		writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: svc.Self(),
+			Message: "the \"" + clipID(r.PathValue("runtime")) + "\" runtime does not take a subscription sign-in code through this service"})
+		return nil, "", false
+	}
+	return c, r.PathValue("provider"), true
+}
+
+// credentialLoginReader resolves the runtime named in the path to a driver that
+// can report its current sign-in (muster #617), or writes the refusal.
+func credentialLoginReader(svc *Service, w http.ResponseWriter, r *http.Request) (driver.CredentialLoginReader, string, bool) {
+	d, derr := svc.localDriverFor(fleet.RuntimeId(r.PathValue("runtime")))
+	if derr != nil {
+		writeError(w, derr)
+		return nil, "", false
+	}
+	c, ok := d.(driver.CredentialLoginReader)
+	if !ok {
+		writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: svc.Self(),
+			Message: "the \"" + clipID(r.PathValue("runtime")) + "\" runtime does not report a current subscription sign-in through this service"})
+		return nil, "", false
+	}
+	return c, r.PathValue("provider"), true
+}
+
+// handleLoginCode answers PUT …/subscription/login/{id}: it hands the sign-in
+// page's code back to the pending attempt.
+func handleLoginCode(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, provider, ok := credentialLoginCoder(svc, w, r)
+		if !ok {
+			return
+		}
+		code, ok := readCodeBody(svc, w, r)
+		if !ok {
+			return
+		}
+		defer zero(code)
+		out, err := c.SubmitLoginCode(provider, r.PathValue("id"), code)
+		if err != nil {
+			writeCredentialError(svc, w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+// readCodeBody reads {"code": "..."} from the body, bounded, and returns the
+// code's bytes. Every refusal is a fixed sentence: a JSON decoder's own error
+// can quote the input, and that input is the code.
+func readCodeBody(svc *Service, w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	bad := func(msg string) ([]byte, bool) {
+		writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: svc.Self(), Message: msg})
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxCredentialBody+1))
+	defer zero(raw)
+	if err != nil || len(raw) > maxCredentialBody {
+		return bad("the body is unreadable or larger than " + strconv.Itoa(maxCredentialBody) + " bytes")
+	}
+	var body struct {
+		Code *string `json:"code"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&body) != nil || body.Code == nil || dec.More() {
+		return bad(`the body must be a JSON object {"code": "<the code the page showed>"} and nothing else`)
+	}
+	return []byte(*body.Code), true
+}
+
+// handleLoginCurrent answers GET …/subscription/login: where the runtime's own
+// subscription sign-in stands right now, without starting an attempt.
+func handleLoginCurrent(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, provider, ok := credentialLoginReader(svc, w, r)
+		if !ok {
+			return
+		}
+		out, err := c.CurrentLogin(provider)
 		if err != nil {
 			writeCredentialError(svc, w, err)
 			return

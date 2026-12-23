@@ -358,6 +358,12 @@ func (f ListFilter) IsZero() bool {
 // only honest answer to "who holds it" is the driver, not "could not be
 // confirmed". A driver that holds an id it cannot read is a holder; the
 // operation routed to it then fails or succeeds on its own terms.
+//
+// muster #673: the service reads this BEFORE asking any State, and takes a yes as
+// the holder without a State call. That keeps resolving and reading within one
+// caller deadline (a silent runtime's State would spend a deadline of its own),
+// and means a close racing the probe cannot turn a holder into "could not be
+// asked".
 type RecordHolder interface {
 	// Holds reports whether this driver has a record of the session. It reads the
 	// driver's own memory, never the runtime, and is false for an id the driver
@@ -1272,6 +1278,32 @@ type CredentialManager interface {
 	LoginStatus(provider, id string) (fleet.CredentialLogin, error)
 	// SignOut forgets the stored subscription sign-in.
 	SignOut(provider string) (fleet.CredentialRemoval, error)
+}
+
+// CredentialLoginCoder is another OPTIONAL capability, separate from
+// CredentialManager: a driver whose subscription sign-in returns an address whose
+// page shows a code a person must submit to finish (muster #617, the Claude Code
+// subscription sign-in) says so. A driver that only StartLogin/LoginStatus
+// (an address the person opens and approves there) implements CredentialManager
+// alone. A driver without this one answers the code route with unsupported. It
+// never logs, echoes or returns a credential.
+type CredentialLoginCoder interface {
+	// SubmitLoginCode hands the attempt the code its page showed, and returns
+	// where the sign-in now stands. An invalid (a malformed code), not_found
+	// (no such attempt) or conflict (the attempt is not waiting for a code)
+	// answer is a *fleet.Error.
+	SubmitLoginCode(provider, id string, code []byte) (fleet.CredentialLogin, error)
+}
+
+// CredentialLoginReader is another OPTIONAL capability: a driver that can say
+// where its subscription sign-in stands right now, without an attempt id, by
+// asking the runtime itself (muster #617). A driver without it answers the
+// id-less status route with unsupported.
+type CredentialLoginReader interface {
+	// CurrentLogin reports the runtime's own stored sign-in: signed-out when it
+	// holds none, shadowed when it holds something that is not the plan sign-in,
+	// approved when the plan sign-in is stored, proving while a proof is running.
+	CurrentLogin(provider string) (fleet.CredentialLogin, error)
 }
 
 // CapabilityRefresher is a driver that can re-probe its peer on demand —

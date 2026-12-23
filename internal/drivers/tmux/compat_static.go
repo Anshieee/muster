@@ -278,6 +278,13 @@ var compatStaticMarkers = map[string][]string{
 	// screen needs a refused credential to appear, which no check may cause, so
 	// this is wording only.
 	"F-SIGNIN": {"retry now", "sign in again"},
+	// classifyPromptKind's account-changed rule (#629): "Change login" is one
+	// option of the dialog a resumed conversation stops on when the signed-in
+	// account changed, and the other is the "Continue, and don't ask again for"
+	// option — a whole literal measured present in the runtime binary the rule
+	// was built against. The screen needs an account change to appear, which no
+	// check may cause, so this is wording only.
+	"F-ACCOUNT": {"change login", "continue, and don't ask again for"},
 	// acceptanceScreen: two options, one containing `accept`, one `exit` or `no,`.
 	// F-BYPASS reads these only when the screen itself cannot be produced.
 	"F-BYPASS": {"yes, i accept", "no, exit"},
@@ -379,7 +386,7 @@ func (h *compatHarness) addStatic(s *compat.Suite) {
 			return nil
 		},
 	})
-	for _, id := range []string{"F-LIMIT", "F-APIERR", "H-RC", "H-RCREC", "F-FEEDBACK", "F-USAGE", "F-DIALOG", "F-SIGNIN"} {
+	for _, id := range []string{"F-LIMIT", "F-APIERR", "H-RC", "H-RCREC", "F-FEEDBACK", "F-USAGE", "F-DIALOG", "F-SIGNIN", "F-ACCOUNT"} {
 		id := id
 		s.Checks = append(s.Checks, compat.Check{
 			ID: id, Probes: []string{probe},

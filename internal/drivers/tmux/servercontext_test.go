@@ -341,6 +341,17 @@ func (c *stepClock) advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+// tickNow reads the clock and moves it one step, so a poll loop reaches its
+// deadline without the test sleeping. The read and the step share one lock
+// because a poll can run in its own goroutine (muster #617 rework 1).
+func (c *stepClock) tickNow(d time.Duration) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.t
+	c.t = c.t.Add(d)
+	return now
+}
+
 // muster #389: the only `run-shell` this service sends is backgrounded and
 // silent, and its client is not one a timeout can kill. A foreground one made
 // the server print the job's output to a client the probe's own timeout had

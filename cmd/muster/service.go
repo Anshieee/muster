@@ -408,7 +408,10 @@ var reCarriedName = regexp.MustCompile(`^(?:FLEET_[A-Z0-9_]+|LANG|LC_[A-Z_]+)$`)
 // carriedVars picks, from the variables a unit sets, the ones install keeps:
 // a carried name that install does not itself write. Install writes its own
 // from a flag, the unit's earlier value or the layout, so a copy here would be a
-// second, conflicting definition.
+// second, conflicting definition. A retired key is left out too (muster #676):
+// the binary no longer reads it, so the unit install writes must not carry it
+// forward. retiredCarriedNames names those, so the install can say it dropped
+// them.
 func carriedVars(vars map[string]string) [][2]string {
 	own := map[string]bool{}
 	for _, kv := range svcVars(svcPaths{}, svcSettings{}) {
@@ -416,11 +419,33 @@ func carriedVars(vars map[string]string) [][2]string {
 	}
 	var out [][2]string
 	for k, v := range vars {
-		if reCarriedName.MatchString(k) && !own[k] {
+		if reCarriedName.MatchString(k) && !own[k] && !retiredEnvKey(k) {
 			out = append(out, [2]string{k, v})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i][0] < out[j][0] })
+	return out
+}
+
+// retiredEnvKey reports whether a carried name is a key this binary no longer
+// reads (muster #676). The table marks such a key envRetired; carriedVars filters
+// it out and the install reports it as dropped instead of writing it back.
+func retiredEnvKey(name string) bool {
+	k, ok := envKeyByName[name]
+	return ok && k.Class == envRetired
+}
+
+// retiredCarriedNames lists, sorted, the retired FLEET_* names a unit sets:
+// carriedVars keeps them out of the unit install writes, and this is what the
+// install report says it dropped (muster #676).
+func retiredCarriedNames(vars map[string]string) []string {
+	var out []string
+	for k := range vars {
+		if reCarriedName.MatchString(k) && retiredEnvKey(k) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -554,7 +579,7 @@ func (e svcEnv) findTmux() (string, error) {
 
 func renderSystemdUnit(p svcPaths, s svcSettings) string {
 	var b strings.Builder
-	b.WriteString("# Written by `muster service install`; the next run rewrites it and keeps any other FLEET_*, LANG or LC_* variable set here.\n")
+	b.WriteString("# Written by `muster service install`; the next run rewrites it and keeps any other FLEET_*, LANG or LC_* variable set here (a retired FLEET_* key is dropped instead).\n")
 	b.WriteString("[Unit]\nDescription=muster: the session service\nAfter=network.target\n\n")
 	b.WriteString("[Service]\nType=simple\n")
 	b.WriteString("ExecStart=" + systemdQuote(p.Bin) + " serve\n")
@@ -585,7 +610,7 @@ func renderLaunchdPlist(p svcPaths, s svcSettings) string {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
-	b.WriteString("<!-- Written by `muster service install`; the next run rewrites it and keeps the PATH and any other FLEET_*, LANG or LC_* variable set here. -->\n")
+	b.WriteString("<!-- Written by `muster service install`; the next run rewrites it and keeps the PATH and any other FLEET_*, LANG or LC_* variable set here (a retired FLEET_* key is dropped instead). -->\n")
 	b.WriteString("<plist version=\"1.0\">\n<dict>\n")
 	b.WriteString("\t<key>Label</key>\n\t<string>" + svcLabel + "</string>\n")
 	b.WriteString("\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>" + x(p.Bin) + "</string>\n\t\t<string>serve</string>\n\t</array>\n")
@@ -1219,6 +1244,7 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 	var cur svcSettings
 	var notes []string
 	var adopted *svcAdopted
+	var dropped []string // retired carried names, dropped from the unit install writes (#676)
 	var raw []byte
 	haveUnit := false
 	if o.Adopt != "" {
@@ -1255,6 +1281,9 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 	if haveUnit {
 		vars, _ := parseUnitVars(e.GOOS, string(raw))
 		cur = settingsFrom(vars)
+		// A retired key is read by nothing, so it is dropped from the unit install
+		// writes rather than carried forward; the report says so (muster #676).
+		dropped = retiredCarriedNames(vars)
 		// The state directory and the table are the layout's, not the unit's:
 		// install makes the key and the table where the layout says, and doctor
 		// reads them there. A different value in the unit is reset, said aloud
@@ -1366,8 +1395,8 @@ func svcInstall(ctx context.Context, e svcEnv, o svcInstallOpts) (err error) {
 		return fmt.Errorf("writing the unit: %w", err)
 	}
 	rep.line("unit", unitChanged, p.Unit)
-	if len(s.Carried) > 0 {
-		fmt.Fprintf(e.Out, "  carried   %d variable(s) kept from the unit: %s\n", len(s.Carried), carriedNames(s.Carried))
+	if len(s.Carried) > 0 || len(dropped) > 0 {
+		carriedReport(e.Out, s.Carried, dropped)
 	}
 	if r := routableEntries(s.Addr); len(r) > 0 {
 		fmt.Fprintf(e.Out, "  listen    serves peers on %s (the service adds loopback on the same port; health is asked at http://%s/v1/health)\n",
@@ -1493,6 +1522,80 @@ func carriedNames(c [][2]string) string {
 		names[i] = kv[0]
 	}
 	return strings.Join(names, ", ")
+}
+
+// carriedReport prints what install carried from the unit it read and what it
+// dropped (muster #447, #676): the count, one `kept` line per variable naming it
+// and, for a FLEET_* key the binary's table knows, its class, and a `dropped`
+// line per retired key it left out of the unit it wrote. A value is never
+// printed — a unit can hold a credential (FLEET_TOKEN, FLEET_PEERS) and the
+// report goes to a terminal and a log (carriedNames, docs/install.md).
+func carriedReport(w io.Writer, carried [][2]string, dropped []string) {
+	if len(carried) > 0 {
+		fmt.Fprintf(w, "  carried   %d variable(s) kept from the unit\n", len(carried))
+	}
+	for _, kv := range carried {
+		fmt.Fprintf(w, "  %-9s %s\n", "kept", carriedLine(kv[0]))
+	}
+	for _, name := range dropped {
+		fmt.Fprintf(w, "  %-9s %s\n", "dropped", retiredCarriedLine(name))
+	}
+}
+
+// carriedLine renders one kept carried variable: its name and, when the binary's
+// key table carries it, its class — `kept FLEET_X (<class>)` (muster #676).
+// LANG and LC_* are not FLEET_* keys and have no class: they print as a bare
+// name, as they always have. An escape hatch and an unknown FLEET_* name say in
+// words what they are, and no line holds a value.
+func carriedLine(name string) string {
+	if !strings.HasPrefix(name, "FLEET_") {
+		return name
+	}
+	k, ok := envKeyByName[name]
+	if !ok {
+		return name + " (unknown) — this binary does not read it; check the spelling"
+	}
+	line := name + " (" + k.Class.label() + ")"
+	if k.Class == envEscape {
+		line += " — " + escapeHatchWarning(k)
+	}
+	return line
+}
+
+// escapeHatchWarning is why install keeps a temporary escape hatch: the issue it
+// works around and, once the fix has landed, the release that fixed it (muster
+// #676). It is the wording `muster doctor`'s env.overrides row uses, without the
+// value.
+func escapeHatchWarning(k envKey) string {
+	switch {
+	case k.Issue == 0:
+		return "a temporary workaround; remove it when it is no longer needed"
+	case k.Fixed != "":
+		return fmt.Sprintf("no longer needed since %s, remove it (#%d)", k.Fixed, k.Issue)
+	default:
+		return fmt.Sprintf("a temporary escape hatch; the problem it works around is tracked in #%d", k.Issue)
+	}
+}
+
+// retiredCarriedLine renders one retired key install dropped from the unit: it
+// names the key, the release that stopped reading it and the issue that retired
+// it, and never its value. With the key gone from the unit, the service's own
+// start-up warning (muster #677) has nothing left to complain about.
+func retiredCarriedLine(name string) string {
+	k, ok := envKeyByName[name]
+	if !ok {
+		return name + " (retired) — removed from the unit; nothing reads it"
+	}
+	line := name + " (retired) — "
+	if k.Since != "" {
+		line += "not read since " + k.Since
+	} else {
+		line += "not read"
+	}
+	if k.Issue != 0 {
+		line += fmt.Sprintf(" (#%d)", k.Issue)
+	}
+	return line + ", removed from the unit"
 }
 
 func (e svcEnv) printNext(p svcPaths, s svcSettings) {

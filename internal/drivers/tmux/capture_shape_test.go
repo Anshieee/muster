@@ -29,6 +29,13 @@ func TestClassifierCapturesAreBuiltInOnePlace(t *testing.T) {
 	const shapeFn = "func classifyCaptureArgs("
 	allowed := map[string]string{
 		"classifyCaptureArgs": "the one definition of the shape",
+		// #617: the sign-in lane reads its own scratch session's pane for the
+		// address the program printed. That session is not a caller's and holds
+		// no composer anybody reads, so this capture never feeds the classifier
+		// — the property above does not apply to it. `-J` is deliberate here and
+		// only here: an address the program wrapped across the pane's width is
+		// one line to the reader, and the lane matches it as one.
+		"capturePane": "the sign-in lane reads the address the program printed into its own scratch session",
 	}
 
 	src := readDriverSource(t)

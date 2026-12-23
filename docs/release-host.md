@@ -20,7 +20,8 @@ binary names the release it was asked for, and then runs the **new binary's** `m
 is the install: it copies itself to `~/.local/bin/muster`, creates what is missing, restarts the user service when
 the binary or the unit changed, runs `muster doctor` under the unit's environment and waits for `/v1/health`. A
 machine that has muster keeps its address, machine id, tokens and state, and every `FLEET_*` and `LANG` / `LC_*`
-variable an operator added to the unit (on macOS, its `PATH` too); it gets a new binary under the same unit. A
+variable an operator added to the unit (on macOS, its `PATH` too; a `FLEET_*` key this release no longer reads is
+dropped instead, see `install.md`); it gets a new binary under the same unit. A
 machine that serves federation peers keeps its network address the same way: an address the unit already lists is
 kept with no flag (`--serves-peers` is only for introducing one, see `install.md`).
 

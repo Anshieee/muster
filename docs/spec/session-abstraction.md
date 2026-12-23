@@ -1361,6 +1361,9 @@ PromptKind =
                           // dismiss"); reported only while it hides the composer, never consentable
   | "sign-in-required"    // muster #614: the start-failure screen of a refused credential ("1. Retry now" /
                           // "2. Sign in again"); answered by choice 1 with the screen's nonce, never consentable
+  | "account-changed"     // muster #629: the dialog a resumed conversation stops on when the signed-in account
+                          // changed ("Exit Claude Code" / "Change login" / "Copy to <new> and continue" /
+                          // "Continue, and don't ask again for <old> → <new>"); classified from option text, never consentable
 ```
 
 `sign-in-required` is the screen a new session stops on, before its first turn,
@@ -1379,6 +1382,18 @@ The question a session is blocked on, carried **on `SessionState`** so every
 path that reports state reports the question too — a single read, a listing,
 and an event. A subscriber learns that a session blocked and what it is asking
 in one message rather than having to turn around and ask.
+
+**`account-changed` is classified from its options and is never consentable**
+(muster issue #629). After the runtime's signed-in account changes, resuming a
+conversation stops on a dialog saying the session belongs to another account.
+Its options are numbered, one is highlighted, and its fourth can wrap onto a
+second row: the wrapped tail is joined onto that option, not reported as an
+option description or as a fifth option. The kind is read from option text
+ahead of the `don't ask again` rule that used to claim the dialog as a
+`tool-permission`. Which option to pick is a person's decision — continuing
+shares the conversation history, including files the agent read, with the new
+account — so the kind is absent from `consentableKinds` and nothing answers it
+on a caller's behalf.
 
 **Options are enumerated, not described.** Evidence prose naming the
 highlighted option explains a state; it does not let a caller act on one. Two

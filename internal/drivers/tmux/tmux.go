@@ -455,6 +455,12 @@ type Driver struct {
 	now   func() time.Time
 	nonce func() string
 
+	// signin is the driver's in-memory memory of subscription sign-in
+	// (credlogin.go, muster #617); signinOnce guards its allocation. A restart
+	// forgets every attempt.
+	signinOnce sync.Once
+	signin     *signInManager
+
 	store   *state.Store
 	idemErr error
 
@@ -1618,6 +1624,10 @@ func (d *Driver) enumerateServer(ctx context.Context, rereadUnread, reuseIdle bo
 	if err != nil {
 		return nil, nil, err
 	}
+	// muster #617: the scratch sessions this driver starts for subscription
+	// sign-in are not sessions. They are dropped here, right after the parse
+	// and before any capture, cache or event, so no reader ever sees one.
+	rows = dropReservedRows(rows)
 	if len(rows) == 0 {
 		return nil, map[string]paneCapture{}, nil
 	}
@@ -5289,6 +5299,11 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 		}
 		return fleet.RenameAck{}, fmt.Errorf("rename: %q is not a name this multiplexer can hold as given; retry with %q", to, clean)
 	}
+	// muster #617: the reserved sign-in prefix is the service's own, never a
+	// caller's.
+	if reservedSignInName(to) {
+		return fleet.RenameAck{}, fmt.Errorf("rename: %q is reserved for the service's own sign-in sessions", to)
+	}
 
 	rows, _, err := d.enumerate(ctx)
 	if err != nil {
@@ -5701,6 +5716,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	requested := spec.Name
 	if requested == "" {
 		requested = "fleet-" + d.nonce()
+	}
+	// muster #617: the reserved sign-in prefix is the service's own, never a
+	// caller's. Refused before resolveName so the refusal is specific rather
+	// than "sanitizes to nothing".
+	if reservedSignInName(sanitizeName(requested)) {
+		return fleet.Session{}, fmt.Errorf("create: %q is reserved for the service's own sign-in sessions", requested)
 	}
 	name, markerApplied, ok := d.resolveName(ctx, requested, spec.Marker)
 	if !ok {

@@ -214,6 +214,13 @@ func (d *Driver) exchange(ctx context.Context, srv *server, method, path string,
 		return nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		// muster #673: a read whose body stalls past the deadline is the same
+		// silence as a request that never got an answer, and has no typed error
+		// today. Reads only: a write's headers already arrived, so "retry" must
+		// not be implied here (the send path is #670's).
+		if method == "GET" && isTimeout(err) {
+			return d.silent(ctx, fmt.Sprintf("opencode: reading response from %s %s: %v", method, path, err))
+		}
 		return fmt.Errorf("opencode: decoding response from %s %s: %w", method, path, err)
 	}
 	return nil
@@ -243,6 +250,11 @@ func (d *Driver) exchangeWire2(ctx context.Context, srv *server, method, path st
 	raw, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
+		// muster #673: see exchange — a read whose body stalls past the deadline
+		// is this session's runtime going silent.
+		if method == "GET" && isTimeout(err) {
+			return d.silent(ctx, fmt.Sprintf("opencode: reading response from %s %s: %v", method, path, err))
+		}
 		return fmt.Errorf("opencode: reading response from %s %s: %w", method, path, err)
 	}
 	// muster #699: only a route that says its answer is paged makes more than one
@@ -258,6 +270,11 @@ func (d *Driver) exchangeWire2(ctx context.Context, srv *server, method, path st
 			b, err := io.ReadAll(presp.Body)
 			presp.Body.Close()
 			if err != nil {
+				// muster #673: a page that stalls past the deadline is the same
+				// silence (the route is read with GET, so the caller may retry).
+				if isTimeout(err) {
+					return nil, d.silent(ctx, fmt.Sprintf("opencode: reading response from GET %s: %v", path, err))
+				}
 				return nil, fmt.Errorf("opencode: reading response from GET %s: %w", path, err)
 			}
 			return b, nil
@@ -299,6 +316,10 @@ func (d *Driver) sendStatus(ctx context.Context, srv *server, method, sendPath s
 		}
 		rdr = bytes.NewReader(raw)
 	}
+	// muster #670/#673: a caller that asked to be told whether the request was on
+	// the wire carries a probe; the GotConn hook marks the moment the connection
+	// is obtained, which is the point past which the runtime may have read it.
+	ctx = traceProbe(ctx)
 	req, err := http.NewRequestWithContext(ctx, method, srv.baseURL+sendPath, rdr)
 	if err != nil {
 		return nil, fmt.Errorf("opencode: building request: %w", err)
@@ -319,13 +340,11 @@ func (d *Driver) sendStatus(ctx context.Context, srv *server, method, sendPath s
 		}
 		// A transport failure is unreachable, never not_found: nothing
 		// answered, so nothing at all is known (api-http.md §2, the same
-		// rule the remote driver's `do` follows for a peer).
-		return nil, &fleet.Error{
-			Kind:      fleet.ErrorUnreachable,
-			Message:   fmt.Sprintf("no answer from the local opencode server: %v", err),
-			Machine:   d.machine,
-			Retryable: true,
-		}
+		// rule the remote driver's `do` follows for a peer). muster #673: it
+		// carries the runtime-silent reason — this driver's own runtime is the
+		// part that gave no answer, and the machine is up — unless the caller
+		// itself hung up, which says nothing about the runtime.
+		return nil, d.silent(ctx, fmt.Sprintf("no answer from the local opencode server: %v", err))
 	}
 	d.noteAnswer(srv, path, resp.StatusCode) // muster #513: the one place every answer passes
 
@@ -410,6 +429,29 @@ func pathOnly(path string) string {
 		return path[:i]
 	}
 	return path
+}
+
+// silent is the error a caller gets when this driver asked its own runtime for
+// something and got no answer (muster #673). It is a plain unreachable — 504,
+// retryable — on the wire, but its Reason names the RUNTIME behind the session,
+// not the machine, as the part that is silent: the machine answered for every
+// other session, and nothing is said about it.
+//
+// When the context was CANCELLED the request learned nothing about the runtime —
+// the caller hung up, or the service is stopping — so no Reason is set and the
+// answer stays the old bare unreachable. A deadline is not a cancel: it is the
+// runtime that ran out of time, which is exactly the silence this reason names.
+func (d *Driver) silent(ctx context.Context, message string) *fleet.Error {
+	fe := &fleet.Error{
+		Kind:      fleet.ErrorUnreachable,
+		Message:   message,
+		Machine:   d.machine,
+		Retryable: true,
+	}
+	if !errors.Is(context.Cause(ctx), context.Canceled) {
+		fe.Reason = fleet.ReasonRuntimeSilent
+	}
+	return fe
 }
 
 // unsupportedRoute is the typed refusal a 2.x seam miss becomes on the wire

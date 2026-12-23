@@ -171,6 +171,90 @@ func TestDone_ClearIsAnnounced(t *testing.T) {
 	}
 }
 
+// Acceptance (muster #683, Done-when): the clear event carries the session's
+// startedAt, not the nil the input handler passes in — a subscriber needs it to
+// tell a recycled id apart (§5.4), and the clear may have DELETED the record it
+// could otherwise have read one from.
+func TestDone_ClearEventCarriesStartedAt(t *testing.T) {
+	d := &doneDriver{labelDriver: newLabelDriver()}
+	svc, srv := doneServer(t, d)
+	_, raw := create(t, srv, testToken, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"})
+	sess := decodeSession(t, raw)
+	if sess.StartedAt == nil {
+		t.Fatal("fixture session has no startedAt")
+	}
+	if code, _, raw := sendInput(t, srv, testToken, sess.ID); code != http.StatusOK {
+		t.Fatalf("send = %d %s", code, raw)
+	}
+
+	// The create announces one session.labels too; the clear is the one with
+	// done gone.
+	var clear *fleet.SessionLabelsPayload
+	svc.events.mu.Lock()
+	for _, ev := range svc.events.ring {
+		if ev.Kind != fleet.EventSessionLabels {
+			continue
+		}
+		p := ev.Payload.(fleet.SessionLabelsPayload)
+		if p.Ref.ID != sess.ID {
+			continue
+		}
+		if _, ok := p.Labels[fleet.LabelDone]; ok {
+			continue
+		}
+		q := p
+		clear = &q
+	}
+	svc.events.mu.Unlock()
+
+	if clear == nil {
+		t.Fatal("no session.labels event with done cleared")
+	}
+	if clear.StartedAt == nil || !clear.StartedAt.Equal(*sess.StartedAt) {
+		t.Errorf("clear event startedAt = %v, want the session's %v (#683)", clear.StartedAt, sess.StartedAt)
+	}
+}
+
+// Acceptance (muster #683, third gap from the issue thread): a closed session
+// keeps the labels of its last sighting, so a clear that only edits the label
+// store leaves a tombstone still carrying `done`. The clear refreshes the seen
+// record too — a close with no listing in between must not resurrect a label
+// the clear just removed.
+func TestDone_ClearRefreshesTheClosedRecord(t *testing.T) {
+	d := &doneDriver{labelDriver: newLabelDriver()}
+	srv := mustDoneServer(t, d)
+	_, raw := create(t, srv, testToken, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z", "issue": "683"})
+	sess := decodeSession(t, raw)
+
+	// A listing sights the session as it is now, so the history record carries
+	// `done` — the state the close must not inherit.
+	if code, _, raw := listLocal(t, srv, ""); code != http.StatusOK {
+		t.Fatalf("list = %d %s", code, raw)
+	}
+	if code, _, raw := sendInput(t, srv, testToken, sess.ID); code != http.StatusOK {
+		t.Fatalf("send = %d %s", code, raw)
+	}
+	closeSession(t, srv, sess.ID)
+
+	col, raw := listClosed(t, srv, "")
+	var closed *fleet.ClosedSession
+	for i := range col.Items() {
+		if col.Items()[i].ID == sess.ID {
+			closed = &col.Items()[i]
+			break
+		}
+	}
+	if closed == nil {
+		t.Fatalf("closed record for %s not found in %s", sess.ID, raw)
+	}
+	if _, ok := closed.Labels[fleet.LabelDone]; ok {
+		t.Errorf("the closed record still carries done: %v", closed.Labels)
+	}
+	if closed.Labels["issue"] != "683" {
+		t.Errorf("clearing done disturbed the record's other labels: %v", closed.Labels)
+	}
+}
+
 // A session with no `done` is left untouched: no write, no event.
 func TestDone_NoLabelNoEvent(t *testing.T) {
 	d := &doneDriver{labelDriver: newLabelDriver()}
@@ -191,27 +275,44 @@ func TestDone_NoLabelNoEvent(t *testing.T) {
 }
 
 // The store's own clear: it deletes only the named key, reports whether it
-// changed anything, and never invents a record.
+// changed anything, returns the record's start time (muster #683: the record is
+// deleted when the cleared key was its last, so the caller cannot read it back
+// afterwards), and never invents a record.
 func TestLabelStore_Clear(t *testing.T) {
 	ls := newLabelStore()
 	started := labelTestStart
 	ls.setIfAbsent("tmux", "s1", &started, map[string]string{"issue": "1"})
 
-	if labels, changed := ls.clear("tmux", "s1", &started, fleet.LabelDone); changed {
+	labels, recordedAt, changed := ls.clear("tmux", "s1", &started, fleet.LabelDone)
+	if changed {
 		t.Errorf("clearing an absent key reported a change: %v", labels)
+	}
+	if recordedAt == nil || !recordedAt.Equal(started) {
+		t.Errorf("clearing an absent key returned start time %v, want %v", recordedAt, started)
 	}
 	if len(ls.recs) != 1 {
 		t.Errorf("clearing an absent key changed the store: %d records", len(ls.recs))
 	}
 
-	if _, changed := ls.clear("tmux", "s1", &started, "issue"); !changed {
+	if _, _, changed := ls.clear("tmux", "s1", &started, "issue"); !changed {
 		t.Errorf("clearing the last key reported no change")
 	}
 	if len(ls.recs) != 0 {
 		t.Errorf("a record emptied by clear was left behind: %d records", len(ls.recs))
 	}
-	if _, changed := ls.clear("tmux", "never", nil, fleet.LabelDone); changed {
+	if _, _, changed := ls.clear("tmux", "never", nil, fleet.LabelDone); changed {
 		t.Errorf("clearing an unknown session reported a change")
+	}
+
+	// The record's own start time comes back even when clearing the key deletes
+	// the whole record — the clear event has only this to name the run.
+	ls.setIfAbsent("tmux", "s2", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"})
+	_, recordedAt, changed = ls.clear("tmux", "s2", nil, fleet.LabelDone)
+	if !changed || recordedAt == nil || !recordedAt.Equal(started) {
+		t.Errorf("clearing a record's only label returned start time %v (changed=%v), want %v", recordedAt, changed, started)
+	}
+	if len(ls.recs) != 0 {
+		t.Errorf("the emptied record was left behind: %d records", len(ls.recs))
 	}
 }
 

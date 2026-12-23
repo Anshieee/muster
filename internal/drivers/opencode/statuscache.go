@@ -286,13 +286,10 @@ func busEventDrops(typ string) bool {
 
 // noAnswer is the error a caller gets when its own context ends while it waits for
 // a shared read: the same one a request that never completed would have produced.
-func (d *Driver) noAnswer(err error) error {
-	return &fleet.Error{
-		Kind:      fleet.ErrorUnreachable,
-		Message:   fmt.Sprintf("no answer from the local opencode server: %v", err),
-		Machine:   d.machine,
-		Retryable: true,
-	}
+// It takes the context so a caller that hung up is told apart from a runtime that
+// ran out of time (muster #673): only the latter is runtime-silent.
+func (d *Driver) noAnswer(ctx context.Context, err error) error {
+	return d.silent(ctx, fmt.Sprintf("no answer from the local opencode server: %v", err))
 }
 
 // readThrough serves one kept read of srv: from memory while it is fresh, from the
@@ -329,7 +326,7 @@ func readThroughWait[T any](ctx context.Context, d *Driver, srv *server, cell fu
 		return f.val, f.err, false
 	case <-ctx.Done():
 		var zero T
-		return zero, d.noAnswer(ctx.Err()), true
+		return zero, d.noAnswer(ctx, ctx.Err()), true
 	}
 }
 

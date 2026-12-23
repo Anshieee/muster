@@ -1108,6 +1108,160 @@ func TestServiceInstallKeepsOperatorVariables(t *testing.T) {
 	}
 }
 
+// muster #676: an update names every carried key and, for a FLEET_* name the
+// table knows, its class; it drops a retired key from the unit it writes and
+// says which; and no line it prints holds a value. Run for both writers: the
+// systemd unit and the launchd plist.
+func TestServiceInstallDropsRetiredAndNamesEachKey(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			f := newSvcFixture(t, goos)
+			if code := f.install(t); code != 0 {
+				t.Fatalf("install: %d\n%s%s", code, f.out, f.errb)
+			}
+			// The issue's own pair: one temporary escape hatch (the table still
+			// reads it, and says it is no longer needed) and one retired key (the
+			// binary no longer reads it).
+			addToUnit(t, f,
+				operatorVar{"FLEET_TMUX_COMMAND_CHANNEL", "off"},
+				operatorVar{"FLEET_INBOX_INDEX", "x"},
+			)
+			f.mgr.reset()
+
+			if code := f.run(t, "install"); code != 0 {
+				t.Fatalf("update: %d\n%s%s", code, f.out, f.errb)
+			}
+			unit, _ := os.ReadFile(f.p.Unit)
+			// The escape hatch stays in the unit, value and all; the retired key is
+			// gone.
+			if !strings.Contains(string(unit), "FLEET_TMUX_COMMAND_CHANNEL") {
+				t.Errorf("the update dropped the escape hatch:\n%s", unit)
+			}
+			if strings.Contains(string(unit), "FLEET_INBOX_INDEX") {
+				t.Errorf("the update kept a retired variable:\n%s", unit)
+			}
+
+			out := f.out.String()
+			// Each kept variable is named, and the escape hatch names its issue and
+			// the release that fixed it.
+			for _, want := range []string{
+				"carried   1 variable(s)",
+				"kept", "FLEET_TMUX_COMMAND_CHANNEL (escape-hatch)", "#543", "v0.23.2",
+				"dropped", "FLEET_INBOX_INDEX (retired)", "v0.28.1", "#600",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("install report does not name %q:\n%s", want, out)
+				}
+			}
+			// Never a value: not the escape hatch's, not the retired key's.
+			for _, leak := range []string{"FLEET_TMUX_COMMAND_CHANNEL=off", "FLEET_INBOX_INDEX=x"} {
+				if strings.Contains(out, leak) {
+					t.Errorf("install printed a carried value %q:\n%s", leak, out)
+				}
+			}
+
+			// status drops the retired key too: the env row names only what is kept.
+			if code := f.run(t, "status"); code != 0 {
+				t.Fatalf("status: %d\n%s%s", code, f.out, f.errb)
+			}
+			if !strings.Contains(f.out.String(), "FLEET_TMUX_COMMAND_CHANNEL") {
+				t.Errorf("status does not list the kept escape hatch:\n%s", f.out)
+			}
+			if strings.Contains(f.out.String(), "FLEET_INBOX_INDEX") {
+				t.Errorf("status lists a retired variable:\n%s", f.out)
+			}
+		})
+	}
+}
+
+// muster #676: the key table's class words are the ones the install report and
+// docs/install.md use.
+func TestEnvClassLabels(t *testing.T) {
+	cases := []struct {
+		class envClass
+		want  string
+	}{
+		{envLayout, "layout"},
+		{envOrdinary, "ordinary"},
+		{envEscape, "escape-hatch"},
+		{envRetired, "retired"},
+	}
+	for _, c := range cases {
+		if got := c.class.label(); got != c.want {
+			t.Errorf("class %d label %q, want %q", c.class, got, c.want)
+		}
+	}
+}
+
+// muster #676: a retired key is not carried into the unit install writes — the
+// binary no longer reads it — while an ordinary key, an escape hatch and the
+// locale still carry. retiredCarriedNames names the dropped key so the install
+// can say it dropped it.
+func TestCarriedVarsDropsRetiredKeys(t *testing.T) {
+	vars := map[string]string{
+		"FLEET_RUNTIME_OPENCODE":     "1",
+		"FLEET_TMUX_COMMAND_CHANNEL": "off",
+		"FLEET_INBOX_INDEX":          "3",
+		"FLEET_STATE_DIR":            "/elsewhere", // layout: install owns it
+		"LANG":                       "en_US.UTF-8",
+		"OTHER":                      "x", // not a carried name at all
+	}
+	want := [][2]string{{"FLEET_RUNTIME_OPENCODE", "1"}, {"FLEET_TMUX_COMMAND_CHANNEL", "off"}, {"LANG", "en_US.UTF-8"}}
+	if got := carriedVars(vars); !reflect.DeepEqual(got, want) {
+		t.Errorf("carriedVars = %v, want %v", got, want)
+	}
+	if got := retiredCarriedNames(vars); !reflect.DeepEqual(got, []string{"FLEET_INBOX_INDEX"}) {
+		t.Errorf("retiredCarriedNames = %v, want [FLEET_INBOX_INDEX]", got)
+	}
+}
+
+// muster #676: the per-key line names each kept variable and, for a FLEET_* the
+// table knows, its class. An escape hatch also names the issue and the release
+// that fixed it; an unknown FLEET_* name says the binary does not read it; a
+// non-FLEET name (the locale) prints as a bare name with no class. No line holds
+// a value.
+func TestCarriedLineNamesEachKeyAndItsClass(t *testing.T) {
+	cases := []struct {
+		name string
+		want []string
+	}{
+		{"FLEET_RUNTIME_OPENCODE", []string{"FLEET_RUNTIME_OPENCODE (ordinary)"}},
+		{"FLEET_TMUX_COMMAND_CHANNEL", []string{"FLEET_TMUX_COMMAND_CHANNEL (escape-hatch)", "#543", "v0.23.2"}},
+		{"FLEET_EXTRA_DIR", []string{"FLEET_EXTRA_DIR (unknown)", "does not read"}},
+	}
+	for _, c := range cases {
+		got := carriedLine(c.name)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("carriedLine(%q) = %q, want it to contain %q", c.name, got, w)
+			}
+		}
+		if strings.Contains(got, "=") {
+			t.Errorf("carriedLine(%q) = %q prints a value", c.name, got)
+		}
+	}
+	// The locale is not a FLEET_* key: it prints bare, as it always has.
+	for _, name := range []string{"LANG", "LC_ALL"} {
+		if got := carriedLine(name); got != name {
+			t.Errorf("carriedLine(%q) = %q, want the bare name", name, got)
+		}
+	}
+}
+
+// muster #676: a dropped retired key's line names the key, the release that
+// stopped reading it and the issue that retired it — never its value.
+func TestRetiredCarriedLineNamesTheKeyAndRelease(t *testing.T) {
+	got := retiredCarriedLine("FLEET_INBOX_INDEX")
+	for _, w := range []string{"FLEET_INBOX_INDEX", "(retired)", "v0.28.1", "#600", "removed from the unit"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("retiredCarriedLine = %q, want it to contain %q", got, w)
+		}
+	}
+	if strings.Contains(got, "=") {
+		t.Errorf("retiredCarriedLine = %q prints a value", got)
+	}
+}
+
 // The state directory and the table are the layout's: a different value in the
 // unit is not kept, and the install says it reset it instead of dropping it
 // without a word.

@@ -90,7 +90,7 @@ func TestCapabilities_PersonFacingWireShape(t *testing.T) {
 	}
 	for _, w := range []string{
 		`"readsTurns":true`, `"reportsConversation":true`,
-		`"respond":{"kinds":["resume-chooser","folder-trust","external-imports","settings-trust","tool-permission","bypass-permissions","feedback-review","sign-in-required"],"unclassified":true}`,
+		`"respond":{"kinds":["resume-chooser","folder-trust","external-imports","settings-trust","tool-permission","bypass-permissions","feedback-review","sign-in-required","account-changed"],"unclassified":true}`,
 		`"permissionModeChange":{"live":true,"via":"keys"}`,
 	} {
 		if !strings.Contains(string(b), w) {

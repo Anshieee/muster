@@ -251,6 +251,26 @@ func (d *Driver) liveNames(ctx context.Context) map[string]bool {
 // loop here would spin instead of saying so.
 const maxNameAttempts = 64
 
+// reservedSignInName reports whether a name is one of the service's own
+// scratch sign-in sessions (credlogin.go, muster #617). Caller-supplied names
+// resolving to the prefix are refused, and such rows are dropped from listings.
+func reservedSignInName(name string) bool {
+	return strings.HasPrefix(name, reservedSignInPrefix)
+}
+
+// dropReservedRows removes the service's scratch sign-in sessions from a
+// parsed listing, so no reader, cache or event ever sees one (muster #617).
+func dropReservedRows(rows []paneRow) []paneRow {
+	kept := rows[:0]
+	for _, r := range rows {
+		if reservedSignInName(r.session) {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	return kept
+}
+
 // resolveName turns a requested name into the one canonical string this
 // session will carry everywhere.
 //

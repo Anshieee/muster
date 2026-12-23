@@ -128,7 +128,9 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/api-key", withAuth(svc, cfg, credentialsGate(svc, handleLinkKey(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/api-key", withAuth(svc, cfg, credentialsGate(svc, handleUnlinkKey(svc))))
 	mux.HandleFunc("POST /v1/runtimes/{runtime}/credentials/{provider}/subscription/login", withAuth(svc, cfg, credentialsGate(svc, handleLoginStart(svc))))
+	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login", withAuth(svc, cfg, credentialsGate(svc, handleLoginCurrent(svc))))
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginStatus(svc))))
+	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginCode(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription", withAuth(svc, cfg, credentialsGate(svc, handleSignOut(svc))))
 	// A read in every sense but the verb: it carries a body and changes nothing,
 	// so it needs only the read grant (grantForVerb, #344).
@@ -2131,7 +2133,11 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 		// #609: input the service accepts is new work, so it clears the
 		// caller's own `done` label. A send relayed to a peer is not this
 		// machine's to clear: the machine that owns the session clears there
-		// (via == resolvedPeer), so this one leaves its store alone.
+		// (via == resolvedPeer), so this one leaves its store alone. A held
+		// send is cleared here when the service takes it as `deferred`, and
+		// again on the release path if `done` was set while the hold was open
+		// (#683, holds.go's finishHold): `done` set after a send was held must
+		// not survive the release that delivers it.
 		clearDone := func() {
 			if via != resolvedPeer {
 				svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)

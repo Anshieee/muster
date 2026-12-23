@@ -408,6 +408,21 @@ jobs:
           go test ./internal/drivers/tmux -run 'SendKeys|SubmitIntoFresh' -count=1 -v | tee "$RUNNER_TEMP/sends.log"
           # A skip is not a pass: the probe must have actually run.
           grep -F -- '--- PASS: TestSendKeysWithReadOnlyClientsAttachedLiveLinux' "$RUNNER_TEMP/sends.log"
+      - name: Claude sign-in through the server, with a fixture CLI
+        env:
+          FLEET_TMUX_INTEGRATION: "1"
+        run: |
+          set -o pipefail
+          go test ./internal/drivers/tmux -run CredentialLoginLive -count=1 -v | tee "$RUNNER_TEMP/signin.log"
+          # A skip is not a pass: the sign-in must have actually run, each way.
+          if grep -F -- '--- SKIP' "$RUNNER_TEMP/signin.log"; then
+            echo "a sign-in probe was skipped; it must run against the multiplexer" >&2
+            exit 1
+          fi
+          grep -F -- '--- PASS: TestCredentialLoginLiveApprovesAndAnOutsideClientReadsTheSame' "$RUNNER_TEMP/signin.log"
+          grep -F -- '--- PASS: TestCredentialLoginLiveAWrongOrIncompleteCodeNeverApproves' "$RUNNER_TEMP/signin.log"
+          grep -F -- '--- PASS: TestCredentialLoginLiveATokenInTheServerEnvironmentIsNotASignIn' "$RUNNER_TEMP/signin.log"
+          grep -F -- '--- PASS: TestCredentialLoginLiveAGoneSignInSessionFailsTheAttempt' "$RUNNER_TEMP/signin.log"
       - name: muster compat --only M-SEND-RO
         run: |
           go build -o "$RUNNER_TEMP/muster" ./cmd/muster

@@ -81,6 +81,16 @@ unless a case documents one. Two cases do today:
 - `runtime-unavailable` on an `unreachable` or an `unsupported` (muster #297)
   — a call named, or was routed to, a runtime the operator enabled and that has
   no working driver at this moment. See §3.1 for which kind carries it and why.
+- `runtime-silent` on an `unreachable` (muster #673) — the request reached this
+  machine, which is up and answered for its other sessions, but the **session's
+  own runtime** behind it gave no answer: it accepted the connection and went
+  silent past the deadline, or the request could not be delivered to it at all.
+  The distinction is the point: a bare `unreachable` reads as "the machine did
+  not answer", and a viewer then shows the whole host as down when only one
+  session's runtime is stuck. `retryable: true`. Absent when the caller itself
+  hung up (that says nothing about the runtime) and on a relayed answer, whose
+  machine is the peer and whose silent part the relay cannot speak for
+  (`setResolutionHeaders`). See §3.3.
 - `unsafe_server_context` on an `unsupported` (muster #336) — a `create` that
   would start the terminal runtime's session server from a macOS context other
   than `Background`. `retryable: false`; see §3.1.
@@ -1004,8 +1014,10 @@ holds the grant there. `{runtime}` is a runtime id this machine has (`GET /v1/ru
 |---|---|---|
 | `PUT` | `api-key` | Store the key; replaces a key linked before (this is also how one is rotated) |
 | `DELETE` | `api-key` | Remove a linked key |
-| `POST` | `subscription/login` | Start the subscription sign-in; answers the address and code to show a person |
-| `GET` | `subscription/login/{id}` | Where that attempt stands |
+| `POST` | `subscription/login` | Start the subscription sign-in; answers the address to show a person (and, for a device flow, the code) |
+| `GET` | `subscription/login` | The sign-in state with no attempt id: what this machine's sessions sign in as |
+| `GET` | `subscription/login/{id}` | Where one attempt stands |
+| `PUT` | `subscription/login/{id}` | Answer a pending attempt with the code the person was given |
 | `DELETE` | `subscription` | Forget the stored sign-in |
 
 **`PUT …/api-key`** takes `{"value": "<the key>"}` and nothing else, at most 8 KiB, and
@@ -1030,15 +1042,21 @@ keep the key they started with; the change reaches the next create.
   A declaration added after a key was linked shadows it: the view shows the operator's
   credential, and `DELETE` still removes the linked file.
 - A machine with no state directory, or a runtime this service did not start (shared
-  mode), or one that does not take credentials through the service (the terminal runtime),
-  answers `501 unsupported`.
+  mode), or one whose **API keys** the service cannot write — the terminal runtime, whose
+  keys and sign-out are a separate change (#628) — answers `501 unsupported`. The terminal
+  runtime's own subscription sign-in *is* served here and is the one credential write the
+  service does for it.
 
 **`DELETE …/api-key`** answers `{provider, kind, removed}` and is idempotent: nothing
 linked is `removed: false`, not an error. It removes a *linked* key only.
 
-**The subscription sign-in** (`openai` only; any other provider is `400 invalid`) is the
-`muster grant login` device flow as a start and a poll, because a person takes minutes to
-approve:
+**The subscription sign-in** is a start and a poll, because a person takes minutes to
+approve. Which providers it exists for is the runtime's: `openai` (the ChatGPT device
+flow, below) and the terminal runtime's own subscription, `anthropic` (#617). Any other
+provider is `400 invalid`; a provider the runtime's implementation does not offer these
+routes for is `501 unsupported`.
+
+**The device flow** (`openai`) is the `muster grant login` flow:
 
 ```
 POST …/subscription/login  →  200
@@ -1058,16 +1076,76 @@ token then, exactly as after `muster grant login`. `expired` is nobody approving
 attempt is kept, and a restart forgets a pending one: its id answers `404 not_found` and
 the client starts again. No answer here ever carries a token.
 
-**`DELETE …/subscription`** forgets the stored sign-in, answers `{provider, kind,
-removed}`, and is idempotent. Sessions already running keep the access token they hold
-until it lapses.
+**The terminal runtime's sign-in** (`anthropic`, #617) is the runtime's *own* sign-in run
+**in the sessions' own context**, because that is the only place the credential it stores
+is the credential its sessions use:
+
+```
+POST …/subscription/login  →  200
+{ "id": "…", "state": "pending", "needsCode": true, "url": "https://…/oauth/authorize?…", "expiresAt": "…" }
+
+PUT  …/subscription/login/{id}  →  200   {"code": "ABCD-1234#WXYZ-5678"}
+{ "id": "…", "state": "pending", "needsCode": true, "url": "…", "expiresAt": "…" }
+
+GET  …/subscription/login/{id}  →  200
+{ "id": "…", "state": "pending" | "proving" | "approved" | "expired" | "failed",
+  "needsCode"?, "url"?, "expiresAt"?, "authMethod"?, "account"?: {"email": "…", "plan"?}, "reason"?,
+  "proof"?: {"state": "passed" | "failed", "reason"?, "at"?} }
+
+GET  …/subscription/login  →  200
+{ "state": "signed-out" | "shadowed" | "proving" | "approved" | "failed",
+  "authMethod"?, "account"?, "proof"?, "reason"? }
+```
+
+There is **no `code` for the service to print**: the person opens `url`, approves, and
+copies the code the page shows back with `PUT`. `needsCode` says an attempt is waiting
+for that. The code is 1 to 1024 printable non-space characters with a `#` and text on
+both sides of the first one — anything else is `400 invalid` (the reason says to copy all
+of the code, the `#` included), nothing is delivered and the attempt is still `pending`.
+An unknown attempt id is `404 not_found`; one that is no longer `pending` is `409
+conflict`. The answer to a `PUT` is the attempt — still `pending` — and the client keeps
+polling.
+
+- **`POST` is refused before it starts anything.** A `409 conflict` names the reason: a
+  variable the sessions' environment (the operator's `sessionEnv`, or what the service
+  injects for this runtime) already carries that would shadow a subscription sign-in
+  (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`), or a sign-in
+  method the runtime already reports that is not this subscription. Nothing is started,
+  so there is no attempt to poll.
+- **The code is delivered into the attempt's own pane and nowhere else.** It is not on a
+  command line, never logged, echoed or readable back, and the owner-only staging file it
+  passes through is removed as soon as it is delivered. No response, error or audit line
+  carries it, and no pane text — which does contain the code, because the runtime echoes
+  what it reads — is ever returned or logged.
+- **`approved` needs two facts, not one.** The runtime's own status must report the
+  subscription — `claude.ai` over `firstParty`, read in the sessions' context — and a
+  throwaway run of the runtime's program must answer (`proof.state: "passed"`); the
+  account's email and plan come from that status read. `proving` is the attempt while that
+  run is in flight. Another method fails the attempt with a reason naming it, and
+  `shadowed` (below) carries that `authMethod`. A code the runtime rejects, and a sign-in
+  session that ends before the runtime reports anything, are `failed` too — the reason for a
+  rejected code says to start again for a new address. `expired` is 15 minutes. The scratch
+  session is ended in every case, and the service never runs the runtime's **sign-out**
+  program.
+- **The id-less `GET` never waits for a proof.** A live attempt is answered as it is;
+  otherwise a result younger than 5 minutes; otherwise `proving` while one shared refresh
+  runs, and the next read has that result. A refresh ends `signed-out` (nothing stored, and
+  no proof run), `shadowed` with the `authMethod` that shadows the subscription — the answer
+  on a machine that is signed in some other way, an operator-supplied token included: no
+  proof run and no account — or `approved` with account and proof, or `failed`.
+
+`DELETE …/subscription` forgets the stored sign-in and answers `{provider, kind, removed}`.
+It is idempotent, and it is **`501 unsupported` for the terminal runtime**: forgetting the
+session's sign-in is a separate change (#628), and `PUT`/`DELETE …/api-key` are refused the
+same way there. For `openai` it is unchanged, and sessions already running keep the access
+token they hold until it lapses.
 
 An attempt's code is what signs this machine in to whichever account approves it, so
 **reading an attempt needs the grant too**, not only starting one.
 
 **The audit line** for every request on these routes — permitted, refused for the grant,
 or refused by the driver — is
-`audit: actor=… verb=credentials route=… target=<machine>/<runtime> provider=… kind=… action=link|unlink|login-start|login-status|sign-out outcome=…`.
+`audit: actor=… verb=credentials route=… target=<machine>/<runtime> provider=… kind=… action=link|unlink|login-start|login-current|login-status|login-code|sign-out outcome=…`.
 It names what was done and to which provider and kind, and never a value, a code or an
 attempt id.
 
@@ -1535,6 +1613,34 @@ runtime's words. The message of the 5xx names the method, the path without its
 query and the status; the runtime's body is not repeated, and the path's query
 (which names a create's working directory) is cut. A launcher that declined to
 start the runtime keeps its own answer: the same start refuses the same way.
+
+**A run out of time names the runtime, not the machine, when the runtime is the
+silent part** (muster #673). A `504 unreachable` on a read would otherwise read
+as "the machine did not answer", and a viewer shows the whole host as down while
+it is up and serving every other session. So a call whose park of the silence is
+one session's **own runtime** — it accepted the connection and never answered
+past the deadline — carries `reason: "runtime-silent"`: same `kind`, same 504,
+same `retryable: true`, but a caller can show "this session's runtime is not
+answering" rather than "the machine is unreachable". It is absent when the caller
+hung up (that says nothing about the runtime) and on a relayed answer (the relay
+cannot speak for the peer's runtime). A runtime the service could not reach at
+all — nothing was listening — is the same `runtime-silent`: the machine is up,
+the runtime is not taking the request.
+
+**A send the runtime was handed but did not answer for is `unknown`, never
+`unreachable`** (muster #670). The runtime starts a turn the moment it accepts
+the request, before it answers; a caller whose deadline runs out after the
+request was written but before the answer came back has no way to tell whether it
+landed. Answering `unreachable` there invites a retry, and every retry that
+landed starts its own turn — three attempts, three turns, one intended message.
+So such a send is answered `200 { "outcome": "unknown" }` (the receipt's own
+rule, api.md §3.2) and a repeat of the same text from the same sender joins the
+first send rather than reaching the runtime again. A runtime that **cannot be
+connected to at all** — nothing was written — is still `unreachable` (504,
+`retryable: true`) here: nothing reached the runtime, so the caller's remedy
+really is to try again, and it carries the same `reason: "runtime-silent"` as
+above (the machine is up; that session's runtime is not taking the request),
+absent only when the caller hung up.
 
 A create that fails before the runtime ever runs is answered the same way
 (muster #479): there was no port or credential to be had, the sandbox's command
@@ -2842,9 +2948,14 @@ somebody's work. Without it the write gets the weaker guarantee of the id alone.
 opaque. But when it **accepts new input** for the session it clears `done` and announces
 `session.labels` with the resulting map, like any other label change. "Accepts" is the outcome set
 `submitted`, `queued`, `delivered` and `deferred` (below): a refusal, a stall, an `unknown` or an
-`ended` accepted nothing and leaves `done` in place — new input means new work. A send relayed to a
-peer is cleared by the machine that owns the session, never by the relay; a driver-internal send (a
-title sync, finishing a stranded delivery, remote control) is not caller input and clears nothing.
+`ended` accepted nothing and leaves `done` in place — new input means new work. A held send is
+accepted input twice over: when the service takes the text (`deferred`) and again when the hold is
+released with an accepted outcome (`submitted`, `queued` or `delivered`) — releasing it clears `done`
+exactly as the original input did (muster #683). A hold that ends `refused`, `expired`, `cancelled`,
+`ended` or `unknown` delivered nothing and leaves the label where it was. The clear event carries the
+session's `startedAt` when the record knows it, as every other `session.labels` does. A send relayed
+to a peer is cleared by the machine that owns the session, never by the relay; a driver-internal send
+(a title sync, finishing a stranded delivery, remote control) is not caller input and clears nothing.
 The client-side half of the contract — when a sweep may act on `done` — is session-abstraction.md
 §2.1.
 
@@ -3166,8 +3277,10 @@ is bound to the composer as it is now (`submit: false`, `resumeIfStranded`,
 `delivered` or `deferred` means the service took the caller's text as new work, so it clears `done`
 on that session and announces `session.labels` with the resulting map (the labels route above;
 session-abstraction.md §2.1). `refused`, `stalled`, `unknown` and `ended` accepted nothing and leave
-the label where it was. A send relayed to a peer is cleared on the machine that owns the session,
-never by the relay.
+the label where it was. **The release of a held send is accepted input too** (muster #683): a hold
+that ends as `submitted`, `queued` or `delivered` clears `done` the same way and announces
+`session.labels`, while one that ends `refused`, `expired`, `cancelled`, `unknown` or `ended` leaves
+it. A send relayed to a peer is cleared on the machine that owns the session, never by the relay.
 
 Each session has **one FIFO queue**, and a send to a session with an open hold
 goes behind it even when the session could take it now. The service releases the
@@ -3562,7 +3675,7 @@ reports it `assumed`). No threshold or "full" judgement is made here. A change i
 
 `state.prompt.kind` — when present — names what is being asked
 (`resume-chooser`, `folder-trust`, `external-imports`, `settings-trust`,
-`tool-permission`, `feedback-review`, `sign-in-required`). `bypass-permissions` is deliberately absent from what CLASSIFICATION can produce:
+`tool-permission`, `feedback-review`, `sign-in-required`, `account-changed`). `bypass-permissions` is deliberately absent from what CLASSIFICATION can produce:
 its options are generic and its identifying words sit in the question, which this
 service does not read. See the client guide.
 It is **advisory and fails to absent**: an unrecognised prompt carries no kind.
@@ -3573,6 +3686,15 @@ with `choice` 1 and the screen's `nonce`; it is not consentable. The credential
 is listed in `quotas` with `cause: "credential-refused"` (no `resetHint`) and
 `machine.quota` carries the same block; a change of cause on an already-blocked
 credential is announced again. See session-abstraction.md §2.7.
+
+`account-changed` is the dialog a resumed conversation stops on when the
+signed-in account changed (options `["Exit Claude Code", "Change login",
+"Copy to <new> and continue", "Continue, and don't ask again for <old> → <new>"]`,
+with the account names as the runtime prints them). It is classified from option
+text, not as a `tool-permission`, and it is never consentable: continuing shares
+the conversation history with the new account, so which option to pick stays a
+person's decision answered through `POST .../respond`. See
+session-abstraction.md §2.7.
 
 `feedback-review` is the runtime's feedback-draft card, and it is the one kind
 that is **never auto-answered by anything**: it is not consentable, and a

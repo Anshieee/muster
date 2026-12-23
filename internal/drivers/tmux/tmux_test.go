@@ -871,6 +871,26 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			}
 			return []byte("1\n"), nil
 		}
+		// The sign-in lane's own liveness query (credlogin.go). A session whose
+		// program has exited answers 1 with its status — the same `dead` and
+		// deadStatus muster #235 already models in the listing — a live one
+		// answers 0, and a target that resolves to neither answers the EMPTY
+		// fields a real multiplexer gives for a session that is not there.
+		// Emptiness, not the "1", is what says a session is gone (muster #617
+		// rework 1, item 2).
+		if len(args) == 5 && args[4] == paneDeadFormat {
+			target := args[3]
+			for _, s := range f.sessions {
+				if s.paneID != target && s.name != target {
+					continue
+				}
+				if s.dead {
+					return []byte("1\t" + itoa(s.deadStatus) + "\n"), nil
+				}
+				return []byte("0\t\n"), nil
+			}
+			return []byte("\n"), nil
+		}
 		// The batched capture call: one chained invocation of
 		// "display-message -p <mark> ; capture-pane ... -t <pane> ; ..." per
 		// row, exactly as enumerate builds it (tmux.go's capArgs).
