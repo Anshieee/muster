@@ -1126,7 +1126,8 @@ Input delivery is **not** fire-and-forget, and not a boolean.
   waits in the session's queue and the service writes it when the session can
   take it. **Nothing has been written yet, and the caller must not send it
   again**: a repeat while the hold is open (the same principal, session and text,
-  or the same `Idempotency-Key`) is answered with the same hold. `holdId` names
+  or the same `Idempotency-Key`; a reply is a repeat only of a reply to the same
+  request) is answered with the same hold. `holdId` names
   it; `reason` is the cause. The hold ends as the receipt it would have got
   (`queued`, `submitted`, `delivered`, …) or as `ended`, `expired` or
   `cancelled`, each announced on the session's event stream (api-http.md §3.3,

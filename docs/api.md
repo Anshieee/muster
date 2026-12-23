@@ -971,13 +971,15 @@ cannot be read, says more than one person yet names none, names people while
 terminal runtime. Text that reaches the agent without a service-written label by
 any other route is unchanged, and this feature does not close it: a create's
 `prompt` (`deliverInitialPrompt` sends it itself, in every mode), free text through
-`respond`, the second runtime's driver (no composer, and it writes no `[from: …]`
-label either), and anything typed straight into the terminal. A **proven** create
-(muster #743, above) is recorded as the user's own turn and carries `via: "proof"`,
-`person` and `issuer` in the audit, but its delivered `prompt` still gets no
-`[person: …]` line — the line names a proven `input` only. A `[person: …]` line
-is only as strong as the paths it arrives by; `humanRelay: "proof-only"` retires
-the client-vouched routes to a labelled `input`, not the routes above.
+`respond`, the second runtime's driver (no composer: it writes `[from: …]`,
+numbered `[from #<number>: …]` when the message records a request, and still no
+`[person: …]` line), and anything typed straight into the terminal. A **proven**
+create (muster #743, above) is recorded as the user's own turn and carries `via:
+"proof"`, `person` and `issuer` in the audit, but its delivered `prompt` still
+gets no `[person: …]` line — the line names a proven `input` only. A `[person:
+…]` line is only as strong as the paths it arrives by; `humanRelay:
+"proof-only"` retires the client-vouched routes to a labelled `input`, not the
+routes above.
 
 ### `GET /v1/machines/{machine}/input-audit`
 
@@ -2061,7 +2063,7 @@ service's.
 | `refused` | The driver actively declined; `reason` says why | Read the reason — this is information, not a fault |
 | `stalled` | The session reads `working` and has drawn nothing for the whole stall bound (`state.stalled`, #391). **Nothing was written.** Not a `refused`: it does not clear by waiting | Do not send again — recover the session (client guide, *A session that stops drawing*) |
 | `ended` | The session's own process exited while the delivery was being confirmed (#411) — typically a `/quit` that worked. `reason` carries the exit status when known; it does not say the text was read. Nothing is kept for the session | **Do not retry** — there is no session to retry on. The structured exit is in `/v1/sessions/closed` |
-| `deferred` | The service **accepted** the text and holds it (#588): the session cannot take it now for a cause that clears by itself, so it is queued under `holdId` and written when the session can. **Nothing was written yet** | **Do not resend.** A repeat while the hold is open gets the same hold. Watch `delivery.released` / `delivery.ended` on the session's events, `GET …/holds` lists yours, `DELETE …/holds/{holdId}` cancels one |
+| `deferred` | The service **accepted** the text and holds it (#588): the session cannot take it now for a cause that clears by itself, so it is queued under `holdId` and written when the session can. **Nothing was written yet** | **Do not resend.** A repeat while the hold is open gets the same hold (a reply is a repeat only of a reply to the same request). Watch `delivery.released` / `delivery.ended` on the session's events, `GET …/holds` lists yours, `DELETE …/holds/{holdId}` cancels one |
 | `unknown` | Sent, outcome unverifiable. On `delivery.route: "terminal"` **the text may be sitting unsent** | On the terminal: the service finishes it itself once the session is idle (#589); a retry with `resumeIfStranded: true` is still accepted. On a **module** receipt: do not — the message may have arrived; see below |
 | `delivered` | Reserved: the receiving runtime confirmed the message. No send on this build produces it (the peer-message route was removed, #600); an older peer's receipt may still carry it | Done |
 
@@ -2076,7 +2078,9 @@ send — is answered with the same `unknown` and writes nothing on either path,
 because sending it again could deliver it twice. **`resumeIfStranded` is a
 terminal operation; it is not the way to retry a lane `unknown`.** Read the
 session's transcript and wait. Different text, or the same text from another
-sender, is a different message and is not held.
+sender, is a different message and is not held. A reply is a repeat only of a
+reply to the same request: the same words answering another request are another
+message.
 
 **An `opencode` send the runtime was handed but did not answer for in time is
 `unknown`, never `unreachable` (#670).** The runtime starts a turn the moment it
@@ -2088,7 +2092,8 @@ message. So the service holds the send itself, outlives your deadline, and
 answers the receipt `unknown` (`delivery.route: "module"`) rather than a 504. A
 repeat of the same text, from the same sender to the same session, joins the
 first send instead of reaching the runtime again — the same rule as any module
-`unknown` above. A runtime the service **could not reach at all**, where
+`unknown` above, and here too a reply is a repeat only of a reply to the same
+request. A runtime the service **could not reach at all**, where
 nothing was written, is still `unreachable` (504, `retryable: true`) here,
 carrying `reason: "runtime-silent"`; that caller's remedy really is to send
 again.

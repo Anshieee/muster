@@ -776,21 +776,22 @@ clears by itself*: unsent text in the composer (yours or a person's), an earlier
 send to the session's delivery lane still unresolved, a session whose lane is not
 up yet, or an earlier held send ahead of this one. **Nothing was written yet, and
 you must not send it again**; keep no outbox of your own. A repeat while the hold
-is open (same sender, session and text, or the same `Idempotency-Key`) is answered
-with the same hold, so a client that resends anyway queues nothing twice. The
-service releases held sends one at a time, in the order they came, each when the
-session can take it, and a session you sent to after an open hold goes behind it
-even if it looks idle. Show `deferred` to your user as "waiting"; the answer
-arrives on the session's event stream — `delivery.released` (its `outcome` is the
-receipt the delivery got: `queued`, `submitted`, …), or `delivery.ended` when the
-session closed, the hold expired (24 hours by default) or someone cancelled it.
-`GET …/sessions/{id}/holds` lists your open holds and `DELETE …/holds/{holdId}`
-cancels one that is not being delivered at that moment. A client that predates the
-value reads it as accepted, which is right, and must not resend. It is not `held`
-(a receiving runtime keeping a message for a human's approval): `deferred` is the service's
-own queue and it is a promise. A send whose meaning is bound to the composer as it
-is now (`submit: false`, `resumeIfStranded`, `replaceIfStranded`, `expect`) is
-never deferred; it still answers `refused`.
+is open (same sender, session and text, or the same `Idempotency-Key`; a reply is
+a repeat only of a reply to the same request) is answered with the same hold, so
+a client that resends anyway queues nothing twice. The service releases held
+sends one at a time, in the order they came, each when the session can take it,
+and a session you sent to after an open hold goes behind it even if it looks
+idle. Show `deferred` to your user as "waiting"; the answer arrives on the
+session's event stream — `delivery.released` (its `outcome` is the receipt the
+delivery got: `queued`, `submitted`, …), or `delivery.ended` when the session
+closed, the hold expired (24 hours by default) or someone cancelled it. `GET
+…/sessions/{id}/holds` lists your open holds and `DELETE …/holds/{holdId}`
+cancels one that is not being delivered at that moment. A client that predates
+the value reads it as accepted, which is right, and must not resend. It is not
+`held` (a receiving runtime keeping a message for a human's approval):
+`deferred` is the service's own queue and it is a promise. A send whose meaning
+is bound to the composer as it is now (`submit: false`, `resumeIfStranded`,
+`replaceIfStranded`, `expect`) is never deferred; it still answers `refused`.
 
 **If `send` answers `ended`, stop: the session is gone and there is nothing to
 retry (#411).** Its process exited while the delivery was being confirmed — most
@@ -833,6 +834,8 @@ The service will not send it again: for 30 minutes, or until it is recorded,
 the same text from the same sender to the same session is answered with the same
 `unknown` on every path, `resumeIfStranded` included, because sending it again
 could deliver it twice. Different text is a different message and goes through.
+A reply is a repeat only of a reply to the same request, so the same words
+answering another request go through too.
 
 **On the `opencode` runtime, a send the runtime was handed but did not answer for
 in time comes back `unknown`, never `unreachable` (#670).** The runtime starts a
@@ -843,10 +846,10 @@ your three attempts, its three turns, one message. So the service holds the send
 past your deadline and answers the receipt `unknown`; **do not resend it**, for
 the same reason as the module `unknown` above: the same text, from the same
 sender, to the same session, joins the first send and reaches the runtime only
-once. A runtime the service **could not reach at all** — nothing was written — is
-still a `504 unreachable`, carrying `reason: "runtime-silent"` (the machine is
-up; that session's runtime is not taking the request), and that one you may send
-again.
+once (a reply is a repeat only of a reply to the same request). A runtime the
+service **could not reach at all** — nothing was written — is still a `504
+unreachable`, carrying `reason: "runtime-silent"` (the machine is up; that
+session's runtime is not taking the request), and that one you may send again.
 
 **The draft rule (#180): the service never clears or submits composer text it
 cannot prove is its own, unless you prove you saw it.** When no live record
