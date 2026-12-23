@@ -785,7 +785,8 @@ func (d *Driver) noteStatuses(obs map[string]observation) {
 	changed := false
 	for id, rec := range prior {
 		o, live := obs[id]
-		if !live {
+		// A sighting (noteSighting) has no status to record over the kept one.
+		if !live || o.status == "" {
 			// Keep the record: a session missing from THIS read may simply
 			// have been filtered out, and §12 decides what absence means, not
 			// this function.

@@ -391,6 +391,23 @@ type RecordHolder interface {
 	Holds(id string) bool
 }
 
+// SessionProber is an OPTIONAL capability: a driver whose runtime can say that
+// it holds a session for far less than a State read costs. The service uses it
+// to find which of several local runtimes a bare id belongs to, where the state
+// itself would only be thrown away (muster #728).
+//
+// Unlike RecordHolder it asks the runtime, so it runs under the probe's
+// deadline, and it is not a substitute for State: only true is an answer.
+type SessionProber interface {
+	// ProbeSession reports that the runtime holds id now. false means only that
+	// this cheap look did not show it — absent, ended, or could not be asked —
+	// and the caller then asks State, which tells those apart.
+	//
+	// A true answer leaves behind whatever a State read would have left that a
+	// later operation on the session depends on.
+	ProbeSession(ctx context.Context, req fleet.Request, ref fleet.SessionRef) bool
+}
+
 // ClosedLister is an OPTIONAL capability: a driver fronting a PEER that can
 // read that peer's own closed-session records (muster #179). Local
 // drivers never implement it — the records are kept by the service, not by a

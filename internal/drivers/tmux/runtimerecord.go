@@ -833,7 +833,7 @@ func (d *Driver) screenSince(id string) time.Time {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	o, ok := d.observed[id]
-	if !ok {
+	if !ok || o.status == "" { // a sighting read no screen (noteSighting)
 		return time.Time{}
 	}
 	if !o.digestSince.IsZero() {

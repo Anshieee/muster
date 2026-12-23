@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -563,6 +564,18 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			return nil, errors.New("multiplexer server not running")
 		}
 		sep := testNonce + "F"
+		// The targeted listing of one session (ProbeSession, #728): only that
+		// session's row, in the fields it asks for, and the real multiplexer's
+		// refusal when there is none.
+		if i := slices.Index(args, "-t"); i >= 0 && i+1 < len(args) && strings.HasPrefix(args[i+1], "=") {
+			name := strings.TrimSuffix(strings.TrimPrefix(args[i+1], "="), ":")
+			for _, s := range f.sessions {
+				if s.name == name {
+					return []byte(s.name + sep + itoa64(s.created) + sep + s.cwd + "\n"), nil
+				}
+			}
+			return nil, errors.New("can't find session: " + name)
+		}
 		var b strings.Builder
 		for _, s := range f.sessions {
 			dead := "0"
