@@ -136,6 +136,9 @@ type Service struct {
 	// holds keeps the sends a session could not take yet, and the loop that
 	// delivers them (muster #588) — see holds.go.
 	holds *holdStore
+	// requests keeps what a session's sends asked to have answered, and the
+	// numbers the receiving sessions answer by (muster #638) — see requests.go.
+	requests *requestStore
 	// strands finishes this service's own stranded deliveries (muster #589) — see strands.go.
 	strands *strandStore
 	// closer closes a session that is done or past its idle lease (muster #694)
@@ -347,6 +350,10 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if err := svc.peerKeys.load(st); err != nil {
 		return nil, err
 	}
+	// Before the holds: ending an interrupted one reads and writes a request.
+	if err := svc.requests.load(st); err != nil {
+		return nil, err
+	}
 	interrupted, err := svc.holds.load(st)
 	if err != nil {
 		return nil, err
@@ -391,7 +398,7 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 
 func newService(self fleet.MachineId) *Service {
 	now := time.Now()
-	return &Service{
+	svc := &Service{
 		self: self,
 		// epoch identifies this service's event sequence (§7.3). A service
 		// without durable state gets a new one on every start, which is what
@@ -421,6 +428,16 @@ func newService(self fleet.MachineId) *Service {
 		// field's own doc comment.
 		maxInputBytes: defaultMaxInputBytes,
 	}
+	svc.requests = newRequestStore()
+	svc.requests.alive = func(handle string) bool {
+		creds := svc.sessionCredentialStore()
+		if creds == nil {
+			return true
+		}
+		_, ok := creds.Resolve(handle)
+		return ok
+	}
+	return svc
 }
 
 // Close is the graceful end of a service: it makes the persisted cursor the

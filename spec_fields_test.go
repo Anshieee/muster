@@ -94,6 +94,9 @@ var specFieldTypes = map[string]any{
 	"AgentSpec":      AgentSpec{},
 	"AgentKnowledge": AgentKnowledge{},
 
+	// #638: what a send's receipt says about being answered.
+	"ReplyReceipt": ReplyReceipt{},
+
 	// #185: the optional external delivery module surface.
 	"DeliveryPath":         DeliveryPath{},
 	"DeliveryLane":         DeliveryLane{},

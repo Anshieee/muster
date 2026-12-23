@@ -62,19 +62,20 @@ func SenderName(raw string) string {
 	return name
 }
 
-// PersonName returns raw as one short printable line for the terminal path's
-// `[person: …]` line (muster #604), or "" when that cannot be guaranteed.
+// LabelName returns raw as the name a label line may print, or "" when that
+// cannot be guaranteed (muster #604, #638). It is what both label lines,
+// `[from: …]` and `[person: …]`, put after their colon.
 //
 // It is SenderName with one step in front: every rune in the Ps (open
 // punctuation) or Pe (close punctuation) category except a round bracket — `(`,
 // `)`, the full-width `（`, `）` — is dropped. Square brackets are Ps and Pe, so
-// a name cannot close the `[person: …]` label early, hold `[from: …]`, or open
-// a second `[person: …]`. Round brackets are kept because they cannot forge a
-// label. Everything SenderName then guarantees holds unchanged, including the
-// fixed-point and 64-code-point properties.
+// a name cannot close a label early, hold `[from: …]`, or open a second
+// `[person: …]` or a numbered `[from #9: …]` of its own. Round brackets are kept
+// because they cannot forge a label. Everything SenderName then guarantees holds
+// unchanged, including the fixed-point and 64-code-point properties.
 //
 // A name that is already a fixed point of this function is returned unchanged.
-func PersonName(raw string) string {
+func LabelName(raw string) string {
 	filtered := strings.Map(func(r rune) rune {
 		if !isRoundBracket(r) && unicode.In(r, unicode.Ps, unicode.Pe) {
 			return -1
@@ -84,7 +85,12 @@ func PersonName(raw string) string {
 	return SenderName(filtered)
 }
 
-// isRoundBracket reports whether r is a round bracket PersonName keeps: the
+// PersonName returns raw as one short printable line for the terminal path's
+// `[person: …]` line (muster #604), or "" when that cannot be guaranteed. It is
+// LabelName, under the name its callers read.
+func PersonName(raw string) string { return LabelName(raw) }
+
+// isRoundBracket reports whether r is a round bracket LabelName keeps: the
 // ASCII pair and its full-width pair.
 func isRoundBracket(r rune) bool {
 	switch r {

@@ -74,11 +74,20 @@ type holdRecord struct {
 	// Person is the proven person's display line (#604), fixed when the send
 	// arrived: the release does not judge a proof again, it replays the line the
 	// arrival chose. Empty when the send gets no person line.
-	Person           string      `json:"person,omitempty"`
-	Route            fleet.Route `json:"route,omitempty"`
-	HumanRelay       bool        `json:"humanRelay,omitempty"`
-	HumanRelayPerson bool        `json:"humanRelayPerson,omitempty"`
-	RemoteControl    bool        `json:"remoteControl,omitempty"`
+	Person string `json:"person,omitempty"`
+	// ReplyTo is the request a held reply answers (muster #638), empty for an
+	// ordinary send, and SenderHandle the session that request was sent by: the
+	// release follows it through a rename and ends the hold if it has closed.
+	ReplyTo      string `json:"replyTo,omitempty"`
+	SenderHandle string `json:"senderHandle,omitempty"`
+	// Reply is what the deferred call's receipt said about being answered, so
+	// the release labels the message with the same number and a repeat of the
+	// send is told it again.
+	Reply            *fleet.ReplyReceipt `json:"reply,omitempty"`
+	Route            fleet.Route         `json:"route,omitempty"`
+	HumanRelay       bool                `json:"humanRelay,omitempty"`
+	HumanRelayPerson bool                `json:"humanRelayPerson,omitempty"`
+	RemoteControl    bool                `json:"remoteControl,omitempty"`
 	// Audit is the input-audit record the deferred call wrote, kept so the
 	// release writes its own with the same facts about who sent it.
 	Audit     InputRecord `json:"audit"`
@@ -201,7 +210,11 @@ func (hs *holdStore) openFor(session string) bool {
 // proven person — compared by the proof's person id (personID), never the
 // display name, so two people who render the same name are still distinct. The
 // idempotency-key branch is the caller's own contract and is left alone.
-func (hs *holdStore) duplicate(session, principal, sha, key, person, personID string) (holdRecord, bool) {
+//
+// muster #638: the text match also requires the same request a reply answers.
+// "done" sent to two requests is two replies, and holding the second as a repeat
+// of the first would lose it while telling its sender it was accepted.
+func (hs *holdStore) duplicate(session, principal, sha, key, person, personID, replyTo string) (holdRecord, bool) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	var best *holdRecord
@@ -210,7 +223,7 @@ func (hs *holdStore) duplicate(session, principal, sha, key, person, personID st
 			continue
 		}
 		keyMatch := key != "" && r.Key == key
-		textMatch := r.SHA256 == sha &&
+		textMatch := r.SHA256 == sha && r.ReplyTo == replyTo &&
 			(r.Person != "") == (person != "") &&
 			(person == "" || r.Audit.Person == personID)
 		if keyMatch || textMatch {
@@ -223,6 +236,32 @@ func (hs *holdStore) duplicate(session, principal, sha, key, person, personID st
 		return holdRecord{}, false
 	}
 	return *best, true
+}
+
+// rekey moves a renamed session's holds to its new id (muster #638): they are
+// keyed by id, and would otherwise end as holds of a session that is gone.
+func (hs *holdStore) rekey(runtime fleet.RuntimeId, from, to string) {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	moved := false
+	for _, r := range hs.recs {
+		if r.Session == from && (r.Runtime == runtime || r.Runtime == "") && from != to {
+			r.Session, moved = to, true
+		}
+	}
+	if moved {
+		hs.saveLocked()
+	}
+}
+
+// move puts one hold under the id its session is now called.
+func (hs *holdStore) move(id, session string) {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	if r, ok := hs.recs[id]; ok {
+		r.Session = session
+		hs.saveLocked()
+	}
 }
 
 // add queues a hold at the tail of its session's queue.
@@ -449,6 +488,22 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 	machine := s.self
 	ctx := context.Background()
 	req := fleet.Request{Caller: fleet.Caller{Principal: h.Principal}}
+	// muster #638: a held reply goes to one exact session. Find it again before
+	// anything is read by id, so a rename made outside this service is followed
+	// and a session that closed never hands its name, and this text, to another.
+	if h.SenderHandle != "" {
+		sender, ferr := s.resolveSender(ctx, req, h.SenderHandle, 0)
+		switch {
+		case ferr != nil && ferr.Reason == fleet.ReasonSenderClosed:
+			s.endHold(h, fleet.HoldEnded, "", "the session being answered has closed")
+			return true
+		case ferr != nil:
+			return false // cannot verify it right now
+		case sender.ID != h.Session:
+			hs.move(h.ID, sender.ID)
+			return true
+		}
+	}
 	d, _, _, resErr := s.resolveSessionDriver(ctx, req, machine, h.Session, h.Runtime, 0)
 	if resErr != nil {
 		// Drivers register after the state is loaded, and a runtime may be
@@ -477,6 +532,8 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 		HumanRelayPerson: h.HumanRelayPerson,
 		RemoteControl:    h.RemoteControl,
 		LiveLaneOnly:     true,
+		ReplyNumber:      h.replyNumber(),
+		ReplyTo:          h.ReplyTo,
 	})
 	switch {
 	case errors.Is(err, driver.ErrSessionNotReady):
@@ -529,7 +586,19 @@ func (s *Service) finishHold(h holdRecord, state string, outcome fleet.Outcome, 
 	s.publishHold(h, fleet.EventDeliveryReleased, state, outcome, reason)
 	if outcome.Accepted() {
 		s.clearDoneOnAcceptedInput(s.self, h.Runtime, h.Session, nil)
+		// muster #638: a held reply has now reached the sending session.
+		if h.ReplyTo != "" {
+			s.requests.answeredOutbound(h.ReplyTo)
+		}
 	}
+}
+
+// replyNumber is the number the held message is labelled with, 0 for none.
+func (r holdRecord) replyNumber() int {
+	if r.Reply == nil {
+		return 0
+	}
+	return r.Reply.Number
 }
 
 // endHold ends a hold without delivering it.

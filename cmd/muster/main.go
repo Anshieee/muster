@@ -549,7 +549,7 @@ func main() {
 			log.Fatalf("muster: %v", err)
 		}
 		sessionCreds = st
-		log.Print("muster: per-session credentials ON (#637) — each create mints a token scoped to listing and sending input, kept in the state directory; restart to turn it off")
+		log.Print("muster: per-session credentials ON (#637) — each create mints a token scoped to listing, sending input and answering, kept in the state directory; restart to turn it off")
 	} else if store != nil {
 		// muster #637: the feature is off, so no session may present a
 		// credential. A run that had it on leaves records and token files

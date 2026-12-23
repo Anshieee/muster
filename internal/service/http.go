@@ -149,7 +149,10 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// #442): the same grant, the same switch, the same audit line.
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/record/media/{ref}", withAuth(svc, cfg, recordGate(handleRecordMedia(svc, cfg.RefuseRecord))))
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/composer", withAuth(svc, cfg, reading(handleComposer(svc))))
-	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/input", withAuth(svc, cfg, mutating(svc, cfg, handleSendInput(svc))))
+	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/input", withAuth(svc, cfg, mutating(svc, cfg, handleSendInput(svc, cfg))))
+	// A reply to a request a session's send recorded (muster #638): no session in
+	// the path, because the machine that owns the request resolves who sent it.
+	mux.HandleFunc(replyPattern, withAuth(svc, cfg, mutating(svc, cfg, handleReply(svc, cfg))))
 	mux.HandleFunc("GET /v1/machines/{machine}/sessions/{id}/holds", withAuth(svc, cfg, reading(handleListHolds(svc))))
 	mux.HandleFunc("DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}", withAuth(svc, cfg, mutating(svc, cfg, handleCancelHold(svc))))
 	mux.HandleFunc("GET /v1/machines/{machine}/input-audit", withAuth(svc, cfg, reading(handleInputAudit(svc))))
@@ -178,6 +181,10 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// offers it at all.
 	mux.HandleFunc("GET /v1/debug/pprof/{$}", withAuth(svc, cfg, debugGate(svc, cfg, handleDebugIndex())))
 	mux.HandleFunc("GET /v1/debug/pprof/{name}", withAuth(svc, cfg, debugGate(svc, cfg, handleDebugProfile(svc))))
+	// The MCP endpoint (muster #638): a session's tools for listing, sending and
+	// replying, on loopback only and under its own credential. Every tool call is
+	// served through this same mux as the request it stands for.
+	mux.HandleFunc(mcpPattern, loopbackOnly(withAuth(svc, cfg, handleMCP(svc, mux.ServeMux))))
 	// Latency of every route and loop, per caller (#555).
 	mux.HandleFunc("GET /v1/metrics", withAuth(svc, cfg, reading(handleMetrics(svc))))
 
@@ -567,12 +574,18 @@ func bearerOf(r *http.Request) string {
 }
 
 func writeError(w http.ResponseWriter, e *fleet.Error) {
+	writeErrorStatus(w, e.Kind.DefaultHTTPStatus(), e)
+}
+
+// writeErrorStatus is writeError for the one refusal whose status departs from
+// its kind's (loopbackOnly).
+func writeErrorStatus(w http.ResponseWriter, status int, e *fleet.Error) {
 	// The audit line of the request is written after the handler returns and
 	// would otherwise know only the status (muster #416).
 	noteError(w, e)
 	w.Header().Set("Fleet-Clock", time.Now().Format(time.RFC3339Nano))
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(e.Kind.DefaultHTTPStatus())
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(fleet.ErrorEnvelope{Error: *e})
 }
 
@@ -2025,44 +2038,49 @@ func listedSession(items []fleet.Session, id string, peerHint fleet.RuntimeId) (
 	return fleet.Session{}, false
 }
 
-func handleSendInput(svc *Service) http.HandlerFunc {
+// sendBody is the body of POST …/input. A reply fills Text and From only.
+type sendBody struct {
+	Text string `json:"text"`
+	// Submit (#257): absent or null means true. An explicit false
+	// keeps its meaning (stage the text, do not submit it).
+	Submit *bool `json:"submit"`
+	// ResumeIfStranded completes a delivery this service already made
+	// and could not confirm. It never submits text the service did not
+	// place there — see driver.SendOptions.
+	ResumeIfStranded bool `json:"resumeIfStranded,omitempty"`
+	// ReplaceIfStranded (muster #112) clears a composer this
+	// service's own record shows it stranded, and delivers THIS
+	// call's DIFFERENT text in its place — see driver.SendOptions.
+	// Easy to forget forwarding, the same way #33 already warned
+	// ResumeIfStranded is: it has no effect unless explicitly set,
+	// so a caller that never sets it sees no symptom at all.
+	ReplaceIfStranded bool `json:"replaceIfStranded,omitempty"`
+	// Expect (#180) is the composer digest the caller read and is
+	// prepared to have cleared or submitted — the draft rule's
+	// caller-supplied proof. See driver.SendOptions.
+	Expect string `json:"expect,omitempty"`
+	// From (muster #158) labels the message with who it says
+	// it comes from. Its Machine is replaced by stampSender below,
+	// never passed through.
+	From *fleet.MessageFrom `json:"from,omitempty"`
+	// Route (terminal path v2, item g / D7; #184) chooses the delivery
+	// path: "" or "auto" (the service picks by who is sending),
+	// "terminal" (the session's composer), or an enabled delivery module's
+	// name. Anything else is a
+	// caller error, rejected below rather than silently ignored — the
+	// same discipline this service already applies to a malformed body.
+	Route string `json:"route,omitempty"`
+	// ExpectsReply (muster #638) says whether a session's send records a
+	// request the receiver can answer by number: absent or null means true. It
+	// is read on the machine the send enters and changes nothing for any other
+	// caller.
+	ExpectsReply *bool `json:"expectsReply,omitempty"`
+}
+
+func handleSendInput(svc *Service, cfg Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
-		id := r.PathValue("id")
-		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
-
-		var body struct {
-			Text string `json:"text"`
-			// Submit (#257): absent or null means true. An explicit false
-			// keeps its meaning (stage the text, do not submit it).
-			Submit *bool `json:"submit"`
-			// ResumeIfStranded completes a delivery this service already made
-			// and could not confirm. It never submits text the service did not
-			// place there — see driver.SendOptions.
-			ResumeIfStranded bool `json:"resumeIfStranded,omitempty"`
-			// ReplaceIfStranded (muster #112) clears a composer this
-			// service's own record shows it stranded, and delivers THIS
-			// call's DIFFERENT text in its place — see driver.SendOptions.
-			// Easy to forget forwarding, the same way #33 already warned
-			// ResumeIfStranded is: it has no effect unless explicitly set,
-			// so a caller that never sets it sees no symptom at all.
-			ReplaceIfStranded bool `json:"replaceIfStranded,omitempty"`
-			// Expect (#180) is the composer digest the caller read and is
-			// prepared to have cleared or submitted — the draft rule's
-			// caller-supplied proof. See driver.SendOptions.
-			Expect string `json:"expect,omitempty"`
-			// From (muster #158) labels the message with who it says
-			// it comes from. Its Machine is replaced by stampSender below,
-			// never passed through.
-			From *fleet.MessageFrom `json:"from,omitempty"`
-			// Route (terminal path v2, item g / D7; #184) chooses the delivery
-			// path: "" or "auto" (the service picks by who is sending),
-			// "terminal" (the session's composer), or an enabled delivery module's
-			// name. Anything else is a
-			// caller error, rejected below rather than silently ignored — the
-			// same discipline this service already applies to a malformed body.
-			Route string `json:"route,omitempty"`
-		}
+		var body sendBody
 		// #320: strict decoding. A field this endpoint does not define is a
 		// caller error, refused with the field named and the one field a
 		// message goes in — never ignored. Before this, {"prompt": "..."} (the
@@ -2078,237 +2096,309 @@ func handleSendInput(svc *Service) http.HandlerFunc {
 			if field, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
 				msg = fmt.Sprintf("unknown field %s: a send's message goes in \"text\", and the "+
 					"only other fields are submit, resumeIfStranded, replaceIfStranded, expect, "+
-					"from and route", field)
+					"from, route and expectsReply", field)
 			}
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: msg, Machine: machine})
 			return
 		}
-		// #320: an empty message is refused up front, as the request's own
-		// shape — before any driver is resolved and whatever session or
-		// runtime it targets. A resumeIfStranded retry repeats the same text
-		// (api-http.md), so it never needs an empty one.
-		if body.Text == "" {
-			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
-				Message: "text is required and must not be empty: nothing was delivered",
-				Machine: machine})
-			return
-		}
-		from := svc.stampSender(r, body.From)
-		humanRelay, humanRelayByPerson, humanRelayVia := svc.humanRelay(r)
+		svc.serveSend(w, r, cfg, body, nil)
+	}
+}
+
+// serveSend is POST …/input after its body is read, and the whole of a reply
+// (reply non-nil): the same grants, holds, labels and audit for both.
+func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config, body sendBody, reply *replyTarget) {
+	machine := fleet.MachineId(r.PathValue("machine"))
+	id := r.PathValue("id")
+	runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
+	replyTo, senderHandle := "", ""
+	if reply != nil {
+		replyTo, senderHandle = reply.request, reply.handle
+		runtimeHint = reply.runtime
+	}
+
+	// #320: an empty message is refused up front, as the request's own
+	// shape — before any driver is resolved and whatever session or
+	// runtime it targets. A resumeIfStranded retry repeats the same text
+	// (api-http.md), so it never needs an empty one.
+	if body.Text == "" {
+		writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
+			Message: "text is required and must not be empty: nothing was delivered",
+			Machine: machine})
+		return
+	}
+	from := svc.stampSender(r, body.From)
+	// A reply (muster #638) is a session's answer: it is always labelled, and
+	// neither the human-relay assertion nor a proof is read for it.
+	var (
+		humanRelay, humanRelayByPerson bool
+		humanRelayVia                  string
+		proof                          proofDecision
+	)
+	if reply == nil {
+		humanRelay, humanRelayByPerson, humanRelayVia = svc.humanRelay(r)
 		// #565: a signed proof for this exact input makes it the user's own turn,
 		// whatever the client holds. It never narrows: a grant that already made
 		// the call a human relay still does. Under proof-only it is the only path.
-		proof := svc.humanProofOf(r, string(machine), id, body.Text)
+		proof = svc.humanProofOf(r, string(machine), id, body.Text)
 		if proof.Valid {
 			humanRelay, humanRelayByPerson = true, false
 		}
-		submit := body.Submit == nil || *body.Submit
+	}
+	submit := body.Submit == nil || *body.Submit
 
-		if ferr := rejectOverLength("text", body.Text, machine, svc.MaxInputBytes()); ferr != nil {
-			writeError(w, ferr)
-			return
-		}
+	if ferr := rejectOverLength("text", body.Text, machine, svc.MaxInputBytes()); ferr != nil {
+		writeError(w, ferr)
+		return
+	}
 
-		// "route" is a closed set (#184). Rejected here, before a driver ever
-		// sees it, for the same reason #112's contradictory-flags check runs
-		// ahead of everything in Send: a caller error about the REQUEST'S OWN
-		// SHAPE should never depend on which session exists or whether a
-		// driver can be resolved for it.
-		route := fleet.RouteAuto
-		switch fleet.Route(body.Route) {
-		case "", fleet.RouteAuto:
-		case fleet.RouteTerminal:
-			// #257: an explicit terminal route from a caller with no printable
-			// `from` and no human-relay grant is labelled with the
-			// authenticated principal below (labelledSender), not refused: the
-			// #180 M8 guarantee that an agent's send is never recorded as
-			// human-typed input holds because the label prints.
-			route = fleet.RouteTerminal
-		default:
-			// #185: an enabled delivery module's own name forces that module.
-			// The set is this machine's configuration, so it is checked here,
-			// in the request-shape switch, before any driver is resolved — an
-			// unknown name is a 400 whatever session or runtime it targets.
-			if svc.isDeliveryModuleRoute(body.Route) {
-				// A module carries the user's own turn exactly as the
-				// terminal path does; a caller with no printable `from` and no
-				// human-relay grant is labelled with its principal below
-				// (#257), not refused.
-				// A module has no composer: submit:false, or a resume/replace
-				// of a delivery stranded in one, names a concept it cannot
-				// honour. Refused up front, never discovered per session.
-				if !submit || body.ResumeIfStranded || body.ReplaceIfStranded {
-					writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
-						Message: fmt.Sprintf("route %q delivers a message as a turn: it cannot be combined with "+
-							"submit:false, resumeIfStranded or replaceIfStranded, which name a composer a "+
-							"delivery module does not have", body.Route),
-						Machine: machine})
-					return
-				}
-				route = fleet.Route(body.Route)
-				break
-			}
-			accepted := `"auto" (or omitted) and "terminal"`
-			if names := svc.deliveryModuleRouteNames(); len(names) > 0 {
-				quoted := make([]string, len(names))
-				for i, n := range names {
-					quoted[i] = strconv.Quote(n)
-				}
-				accepted = `"auto" (or omitted), "terminal" and ` + strings.Join(quoted, ", ")
-			}
-			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
-				Message: fmt.Sprintf("route %q is not recognised; the accepted values are %s", body.Route, accepted),
-				Machine: machine})
-			return
-		}
-
-		// #184, #257: the service decides who is sending and labels; the driver
-		// decides lane and terminal. A human relay's message is the
-		// user's own words: it stays unlabelled and keeps its route (an auto
-		// stays auto and crosses a peer as auto, the machine that owns the
-		// session decides). Anyone else's is labelled, with what the service
-		// actually knows when the caller said nothing, on every route. The
-		// decision reads the principal's own grant (or a trusted relay's
-		// assertion of it), never a header or a `from` a caller set.
-		// A proof for a session another machine owns is that machine's to judge, so
-		// this one does not label ahead of it: the owner labels when it refuses.
-		if !humanRelay && !proof.Forward {
-			from = svc.labelledSender(r, from)
-		}
-
-		// #604: a proven person's line, on a machine whose people file says more
-		// than one person holds sessions here. A labelled send keeps only its
-		// `from` line — the person is the one fact a `from` already implies — so
-		// this is computed only when the settled `from` renders no label. The id
-		// travels with it so a held send is matched to the person, not to the
-		// display name.
-		person, personID := "", ""
-		if driver.SenderName(driver.SenderLabel(from)) == "" {
-			if line := svc.personLine(proof); line != "" {
-				person, personID = line, proof.Claims.Person
-			}
-		}
-
-		req := requestFrom(r)
-		d, resolvedRuntime, via, resErr := svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
-		if resErr != nil {
-			writeError(w, resErr)
-			return
-		}
-		setResolutionHeaders(w, resolvedRuntime, via)
-
-		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
-		ctx, cancel := context.WithTimeout(r.Context(), deadline)
-		defer cancel()
-
-		// #588: a send that waits for a session state that clears by itself is held
-		// by the machine that owns the session, so a relayed send is never held
-		// here. A send whose meaning is bound to the composer as it is right now
-		// (a resume, a replace, an expect digest, staging without a submit) is not
-		// held.
-		deferrable := via != resolvedPeer && submit && !body.ResumeIfStranded && !body.ReplaceIfStranded &&
-			body.Expect == ""
-		holdPrincipal := svc.auditPrincipal(r)
-		holdKey := r.Header.Get("Idempotency-Key")
-		// #609: input the service accepts is new work, so it clears the
-		// caller's own `done` label. A send relayed to a peer is not this
-		// machine's to clear: the machine that owns the session clears there
-		// (via == resolvedPeer), so this one leaves its store alone. A held
-		// send is cleared here when the service takes it as `deferred`, and
-		// again on the release path if `done` was set while the hold was open
-		// (#683, holds.go's finishHold): `done` set after a send was held must
-		// not survive the release that delivers it.
-		clearDone := func() {
-			if via != resolvedPeer {
-				svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)
-			}
-		}
-		if deferrable {
-			// A repeat while its hold is open is the same send: it gets that hold's
-			// receipt and nothing is queued twice.
-			if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, person, personID); ok {
-				clearDone()
-				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID})
+	// "route" is a closed set (#184). Rejected here, before a driver ever
+	// sees it, for the same reason #112's contradictory-flags check runs
+	// ahead of everything in Send: a caller error about the REQUEST'S OWN
+	// SHAPE should never depend on which session exists or whether a
+	// driver can be resolved for it.
+	route := fleet.RouteAuto
+	switch fleet.Route(body.Route) {
+	case "", fleet.RouteAuto:
+	case fleet.RouteTerminal:
+		// #257: an explicit terminal route from a caller with no printable
+		// `from` and no human-relay grant is labelled with the
+		// authenticated principal below (labelledSender), not refused: the
+		// #180 M8 guarantee that an agent's send is never recorded as
+		// human-typed input holds because the label prints.
+		route = fleet.RouteTerminal
+	default:
+		// #185: an enabled delivery module's own name forces that module.
+		// The set is this machine's configuration, so it is checked here,
+		// in the request-shape switch, before any driver is resolved — an
+		// unknown name is a 400 whatever session or runtime it targets.
+		if svc.isDeliveryModuleRoute(body.Route) {
+			// A module carries the user's own turn exactly as the
+			// terminal path does; a caller with no printable `from` and no
+			// human-relay grant is labelled with its principal below
+			// (#257), not refused.
+			// A module has no composer: submit:false, or a resume/replace
+			// of a delivery stranded in one, names a concept it cannot
+			// honour. Refused up front, never discovered per session.
+			if !submit || body.ResumeIfStranded || body.ReplaceIfStranded {
+				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
+					Message: fmt.Sprintf("route %q delivers a message as a turn: it cannot be combined with "+
+						"submit:false, resumeIfStranded or replaceIfStranded, which name a composer a "+
+						"delivery module does not have", body.Route),
+					Machine: machine})
 				return
 			}
+			route = fleet.Route(body.Route)
+			break
 		}
-
-		// #330: the call is written down BEFORE the driver is asked to deliver,
-		// and given its outcome after — see inputaudit.go for why two phases.
-		auditRec := InputRecord{
-			Principal:  holdPrincipal,
-			Machine:    machine,
-			Session:    id,
-			SHA256:     textSHA256(body.Text),
-			Bytes:      len(body.Text),
-			HumanRelay: humanRelay,
-			Via:        humanRelayVia,
-			Route:      body.Route,
-			Direction:  svc.directionOf(r, machine),
-		}.withActing(actingOf(r)).withProof(proof)
-		auditID := svc.inputAudit.begin(auditRec)
-		forwardProof := ""
-		if proof.Forward {
-			forwardProof = proof.Header
-		}
-		hold := func(reason string) fleet.DeliveryReceipt {
-			h := svc.holds.add(holdRecord{
-				Runtime: resolvedRuntime, Session: id, Principal: holdPrincipal, Key: holdKey,
-				Text: body.Text, SHA256: auditRec.SHA256, Bytes: auditRec.Bytes,
-				From: from, Person: person,
-				Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
-				RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
-			})
-			svc.inputAudit.finishHeld(auditID, string(fleet.OutcomeDeferred), h.ID)
-			svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
-			svc.kickHolds()
-			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID}
-		}
-		var receipt fleet.DeliveryReceipt
-		var err error
-		if deferrable && svc.holds.openFor(id) {
-			// FIFO: an earlier send of this session is waiting, so this one goes
-			// behind it even if the session could take it now.
-			receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
-		} else {
-			receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
-			switch {
-			case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
-				receipt = hold(receipt.Reason)
-			case deferrable && errors.Is(err, driver.ErrSessionNotReady):
-				receipt, err = hold("the session is not ready to take input yet: its delivery lane is still coming up"), nil
+		accepted := `"auto" (or omitted) and "terminal"`
+		if names := svc.deliveryModuleRouteNames(); len(names) > 0 {
+			quoted := make([]string, len(names))
+			for i, n := range names {
+				quoted[i] = strconv.Quote(n)
 			}
+			accepted = `"auto" (or omitted), "terminal" and ` + strings.Join(quoted, ", ")
 		}
-		if err != nil {
-			svc.inputAudit.finish(auditID, inputOutcomeError)
-			// A refusal from the driver is not this branch — Send returns
-			// it as a DeliveryReceipt value, not an error. Only a
-			// driver-level failure (unsupported, deadline exceeded, ...)
-			// reaches here.
-			writeDriverError(w, machine, deadline, err)
+		writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
+			Message: fmt.Sprintf("route %q is not recognised; the accepted values are %s", body.Route, accepted),
+			Machine: machine})
+		return
+	}
+
+	// #184, #257: the service decides who is sending and labels; the driver
+	// decides lane and terminal. A human relay's message is the
+	// user's own words: it stays unlabelled and keeps its route (an auto
+	// stays auto and crosses a peer as auto, the machine that owns the
+	// session decides). Anyone else's is labelled, with what the service
+	// actually knows when the caller said nothing, on every route. The
+	// decision reads the principal's own grant (or a trusted relay's
+	// assertion of it), never a header or a `from` a caller set.
+	// A proof for a session another machine owns is that machine's to judge, so
+	// this one does not label ahead of it: the owner labels when it refuses.
+	if !humanRelay && !proof.Forward {
+		from = svc.labelledSender(r, from)
+	}
+
+	// #604: a proven person's line, on a machine whose people file says more
+	// than one person holds sessions here. A labelled send keeps only its
+	// `from` line — the person is the one fact a `from` already implies — so
+	// this is computed only when the settled `from` renders no label. The id
+	// travels with it so a held send is matched to the person, not to the
+	// display name.
+	person, personID := "", ""
+	if driver.LabelName(driver.SenderLabel(from)) == "" {
+		if line := svc.personLine(proof); line != "" {
+			person, personID = line, proof.Claims.Person
+		}
+	}
+
+	req := requestFrom(r)
+	var (
+		d               driver.Driver
+		resolvedRuntime fleet.RuntimeId
+		via             runtimeResolution
+		resErr          *fleet.Error
+	)
+	if reply != nil && machine != svc.Self() {
+		// A reply to another machine's request names no session: the peer's
+		// driver carries it to that machine's reply route.
+		d, resolvedRuntime, via, resErr = svc.resolveSessionDriver(r.Context(), req, machine, "", "", parseDeadline(r))
+	} else {
+		d, resolvedRuntime, via, resErr = svc.resolveSessionDriver(r.Context(), req, machine, id, runtimeHint, parseDeadline(r))
+	}
+	if resErr != nil {
+		writeError(w, resErr)
+		return
+	}
+	setResolutionHeaders(w, resolvedRuntime, via)
+
+	deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
+	ctx, cancel := context.WithTimeout(r.Context(), deadline)
+	defer cancel()
+
+	// #588: a send that waits for a session state that clears by itself is held
+	// by the machine that owns the session, so a relayed send is never held
+	// here. A send whose meaning is bound to the composer as it is right now
+	// (a resume, a replace, an expect digest, staging without a submit) is not
+	// held.
+	deferrable := via != resolvedPeer && submit && !body.ResumeIfStranded && !body.ReplaceIfStranded &&
+		body.Expect == ""
+	holdPrincipal := svc.auditPrincipal(r)
+	holdKey := r.Header.Get("Idempotency-Key")
+	// #609: input the service accepts is new work, so it clears the
+	// caller's own `done` label. A send relayed to a peer is not this
+	// machine's to clear: the machine that owns the session clears there
+	// (via == resolvedPeer), so this one leaves its store alone. A held
+	// send is cleared here when the service takes it as `deferred`, and
+	// again on the release path if `done` was set while the hold was open
+	// (#683, holds.go's finishHold): `done` set after a send was held must
+	// not survive the release that delivers it.
+	clearDone := func() {
+		if via != resolvedPeer {
+			svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)
+		}
+	}
+	if deferrable {
+		// A repeat while its hold is open is the same send: it gets that hold's
+		// receipt and nothing is queued twice.
+		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, person, personID, replyTo); ok {
+			clearDone()
+			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
 			return
 		}
-		// #609: an accepted receipt — submitted, queued, delivered, or a held
-		// `deferred` — is new input, so the `done` label goes. A refusal,
-		// stall, unknown or ended accepted nothing and leaves it in place.
-		if receipt.Outcome.Accepted() {
-			clearDone()
+	}
+
+	// muster #638: the request is recorded, and the receiver's number
+	// assigned, before the message goes anywhere. A reply records none, and
+	// neither does input that is not submitted or is a person's own turn,
+	// which carries no label to put a number in.
+	var sr sendRequest
+	if reply == nil && submit && !humanRelay {
+		p := principalOrZero(r)
+		switch {
+		case p.isSession():
+			want := body.ExpectsReply == nil || *body.ExpectsReply
+			sr = svc.recordRequest(r.Context(), cfg, req, p, via == resolvedPeer, machine, resolvedRuntime, id, textSHA256(body.Text), want)
+		case via != resolvedPeer:
+			sr = svc.relayedRequest(cfg, r, from, resolvedRuntime, id)
 		}
-		if receipt.Outcome != fleet.OutcomeDeferred || receipt.HoldID == "" || via == resolvedPeer {
-			svc.inputAudit.finish(auditID, string(receipt.Outcome))
+	}
+
+	// #330: the call is written down BEFORE the driver is asked to deliver,
+	// and given its outcome after — see inputaudit.go for why two phases.
+	auditRec := InputRecord{
+		Principal:  holdPrincipal,
+		Machine:    machine,
+		Session:    id,
+		SHA256:     textSHA256(body.Text),
+		Bytes:      len(body.Text),
+		HumanRelay: humanRelay,
+		Via:        humanRelayVia,
+		Route:      body.Route,
+		Direction:  svc.directionOf(r, machine),
+	}.withActing(actingOf(r)).withProof(proof)
+	auditID := svc.inputAudit.begin(auditRec)
+	forwardProof := ""
+	if proof.Forward {
+		forwardProof = proof.Header
+	}
+	hold := func(reason string) fleet.DeliveryReceipt {
+		h := svc.holds.add(holdRecord{
+			Runtime: resolvedRuntime, Session: id, Principal: holdPrincipal, Key: holdKey,
+			Text: body.Text, SHA256: auditRec.SHA256, Bytes: auditRec.Bytes,
+			From: from, Person: person,
+			ReplyTo: replyTo, SenderHandle: senderHandle, Reply: sr.reply,
+			Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
+			RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
+		})
+		svc.inputAudit.finishHeld(auditID, string(fleet.OutcomeDeferred), h.ID)
+		svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
+		svc.kickHolds()
+		noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID}
+	}
+	var receipt fleet.DeliveryReceipt
+	var err error
+	if deferrable && svc.holds.openFor(id) {
+		// FIFO: an earlier send of this session is waiting, so this one goes
+		// behind it even if the session could take it now.
+		receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
+	} else {
+		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+		switch {
+		case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
+			receipt = hold(receipt.Reason)
+		case deferrable && errors.Is(err, driver.ErrSessionNotReady):
+			receipt, err = hold("the session is not ready to take input yet: its delivery lane is still coming up"), nil
 		}
-		// #551: §3.3 requires a refusal to answer 200, so the mutation audit's
-		// status-derived outcome would read `performed` for text that never
-		// reached the composer. The receipt is the fact; say so in the audit.
-		if receipt.Outcome == fleet.OutcomeRefused {
-			noteAuditOutcome(w, string(receipt.Outcome))
-		}
-		// api-http.md §3.3: a refusal is 200, not an HTTP error — this is
-		// the same 200 whether Outcome is submitted, queued, refused, or
-		// unknown.
-		writeJSON(w, http.StatusOK, receipt)
+	}
+	if err != nil {
+		svc.inputAudit.finish(auditID, inputOutcomeError)
+		// A refusal from the driver is not this branch — Send returns
+		// it as a DeliveryReceipt value, not an error. Only a
+		// driver-level failure (unsupported, deadline exceeded, ...)
+		// reaches here.
+		writeDriverError(w, machine, deadline, err)
+		return
+	}
+	// #609: an accepted receipt — submitted, queued, delivered, or a held
+	// `deferred` — is new input, so the `done` label goes. A refusal,
+	// stall, unknown or ended accepted nothing and leaves it in place.
+	if receipt.Outcome.Accepted() {
+		clearDone()
+	}
+	svc.settle(sr, &receipt)
+	svc.replyAccepted(r, machine, replyTo, receipt.Outcome, via)
+	if receipt.Outcome != fleet.OutcomeDeferred || receipt.HoldID == "" || via == resolvedPeer {
+		svc.inputAudit.finish(auditID, string(receipt.Outcome))
+	}
+	// #551: §3.3 requires a refusal to answer 200, so the mutation audit's
+	// status-derived outcome would read `performed` for text that never
+	// reached the composer. The receipt is the fact; say so in the audit.
+	if receipt.Outcome == fleet.OutcomeRefused {
+		noteAuditOutcome(w, string(receipt.Outcome))
+	}
+	// api-http.md §3.3: a refusal is 200, not an HTTP error — this is
+	// the same 200 whether Outcome is submitted, queued, refused, or
+	// unknown.
+	writeJSON(w, http.StatusOK, receipt)
+}
+
+// replyAccepted records a reply that was accepted (muster #638). On the replying
+// machine a held one counts: the replier was told not to send again. On the
+// machine of the sending session only text handed to it counts; a held reply is
+// marked when its hold is released (finishHold).
+func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, request string, outcome fleet.Outcome, via runtimeResolution) {
+	if request == "" || !outcome.Accepted() {
+		return
+	}
+	if p := principalOrZero(r); p.isSession() {
+		svc.requests.answeredInbound(p.session.Handle, machine, request)
+	}
+	if via != resolvedPeer && outcome != fleet.OutcomeDeferred {
+		svc.requests.answeredOutbound(request)
 	}
 }
 
@@ -2350,7 +2440,7 @@ func (svc *Service) labelledSender(r *http.Request, from *fleet.MessageFrom) *fl
 			out.Agent = p.Name
 		}
 	}
-	if driver.SenderName(driver.SenderLabel(&out)) == "" {
+	if driver.LabelName(driver.SenderLabel(&out)) == "" {
 		out.Agent = "unidentified"
 	}
 	return &out
@@ -2678,6 +2768,8 @@ func handleRename(svc *Service) http.HandlerFunc {
 			if svc.sessionCreds != nil {
 				svc.sessionCreds.Rename(resolvedRuntime, id, name, renameAt)
 			}
+			// muster #638: a held send follows its session to the new id.
+			svc.holds.rekey(resolvedRuntime, id, name)
 			ack.Title = syncTitle(ctx, d, req, fleet.SessionRef{Machine: machine, ID: name})
 		}
 		writeJSON(w, http.StatusAccepted, ack)

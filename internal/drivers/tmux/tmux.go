@@ -3283,7 +3283,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// labelled send is never also given a person line — and an empty
 	// opts.Person (no proof, one person, no file, an unknown name) adds nothing.
 	person := ""
-	if driver.SenderName(driver.SenderLabel(opts.From)) == "" && leadingCommand(text) == "" {
+	if driver.LabelName(driver.SenderLabel(opts.From)) == "" && leadingCommand(text) == "" {
 		person = driver.PersonName(opts.Person)
 	}
 
@@ -3291,7 +3291,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// write of this same text that could not be confirmed may already be in the
 	// receiver's hands: nothing is written on EITHER path, whatever the flags —
 	// a resumeIfStranded retry is a terminal operation and would paste it again.
-	if receipt, held := d.answerFromLedger(ctx, req, ref, deliveryKey(text, opts.From, person)); held {
+	if receipt, held := d.answerFromLedger(ctx, req, ref, deliveryKey(text, opts.From, person, opts.ReplyTo)); held {
 		return receipt, nil
 	}
 
@@ -3302,7 +3302,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// the caller's own text: prefixing first would move a leading slash command
 	// off the first line and past the guard. A proven person's `[person: …]`
 	// line (#604) is added in the same place, for the same reason.
-	labelled := paneLabelled(text, opts.From, person)
+	labelled := paneLabelled(text, opts.From, person, opts.ReplyNumber)
 
 	// #185: an optional external delivery module, when this session holds a
 	// lane and the send is eligible for it (modulelane_send.go). Nothing has
@@ -8268,7 +8268,8 @@ func (d *Driver) noteStrandedLanding(id, cwd, text, composerDigest string, src t
 // not be counted.
 func (d *Driver) noteUnexplainedLabelled(id, cwd, pending string) {
 	trimmed := strings.TrimSpace(pending)
-	if !strings.HasPrefix(trimmed, panePrefix) && !strings.HasPrefix(trimmed, personPrefix) {
+	if !strings.HasPrefix(trimmed, panePrefix) && !strings.HasPrefix(trimmed, numberedPanePrefix) &&
+		!strings.HasPrefix(trimmed, personPrefix) {
 		return
 	}
 	d.counters.incr(counterStrandedUnexplainedLabelledInput)

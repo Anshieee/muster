@@ -1515,8 +1515,10 @@ written to an owner-only file under the state directory, and the session's
 environment carries only the **path** of that file, as
 `MUSTER_SESSION_TOKEN_FILE` — so the token is in no environment, argv or staged
 file, and a tool shell that prints `env` prints a path. A request presenting the
-token authenticates as `session:<machine>/<id>` and may reach exactly three
-routes: `GET /v1/sessions`, `POST …/sessions/{id}/input` and `GET /v1/whoami`.
+token authenticates as `session:<machine>/<id>` and may reach only these:
+`GET /v1/sessions`, `POST …/sessions/{id}/input`, `GET /v1/whoami`,
+`POST /v1/mcp` (the list, send and reply tools, on loopback) and
+`POST …/requests/{request}/input` for a message it received.
 Everything else answers `401 unauthorized`, reason `session-credential`. A send
 to a session on a peer is relayed under this machine's own identity, with the
 session asserted on the wire, so no session token ever reaches the peer.

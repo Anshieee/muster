@@ -1964,6 +1964,12 @@ Returns `200` with a **delivery receipt** — always `200`, even on refusal.
 { "outcome": "queued", "reason": "…", "delivery": { "route": "terminal" } }
 ```
 
+**Answering by number (#638).** A send a session makes with its own credential
+records a request: the message's first line reads `[from #<number>: …]`, and the
+receipt carries `"reply": {"request": "…", "number": 3}`, or `{"reason": "…"}`
+when no reply can come back (the message is delivered all the same). Send
+`"expectsReply": false` for a message that wants no answer.
+
 **`route`** (optional, #184) chooses the delivery path: `"auto"` (the default —
 omitted and `""` mean the same), `"terminal"`, or — when the machine has enabled
 an optional external delivery module (#185) — that module's name. Anything else
@@ -2158,6 +2164,28 @@ of acting.
 
 > A `POST` to `/input` is not the same thing as an instruction delivered. If you
 > write one client rule from this document, make it: read the outcome.
+
+### `POST /v1/machines/{machine}/requests/{request}/input` — reply (#638)
+
+`{"text": "…"}`, with the same delivery receipt as a send. `{machine}` is the
+machine the request came from, `{request}` its id. The text reaches the session
+that sent the request, even if it has been renamed; `404` `sender-closed` if it
+has closed, `404` `no-such-request` if this caller has no such request. A session
+credential may only answer a request it received.
+
+### `POST /v1/mcp` — tools for a session (#638)
+
+The Model Context Protocol over streamable HTTP, on loopback only, authenticated
+by a session's own credential. Tools: `list_sessions()`,
+`send_message(session, text, machine?, expectsReply?)`, `reply(number, text)`.
+An agent answers by number with `reply`; it needs no address. Only a message's
+first line carries the service's number. The full contract, and what each tool
+call is served as, is in [the specification](spec/api-http.md), §3.4.
+
+To connect a client, give it the URL `http://127.0.0.1:<port>/v1/mcp` with the
+header `Authorization: Bearer <token>`, the token read from the file named by
+`MUSTER_SESSION_TOKEN_FILE`. It needs `sessionCredentials` on (see
+[install.md](install.md)).
 
 ### `POST …/{id}/respond` — answer a blocked session
 

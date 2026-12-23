@@ -290,3 +290,11 @@ func TestGrantRecord_IsDefinedOnceAndNamedByItsRoute(t *testing.T) {
 		t.Errorf("GET …/sessions/record needs %s, want read", g)
 	}
 }
+
+// muster #638: answering a request is a send, and needs the grant a send needs.
+func TestGrantForVerb_AReplyIsASend(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/v1/machines/m/requests/0123456789abcdef/input", nil)
+	if g := grantForVerb(r); g != GrantSend {
+		t.Errorf("the reply route needs %s, want send", g)
+	}
+}

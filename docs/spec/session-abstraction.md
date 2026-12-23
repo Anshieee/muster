@@ -1075,6 +1075,13 @@ DeliveryReceipt {
   holdId? : string           // deferred only: the hold the service keeps the text under (api-http.md §3.3)
   delivery? : DeliveryPath
   sessionIds? : string[]     // refused only: the address was a conversation id, and these are the live sessions holding it (api-http.md §2)
+  reply?  : ReplyReceipt     // only on a session's own send that expects an answer (muster #638)
+}
+
+ReplyReceipt {               // either request and number, or reason
+  request? : string          // the id of the request the sending machine recorded
+  number?  : integer         // what the receiving session answers it by
+  reason?  : string          // why the message carries no number; it is delivered all the same
 }
 
 DeliveryPath {

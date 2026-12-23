@@ -106,7 +106,11 @@ type unconfirmedEntry struct {
 // byte-for-byte the same as before this field existed. Two people who render
 // the same name share a key, so the second identical text is held rather than
 // sent twice.
-func deliveryKey(text string, from *fleet.MessageFrom, person string) string {
+//
+// muster #638 folds the request a reply answers in after it, behind its own
+// marker bytes and only when there is one, for the same reason: every stored key
+// stays as it was. The same words answering two requests are two messages.
+func deliveryKey(text string, from *fleet.MessageFrom, person, request string) string {
 	h := sha256.New()
 	h.Write([]byte(text))
 	h.Write([]byte{0})
@@ -125,6 +129,10 @@ func deliveryKey(text string, from *fleet.MessageFrom, person string) string {
 	}
 	if person != "" {
 		h.Write([]byte(driver.SenderName(person)))
+	}
+	if request != "" {
+		h.Write([]byte("\x00request\x00"))
+		h.Write([]byte(request))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

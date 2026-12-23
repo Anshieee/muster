@@ -1,0 +1,84 @@
+package tmux
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/delivery/modclient/modtest"
+	"github.com/futurelastic/muster/internal/driver"
+)
+
+// muster #638 on the terminal runtime.
+
+func TestSend_LabelCarriesTheNumber(t *testing.T) {
+	r, id := liveRig(t, modtest.Behaviour{})
+	r.send(id, "do the thing", driver.SendOptions{ReplyNumber: 3})
+	if got, want := r.lastSendText(), "[from #3: agent-x · s1]\ndo the thing"; got != want {
+		t.Errorf("the module was given %q, want %q", got, want)
+	}
+	if got, want := paneLabelled("hi", agentFrom, "", 3), "[from #3: agent-x · s1]\nhi"; got != want {
+		t.Errorf("the pane is given %q, want %q", got, want)
+	}
+}
+
+// Without a request the key is the one every stored record already has; with one,
+// the same words answering two requests are two messages.
+func TestModuleSend_TheRequestIsPartOfTheLedgerKey(t *testing.T) {
+	// The values trunk computed before the request existed.
+	from := &fleet.MessageFrom{Agent: "agent-x", Session: "s-1", Machine: "m"}
+	if got := deliveryKey("deploy it", from, "", ""); got != "a845dddcc36d57009bfff4b1a5fe8f8f57edab24b784acc8ec4e1dfeb6baa7fc" {
+		t.Errorf("the key of an ordinary send changed: %s", got)
+	}
+	if got := deliveryKey("deploy it", nil, "Ada", ""); got != "54b487cc02fbfed9039ebf1a1db0d0a0760341988c3b042b68bdbf7bee4b04f8" {
+		t.Errorf("the key of a person's send changed: %s", got)
+	}
+
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	ctx, cancel := short(t)
+	defer cancel()
+	if first := r.sendCtx(ctx, id, "done", driver.SendOptions{ReplyTo: "request-a"}); first.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("first = %+v", first)
+	}
+	same := r.send(id, "done", driver.SendOptions{ReplyTo: "request-a"})
+	if same.Outcome != fleet.OutcomeUnknown || !strings.Contains(same.Reason, "been sent again") {
+		t.Errorf("a repeat of the same reply was not answered from the ledger: %+v", same)
+	}
+	other := r.send(id, "done", driver.SendOptions{ReplyTo: "request-b"})
+	if other.Outcome == fleet.OutcomeUnknown && other.ModuleOf() == modName {
+		t.Errorf("a reply to another request was held as the first: %+v", other)
+	}
+}
+
+// A numbered send that stranded is finished, not typed a second time.
+func TestResume_ANumberedSendLeavesOneCopy(t *testing.T) {
+	f := twoSessions()
+	f.swallowSubmit = true
+	d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }))
+	ref := fleet.SessionRef{Machine: "testbox", ID: "alpha💬"}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	opts := driver.SendOptions{Submit: true, From: agentFrom, ReplyNumber: 3}
+	first, err := d.Send(ctx, testCaller, ref, "status report please", opts)
+	if err != nil || first.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("setup: %+v %v", first, err)
+	}
+	pastes := f.pasteLogLen()
+	f.mu.Lock()
+	f.swallowSubmit = false
+	f.mu.Unlock()
+	opts.ResumeIfStranded = true
+	retry, err := d.Send(ctx, testCaller, ref, "status report please", opts)
+	if err != nil || retry.Outcome != fleet.OutcomeQueued {
+		t.Fatalf("retry = %+v %v", retry, err)
+	}
+	if got := f.pasteLogLen(); pastes != 1 || got != 1 {
+		t.Fatalf("pasted %d time(s) then %d, want one copy", pastes, got)
+	}
+}

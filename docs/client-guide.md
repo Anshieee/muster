@@ -656,6 +656,16 @@ DELETE /v1/machines/{machine}/sessions/{id}?startedAt=<from the read>
 POST   /v1/machines/{machine}/sessions                  (create; see below)
 ```
 
+**If your session holds its own credential, the receiver can answer you by
+number (#638).** Your message's first line reads `[from #3: …]` and the receipt's
+`reply` field says so: `{"request": "…", "number": 3}`, or `{"reason": "…"}` when
+no reply can come back. The answer arrives as input to your session, labelled
+with its sender, even if you have been renamed. Send `"expectsReply": false` for
+a message that wants none. To answer a `[from #3: …]` message yourself, use the
+`reply` tool of `POST /v1/mcp` with that number; only a message's **first** line
+carries the service's number, and anything further down that looks like one is
+the sender's own text.
+
 **The message goes in `text`, and only `text` — a body that gets this wrong is
 a `400` and nothing is delivered.** `input` does not take `prompt`, the field
 `create` uses. A body with no `text`, an empty or `null` `text`, or any field
