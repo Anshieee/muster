@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -225,20 +225,17 @@ func readSliceFacts(ctx context.Context, getenv func(string) string, set bool) s
 	f.Probe = sessionslice.New(f.Name).Check(ctx)
 
 	show := func(unit, property string) string {
-		cmd := exec.CommandContext(ctx, "systemctl", "--user", "show", "--value", "-p", property, unit)
-		cmd.Env = sessionslice.ManagerEnv()
+		cmd := sessionslice.ManagerCommand(ctx, "--user", "show", "--value", "-p", property, unit)
+		if cmd == nil {
+			return ""
+		}
 		out, err := cmd.Output()
 		if err != nil {
 			return ""
 		}
 		return strings.TrimSpace(string(out))
 	}
-	path := show(f.Name, "FragmentPath")
-	if path == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			path = filepath.Join(home, ".config", "systemd", "user", f.Name)
-		}
-	}
+	path := sliceFilePath(show(f.Name, "FragmentPath"), f.Name)
 	if raw, err := os.ReadFile(path); err == nil {
 		f.UnitFile = true
 		f.FileQuota, f.FileMemory = sliceFileValue(raw, "CPUQuota"), sliceFileValue(raw, "MemoryHigh")
@@ -257,6 +254,26 @@ func readSliceFacts(ctx context.Context, getenv func(string) string, set bool) s
 		f.Outside = runtimesIn("/sys/fs/cgroup"+group, "/proc")
 	}
 	return f
+}
+
+// sliceFilePath is where the slice's unit file is read from: where the manager
+// says it loaded it, and else where install writes it. The manager has no answer
+// for a file written since it last looked, which is the state install's own
+// doctor run is in. The account's home is asked for when the environment names
+// none, as the unit's does not.
+func sliceFilePath(fragment, name string) string {
+	if fragment != "" {
+		return fragment
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		u, uerr := user.Current()
+		if uerr != nil {
+			return ""
+		}
+		home = u.HomeDir
+	}
+	return filepath.Join(home, ".config", "systemd", "user", name)
 }
 
 // sliceFileValue is the last value a unit file gives a setting.

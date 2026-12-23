@@ -104,10 +104,10 @@ const (
 	// arguments too.
 	probeLiteral = "muster$$probe${HOME}"
 
-	// probeScript prints the literal it was given and its own control group. It
-	// must hold neither "$$" nor "${", which an expanding systemd-run would
-	// rewrite in the script itself.
-	probeScript = `printf '%s\n' "$1"; cat /proc/self/cgroup`
+	// probeScript prints the literal it was given and its own control group,
+	// with builtins only: its PATH may be empty. It must hold neither "$$" nor
+	// "${", which an expanding systemd-run would rewrite in the script itself.
+	probeScript = `printf '%s\n' "$1"; while IFS= read -r l; do printf '%s\n' "$l"; done </proc/self/cgroup`
 )
 
 // The variables `systemd-run --user` finds the manager by, and the one it sets
@@ -284,7 +284,12 @@ func (l *Launcher) measure(ctx context.Context) error {
 		}
 		l.version = v
 	}
-	argv := append(l.scopeArgs(sr, "muster slice probe"), "sh", "-c", probeScript, "sh", probeLiteral)
+	// systemd-run looks a bare name up on PATH, and a caller's may be empty.
+	sh := l.find("", "sh")
+	if sh == "" {
+		sh = "sh"
+	}
+	argv := append(l.scopeArgs(sr, "muster slice probe"), sh, "-c", probeScript, "sh", probeLiteral)
 	out, err := l.run(mctx, env, argv)
 	if err != nil {
 		if mctx.Err() != nil {
@@ -385,9 +390,20 @@ func (l *Launcher) busEnv() []string {
 	return append(os.Environ(), envRuntimeDir+"="+dir)
 }
 
-// ManagerEnv is the environment to run a command that asks the user manager
-// with: nil (inherit) unless this process's own names no way to reach it.
-func ManagerEnv() []string { return New(DefaultName).busEnv() }
+// ManagerCommand is `systemctl` run the way the launcher runs systemd-run: found
+// without a PATH, and told where the user manager is when this process's
+// environment does not say. `muster doctor` is run under the unit's own
+// variables, which hold neither. Nil when there is no systemctl.
+func ManagerCommand(ctx context.Context, args ...string) *exec.Cmd {
+	l := New(DefaultName)
+	path := l.find("", "systemctl")
+	if path == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = l.busEnv()
+	return cmd
+}
 
 // Prefix is what goes in front of a command that inherits this process's
 // environment, so that it starts in the slice. Empty when off, or before a Ready

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -272,6 +273,22 @@ func TestDoctorRuntimeSliceReadsNothingWhenSkipped(t *testing.T) {
 	env.Skip["runtime.slice"] = true
 	if row := rowByID(t, runChecks(context.Background(), env), "runtime.slice"); row.Status != statusSkip || asked != 1 {
 		t.Fatalf("--skip read the facts anyway: %d reads, row %+v", asked, row)
+	}
+}
+
+// `muster service install` runs doctor with the unit's variables and nothing
+// else: no HOME.
+func TestSliceFilePathNeedsNoHome(t *testing.T) {
+	if got := sliceFilePath("/elsewhere/x.slice", "x.slice"); got != "/elsewhere/x.slice" {
+		t.Errorf("the manager's answer was not used: %q", got)
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("slices exist on Linux only")
+	}
+	t.Setenv("HOME", "")
+	got := sliceFilePath("", "x.slice")
+	if !filepath.IsAbs(got) || !strings.HasSuffix(got, "/.config/systemd/user/x.slice") {
+		t.Errorf("with no HOME the file is looked for at %q", got)
 	}
 }
 

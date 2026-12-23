@@ -70,9 +70,9 @@ func NewVersion(t testing.TB, mode Mode, version string) Stub {
 		"  a=$1; shift\n" +
 		"  case \"$a\" in --slice=*) slice=${a#--slice=} ;; --) break ;; esac\n" +
 		"done\n" +
-		"if [ \"$1\" = sh ] && [ \"$2\" = -c ]; then\n" +
-		"  case \"$3\" in *proc/self/cgroup*) shift 4; " + probe + " ;; esac\n" +
-		"fi\n" +
+		"case \"$1\" in sh|*/sh)\n" +
+		"  case \"$2 $3\" in -c*proc/self/cgroup*) shift 4; " + probe + " ;; esac ;;\n" +
+		"esac\n" +
 		real + "\n"
 	if err := os.WriteFile(s.Path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
