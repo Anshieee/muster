@@ -48,12 +48,13 @@ import (
 // in place of that answer, and only when all of this holds: it carries the same
 // proof header and text, the key has not been seen to have a session since the
 // first create (openCreate, in memory, so never across a restart), and the retry
-// itself delivers with no earlier delivery seen. A replay stops later claims from
-// being offered the decision, but does not take it from a retry already in the
-// driver: that one may be the very call whose delivery was replayed. It cannot lend a proof: nobody without the exact header gets
-// the decision, a call that hands nothing over keeps none of it, and an expired
-// header is answered "expired", not "replayed". Until the driver answers, the
-// record reads as the verifier judged it.
+// itself delivers with no earlier delivery seen. A replay stops later claims
+// from being offered the decision, but does not take it from a retry already in
+// the driver: that one may be the very call whose delivery was replayed. It
+// cannot lend a proof: nobody without the exact header gets the decision, a call
+// that hands nothing over keeps none of it, and an expired header is answered
+// "expired", not "replayed". Until the driver answers, the record reads as the
+// verifier judged it.
 
 // createClaim is what claimCreate wrote for a create, before the driver was
 // asked to do anything.
