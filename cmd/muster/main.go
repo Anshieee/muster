@@ -1372,6 +1372,9 @@ func main() {
 	}
 
 	stopStartup()
+	// muster #714: first of all, so a paced relaunch closes no further session
+	// while the rest is being taken down.
+	svc.StopRelaunches()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	listeners.stop()

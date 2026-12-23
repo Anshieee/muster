@@ -31,9 +31,10 @@ import (
 // relaunch applies TODAY's policies to it (ruling 4 of #616) and an operator's
 // seed added after the first launch is never mistaken for the caller's request.
 // captureOwnSandbox puts a copy of that original ask on the request context,
-// where buildRecipe reads it; #714's relaunch adds the one call, after the
-// posture is lowered and before applySandboxPolicy. Until then no value is
-// captured and buildRecipe falls to the rows that need none.
+// where buildRecipe reads it: the create handler calls it after the posture is
+// lowered and before applySandboxPolicy, and the paced relaunch (#714) calls it
+// with the recorded recipe's sandbox. Without a captured value buildRecipe falls
+// to the rows that need none.
 //
 // At carryResumeLaunch, the recipe's sandbox is:
 //
@@ -90,14 +91,18 @@ type launchRecipe struct {
 	// not-repeatable with reason agent-spec, because a relaunch has no definition
 	// to run the session as.
 	AgentSpecSet bool `json:"agentSpecSet,omitempty"`
+
+	// PermissionMode is "default" when the create asked for the ordinary mode by
+	// name (muster #714), and empty otherwise: other modes are on the launch
+	// record, which stores the ordinary one as the absence of a mode.
+	PermissionMode string `json:"permissionMode,omitempty"`
 }
 
 // captureOwnSandbox returns r with a copy of the create's own sandbox on its
 // context, for buildRecipe to read (muster #713). sb is body.Sandbox as the
 // create named it — or as its posture lowered it, since a posture's sandbox is
 // the create's own — before applySandboxPolicy and applyPackageCachePolicy run
-// over it; #714's relaunch calls this after the posture is lowered and before
-// applySandboxPolicy.
+// over it.
 //
 // The spec is cloned and the value boxed, so a captured "the create named no
 // sandbox" (a nil spec) is a different thing from "nothing was captured": a bare
@@ -142,7 +147,12 @@ func copySandbox(sb *fleet.SandboxSpec) *fleet.SandboxSpec {
 // ordinary session.
 func (s *Service) buildRecipe(r *http.Request, rt fleet.RuntimeId, body *createSessionBody) *launchRecipe {
 	sb, unknown := s.recipeSandbox(r, rt, body)
+	mode := ""
+	if body.PermissionMode == permissionModeDefaultRequest {
+		mode = permissionModeDefaultRequest
+	}
 	return &launchRecipe{
+		PermissionMode:       mode,
 		Agent:                body.Agent,
 		Model:                body.Model,
 		Effort:               body.Effort,

@@ -136,6 +136,8 @@ type Service struct {
 	// holds keeps the sends a session could not take yet, and the loop that
 	// delivers them (muster #588) — see holds.go.
 	holds *holdStore
+	// relaunch holds the paced relaunch runs and the sessions they hold (muster #714).
+	relaunch *relaunchRunner
 	// requests keeps what a session's sends asked to have answered, and the
 	// numbers the receiving sessions answer by (muster #638) — see requests.go.
 	requests *requestStore
@@ -366,6 +368,12 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	}
 	// The rest wait for StartHolds.
 	svc.holds.restored = len(svc.holds.recs) > 0
+	// muster #714: a run left by the last process. Its marks are in force from
+	// here; the loop starts when ResumeRelaunches is called, after the drivers
+	// are registered and reconciled.
+	if err := svc.relaunch.load(st); err != nil {
+		return nil, err
+	}
 
 	var seq eventSequence
 	found, err := st.Load("events", &seq)
@@ -416,6 +424,7 @@ func newService(self fleet.MachineId) *Service {
 		history:    newHistoryStore(self),
 		inputAudit: newInputAuditStore(),
 		holds:      newHoldStore(),
+		relaunch:   newRelaunchRunner(),
 		strands:    newStrandStore(),
 		closer:     newCloserState(),
 		lists:      newListSnapshots(),
@@ -445,6 +454,7 @@ func newService(self fleet.MachineId) *Service {
 // the one a caller acts on, and a handle that outlives Close is the OS's to
 // reclaim.
 func (s *Service) Close() error {
+	s.StopRelaunches()
 	s.stopCloser()
 	s.stopHolds()
 	s.stopStrands()

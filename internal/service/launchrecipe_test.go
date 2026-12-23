@@ -373,18 +373,32 @@ func TestLaunchRecipe_APlainCreateReadsExact(t *testing.T) {
 	}
 }
 
-// A create that a machine rule matched, but that never captured its own ask
-// (no #714 relaunch), leaves the sandbox unsettleable: the reader says so
-// rather than guess, and #714 treats that as different from a create that named
-// none.
-func TestLaunchRecipe_ARuleDecidedSandboxReadsUnrecorded(t *testing.T) {
+// The create route captures the create's own sandbox before any machine rule runs
+// over it (#714), so a rule that reshaped it does not leave the recipe unsettled:
+// a relaunch applies today's rules to what the create asked for. Without the
+// capture call in the handler this reads unrecorded/sandbox-unknown.
+func TestLaunchRecipe_ARuleDecidedSandboxKeepsTheCreatesOwnAsk(t *testing.T) {
 	r := newPolicyRig(t, createpolicy.Policy{sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, workProfile)})
 	if code, _, raw := r.create(t, "confined", `"conversationId":"`+convBypass+`","sandbox":{"network":"open"}`); code != http.StatusCreated {
 		t.Fatalf("create = %d %s", code, raw)
 	}
 	ans := r.svc.recipeFor("confined", "created-1", nil)
-	if ans.Verdict != recipeUnrecorded || ans.Reason != recipeReasonUnknownSandbox {
-		t.Fatalf("recipeFor = %+v, want unrecorded/sandbox-unknown", ans)
+	if ans.Verdict != recipeExact || ans.Recipe == nil || ans.Recipe.Sandbox == nil ||
+		ans.Recipe.Sandbox.Network != fleet.SandboxNetworkOpen {
+		t.Fatalf("recipeFor = %+v, want exact with the create's own sandbox", ans)
+	}
+}
+
+// A create that named no sandbox, on a machine whose rule gives it one, records
+// none: the rule's profile is not the caller's ask.
+func TestLaunchRecipe_ARuleSandboxIsNotTheCreatesOwn(t *testing.T) {
+	r := newPolicyRig(t, createpolicy.Policy{sandboxRule(createpolicy.SandboxDefault, sessionenv.Scope{}, workProfile)})
+	if code, _, raw := r.create(t, "confined", `"conversationId":"`+convBypass+`"`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+	ans := r.svc.recipeFor("confined", "created-1", nil)
+	if ans.Verdict != recipeExact || ans.Recipe == nil || ans.Recipe.Sandbox != nil {
+		t.Fatalf("recipeFor = %+v, want exact with no sandbox", ans)
 	}
 }
 

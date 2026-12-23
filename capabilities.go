@@ -499,6 +499,14 @@ type DriverCapabilities struct {
 	// remote driver always implements the interface as a relay, and a driver with no
 	// state directory implements it where nothing is ever left to revive.
 	Revives *bool `json:"revives,omitempty"`
+	// Relaunches reports whether a paced relaunch (POST …/relaunch, muster #714)
+	// can close this runtime's sessions and resume their conversations. Only a
+	// declared true is acted on: absent means NOT DECLARED, and a run is refused
+	// rather than close a session it may not be able to bring back.
+	//
+	// A runtime that cannot resume a conversation declares false, since a relaunch
+	// would delete what it meant to keep.
+	Relaunches *bool `json:"relaunches,omitempty"`
 	// Respond declares which prompts POST …/respond answers.
 	Respond *RespondSupport `json:"respond,omitempty"`
 	// PermissionModeChange declares whether a RUNNING session's permission mode
