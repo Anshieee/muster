@@ -3,8 +3,10 @@
 package opencode
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 
 	"github.com/futurelastic/muster/internal/procgroup"
 )
@@ -36,6 +38,28 @@ func longSleeper() *exec.Cmd { return exec.Command("ping", "-n", "600", "127.0.0
 func detachedStray() *exec.Cmd {
 	exe, _ := os.Executable()
 	return exec.Command(exe, "__stray")
+}
+
+// detachedCommand starts the program in the tool's own group: Windows has no
+// setsid(1), and no process that leaves a job to model (muster #405), so the
+// detached case is not distinct here (muster #704 finding 5). It still returns a
+// command so the Unix-only tests compile this file the same way.
+func detachedCommand(program string, args ...string) string {
+	words := append([]string{program}, args...)
+	return strings.Join(words, " ")
+}
+
+// platformDetach runs the program for the "__detached" re-exec. Windows has no
+// session to leave, so it just runs it and waits.
+func platformDetach(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "__detached: no program")
+		os.Exit(2)
+	}
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	_ = cmd.Run()
+	os.Exit(0)
 }
 
 // platformSessionEnv are the variables a session also receives on this

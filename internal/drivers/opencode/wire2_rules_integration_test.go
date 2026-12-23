@@ -305,6 +305,42 @@ func v2WaitForAsk(t *testing.T, srv *server, id, want string, limit time.Duratio
 	t.Fatalf("session %s parked on no %q ask within %s (asks seen: %v)", id, want, limit, seen)
 }
 
+// v2AskIfParked waits until the session goes idle OR parks on a permission ask,
+// and returns the ask actions when it parked (nil when it went idle). It is how a
+// "must NOT ask" arm gets a clear failure — the actions that unexpectedly
+// appeared — instead of a long idle timeout that says nothing.
+func v2AskIfParked(t *testing.T, srv *server, id string, limit time.Duration) []string {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		if _, raw, err := v2Call(srv, "GET", "/api/session/"+id+"/permission", nil); err == nil {
+			var actions []string
+			if asks, _ := jsonGet(raw, "data").([]any); asks != nil {
+				for _, a := range asks {
+					if m, ok := a.(map[string]any); ok {
+						if action, _ := m["action"].(string); action != "" {
+							actions = append(actions, action)
+						}
+					}
+				}
+			}
+			if len(actions) > 0 {
+				return actions
+			}
+		}
+		if _, raw, err := v2Call(srv, "GET", "/api/session/"+id+"/message", nil); err == nil {
+			if d, _ := jsonGet(raw, "data").([]any); len(d) > 0 {
+				if m, _ := d[0].(map[string]any); m["type"] == "idle" {
+					return nil
+				}
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("session %s neither went idle nor parked on an ask within %s", id, limit)
+	return nil
+}
+
 // v2RulesArm is one row of the table the ruling asks for.
 type v2RulesArm struct {
 	name        string
@@ -375,11 +411,18 @@ func TestV2Wire_RulesHoldFromTheFirstPrompt(t *testing.T) {
 
 			for i := 0; i < starts; i++ {
 				cwd := t.TempDir()
-				target := filepath.Join(cwd, "arm-target")
+				// muster #704 finding 4: the session is created with the working
+				// directory as the caller gave it (so the driver's own link resolution
+				// is still exercised), but the runtime judges a write path AS WRITTEN
+				// against its session directory, which the kernel reports as the real
+				// directory. The target must therefore be named in the runtime's own
+				// form, or a write inside the session reads as outside it.
+				resolved := resolvePath(cwd)
+				target := filepath.Join(resolved, "arm-target")
 				if arm.outside {
 					// A directory the session was NOT created in: whatever the
 					// session, the write is outside it.
-					target = filepath.Join(t.TempDir(), "arm-target")
+					target = filepath.Join(resolvePath(t.TempDir()), "arm-target")
 				}
 				spec := fleet.SessionSpec{
 					Cwd:   fleet.AbsolutePath(cwd),
@@ -420,6 +463,79 @@ func TestV2Wire_RulesHoldFromTheFirstPrompt(t *testing.T) {
 			}
 			t.Logf("%s: %d fresh starts verified", arm.name, starts)
 		})
+	}
+}
+
+// TestV2Wire_AnOutsideAskDoesNotFollowASymbolicLink pins a measured fact of
+// muster #704 finding 2 on 2.6.6, through the driver's own Create: on BOTH wire
+// lines the outside-directory ask judges the path as it is written and does NOT
+// follow a symbolic link. A link inside the working directory that names a file
+// outside it is therefore written with no ask — the ask is not a boundary; a
+// sandbox is. The control arm names the same outside file directly and must park
+// on the ask, so a green here is the link being followed and not the ask never
+// being offered. A runtime that starts resolving links would fail this.
+func TestV2Wire_AnOutsideAskDoesNotFollowASymbolicLink(t *testing.T) {
+	bin := requireV2Probe(t)
+	stub := newV2Stub(t)
+	// A plain agent that may edit anywhere and carries no external_directory rule
+	// of its own, so any ask it raises is the driver-written session default
+	// (withOutsideAskDefault), not the agent's own rule.
+	agents := writeAgentsFile(t, `{"agent":{"armlinkplain":{"description":"edits with no outside rule of its own","mode":"all","permission":{"edit":{"*":"allow"}}}}}`)
+	d, _ := v2LaunchDriver(t, bin, WithOperatorAgents(agents))
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	for run := 0; run < 3; run++ {
+		cwd := t.TempDir()
+		outside := t.TempDir()
+		linked := filepath.Join(outside, "linked")
+		direct := filepath.Join(outside, "direct")
+		for _, f := range []string{linked, direct} {
+			if err := os.WriteFile(f, []byte("initial\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// muster #704 finding 4: the session's working directory is kept as the
+		// caller gave it (the driver resolves it for the runtime), but the LINK is
+		// named in the runtime's own form — the runtime judges a write path AS
+		// WRITTEN against the real session directory, so a link written through the
+		// temp symlink would read as outside the session and raise the ask this
+		// test exists to show does NOT hold.
+		link := filepath.Join(resolvePath(cwd), "link")
+		if err := os.Symlink(linked, link); err != nil {
+			t.Fatal(err)
+		}
+		spec := fleet.SessionSpec{
+			Cwd:   fleet.AbsolutePath(cwd),
+			Name:  "outside link " + strconv.Itoa(run),
+			Agent: fleet.AgentId("armlinkplain"),
+			Env:   v2StubEnv(t, stub, false),
+		}
+		srv, id := v2DriverCreate(t, ctx, d, "outside-link-"+strconv.Itoa(run), spec)
+
+		// Through the link: the path is inside the working directory as written, so
+		// the outside ask does not hold — the write happens with no ask.
+		v2Prompt2x(t, srv, id, v2WritePrompt(t, link))
+		if asks := v2AskIfParked(t, srv, id, 90*time.Second); len(asks) != 0 {
+			t.Fatalf("run %d: the write through the link %s parked on %v; the outside ask now follows links, which changes what a session can reach", run, link, asks)
+		}
+		if got, _ := os.ReadFile(linked); string(got) != "arm-content" {
+			t.Fatalf("run %d: the write through the link did not reach %s (content %q)", run, linked, got)
+		}
+
+		// Control: the same outside file named directly must park on the outside
+		// ask, so the arm above is not passing because no ask exists at all.
+		srv2, id2 := v2DriverCreate(t, ctx, d, "outside-direct-"+strconv.Itoa(run), fleet.SessionSpec{
+			Cwd:   fleet.AbsolutePath(cwd),
+			Name:  "outside direct " + strconv.Itoa(run),
+			Agent: fleet.AgentId("armlinkplain"),
+			Env:   v2StubEnv(t, stub, false),
+		})
+		v2Prompt2x(t, srv2, id2, v2WritePrompt(t, direct))
+		v2WaitForAsk(t, srv2, id2, "external_directory", 90*time.Second)
+		if got, _ := os.ReadFile(direct); string(got) != "initial\n" {
+			t.Fatalf("run %d: the write to the direct outside path %s happened although the session asked (content %q)", run, direct, got)
+		}
 	}
 }
 

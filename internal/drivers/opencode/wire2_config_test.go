@@ -3,8 +3,11 @@ package opencode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -198,7 +201,7 @@ func TestWire2Config_ReadConfiguredModelMovesTheDirectoryToLocation(t *testing.T
 	if !known || model != "acme/big-one" {
 		t.Errorf("model, known = %q, %v; want acme/big-one, true", model, known)
 	}
-	if len(*seen) != 1 || !strings.HasPrefix((*seen)[0], "/api/config?") || !strings.Contains((*seen)[0], "location[directory]=%2Fwork%2Fx") {
+	if len(*seen) != 1 || !strings.HasPrefix((*seen)[0], "/api/config?") || !strings.Contains((*seen)[0], wire2WantDirectory(fleet.AbsolutePath("/work/x"))) {
 		t.Errorf("the server was asked %v, want /api/config with the directory moved to location[directory]", *seen)
 	}
 }
@@ -265,9 +268,91 @@ func TestWire2Config_MCPArrayBecomesTheStatusMap(t *testing.T) {
 	if err := d.checkToolServers(context.Background(), srv, "/work/x"); err != nil {
 		t.Fatalf("a connected server was refused: %v", err)
 	}
-	// The check's 1.x `?directory=` moves to 2.x's `?location[directory]=` (ADR 575).
-	if len(*seen) == 0 || !strings.HasPrefix((*seen)[0], "/api/mcp?") || !strings.Contains((*seen)[0], "location[directory]=%2Fwork%2Fx") {
+	// The check's 1.x `?directory=` moves to 2.x's `?location[directory]=` (ADR 575),
+	// over the directory the seam resolves it to (muster #704 finding 4).
+	if len(*seen) == 0 || !strings.HasPrefix((*seen)[0], "/api/mcp?") || !strings.Contains((*seen)[0], wire2WantDirectory(fleet.AbsolutePath("/work/x"))) {
 		t.Errorf("the tool-server check asked %v, want /api/mcp with the directory moved to location[directory]", *seen)
+	}
+}
+
+// The 2.x runtime loads a folder's configuration on its first use (ADR 575), so
+// right after the start the session's configured tool server may not be listed
+// yet. That is the runtime not having got to it, not a refusal, so the check asks
+// again within the start's own budget rather than refusing at once: a relaunch on
+// a slow machine must not fail on a server that is still arriving.
+func TestWire2Config_AToolServerTheRuntimeListsLateIsWaitedFor(t *testing.T) {
+	var mu sync.Mutex
+	reads := 0
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		if !strings.HasPrefix(path, "/api/mcp") {
+			t.Errorf("the tool-server check was asked %q", path)
+		}
+		mu.Lock()
+		reads++
+		n := reads
+		mu.Unlock()
+		// The first two reads list nothing — the folder has not been loaded — and
+		// the third lists the server connected.
+		if n < 3 {
+			w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		w.Write([]byte(`{"data":[{"name":"ctx7","status":{"status":"connected"}}]}`))
+	})
+	srv.toolServers = []string{"ctx7"}
+
+	if err := d.checkToolServers(context.Background(), srv, "/work/x"); err != nil {
+		t.Fatalf("a server the runtime listed late was refused instead of waited for: %v", err)
+	}
+	mu.Lock()
+	got := reads
+	mu.Unlock()
+	if got < 3 {
+		t.Errorf("the check made %d reads, want it to ask again until the server was listed", got)
+	}
+}
+
+// A 2.x server the runtime never lists is refused once the wait is over, naming
+// the server and the runtime's word: the check is waited out, never skipped.
+func TestWire2Config_AToolServerNeverListedOn2xIsRefusedAfterTheWait(t *testing.T) {
+	old := readyTimeout
+	readyTimeout = 700 * time.Millisecond
+	t.Cleanup(func() { readyTimeout = old })
+
+	d, srv, _ := newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[]}`))
+	})
+	srv.toolServers = []string{"ctx7"}
+
+	err := d.checkToolServers(context.Background(), srv, "/work/x")
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), `"ctx7"`) || !strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("checkToolServers = %v, want an unsupported refusal naming ctx7 as not listed after the wait", err)
+	}
+}
+
+// On the 1.x wire the configuration is loaded before readiness, so a server the
+// runtime does not list is one it will never connect: refused at once, not waited
+// for. The 2.x wait must not have touched that.
+func TestWire2Config_A1xServerNotListedIsRefusedAtOnce(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := toolServerDriver(t, `{"cards":{"type":"local","command":[`+jsonString(executable(t))+`]}}`)
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, ".fake-mcp-status.json"), []byte(`{"cards":"connected"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{Prompt: "go", Cwd: fleet.AbsolutePath(cwd)})
+	known := mustSeen(t, d, sess.ID)
+	// The session's runtime lists `cards`, but the driver now looks for a server
+	// the runtime never lists.
+	known.srv.toolServers = []string{"ghost"}
+
+	start := time.Now()
+	err := d.checkToolServers(context.Background(), known.srv, known.cwd)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("the 1.x check waited %v for a server that is not listed; it must refuse at once", elapsed)
+	}
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), `"ghost"`) || !strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("checkToolServers = %v, want an unsupported refusal naming ghost as not listed", err)
 	}
 }
 
@@ -854,4 +939,171 @@ func wire2Has(hay []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// toolServerScript is a 2.x stand-in whose tool server `ctx7` answers the word
+// script(n) gives for the n-th status read ("" is not listed), with the driver's
+// clock advanced by each pause instead of slept, so a test walks through seconds
+// of waiting at once. waited is how much of that clock the check used.
+func toolServerScript(t *testing.T, script func(n int) string) (d *Driver, srv *server, reads func() int, waited func() time.Duration) {
+	t.Helper()
+	var mu sync.Mutex
+	n := 0
+	d, srv, _ = newWire2ConfigDriver(t, func(w http.ResponseWriter, path string) {
+		mu.Lock()
+		n++
+		word := script(n)
+		mu.Unlock()
+		if word == "" {
+			w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		fmt.Fprintf(w, `{"data":[{"name":"ctx7","status":{"status":%q}}]}`, word)
+	})
+	srv.toolServers = []string{"ctx7"}
+	start := time.Now()
+	clock := start
+	d.now = func() time.Time { return clock }
+	d.settlePause = func(wait time.Duration) <-chan time.Time {
+		clock = clock.Add(wait)
+		if clock.Sub(start) > 10*time.Minute {
+			t.Fatal("the check is still waiting after ten minutes of its own clock")
+		}
+		due := make(chan time.Time, 1)
+		due <- clock
+		return due
+	}
+	reads = func() int { mu.Lock(); defer mu.Unlock(); return n }
+	waited = func() time.Duration { return clock.Sub(start) }
+	return d, srv, reads, waited
+}
+
+// Muster #704: 2.6.6 answers `pending` while a tool server is still starting,
+// where 1.19.6 holds its answer until it has connected. The wait for it is bounded
+// by time, not by the number of reads.
+func TestWire2Config_AToolServerPendingPastThreeSecondsIsWaitedFor(t *testing.T) {
+	d, srv, reads, waited := toolServerScript(t, func(n int) string {
+		if n <= 20 {
+			return "pending"
+		}
+		return "connected"
+	})
+	if err := d.checkToolServers(context.Background(), srv, "/work/x"); err != nil {
+		t.Fatalf("a server still starting after %s was refused: %v", waited(), err)
+	}
+	if reads() != 21 || waited() <= 3*time.Second {
+		t.Errorf("reads = %d, waited = %s; want 21 reads over more than 3s", reads(), waited())
+	}
+}
+
+// Reads spent on a server that was not listed yet do not use up anything the
+// `pending` that follows needs.
+func TestWire2Config_AToolServerUnlistedThenPendingThenConnectedIsWaitedFor(t *testing.T) {
+	d, srv, reads, _ := toolServerScript(t, func(n int) string {
+		switch {
+		case n <= 12:
+			return ""
+		case n <= 15:
+			return "pending"
+		}
+		return "connected"
+	})
+	if err := d.checkToolServers(context.Background(), srv, "/work/x"); err != nil {
+		t.Fatalf("a server listed late and then starting was refused after %d reads: %v", reads(), err)
+	}
+}
+
+// A server that never leaves `pending` is refused once the one window is over,
+// whether or not part of that window went on it not being listed: the two states
+// share the bound, so it is never twice as long. The refusal is for a time-out,
+// so it does not claim that a retry cannot help.
+func TestWire2Config_AToolServerPendingForEverIsRefusedAtTheWindow(t *testing.T) {
+	for _, unlistedReads := range []int{0, 8, 30} {
+		d, srv, _, waited := toolServerScript(t, func(n int) string {
+			if n <= unlistedReads {
+				return ""
+			}
+			return "pending"
+		})
+		err := d.checkToolServers(context.Background(), srv, "/work/x")
+		if kindOfErr(err) != fleet.ErrorUnsupported {
+			t.Fatalf("unlisted for %d reads: checkToolServers = %v, want an unsupported refusal", unlistedReads, err)
+		}
+		if got, want := waited(), readyBudget(context.Background()); got < want || got > want+toolServerSettleWait {
+			t.Errorf("unlisted for %d reads: waited %s, want the window %s", unlistedReads, got, want)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `"ctx7"`) || !strings.Contains(msg, "pending") || !strings.Contains(msg, "after waiting 10s") {
+			t.Errorf("the refusal does not name the server, the word and the wait: %s", msg)
+		}
+		if strings.Contains(msg, "will not help") {
+			t.Errorf("a time-out is told apart from a definition that cannot work: %s", msg)
+		}
+	}
+}
+
+// The 1.x line connects its tool servers before it answers, so `pending` there
+// keeps the cap it had: ten reads, whatever the clock says.
+func TestWire2Config_A1xServerPendingKeepsTheReadCap(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := toolServerDriver(t, `{"cards":{"type":"local","command":[`+jsonString(executable(t))+`]}}`)
+	cwd := t.TempDir()
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{Prompt: "go", Cwd: fleet.AbsolutePath(cwd)})
+	known := mustSeen(t, d, sess.ID)
+	if err := os.WriteFile(filepath.Join(cwd, ".fake-mcp-status.json"), []byte(`{"cards":"pending"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pauses := 0
+	d.settlePause = func(time.Duration) <-chan time.Time {
+		pauses++
+		due := make(chan time.Time, 1)
+		due <- time.Now()
+		return due
+	}
+	err := d.checkToolServers(context.Background(), known.srv, known.cwd)
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "still reports it pending after waiting for it") {
+		t.Fatalf("checkToolServers = %v, want the 1.x refusal as it was", err)
+	}
+	if pauses != toolServerSettleAttempts-1 {
+		t.Errorf("pauses = %d, want %d", pauses, toolServerSettleAttempts-1)
+	}
+}
+
+// A 2.x start does not return before the runtime lists the session's tool
+// servers: the agents can hold this start's configuration before the list does
+// (muster #704). Only listing is waited for here; whether each one connected is
+// checkToolServers' question.
+func TestWire2Config_AStartIsHeldUntilItsToolServersAreListed(t *testing.T) {
+	d, srv, reads, _ := toolServerScript(t, func(n int) string {
+		if n <= 5 {
+			return ""
+		}
+		return "pending"
+	})
+	old := wire2StartHook
+	wire2StartHook = nil
+	t.Cleanup(func() { wire2StartHook = old })
+
+	if err := d.afterStart(context.Background(), srv, "", ""); err != nil {
+		t.Fatalf("afterStart: %v", err)
+	}
+	if reads() != 6 {
+		t.Errorf("the start returned after %d reads of the list, want 6: the first that lists the server", reads())
+	}
+}
+
+// A server that is never listed stops the start once the window is over, by name.
+func TestWire2Config_AStartWhoseToolServerIsNeverListedIsRefused(t *testing.T) {
+	d, srv, _, waited := toolServerScript(t, func(int) string { return "" })
+	old := wire2StartHook
+	wire2StartHook = nil
+	t.Cleanup(func() { wire2StartHook = old })
+
+	err := d.afterStart(context.Background(), srv, "", "")
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), `"ctx7"`) || !strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("afterStart = %v, want an unsupported refusal naming ctx7 as not listed", err)
+	}
+	if got, want := waited(), readyBudget(context.Background()); got < want || got > want+toolServerSettleWait {
+		t.Errorf("waited %s, want the window %s", got, want)
+	}
 }

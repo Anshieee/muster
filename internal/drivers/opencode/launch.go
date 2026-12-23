@@ -410,7 +410,13 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// user it was started with; the 1.x line uses the driver's own name. The
 	// name the process is started with and the one presented are the same.
 	user := usernameForWire(wire, d.username)
-	srv, err := startServerPlaced(ctx, d.slice, wire, wantVersion, d.bin, string(spec.Cwd), user, d.buildEnvFor(wire, dir, extra), launch, args...)
+	// muster #704 finding 4: a 2.x server resolves its own project directory to
+	// the real path behind any symbolic link, so it is started on that same real
+	// path — the working directory every directory-scoped question (this start's
+	// proof, the create's location) then names. A 1.x server is started on the
+	// path as given, as it always was.
+	serverCwd := wire2Workdir(wire, spec.Cwd)
+	srv, err := startServerPlaced(ctx, d.slice, wire, wantVersion, d.bin, string(serverCwd), user, d.buildEnvFor(wire, dir, extra), launch, args...)
 	if err != nil {
 		cleanup()
 		// muster #722: when the readiness wait is what ran out and this start
@@ -514,7 +520,10 @@ func (d *Driver) afterStart(ctx context.Context, srv *server, kind fleet.Credent
 				return err
 			}
 		}
-		return nil
+		// muster #704: the agents can hold this start's configuration before the
+		// runtime lists its tool servers. Asked last, so nothing above is left to
+		// run after the list was read.
+		return d.awaitToolServersListed(ctx, srv)
 	}
 	// muster #451: 1.x keeps today's subscription-only catch-up.
 	if kind == fleet.CredentialSubscription {

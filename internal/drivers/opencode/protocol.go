@@ -14,10 +14,11 @@ package opencode
 // the session's record, so a session that ran on one line is read back on that
 // line and never started on the other by accident.
 //
-// The service keeps refusing a 2.x runtime (musters #667/#696): the range in
-// runtimeversion.go does not change, and requireSupportedRuntime still refuses.
-// The 2.x path here is reached in a test only by widening that range in a
-// _test.go file, so production still never starts a 2.x binary.
+// Production reaches the 2.x path: as of muster #704 the supported set admits
+// exactly one 2.x build (2.6.6, runtimeversion.go), so a session really is
+// started on a 2.x binary and this wire is chosen from its version. It is not a
+// general 2.x support: every other 2.x version is still refused by
+// requireSupportedRuntime, and the 1.x range is unchanged.
 type wireProtocol uint8
 
 const (

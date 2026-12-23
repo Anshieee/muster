@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -39,6 +40,21 @@ func restartWith(t *testing.T, state string, bound time.Duration, extra ...Optio
 	d := newStateDriver(t, state, opts...)
 	t.Cleanup(func() { _ = d.Shutdown() })
 	return d, sink
+}
+
+// whyNotRunning says why a session that was expected to come back running has no
+// server, for a test message. A relaunch that failed once on a slow machine left
+// only a phase number behind, because the reason the driver recorded was never
+// printed (muster #704 finding 8). The reason is known.unknown; the recreate cause
+// sits beside it, as a value. Nothing extra when the session does have a server.
+func whyNotRunning(known knownSession) string {
+	if known.srv != nil {
+		return ""
+	}
+	if known.unknown == "" {
+		return " (the driver recorded no server and no reason)"
+	}
+	return fmt.Sprintf(" (the reason the runtime gave: %s; recreate: %v)", known.unknown, known.recreate)
 }
 
 // parkedThenStopped creates a session, parks it, and stops the service cleanly.
@@ -135,7 +151,7 @@ func TestParkRestart_TheFirstInputStartsItAndClearsTheFact(t *testing.T) {
 	}
 	known, _ := d2.wasSeen(sess.ID)
 	if got := d2.phaseOf(known.srv); got != phaseRunning {
-		t.Fatalf("phase after the input = %d, want running", got)
+		t.Fatalf("phase after the input = %d, want running%s", got, whyNotRunning(known))
 	}
 	if n := liveCount(d2); n != 1 {
 		t.Errorf("%d servers tracked after the input, want the one that was started", n)
@@ -196,7 +212,7 @@ func TestParkRestart_WhenTheBoundNoLongerHoldsTheSessionIsStarted(t *testing.T) 
 			}
 			if !tc.wantParked {
 				if got := d2.phaseOf(known.srv); got != phaseRunning {
-					t.Fatalf("phase = %d, want running: a session is never left stranded", got)
+					t.Fatalf("phase = %d, want running: a session is never left stranded%s", got, whyNotRunning(known))
 				}
 				if rec := parkedRecordOf(t, state, sess.ID); rec.Parked != nil {
 					t.Errorf("the record still says parked after the session was started: %+v", rec.Parked)
@@ -227,7 +243,7 @@ func TestParkRestart_ARecordFromBeforeTheFieldExistedIsStarted(t *testing.T) {
 	d2, _ := restartWith(t, state, parkBound)
 	known, _ := d2.wasSeen(sess.ID)
 	if got := d2.phaseOf(known.srv); got != phaseRunning {
-		t.Errorf("phase = %d, want running: with nothing recorded the session starts, as before", got)
+		t.Errorf("phase = %d, want running: with nothing recorded the session starts, as before%s", got, whyNotRunning(known))
 	}
 }
 
@@ -347,6 +363,6 @@ func TestParkRestart_AParkThatCannotBeRecordedStillParks(t *testing.T) {
 	d2, _ := restartWith(t, state, parkBound)
 	known, _ := d2.wasSeen(sess.ID)
 	if got := d2.phaseOf(known.srv); got != phaseRunning {
-		t.Errorf("phase after a restart with no recorded park = %d, want running", got)
+		t.Errorf("phase after a restart with no recorded park = %d, want running%s", got, whyNotRunning(known))
 	}
 }

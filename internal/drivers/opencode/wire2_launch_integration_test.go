@@ -24,11 +24,17 @@ import (
 	"github.com/futurelastic/muster/internal/sandbox"
 )
 
-// muster #696: the LAUNCH path against a REAL 2.x server — the 2.x argv, the
-// `/api/info` readiness wait, the `opencode` user name, and the configuration
+// muster #696, #704: the LAUNCH path against a REAL 2.x server — the 2.x argv,
+// the `/api/info` readiness wait, the `opencode` user name, and the configuration
 // window the start must clear before anything is created on it. The driver's own
 // rig (wire2_rig_integration_test.go) reads a session back through the seam; this
 // one drives the start itself (startSessionServer).
+//
+// muster #704: the 2.x binary these tests run is the ONE the service now admits,
+// 2.6.6, so the start needs no widening of the supported set — the service would
+// admit it in production exactly as these tests do. The test below that used to
+// prove the seam was required (the service refused the real 2.x binary) now proves
+// the opposite: the real binary passes the gate on its own.
 //
 // A full `Create` is deliberately NOT exercised: a 2.x create also reads the
 // model catalog (`GET /config/providers`), which the plan on #575 places in a
@@ -38,7 +44,7 @@ import (
 // It is opt-in and skips cleanly, exactly as the probe does:
 //
 //	FLEET_OPENCODE_INTEGRATION=1     the family gate
-//	FLEET_OPENCODE_V2_BIN=<path>     a 2.x binary (the recorded run used 2.6.6)
+//	FLEET_OPENCODE_V2_BIN=<path>     the admitted 2.x binary (2.6.6)
 func TestWire2Launch_StartsAReal2xServerAndClearsItsConfigWindow(t *testing.T) {
 	bin := requireV2Probe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -52,9 +58,6 @@ func TestWire2Launch_StartsAReal2xServerAndClearsItsConfigWindow(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() { _ = d.Shutdown() })
-	// The range the service does not widen: without it this start is refused
-	// (the test below proves that against the same real binary).
-	widenSupportedRuntime(t)
 
 	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir()), Name: "wire2 launch"}
 	srv, err := d.startSessionServer(ctx, spec)
@@ -83,10 +86,12 @@ func TestWire2Launch_StartsAReal2xServerAndClearsItsConfigWindow(t *testing.T) {
 	}
 }
 
-// The other half of the gate, against the real artifact: without the seam, the
-// very binary the test above starts is refused — the service keeps refusing 2.x
-// (muster #696), and the seam is what parts the two.
-func TestWire2Launch_TheServiceStillRefusesTheReal2xBinary(t *testing.T) {
+// muster #704: the real 2.x artifact IS admitted now. The same binary the test
+// above starts passes the gate the service runs in production — no seam, no
+// widening — and its wire reads as the 2.x line. This replaces the #696 test that
+// asserted the opposite (that the service still refused the real 2.x binary);
+// the admission is the whole of #704.
+func TestWire2Launch_TheReal2xBinaryIsAdmitted(t *testing.T) {
 	bin := requireV2Probe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -99,10 +104,14 @@ func TestWire2Launch_TheServiceStillRefusesTheReal2xBinary(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = d.Shutdown() })
 
-	err = d.requireSupportedRuntime(ctx)
-	var fe *fleet.Error
-	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
-		t.Fatalf("a real 2.x runtime was not refused by the service: %v", err)
+	if err := d.requireSupportedRuntime(ctx); err != nil {
+		t.Fatalf("the real 2.x runtime was refused by the service: %v", err)
+	}
+	if _, _, refused := d.RuntimeRefusal(ctx); refused {
+		t.Fatal("the real 2.x runtime reads as refused")
+	}
+	if wire := d.runtimeWireFor(ctx); wire != wire2 {
+		t.Errorf("the admitted 2.x runtime's wire = %v, want wire2", wire)
 	}
 }
 
@@ -125,13 +134,12 @@ func TestWire2Launch_TheServiceStillRefusesTheReal2xBinary(t *testing.T) {
 // own startup and the ten-starts test starts ten of them at once.
 var v2HTTP = &http.Client{Timeout: 60 * time.Second}
 
-// v2LaunchDriver widens the supported range BEFORE New and builds an isolated
-// driver over the real 2.x binary. Widening first matters: New resumes a state
-// directory when one is set, and a resumed 2.x session must pass the same gate
-// the start does. extra is appended last, so a test can override any default.
+// v2LaunchDriver builds an isolated driver over the real 2.x binary. muster
+// #704: the binary is the admitted 2.6.6, so the driver's own gate accepts it at
+// New with no widening of the supported set — exactly as production does. extra
+// is appended last, so a test can override any default.
 func v2LaunchDriver(t *testing.T, bin string, extra ...Option) (*Driver, string) {
 	t.Helper()
-	widenSupportedRuntime(t)
 	opts := append([]Option{WithBinary(bin)}, extra...)
 	return newIsolatedDriver(t, opts...)
 }
@@ -140,7 +148,6 @@ func v2LaunchDriver(t *testing.T, bin string, extra ...Option) (*Driver, string)
 // relaunch tests, which need records that outlive a Shutdown.
 func v2StateDriver(t *testing.T, bin, state string, extra ...Option) *Driver {
 	t.Helper()
-	widenSupportedRuntime(t)
 	opts := append([]Option{WithBinary(bin)}, extra...)
 	return newStateDriver(t, state, opts...)
 }
@@ -927,7 +934,8 @@ func TestV2Wire_NoToolProcessSurvivesAStop(t *testing.T) {
 	n := 31000 + os.Getpid()%9000
 	fg := fmt.Sprintf("sleep %d1", n)
 	bg := fmt.Sprintf("sleep %d2", n)
-	dt := fmt.Sprintf("sleep %d3", n)
+	dtArg := fmt.Sprintf("%d3", n)
+	dt := "sleep " + dtArg
 	t.Cleanup(func() {
 		for _, m := range []string{fg, bg, dt} {
 			_ = exec.Command("pkill", "-f", m).Run()
@@ -936,7 +944,7 @@ func TestV2Wire_NoToolProcessSurvivesAStop(t *testing.T) {
 	// Each prompt is fired without waiting for the turn to go idle: a detached
 	// process keeps its tool call open, so waiting for idle on it would hang, and
 	// the probe measures the stop the same way (only the process table matters).
-	for _, cmd := range []string{fg, bg + " & echo started", "setsid nohup " + dt + " >/dev/null 2>&1 & echo detached"} {
+	for _, cmd := range []string{fg, bg + " & echo started", detachedCommand("sleep", dtArg) + " & echo detached"} {
 		id := v2Create2x(t, srv, cwd)
 		v2Prompt2x(t, srv, id, "TOOL:shell "+cmd)
 	}

@@ -235,6 +235,50 @@ func wire2RefuseStoredRules(sess *wireSession, where string) error {
 	return nil
 }
 
+// wire2Workdir is the working directory as a 2.x server resolves it: a symbolic
+// link in the path is followed to the real directory behind it (muster #704
+// finding 4). The served process reports its own project directory with any link
+// already resolved — the kernel's getcwd returns the real path — so a
+// directory-scoped question (a create's location, the agent list, the config, a
+// tool-server check) names that real path.
+//
+// muster #704 finding 4, rework 3: the cause once given here — that the runtime
+// treats a linked folder as a DIFFERENT project and "resolves none of the
+// session's configuration" — is wrong. Measured on 2.6.6, a linked folder does get
+// the session's configuration, only late: 2.6.6 loads configuration per folder on
+// FIRST USE, so the readiness marker was missing at 375 ms and present at 619 ms,
+// and a folder unrelated to the session does the same. The 1.x line keys nothing
+// on this resolved form, so its path is left exactly as given. resolvePath falls
+// back to the cleaned input when the directory no longer resolves, so a gone one
+// is still named rather than swallowed.
+func wire2Workdir(wire wireProtocol, cwd fleet.AbsolutePath) fleet.AbsolutePath {
+	if wire != wire2 {
+		return cwd
+	}
+	return fleet.AbsolutePath(resolvePath(string(cwd)))
+}
+
+// wire2ResolveDirectory is the directory a 2.x request names, rewritten to the
+// path form the served process resolves it to (muster #704 finding 4). It is the
+// ONE place the resolution happens on the wire: exchangeWire2 (client.go) runs
+// every 2.x request through it, so a caller that forgets — a direct
+// checkToolServers or checkAgent call, say — still names the folder the runtime
+// keys its project by, rather than a link into it (rework 3: a link is not a
+// different project — the runtime loads configuration per folder on first use,
+// late — but the real form is what the runtime keys by). Only the `directory`
+// query is rewritten; a route that names no folder is left exactly as it is, and
+// the service's own records and answers never see this form (only exchangeWire2
+// does).
+func wire2ResolveDirectory(path string) string {
+	p, q := splitPath(path)
+	dir := q.Get("directory")
+	if dir == "" {
+		return path
+	}
+	q.Set("directory", string(wire2Workdir(wire2, fleet.AbsolutePath(dir))))
+	return p + querySuffix(q)
+}
+
 // wire2ProveRulesInForce is the proof a 2.x create and a relaunch both make before
 // a session exists (muster #697, the #575 ruling's option A). It reads the agent
 // list WITH the session's own directory — the same read checkAgent makes — and
@@ -252,8 +296,11 @@ func wire2RefuseStoredRules(sess *wireSession, where string) error {
 // force. Unlike the start's wait (waitForConfigLoaded), which reads with no
 // directory and accepts the marker anywhere, this requires it per agent: the
 // marker could be in one agent's rules while another — one a subagent could run
-// as — resolved none of the configuration.
+// as — carries none of the marker.
 func (d *Driver) wire2ProveRulesInForce(ctx context.Context, srv *server, cwd fleet.AbsolutePath, requiredAgent string) error {
+	// muster #704 finding 4: the agent list below is asked with the session's own
+	// directory as given; exchangeWire2 rewrites it to the real directory the
+	// served process resolves to, at the one place every 2.x request passes.
 	if srv.wireToken == "" {
 		return &wire2NoMarkerError{}
 	}
@@ -335,7 +382,7 @@ func wire2ReapplyRules(ctx context.Context, d *Driver, srv *server, rec *session
 	if agent == "" {
 		agent = rec.SpecAgent
 	}
-	if err := d.wire2ProveRulesInForce(ctx, srv, fleet.AbsolutePath(rec.Cwd), agent); err != nil {
+	if err := d.wire2ProveRulesInForce(ctx, srv, rec.runtimeDir(), agent); err != nil {
 		return err
 	}
 	path := "/session/" + url.PathEscape(rec.ID)

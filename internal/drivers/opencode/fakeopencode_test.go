@@ -103,6 +103,11 @@ func TestMain(m *testing.M) {
 			// program, because macOS prints no environment for a protected one.
 			time.Sleep(10 * time.Minute)
 			os.Exit(0)
+		case "__detached":
+			// muster #704 finding 5: starts a program in a session of its own, so a
+			// tool-process test can make a detached process on macOS, which has no
+			// setsid(1), as well as on Linux.
+			platformDetach(os.Args[2:])
 		case "__stopfrom":
 			// muster #405: runs the stray sweep from inside a process, to show what it
 			// does to the one running it and to its parent.

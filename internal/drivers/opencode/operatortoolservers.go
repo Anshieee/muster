@@ -607,6 +607,20 @@ func (d *Driver) toolServerRefusal(name string, cause error) error {
 	}
 }
 
+// toolServerTimeout is the refusal for a server that was still on its way when
+// the wait for it ended. Unlike toolServerRefusal it does not say a retry cannot
+// help: a server that is only slow to start may make it the next time.
+func (d *Driver) toolServerTimeout(name, word string, waited time.Duration) error {
+	return &fleet.Error{
+		Kind: fleet.ErrorUnsupported,
+		Message: fmt.Sprintf("create: this machine's opencode tool server %q was not connected to this session: "+
+			"the session's runtime still reports it %s after waiting %s for it (a local server's command must run inside "+
+			"the session's sandbox, a remote server's address must answer); a server that was only slow to start may "+
+			"connect on a later try, and otherwise an operator must repair it", name, word, waited.Round(100*time.Millisecond)),
+		Machine: d.machine,
+	}
+}
+
 // checkToolServersShared refuses a create on a driver in shared mode when any of the
 // operator's servers applies to it. One runtime for every session has no way to give
 // one session a tool server another does not get, nor a credential only this session
@@ -674,12 +688,72 @@ func (d *Driver) checkToolServersNetwork(cfg toolServerConfig, plan *sandboxPlan
 	return nil
 }
 
-// toolServerSettle bounds how long the status check waits for a server that is
-// still connecting, and how often it asks again.
+// toolServerSettle paces the status check while a server is still on its way:
+// how often it asks again, and, on the 1.x line, how many times at most.
 const (
 	toolServerSettleAttempts = 10
 	toolServerSettleWait     = 300 * time.Millisecond
 )
+
+// settleClock is the clock and the pause the waits below read, time's own unless a
+// test replaced them.
+func (d *Driver) settleClock() (func() time.Time, func(time.Duration) <-chan time.Time) {
+	now, pause := d.now, d.settlePause
+	if now == nil {
+		now = time.Now
+	}
+	if pause == nil {
+		pause = time.After
+	}
+	return now, pause
+}
+
+// awaitToolServersListed holds a 2.x start until the runtime lists every tool
+// server the session was configured with, so that a session is never handed on
+// while one is missing from the runtime altogether (muster #704). Measured on
+// 2.6.6 under load: the agents held this start's configuration while GET /mcp
+// still listed no server. It waits for the listing only, whatever status a server
+// is listed with: checkToolServers judges that. A server that is still not listed
+// when the window ends is refused here, by name.
+func (d *Driver) awaitToolServersListed(ctx context.Context, srv *server) error {
+	if len(srv.toolServers) == 0 {
+		return nil
+	}
+	now, pause := d.settleClock()
+	window := readyBudget(ctx)
+	giveUpAt := now().Add(window)
+	for {
+		var status map[string]struct {
+			Status string `json:"status"`
+		}
+		if err := d.do(ctx, srv, "GET", "/mcp", nil, &status); err != nil {
+			if isUnreachable(err) || isCtxErr(err) {
+				return err
+			}
+			// An answer that cannot be read is checkToolServers' to judge: it
+			// asks again and refuses on it.
+			return nil
+		}
+		missing := ""
+		for _, name := range srv.toolServers {
+			if _, listed := status[name]; !listed {
+				missing = name
+				break
+			}
+		}
+		if missing == "" {
+			return nil
+		}
+		if !now().Before(giveUpAt) {
+			return d.toolServerTimeout(missing, "not listed", window)
+		}
+		select {
+		case <-pause(toolServerSettleWait):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
 
 // checkToolServers asks the session's own runtime whether it has connected every
 // server this session was configured with. Called once the runtime is up, at create
@@ -692,6 +766,32 @@ func (d *Driver) checkToolServers(ctx context.Context, srv *server, cwd fleet.Ab
 		return nil
 	}
 	path := "/mcp?directory=" + url.QueryEscape(string(cwd))
+	// refuse is the one place the refusal names the server and the runtime's own
+	// status word, and nothing else: the runtime's error text echoes the command
+	// and the address.
+	refuse := func(name, word string) error {
+		return d.toolServerRefusal(name, fmt.Errorf("the session's runtime reports it %s, not connected "+
+			"(a local server's command must run inside the session's sandbox, a remote server's address must answer)", word))
+	}
+	// What may still be on its way differs by line.
+	//
+	// 1.x connects its tool servers before it answers, so a server it does not
+	// list is one it will not connect ("not listed" is refused at once), and
+	// `pending` is asked about toolServerSettleAttempts times.
+	//
+	// 2.x answers straight away (ADR 575): a folder's configuration is loaded on
+	// its first use, so a configured server may not be listed yet, and then reads
+	// `pending` until it has connected (muster #704). Both are waited out in ONE
+	// window, the budget the start had for the runtime (readyBudget), counted from
+	// the first read. One and not one each: they are two stages of the same wait,
+	// and the window already takes what the request's deadline can spare for it,
+	// so a second would run past the deadline. A server that never gets there is
+	// still refused, never skipped. A server listed with any other status has
+	// settled on both lines and is refused at once.
+	onWire2 := srv.wire == wire2
+	now, pause := d.settleClock()
+	window := readyBudget(ctx)
+	giveUpAt := now().Add(window)
 	var status map[string]struct {
 		Status string `json:"status"`
 	}
@@ -718,30 +818,39 @@ func (d *Driver) checkToolServers(ctx context.Context, srv *server, cwd fleet.Ab
 			return d.toolServerRefusal(srv.toolServers[0],
 				errors.New("the runtime could not report whether its tool servers connected, and a session is not started on a guess"))
 		}
-		pending := ""
+		pending, unlisted := "", ""
 		for _, name := range srv.toolServers {
 			st, listed := status[name]
 			switch {
 			case listed && st.Status == toolServerConnectedStatus:
 			case listed && st.Status == "pending":
 				pending = name
+			case !listed && onWire2:
+				// Not listed yet on 2.x: the runtime may not have loaded this
+				// folder's configuration. Hold the judgement, ask again.
+				unlisted = name
 			default:
 				word := "not listed"
 				if listed {
 					word = st.Status
 				}
-				return d.toolServerRefusal(name, fmt.Errorf("the session's runtime reports it %s, not connected "+
-					"(a local server's command must run inside the session's sandbox, a remote server's address must answer)", word))
+				return refuse(name, word)
 			}
 		}
-		if pending == "" {
+		if pending == "" && unlisted == "" {
 			return nil
 		}
-		if attempt+1 >= toolServerSettleAttempts {
+		switch {
+		case onWire2 && !now().Before(giveUpAt):
+			if pending != "" {
+				return d.toolServerTimeout(pending, "pending", window)
+			}
+			return d.toolServerTimeout(unlisted, "not listed", window)
+		case !onWire2 && attempt+1 >= toolServerSettleAttempts:
 			return d.toolServerRefusal(pending, errors.New("the session's runtime still reports it pending after waiting for it"))
 		}
 		select {
-		case <-time.After(toolServerSettleWait):
+		case <-pause(toolServerSettleWait):
 		case <-ctx.Done():
 			return ctx.Err()
 		}

@@ -302,8 +302,11 @@ type Driver struct {
 	// probeTimeout bounds the startup `--version` probe (WithProbeTimeout).
 	probeTimeout time.Duration
 	now          func() time.Time
-	username     string
-	client       *http.Client
+	// settlePause is the pause between two tool-server status reads
+	// (checkToolServers); a test seam, time.After when nil.
+	settlePause func(time.Duration) <-chan time.Time
+	username    string
+	client      *http.Client
 
 	// busKeep is how long a server's event bus connection is kept with nobody
 	// following it (bus.go, muster #563); zero closes it with the last follower.
@@ -335,6 +338,8 @@ type Driver struct {
 	// so a test does not spend seconds on every refusal.
 	catalogSettle time.Duration
 	catalogPoll   time.Duration
+	// catalogWindow ends settleModel's window; a test seam, time.After when nil.
+	catalogWindow func(time.Duration) <-chan time.Time
 
 	// lastCatalog is the latest usable answer a catalog read produced, kept so
 	// GET /v1/runtimes can list models without a request of its own (muster
@@ -1264,7 +1269,12 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// per-model metadata (ADR 575), so the driver does not claim it there —
 		// an absent input/context on a wire the driver cannot describe would be
 		// indistinguishable from one it never reads.
-		ReportsModelFacts: d.sharedWire != wire2,
+		//
+		// Which wire this driver is on is a fact about the runtime it will run
+		// (muster #704): a driver whose binary is the admitted 2.x build itself
+		// must report false, not the 1.x default. wireForCapabilities reads that
+		// from the gate's last verdict without running the binary.
+		ReportsModelFacts: d.wireForCapabilities() != wire2,
 		// muster #379, declared (never derived): see DriverCapabilities.
 		//
 		// turns: GET …/turns reads the runtime's own message record (#369).

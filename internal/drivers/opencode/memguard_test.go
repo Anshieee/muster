@@ -479,7 +479,7 @@ func TestMemoryBudget_AStoppedSessionStaysStoppedAcrossARestartAndTheNextInputSt
 	}
 	known, _ = d2.wasSeen(sess.ID)
 	if d2.phaseOf(known.srv) != phaseRunning {
-		t.Errorf("phase after the next input = %d, want running", d2.phaseOf(known.srv))
+		t.Errorf("phase after the next input = %d, want running%s", d2.phaseOf(known.srv), whyNotRunning(known))
 	}
 }
 

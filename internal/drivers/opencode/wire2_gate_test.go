@@ -11,23 +11,33 @@ import (
 	"github.com/futurelastic/muster/internal/privfs"
 )
 
-// muster #696: the 2.x line is a version the driver now knows how to run, but
-// the SERVICE keeps refusing it (the supported range is unchanged). These prove
-// the range still refuses a 2.x runtime, that a test which holds a real 2.x
-// binary widens only that range (inside a _test.go file) to exercise the start,
-// that a build below the floor is refused either way, and that the wire is read
-// from the version the same way. The stand-in runtime (fakeopencode_test.go)
-// reports whatever FAKE_OPENCODE_VERSION says, so no real binary is needed.
+// muster #696, #704: the 2.x line is a version the driver knows how to run, and
+// the SERVICE now admits one build of it — exactly 2.6.6 — on the strength of
+// the gated suite (supportedRuntime, runtimeversion.go). These prove the set
+// still refuses every OTHER 2.x runtime, that a test can widen the 1.x range's
+// ceiling (inside a _test.go file) to exercise a start on a version outside the
+// set, that a build below the floor is refused either way, and that the wire is
+// read from the version the same way. The stand-in runtime
+// (fakeopencode_test.go) reports whatever FAKE_OPENCODE_VERSION says, so no real
+// binary is needed.
 
-// widenSupportedRuntime raises the range's ceiling for one test so a start on a
-// 2.x binary can be exercised (muster #696 item 7): the service's range is
-// unchanged and the driver still refuses a 2.x runtime in production. The old
-// range is restored when the test ends, so one test's widening cannot leak into
-// the next. The floor is left alone, so a below-the-floor build stays refused.
+// widenSupportedRuntime raises the 1.x range's ceiling for one test so a start
+// on a 2.x binary OUTSIDE the set can be exercised (muster #696 item 7): the
+// service's set is unchanged and the driver still refuses such a runtime in
+// production. The set is copied before it is widened, so the mutation cannot
+// reach the variable the rest of the process reads, and it is restored when the
+// test ends. The floor is left alone, so a below-the-floor build stays refused;
+// the exact 2.6.6 entry is left alone too, so the widening does not depend on
+// what is admitted by hand.
 func widenSupportedRuntime(t *testing.T) {
 	t.Helper()
 	old := supportedRuntime
-	supportedRuntime.below = semver{major: 3, minor: 0, patch: 0, set: true}
+	ranges := make([]versionRange, len(supportedRuntime.ranges))
+	copy(ranges, supportedRuntime.ranges)
+	exact := make([]semver, len(supportedRuntime.exact))
+	copy(exact, supportedRuntime.exact)
+	ranges[0].below = semver{major: 3, minor: 0, patch: 0, set: true}
+	supportedRuntime = supportedVersions{ranges: ranges, exact: exact}
 	t.Cleanup(func() { supportedRuntime = old })
 }
 
@@ -49,17 +59,34 @@ func newVersionDriver(t *testing.T, version string) *Driver {
 }
 
 func TestRequireSupportedRuntime_Refuses2xUnlessTheRangeIsWidened(t *testing.T) {
-	d := newVersionDriver(t, "2.6.6")
+	// 2.6.5 is on the 2.x line and is NOT the one build the set admits, so the
+	// unchanged set refuses it; widening the ceiling lets it through.
+	d := newVersionDriver(t, "2.6.5")
 
 	err := d.requireSupportedRuntime(context.Background())
 	var fe *fleet.Error
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
-		t.Fatalf("a 2.x runtime was not refused by the unchanged range: %v", err)
+		t.Fatalf("a 2.x runtime outside the set was not refused by the unchanged set: %v", err)
 	}
 
 	widenSupportedRuntime(t)
 	if err := d.requireSupportedRuntime(context.Background()); err != nil {
 		t.Fatalf("widening the range did not let the 2.x runtime through: %v", err)
+	}
+}
+
+// muster #704: the one admitted 2.x build starts with no widening at all.
+func TestRequireSupportedRuntime_AdmitsExactlyTheOneBuild(t *testing.T) {
+	if err := newVersionDriver(t, "2.6.6").requireSupportedRuntime(context.Background()); err != nil {
+		t.Fatalf("the admitted 2.6.6 runtime was refused: %v", err)
+	}
+	// The neighbours on the same line are not admitted by riding in on it.
+	for _, v := range []string{"2.6.5", "2.6.7", "2.7.0"} {
+		err := newVersionDriver(t, v).requireSupportedRuntime(context.Background())
+		var fe *fleet.Error
+		if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported {
+			t.Fatalf("%s was not refused, so the admission is not exact: %v", v, err)
+		}
 	}
 }
 

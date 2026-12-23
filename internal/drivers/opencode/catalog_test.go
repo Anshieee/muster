@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -343,16 +344,36 @@ func TestCreate_UnlistedModelIsRefusedOnceTheWindowEnds(t *testing.T) {
 	f := newFakeServer(t)
 	f.catalog = map[string][]string{"p": {"a"}}
 	d := newTestDriver(t, f)
-	d.catalogSettle, d.catalogPoll = 60*time.Millisecond, 10*time.Millisecond
+	d.catalogSettle, d.catalogPoll = time.Minute, time.Millisecond
+	// The test ends the window itself, once the list has been polled, so what it
+	// checks does not depend on how many polls a machine fits into a span of
+	// time.
+	var asked time.Duration
+	var ended atomic.Bool
+	d.catalogWindow = func(wait time.Duration) <-chan time.Time {
+		asked = wait
+		over := make(chan time.Time)
+		go func() {
+			deadline := time.Now().Add(15 * time.Second)
+			for providerReads(f) < 3 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			ended.Store(true)
+			close(over)
+		}()
+		return over
+	}
 
-	start := time.Now()
 	_, err := createWithModel(t, d, "p/b")
 	var fe *fleet.Error
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorInvalid {
 		t.Fatalf("err = %v, want an invalid fleet error", err)
 	}
-	if elapsed := time.Since(start); elapsed < 60*time.Millisecond {
-		t.Errorf("refused after %v, before the %v window ended", elapsed, d.catalogSettle)
+	if asked != d.catalogSettle {
+		t.Errorf("the window asked for = %v, want the driver's %v", asked, d.catalogSettle)
+	}
+	if !ended.Load() {
+		t.Error("refused before the window ended")
 	}
 	if got := providerReads(f); got < 3 {
 		t.Errorf("catalog reads = %d, want the window polled more than once", got)

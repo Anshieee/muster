@@ -57,17 +57,29 @@ func TestCapabilities_DeadlineIsConfigurable(t *testing.T) {
 	}
 }
 
-// muster #665: the driver claims reportsModelFacts on the 1.x line, where each
-// listed model carries its input modalities and token budget, and does not on
-// the 2.x line, whose catalog carries no per-model metadata (ADR 575). An absent
-// input/context on 2.x must read as "this driver cannot say", not "the runtime
-// named none".
+// muster #665, #704: the driver claims reportsModelFacts on the 1.x line, where
+// each listed model carries its input modalities and token budget, and does not
+// on the 2.x line, whose catalog carries no per-model metadata (ADR 575). An
+// absent input/context on 2.x must read as "this driver cannot say", not "the
+// runtime named none". The fact is the runtime's own version (muster #704): a
+// driver whose binary IS the admitted 2.x build must report false, not the 1.x
+// default, so the claim holds for a driver that starts the real 2.x binary
+// itself and not only for a shared server the caller marked 2.x.
 func TestCapabilities_ReportsModelFactsOnlyOnTheWireThatCarriesThem(t *testing.T) {
 	if iso, _ := newIsolatedDriver(t); !iso.Capabilities().ReportsModelFacts {
 		t.Error("isolated mode reads the 1.x catalog and should report the facts")
 	}
 	if shared := newTestDriver(t, newFakeServer(t)); !shared.Capabilities().ReportsModelFacts {
 		t.Error("a shared 1.x server's catalog names the facts and the driver reads them")
+	}
+	// An isolated driver whose own binary is on the 2.x line — the admitted build
+	// and a refused one alike — carries no per-model metadata.
+	for _, v := range []string{"1.19.6", "2.6.6", "2.6.5"} {
+		d := newVersionDriver(t, v)
+		want := v == "1.19.6"
+		if got := d.Capabilities().ReportsModelFacts; got != want {
+			t.Errorf("isolated %s: ReportsModelFacts = %v, want %v", v, got, want)
+		}
 	}
 	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {}}
 	wire2, _ := newWire2Driver(t, s)
