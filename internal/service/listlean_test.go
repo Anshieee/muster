@@ -1,8 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +30,24 @@ func leanTestFleet(n int, machine fleet.MachineId) []fleet.Session {
 			Command:  []string{"mux", "attach", "-t", rows[i].ID},
 			ReadOnly: []string{"mux", "attach", "-r", "-t", rows[i].ID},
 		}
+	}
+	return rows
+}
+
+// leanUsage is a usage block with everything a list row may carry and the one
+// part detail=list leaves out, the last turn's figures (muster #608).
+func leanUsage() *fleet.Usage {
+	at := fleet.Timestamp(time.Date(2026, 1, 2, 3, 5, 0, 0, time.UTC))
+	reasoning, cost := int64(40), 0.76
+	figures := fleet.UsageFigures{Input: 311, Output: 912, CacheRead: 45210, CacheWrite: 1204, Reasoning: &reasoning, Cost: &cost}
+	u := fleet.NewUsage(figures, fleet.ConfidenceObserved, at, fleet.NewTurnUsage(figures, at))
+	u.Context = &fleet.ContextSize{Tokens: 46725, Model: "model-a", At: at}
+	return u
+}
+
+func withUsage(rows []fleet.Session) []fleet.Session {
+	for i := range rows {
+		rows[i].State.Usage = leanUsage()
 	}
 	return rows
 }
@@ -111,7 +133,7 @@ func TestLeanList_LeavesOutEvidenceAndAttachAndKeepsTheRest(t *testing.T) {
 // label VALUE that spells a dropped key is just a value.
 func TestLeanList_ACallersLabelIsNotOurs(t *testing.T) {
 	body := []byte(`{"items":[{"id":"a","labels":{"evidence":"mine","attach":"also mine"},"state":{"evidence":"prose"}}],"complete":true}`)
-	out, err := leanBody(body)
+	out, err := leanBody(body, DetailSummary)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +157,7 @@ func TestLeanList_ACallersLabelIsNotOurs(t *testing.T) {
 
 func TestLeanList_ANumberIsNotRewritten(t *testing.T) {
 	body := []byte(`{"items":[{"id":"a","attach":{"kind":"x"},"state":{"evidence":"e","usage":{"input":12345678901234567890}}}],"complete":true}`)
-	out, err := leanBody(body)
+	out, err := leanBody(body, DetailSummary)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,25 +168,43 @@ func TestLeanList_ANumberIsNotRewritten(t *testing.T) {
 
 func TestLeanList_DetailIsPartOfTheKey(t *testing.T) {
 	rig := newListRig(t, 0)
-	rig.d.Replace(leanTestFleet(5, "testbox"))
+	rig.d.Replace(withUsage(leanTestFleet(5, "testbox")))
 
-	full := listGet(t, rig.srv, "?scope=local", nil)
-	lean := listGet(t, rig.srv, "?scope=local&detail=summary", nil)
-	if full.etag() == "" || lean.etag() == "" || full.etag() == lean.etag() {
-		t.Fatalf("validators %q / %q: the two shapes must not share one", full.etag(), lean.etag())
+	queries := []string{"?scope=local", "?scope=local&detail=summary", "?scope=local&detail=list"}
+	first := map[string]listReply{}
+	seen := map[string]string{}
+	for _, q := range queries {
+		got := listGet(t, rig.srv, q, nil)
+		if got.code != 200 || got.etag() == "" {
+			t.Fatalf("%s: code %d etag %q", q, got.code, got.etag())
+		}
+		if other, dup := seen[got.etag()]; dup {
+			t.Fatalf("%s and %s share a validator: two shapes must not", q, other)
+		}
+		first[q], seen[got.etag()] = got, q
 	}
-	if got := listGet(t, rig.srv, "?scope=local&detail=summary", inm(full.etag())); got.code != 200 {
-		t.Fatalf("the full list's validator was honoured for the lean one: %d", got.code)
+	// One shape's validator is not honoured for another.
+	for _, q := range queries {
+		for _, other := range queries {
+			want := http.StatusOK
+			if q == other {
+				want = http.StatusNotModified
+			}
+			if got := listGet(t, rig.srv, q, inm(first[other].etag())); got.code != want {
+				t.Fatalf("%s with the validator of %s: %d, want %d", q, other, got.code, want)
+			}
+		}
 	}
-	// Each is kept: a second read of either enumerates nothing more.
+	// Each is kept: a second read of any enumerates nothing more.
 	before := rig.d.Enumerations()
-	again := listGet(t, rig.srv, "?scope=local&detail=summary", nil)
-	listGet(t, rig.srv, "?scope=local&detail=full", nil)
-	if again.etag() != lean.etag() || rig.d.Enumerations() != before {
-		t.Fatalf("the lean list was not served from the snapshot (%q vs %q, %d more enumerations)", again.etag(), lean.etag(), rig.d.Enumerations()-before)
+	for _, q := range queries {
+		if again := listGet(t, rig.srv, q, nil); again.etag() != first[q].etag() {
+			t.Fatalf("%s was not served from the snapshot (%q vs %q)", q, again.etag(), first[q].etag())
+		}
 	}
-	if got := listGet(t, rig.srv, "?scope=local&detail=summary", inm(lean.etag())); got.code != http.StatusNotModified {
-		t.Fatalf("conditional lean read: %d", got.code)
+	listGet(t, rig.srv, "?scope=local&detail=full", nil)
+	if n := rig.d.Enumerations() - before; n != 0 {
+		t.Fatalf("%d more enumerations", n)
 	}
 }
 
@@ -172,23 +212,34 @@ func TestLeanList_AnUncachedReadIsLeanToo(t *testing.T) {
 	// A fleet read with a peer is never kept (listsnapshot.go), so it takes the
 	// handler's own encoding path: the shape must be the same there.
 	rig := newListRig(t, 0)
-	rig.d.Replace(leanTestFleet(3, "testbox"))
-	peer := newFleetFakeDriver(leanTestFleet(2, "peerbox"))
+	rig.d.Replace(withUsage(leanTestFleet(3, "testbox")))
+	peer := newFleetFakeDriver(withUsage(leanTestFleet(2, "peerbox")))
 	peer.source = &fleet.SourceStatus{Machine: "peerbox", Status: fleet.SourceOK}
 	if err := rig.svc.RegisterPeerDriver("peerbox", peer); err != nil {
 		t.Fatal(err)
 	}
-	got := listGet(t, rig.srv, "?scope=fleet&detail=summary", nil)
-	if got.code != 200 || got.etag() != "" {
-		t.Fatalf("code %d etag %q", got.code, got.etag())
-	}
-	keys := map[string]bool{}
-	leanKeysUnder(replyObject(t, got)["items"], keys)
-	if keys["evidence"] || keys["attach"] {
-		t.Fatalf("an uncached lean read carries %v", keys)
-	}
-	if n := len(got.collection(t).Items()); n != 5 {
-		t.Fatalf("items = %d, want 5", n)
+	for _, detail := range []string{"summary", "list"} {
+		got := listGet(t, rig.srv, "?scope=fleet&detail="+detail, nil)
+		if got.code != 200 || got.etag() != "" {
+			t.Fatalf("%s: code %d etag %q", detail, got.code, got.etag())
+		}
+		keys := map[string]bool{}
+		leanKeysUnder(replyObject(t, got)["items"], keys)
+		if keys["evidence"] || keys["attach"] {
+			t.Fatalf("an uncached %s read carries %v", detail, keys)
+		}
+		items := got.collection(t).Items()
+		if len(items) != 5 {
+			t.Fatalf("%s: items = %d, want 5", detail, len(items))
+		}
+		for _, it := range items {
+			if it.State.Usage == nil || it.State.Usage.Context == nil {
+				t.Fatalf("%s lost the usage totals or context on %s", detail, it.ID)
+			}
+			if has, want := it.State.Usage.LastTurn != nil, detail == "summary"; has != want {
+				t.Fatalf("an uncached %s read: usage.lastTurn present = %v, want %v", detail, has, want)
+			}
+		}
 	}
 }
 
@@ -197,6 +248,182 @@ func TestLeanList_AnUnknownDetailIsRefused(t *testing.T) {
 	if got := listGet(t, rig.srv, "?scope=local&detail=tiny", nil); got.code != http.StatusBadRequest {
 		t.Fatalf("code = %d, want 400", got.code)
 	}
+}
+
+// ---------------------------------------------------- detail=list (muster #608)
+
+// richRow carries every part of a row a lean list treats differently from the
+// full one, and a neighbour of each that must survive: every record that holds
+// an `evidence` sentence, the attach argv, how the last turn ended and what it
+// cost.
+func richRow() fleet.Session {
+	started := fleet.Timestamp(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	yes := true
+	row := leanTestFleet(1, "testbox")[0]
+	row.ID, row.Name = "rich", "rich"
+	row.Attach.Shared = true
+	row.Agent, row.Model, row.Effort, row.Marker = "agent-a", "model-a", "high", "m"
+	pin := func(v string) *fleet.PinResult {
+		return &fleet.PinResult{Requested: v, Honoured: &yes, Applied: v, Source: fleet.PinObserved, Evidence: "pin read back"}
+	}
+	row.Pins = &fleet.PinOutcome{Agent: pin("agent-a"), Model: pin("model-a"), Effort: pin("high")}
+	row.RuntimeSurface = &fleet.RuntimeSurfaceRef{Known: &yes, Kind: "web", Target: "s-1",
+		Source: fleet.RuntimeSurfaceObserved, Evidence: "surface read"}
+	row.Conversation = &fleet.ConversationRef{Known: true, ID: "c-1",
+		Source: fleet.ConversationDerived, Evidence: "the only record with this name"}
+	row.ResumeOutcome = &fleet.ResumeOutcome{Requested: "c-1", Honoured: &yes, Evidence: "resumed"}
+	row.Carried = &fleet.CarriedLaunch{PermissionMode: "plan"}
+	row.PromptDelivery = fleet.PromptDelivered(fleet.OutcomeSubmitted, "the composer emptied")
+	row.Delivery = &fleet.DeliveryLane{Lane: fleet.DeliveryLaneTerminal, Evidence: "no module", Since: started}
+	row.IdentityAssertion = fleet.IdentityHeld("rich", started, "asserted at create")
+	row.State.Since = &started
+	row.State.LastTurn = &fleet.TurnEnd{Outcome: "failed", Reason: "rate limited", Retryable: true}
+	row.State.Usage = leanUsage()
+	return row
+}
+
+// leanLeaves flattens a decoded row to path → value. An array and an empty
+// object are values of their own, so neither can vanish unnoticed.
+func leanLeaves(path string, v any, into map[string]any) {
+	if m, ok := v.(map[string]any); ok && len(m) > 0 {
+		for k, c := range m {
+			p := k
+			if path != "" {
+				p = path + "." + k
+			}
+			leanLeaves(p, c, into)
+		}
+		return
+	}
+	into[path] = v
+}
+
+func rowLeaves(t *testing.T, body []byte, list bool) map[string]any {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		t.Fatalf("decoding %q: %v", body, err)
+	}
+	if list {
+		items, _ := m["items"].([]any)
+		if len(items) != 1 {
+			t.Fatalf("want one row, got %q", body)
+		}
+		m, _ = items[0].(map[string]any)
+	}
+	out := map[string]any{}
+	leanLeaves("", m, out)
+	return out
+}
+
+// The list shapes leave fields out; the single-session read is where a client
+// gets them. Both omitted sets are literal, so widening a drop fails here until
+// it is written down, and each omitted field is looked up in that read.
+func TestLeanList_TheSessionReadCarriesEveryFieldAListOmits(t *testing.T) {
+	rig := newListRig(t, 0)
+	rig.d.Replace([]fleet.Session{richRow()})
+
+	read := func(path string, list bool) map[string]any {
+		t.Helper()
+		resp, err := http.DefaultClient.Do(authedRequest(t, http.MethodGet, rig.srv.URL+path, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, resp.StatusCode, body)
+		}
+		return rowLeaves(t, body, list)
+	}
+	full := read("/v1/sessions?scope=local", true)
+	single := read("/v1/machines/testbox/sessions/rich", false)
+
+	summaryOmits := []string{
+		"attach.command", "attach.kind", "attach.readOnly", "attach.shared", "attach.target",
+		"conversation.evidence",
+		"delivery.evidence",
+		"identityAssertion.evidence",
+		"pins.agent.evidence", "pins.effort.evidence", "pins.model.evidence",
+		"promptDelivery.evidence",
+		"resumeOutcome.evidence",
+		"runtimeSurface.evidence",
+		"state.evidence",
+	}
+	listOmits := append([]string{
+		"state.usage.lastTurn.at",
+		"state.usage.lastTurn.cacheRead", "state.usage.lastTurn.cacheWrite",
+		"state.usage.lastTurn.cost", "state.usage.lastTurn.input",
+		"state.usage.lastTurn.output", "state.usage.lastTurn.reasoning",
+	}, summaryOmits...)
+
+	for detail, want := range map[string][]string{"summary": summaryOmits, "list": listOmits} {
+		lean := read("/v1/sessions?scope=local&detail="+detail, true)
+		var omitted []string
+		for path, v := range full {
+			if _, kept := lean[path]; kept {
+				continue
+			}
+			omitted = append(omitted, path)
+			if got, ok := single[path]; !ok || !reflect.DeepEqual(got, v) {
+				t.Errorf("detail=%s omits %s, and the session read has %v (present %v), want %v", detail, path, got, ok, v)
+			}
+		}
+		for path, v := range lean {
+			if got, ok := full[path]; !ok || !reflect.DeepEqual(got, v) {
+				t.Errorf("detail=%s: %s = %v is not the full row's value %v (present %v)", detail, path, v, got, ok)
+			}
+		}
+		sort.Strings(omitted)
+		sort.Strings(want)
+		if !reflect.DeepEqual(omitted, want) {
+			t.Errorf("detail=%s omits\n  %v\nwant\n  %v", detail, omitted, want)
+		}
+	}
+
+	// What a list row draws from, said outright rather than left to the sets.
+	lean := read("/v1/sessions?scope=local&detail=list", true)
+	for _, path := range []string{
+		"state.lastTurn.outcome", "state.lastTurn.reason", "state.lastTurn.retryable",
+		"state.usage.input", "state.usage.output", "state.usage.cost",
+		"state.usage.source", "state.usage.asOf", "state.usage.context.tokens",
+	} {
+		if _, ok := lean[path]; !ok {
+			t.Errorf("detail=list lost %s", path)
+		}
+	}
+	if v, ok := lean["state.usage.context.window"]; !ok || v != nil {
+		t.Errorf("detail=list: context.window = %v (present %v), want an explicit null", v, ok)
+	}
+}
+
+func TestLeanList_ARowWithoutUsageGainsNone(t *testing.T) {
+	body := []byte(`{"items":[{"id":"a","state":{"evidence":"e"}},{"id":"b"},{"id":"c","state":{"lastTurn":{"outcome":"failed"},"usage":{"input":12345678901234567890}}}],"complete":true}`)
+	out, err := leanBody(body, DetailList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"complete":true,"items":[{"id":"a","state":{}},{"id":"b"},{"id":"c","state":{"lastTurn":{"outcome":"failed"},"usage":{"input":12345678901234567890}}}]}`
+	if string(out) != want {
+		t.Fatalf("lean body:\n  %s\nwant\n  %s", out, want)
+	}
+}
+
+// The issue's bar: the list view is at most 70% of the full answer.
+func TestLeanList_TheListIsAtMostSeventyPercentOfTheFullBody(t *testing.T) {
+	rig := newListRig(t, 0)
+	rig.d.Replace(withUsage(leanTestFleet(20, "testbox")))
+	full := listGet(t, rig.srv, "?scope=local", nil)
+	lean := listGet(t, rig.srv, "?scope=local&detail=list", nil)
+	if full.code != 200 || lean.code != 200 {
+		t.Fatalf("codes %d / %d", full.code, lean.code)
+	}
+	if len(lean.body)*10 > len(full.body)*7 {
+		t.Fatalf("list body is %d bytes against %d: more than 70%%", len(lean.body), len(full.body))
+	}
+	t.Logf("list %d bytes, full %d", len(lean.body), len(full.body))
 }
 
 // ------------------------------------------------------------- ?machine=

@@ -944,7 +944,7 @@ func handleListSessions(svc *Service) http.HandlerFunc {
 		if resumable {
 			col = col.WithFeed(cursor, epoch)
 		}
-		if detail == DetailSummary {
+		if detail != DetailFull {
 			body, err := encodeList(col, detail)
 			if err != nil {
 				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error()})

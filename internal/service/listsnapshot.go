@@ -465,10 +465,10 @@ func encodeList(col fleet.Collection[fleet.Session], detail listDetail) ([]byte,
 	if err := json.NewEncoder(&buf).Encode(col); err != nil {
 		return nil, err
 	}
-	if detail != DetailSummary {
+	if detail == DetailFull {
 		return buf.Bytes(), nil
 	}
-	lean, err := leanBody(buf.Bytes())
+	lean, err := leanBody(buf.Bytes(), detail)
 	if err != nil {
 		return nil, err
 	}

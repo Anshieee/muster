@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`GET /v1/sessions?detail=list`, a leaner session list** (muster #608): what
+  `detail=summary` leaves out (`evidence` sentences, the `attach` argv) and also
+  `state.usage.lastTurn`; the usage totals and `context` stay. `full` (the
+  default) and `summary` answer as before, and the session read keeps every
+  field. **What to do:** nothing, unless you want the smaller list. A service
+  that predates the value answers `400`, so fall back to `summary` against it.
+
 - **On Linux, session runtimes start in a low-weight systemd slice** (muster #706):
   `muster_sessions.slice`, CPU and IO weight 20, so work inside a session cannot take
   the CPU the service needs to answer. It applies to runtimes started after the

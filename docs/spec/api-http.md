@@ -1184,7 +1184,7 @@ specification repeats none of them.
 ### 3.2 Sessions
 
 ```
-GET /v1/sessions?scope=fleet|local&machine=&status=&agent=&cwdPrefix=&label=key:value&detail=summary|full
+GET /v1/sessions?scope=fleet|local&machine=&status=&agent=&cwdPrefix=&label=key:value&detail=summary|list|full
 → 200 Collection<Session>
 ```
 
@@ -1248,10 +1248,27 @@ session. Every other field of the row, and the envelope, are as in the full
 answer; a `label` keyed `evidence` is the caller's and stays. `detail=full`, or
 no `detail`, is the whole row — the default, so a client that reads `evidence`
 or `attach` from the list is not broken by this existing. The single-session
-read (§3.3) is always the whole record. The two shapes have their own
-validators (below). Any other value is `400 invalid`. A client that needs less
-than this still pays for the rest of a row: `state.usage`, `state.sandbox` and
-the conversation, identity and delivery records are the largest of what stays.
+read (§3.3) is always the whole record.
+
+**`detail=list` leaves out what `summary` does, and `state.usage.lastTurn`**
+(muster #608), the spend figures of the most recent completed turn. The rest of
+`state.usage` stays under the same names — the cumulative figures,
+`credential`, `source`, `asOf` and `context` (with `"window": null` where the
+size is not known) — so it decodes as the same object. `state.lastTurn`, how
+the last turn ended, is another field and stays. An absent `usage.lastTurn` in
+a `list` row therefore says nothing about whether a turn has completed; a
+client that needs that reads the session (§3.3), `summary` or `full`. `list` is
+a value of its own, not a change to `summary`, which promises every other field.
+
+The three shapes have their own validators (below). Any other value is `400
+invalid`, which is also what a service that predates `list` answers to it, so a
+client that talks to mixed versions falls back to `summary` (a service that
+predates both ignores `detail` and answers in full). `detail` shapes this
+listing only, and the service that answers applies it: a peer is not sent it,
+and `/v1/sessions/watch` and `/v1/events` are unaffected. A client that needs
+less than this still pays for the rest of a row: the usage totals,
+`state.sandbox` and the conversation, identity and delivery records are the
+largest of what stays.
 
 **`label=key:value` keeps only sessions carrying that pair** (muster
 #153). Repeatable, and every pair must match; exact on key and value; the split

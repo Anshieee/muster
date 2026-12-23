@@ -20,6 +20,17 @@ import (
 // `attach` out of the list today would silently lose them; the single-session
 // read keeps the whole record either way.
 //
+// # detail=list (muster #608)
+//
+// `list` leaves out what `summary` does and `state.usage.lastTurn` too, so the
+// usage block is a row's totals and context. It is a value of its own because
+// `summary` has shipped promising every other field: a caller that attributes
+// spend to turns reads that block there, and an absent `lastTurn` already means
+// "no turn has completed", so removing it would lose figures silently.
+//
+// The block is dropped by PATH. `state.lastTurn` (how the last turn ended) has
+// the same key and stays, so it must never join leanDropAnywhere.
+//
 // # Why it is applied to the encoded body
 //
 // `evidence` is a plain string in a dozen records, each of which refuses to
@@ -37,8 +48,12 @@ type listDetail string
 const (
 	// DetailFull is every field of every row. The default.
 	DetailFull listDetail = ""
-	// DetailSummary leaves out the prose and the attach argv; see leanDrop.
+	// DetailSummary leaves out the prose and the attach argv; see leanDropItem
+	// and leanDropAnywhere.
 	DetailSummary listDetail = "summary"
+	// DetailList is DetailSummary without the last turn's spend figures
+	// (leanDropLastTurnUsage).
+	DetailList listDetail = "list"
 )
 
 // ParseListDetail reads the `detail` query parameter. An unknown value is an
@@ -50,21 +65,24 @@ func ParseListDetail(raw string) (listDetail, error) {
 		return DetailFull, nil
 	case DetailSummary:
 		return DetailSummary, nil
+	case DetailList:
+		return DetailList, nil
 	}
-	return DetailFull, fmt.Errorf("detail must be 'summary' or 'full'")
+	return DetailFull, fmt.Errorf("detail must be 'summary', 'list' or 'full'")
 }
 
-// leanDropItem names the keys the summary leaves out of each item itself.
+// leanDropItem names the keys a lean shape leaves out of each item itself.
 var leanDropItem = map[string]bool{"attach": true}
 
-// leanDropAnywhere names the keys the summary leaves out wherever they occur
+// leanDropAnywhere names the keys a lean shape leaves out wherever they occur
 // in an item, except inside the caller's own `labels`, whose keys are the
 // caller's and not ours.
 var leanDropAnywhere = map[string]bool{"evidence": true}
 
-// leanBody applies the summary to an encoded Collection[Session]. Everything
-// that is not an item (sources, complete, feed) is passed through byte for byte.
-func leanBody(body []byte) ([]byte, error) {
+// leanBody applies a lean detail level (not DetailFull) to an encoded
+// Collection[Session]. Everything that is not an item (sources, complete, feed)
+// is passed through byte for byte.
+func leanBody(body []byte, detail listDetail) ([]byte, error) {
 	var env map[string]json.RawMessage
 	if err := json.Unmarshal(body, &env); err != nil {
 		return nil, err
@@ -88,6 +106,9 @@ func leanBody(body []byte) ([]byte, error) {
 			delete(m, k)
 		}
 		leanStrip(m)
+		if detail == DetailList {
+			leanDropLastTurnUsage(m)
+		}
 		out, err := marshalNoEscape(m)
 		if err != nil {
 			return nil, err
@@ -100,6 +121,15 @@ func leanBody(body []byte) ([]byte, error) {
 	}
 	env["items"] = out
 	return marshalNoEscape(env)
+}
+
+// leanDropLastTurnUsage removes state.usage.lastTurn from one item. It creates
+// neither object: a row with no usage gains none.
+func leanDropLastTurnUsage(item map[string]any) {
+	state, _ := item["state"].(map[string]any)
+	if usage, ok := state["usage"].(map[string]any); ok {
+		delete(usage, "lastTurn")
+	}
 }
 
 // leanStrip removes leanDropAnywhere keys from every object under v.
