@@ -337,11 +337,14 @@ func TestSessionCredential_EveryOtherRouteIsRefused(t *testing.T) {
 	d := newTattleDriver()
 	_, srv, store, m := sessionCredRig(t, d)
 
-	// The three routes a session credential exists for, by the pattern the mux
-	// registered them under. A session may only list, send, and ask its own name.
+	// The routes a session credential exists for, by the pattern the mux registered
+	// them under. A session may only list, send, ask its own name, and use the MCP
+	// endpoint, whose tools are those same requests (#638). The reply route is not
+	// here: it admits only a session holding the request it names.
 	allowed := map[string]bool{
 		"GET /v1/sessions": true,
 		"GET /v1/whoami":   true,
+		"POST /v1/mcp":     true,
 		"POST /v1/machines/{machine}/sessions/{id}/input": true,
 	}
 	for pattern := range allowed {

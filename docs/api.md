@@ -145,6 +145,8 @@ every configured peer, exactly one hop — peers never recurse.
 | `GET` | `…/{id}/record/media/{ref}` | One image of that record, by the reference an `image` entry carries (the bytes, not JSON) | `record` ⚠️ | yes |
 | `GET` | `…/{id}/composer` | The unsent text in the composer, with the digest `discard` accepts | `read` ⚠️ | yes |
 | `POST` | `…/{id}/input` | Deliver text to the composer | `send` | yes |
+| `POST` | `/v1/machines/{machine}/requests/{request}/input` | Answer a request a session sent, by its id | `send` (a session: only one it received) | yes |
+| `POST` | `/v1/mcp` | The list, send and reply tools for a session, over MCP (loopback only) | a session's own credential | this machine only |
 | `GET` | `/v1/machines/{machine}/input-audit` | Which principal sent which text (by hash) to which session, and when | `read` | this machine only |
 | `POST` | `…/{id}/respond` | Answer a prompt the session is blocked on | `send` | yes |
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
@@ -983,13 +985,15 @@ cannot be read, says more than one person yet names none, names people while
 terminal runtime. Text that reaches the agent without a service-written label by
 any other route is unchanged, and this feature does not close it: a create's
 `prompt` (`deliverInitialPrompt` sends it itself, in every mode), free text through
-`respond`, the second runtime's driver (no composer, and it writes no `[from: …]`
-label either), and anything typed straight into the terminal. A **proven** create
-(muster #743, above) is recorded as the user's own turn and carries `via: "proof"`,
-`person` and `issuer` in the audit, but its delivered `prompt` still gets no
-`[person: …]` line — the line names a proven `input` only. A `[person: …]` line
-is only as strong as the paths it arrives by; `humanRelay: "proof-only"` retires
-the client-vouched routes to a labelled `input`, not the routes above.
+`respond`, the second runtime's driver (no composer: it writes `[from: …]`,
+numbered `[from #<number>: …]` when the message records a request, and still no
+`[person: …]` line), and anything typed straight into the terminal. A **proven**
+create (muster #743, above) is recorded as the user's own turn and carries `via:
+"proof"`, `person` and `issuer` in the audit, but its delivered `prompt` still
+gets no `[person: …]` line — the line names a proven `input` only. A `[person:
+…]` line is only as strong as the paths it arrives by; `humanRelay:
+"proof-only"` retires the client-vouched routes to a labelled `input`, not the
+routes above.
 
 ### `GET /v1/machines/{machine}/input-audit`
 
@@ -1111,6 +1115,10 @@ after the handover still leaves an `error` record; a replay of a spent key adds
 no record (except on the entry machine of a relayed create, see `direction` in
 the read below). The session is
 recorded under the id the caller used; a query uses the same id.
+
+The `sha256` is of the text as the caller sent it. On the `opencode` runtime a
+labelled message's turn begins with its `[from: …]` line (muster #638), so a
+hash of that turn's text no longer matches the record's.
 
 ### `GET /v1/machines/{machine}/sessions/{id}/turns`
 
@@ -2000,6 +2008,18 @@ Returns `200` with a **delivery receipt** — always `200`, even on refusal.
 { "outcome": "queued", "reason": "…", "delivery": { "route": "terminal" } }
 ```
 
+**Answering by number (#638).** A send a session makes with its own credential
+records a request: the message's first line reads `[from #<number>: …]`, and the
+receipt carries `"reply": {"request": "…", "number": 3}`, or `{"reason": "…"}`
+when no reply can come back (the message is delivered all the same). Send
+`"expectsReply": false` for a message that wants no answer. Numbers are counted
+per machine and never given twice. A held message that carries one stays with
+the session it was sent to: it follows a rename, and ends `ended` if that
+session closes, even when a new one takes its name.
+
+The session id in the path is at most 512 bytes; a longer one is `400` and
+nothing is recorded.
+
 **`route`** (optional, #184) chooses the delivery path: `"auto"` (the default —
 omitted and `""` mean the same), `"terminal"`, or — when the machine has enabled
 an optional external delivery module (#185) — that module's name. Anything else
@@ -2091,7 +2111,7 @@ service's.
 | `refused` | The driver actively declined; `reason` says why | Read the reason — this is information, not a fault |
 | `stalled` | The session reads `working` and has drawn nothing for the whole stall bound (`state.stalled`, #391). **Nothing was written.** Not a `refused`: it does not clear by waiting | Do not send again — recover the session (client guide, *A session that stops drawing*) |
 | `ended` | The session's own process exited while the delivery was being confirmed (#411) — typically a `/quit` that worked. `reason` carries the exit status when known; it does not say the text was read. Nothing is kept for the session | **Do not retry** — there is no session to retry on. The structured exit is in `/v1/sessions/closed` |
-| `deferred` | The service **accepted** the text and holds it (#588): the session cannot take it now for a cause that clears by itself, so it is queued under `holdId` and written when the session can. **Nothing was written yet** | **Do not resend.** A repeat while the hold is open gets the same hold. Watch `delivery.released` / `delivery.ended` on the session's events, `GET …/holds` lists yours, `DELETE …/holds/{holdId}` cancels one |
+| `deferred` | The service **accepted** the text and holds it (#588): the session cannot take it now for a cause that clears by itself, so it is queued under `holdId` and written when the session can. **Nothing was written yet** | **Do not resend.** A repeat while the hold is open gets the same hold (a reply is a repeat only of a reply to the same request). Watch `delivery.released` / `delivery.ended` on the session's events, `GET …/holds` lists yours, `DELETE …/holds/{holdId}` cancels one |
 | `unknown` | Sent, outcome unverifiable. On `delivery.route: "terminal"` **the text may be sitting unsent** | On the terminal: the service finishes it itself once the session is idle (#589); a retry with `resumeIfStranded: true` is still accepted. On a **module** receipt: do not — the message may have arrived; see below |
 | `delivered` | Reserved: the receiving runtime confirmed the message. No send on this build produces it (the peer-message route was removed, #600); an older peer's receipt may still carry it | Done |
 
@@ -2106,7 +2126,9 @@ send — is answered with the same `unknown` and writes nothing on either path,
 because sending it again could deliver it twice. **`resumeIfStranded` is a
 terminal operation; it is not the way to retry a lane `unknown`.** Read the
 session's transcript and wait. Different text, or the same text from another
-sender, is a different message and is not held.
+sender, is a different message and is not held. A reply is a repeat only of a
+reply to the same request: the same words answering another request are another
+message.
 
 **An `opencode` send the runtime was handed but did not answer for in time is
 `unknown`, never `unreachable` (#670).** The runtime starts a turn the moment it
@@ -2118,7 +2140,8 @@ message. So the service holds the send itself, outlives your deadline, and
 answers the receipt `unknown` (`delivery.route: "module"`) rather than a 504. A
 repeat of the same text, from the same sender to the same session, joins the
 first send instead of reaching the runtime again — the same rule as any module
-`unknown` above. A runtime the service **could not reach at all**, where
+`unknown` above, and here too a reply is a repeat only of a reply to the same
+request. A runtime the service **could not reach at all**, where
 nothing was written, is still `unreachable` (504, `retryable: true`) here,
 carrying `reason: "runtime-silent"`; that caller's remedy really is to send
 again.
@@ -2194,6 +2217,28 @@ of acting.
 
 > A `POST` to `/input` is not the same thing as an instruction delivered. If you
 > write one client rule from this document, make it: read the outcome.
+
+### `POST /v1/machines/{machine}/requests/{request}/input` — reply (#638)
+
+`{"text": "…"}`, with the same delivery receipt as a send. `{machine}` is the
+machine the request came from, `{request}` its id. The text reaches the session
+that sent the request, even if it has been renamed; `404` `sender-closed` if it
+has closed, `404` `no-such-request` if this caller has no such request. A session
+credential may only answer a request it received.
+
+### `POST /v1/mcp` — tools for a session (#638)
+
+The Model Context Protocol over streamable HTTP, on loopback only, authenticated
+by a session's own credential. Tools: `list_sessions()`,
+`send_message(session, text, machine?, expectsReply?)`, `reply(number, text)`.
+An agent answers by number with `reply`; it needs no address. Only a message's
+first line carries the service's number. The full contract, and what each tool
+call is served as, is in [the specification](spec/api-http.md), §3.4.
+
+To connect a client, give it the URL `http://127.0.0.1:<port>/v1/mcp` with the
+header `Authorization: Bearer <token>`, the token read from the file named by
+`MUSTER_SESSION_TOKEN_FILE`. It needs `sessionCredentials` on (see
+[install.md](install.md)).
 
 ### `POST …/{id}/respond` — answer a blocked session
 

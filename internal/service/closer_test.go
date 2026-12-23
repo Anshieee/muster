@@ -218,7 +218,7 @@ func TestCloser_Vetoes(t *testing.T) {
 			return idleAt(t0)
 		}},
 		{"deferred input held by the service", func(r *closerRig, id string, t0 time.Time) fleet.SessionState {
-			r.svc.holds.add(holdRecord{ID: "hold_1", Session: id, Text: "later", CreatedAt: t0, ExpiresAt: t0.Add(time.Hour)})
+			r.svc.holds.add(holdRecord{ID: "hold_1", Session: id, Text: "later", CreatedAt: t0, ExpiresAt: t0.Add(time.Hour)}, t0)
 			return idleAt(t0)
 		}},
 		{"pending prompt", func(r *closerRig, id string, t0 time.Time) fleet.SessionState {
@@ -619,7 +619,7 @@ func TestCloser_LeaseFallbackKeepsTheOtherVetoes(t *testing.T) {
 	id := r.session(map[string]string{fleet.LabelDone: doneLabel(t0), fleet.LabelIdleClose: "60"})
 	typed := t0.Add(16 * time.Minute)
 	r.drv.set(id, idleAt(typed))
-	r.svc.holds.add(holdRecord{ID: "hold_1", Session: id, Text: "later", CreatedAt: t0, ExpiresAt: t0.Add(24 * time.Hour)})
+	r.svc.holds.add(holdRecord{ID: "hold_1", Session: id, Text: "later", CreatedAt: t0, ExpiresAt: t0.Add(24 * time.Hour)}, t0)
 	r.at(typed.Add(10 * time.Hour))
 	r.pass()
 	if got := r.drv.closedIDs(); len(got) != 0 {
