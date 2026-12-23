@@ -70,32 +70,6 @@ func TestIdempotencyKeysSurviveARestart(t *testing.T) {
 	}
 }
 
-// muster #743: a completed key keeps the hash of the prompt it was first given,
-// across a restart, and a replay reports it. The audit completes a record on a
-// replay only when the two agree.
-func TestCompletedKeyReplayReportsTheFirstPromptHash(t *testing.T) {
-	dir := t.TempDir()
-	f := twoSessions()
-
-	first := stateDriver(t, f, dir)
-	spec := fleet.SessionSpec{Cwd: "/work/new", Name: "gamma", Prompt: "do it"}
-	if _, err := first.Create(context.Background(), testCaller, "key-h", spec); err != nil {
-		t.Fatal(err)
-	}
-	f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: "/work/new",
-		pid: 900, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
-
-	second := stateDriver(t, f, dir)
-	spec.Prompt = "something else"
-	again, err := second.Create(context.Background(), testCaller, "key-h", spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !again.Replayed || again.ReplayedPromptHash != textHash("do it") {
-		t.Errorf("replayed %v, hash %q, want true and the first prompt's", again.Replayed, again.ReplayedPromptHash)
-	}
-}
-
 // Intent is recorded before the session starts, so an interrupted create is
 // recoverable. Here the record survives but the session does exist: the retry
 // must adopt it rather than start another.

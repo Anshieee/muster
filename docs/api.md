@@ -1005,13 +1005,21 @@ request's `Idempotency-Key`, not a session. A create's record is written before
 its prompt is handed to the driver and completed with the new session's id once
 the driver answers, so a create that fails after the handover still leaves an
 `error` record — the same two-phase rule an `input` follows. An
-`Idempotency-Key` replay hands nothing over, so it leaves no second record. It can
-change one that is there: an exact retry (same text, same proof header) of a
-create that failed gives that record the session and the outcome the replay
-reports. It takes the first use's decision on the proof instead of spending it
-again, and only until that create is delivered. A different proof is judged, and
-spent if valid, whether or not the call turns out to be a replay. Neither happens after a restart
-of the service.
+`Idempotency-Key` replay hands nothing over: it leaves no record of its own and
+never completes or changes an earlier one. So a create that failed or timed out
+after it may have delivered keeps its record — the text's hash, its own judged
+proof, outcome `error` or `unknown`, **no session id** — even when a retry later
+returns the session it made. A replay says which session the key has, not which
+call's text reached it, and a missing session id is better than a session wrongly
+recorded as proven. A query by `session` does not find such a record; query by
+the text's `sha256`.
+
+A proof is judged before the driver answers, so a valid one is spent even when
+the call turns out to be a replay. The exception to "a spent proof is refused" is
+a person's own retry: a create with the same text and the same proof header as
+the key's first, which itself delivers, takes the first create's decision. Not
+after the key has been seen to have a session, not after a restart of the
+service, and not once the header has expired.
 
 - **`person`** (#349) is the human the caller said it acted for, `<id>@<issuer>`,
   recorded only when the claim was honoured (see *Acting person*). Read it with
@@ -1473,10 +1481,10 @@ fails after the handover still leaves an `error` record. A proof for `input` is
 refused on a create and the
 reverse — the two verbs never stand in for each other. Across a relay the header
 is forwarded unchanged and the machine that will own the session judges it. An
-`Idempotency-Key` replay leaves no second record. A proof is judged before the
-driver is asked, so a replay does not undo that: an exact retry with the same
-header spends nothing new, while a different valid proof sent with a replay is
-spent. One
+`Idempotency-Key` replay leaves no record and changes none. A proof is judged
+before the driver is asked, so a replay does not undo that: an exact retry with
+the same header spends nothing new, while a different valid proof sent with a
+replay is spent. One
 limit: a relayed create does **not** carry the `Fleet-Human-Relay` assertion, so a
 caller whose turn is human only by its own `human-relay` grant — not by a signed
 proof — is recorded labelled on the owning machine. A signed proof is the only

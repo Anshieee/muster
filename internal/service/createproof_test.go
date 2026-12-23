@@ -109,7 +109,6 @@ type replayCreateDriver struct {
 	stub.Driver
 	mu        sync.Mutex
 	byKey     map[string]fleet.Session
-	hashByKey map[string]string
 	delivered []replayedDelivery
 	created   []string
 	calls     int
@@ -132,7 +131,6 @@ type replayedDelivery struct {
 func newReplayCreateDriver() *replayCreateDriver {
 	return &replayCreateDriver{
 		byKey:             map[string]fleet.Session{},
-		hashByKey:         map[string]string{},
 		failAfterDelivery: map[string]bool{},
 		failOnce:          map[string]bool{},
 		forget:            map[string]bool{},
@@ -147,7 +145,6 @@ func (d *replayCreateDriver) Create(_ context.Context, _ fleet.Request, key stri
 	if d.forget[key] {
 		delete(d.forget, key)
 		delete(d.byKey, key)
-		delete(d.hashByKey, key)
 	}
 	// failOnce fails THIS create before it can store or replay the key, so a
 	// later retry gets no replay (the failure 4b covers: a failed retry of a
@@ -178,7 +175,6 @@ func (d *replayCreateDriver) Create(_ context.Context, _ fleet.Request, key stri
 			}
 		}
 		sess.Replayed = true
-		sess.ReplayedPromptHash = d.hashByKey[key]
 		return sess, nil
 	}
 	d.n++
@@ -191,7 +187,6 @@ func (d *replayCreateDriver) Create(_ context.Context, _ fleet.Request, key stri
 	if spec.Prompt != "" {
 		d.delivered = append(d.delivered, replayedDelivery{key: key, session: id, text: spec.Prompt})
 		sess.PromptDelivery = fleet.PromptPending(fleet.WaitingStarting, "the composer has not painted yet")
-		d.hashByKey[key] = textSHA256(spec.Prompt)
 	}
 	d.created = append(d.created, id)
 	// The key is stored BEFORE any error: a create that fails after delivery is
@@ -618,12 +613,10 @@ func TestCreateProof_ACreateThatFailsAfterDeliveryLeavesARecord(t *testing.T) {
 	}
 }
 
-// Finding 3. The first create spends the proof and then fails after delivery;
-// its record is valid and says what happened. The retry carries the SAME
-// single-use proof: it takes the first use's decision rather than the verifier's
-// "replayed", which would record a person's own turn as refused. The retry's
-// answer completes the key's record, and the retry's own is dropped.
-func TestCreateProof_ARetryReusesTheStoredDecisionAndSpendsNoSecondProof(t *testing.T) {
+// A create that failed after it may have delivered keeps its own record: its own
+// judged proof, outcome "error", no session id. An exact retry that replays the
+// session hands nothing over, so it neither completes that record nor adds one.
+func TestCreateProof_AReplayLeavesTheFailedCreatesRecordAsItWas(t *testing.T) {
 	iss := newProofIssuer(t)
 	d := newReplayCreateDriver()
 	d.failAfterDelivery["key-r"] = true
@@ -636,7 +629,7 @@ func TestCreateProof_ARetryReusesTheStoredDecisionAndSpendsNoSecondProof(t *test
 	if status != http.StatusBadRequest {
 		t.Fatalf("first create status = %d, want 400: %s", status, raw)
 	}
-	status, retried, raw := postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(prompt))
+	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", key, proofHeader(proof), createPromptBody(prompt))
 	mustCreated(t, status, raw)
 
 	_, page := getAudit(t, srv, "owner", "auditor-token", "sha256="+textSHA256(prompt))
@@ -644,14 +637,11 @@ func TestCreateProof_ARetryReusesTheStoredDecisionAndSpendsNoSecondProof(t *test
 		t.Fatalf("records = %+v, want exactly one", page.Records)
 	}
 	r := page.Records[0]
-	if r.ProofRefused != "" {
-		t.Errorf("the reused proof was judged again and refused: %+v", r)
+	if !r.HumanRelay || r.Via != inputViaProof || r.Person != "boss" || r.ProofRefused != "" {
+		t.Errorf("record = %+v, want the first call's own judged proof", r)
 	}
-	if !r.HumanRelay || r.Via != inputViaProof || r.Person != "boss" {
-		t.Errorf("record = %+v, want the stored valid decision", r)
-	}
-	if r.Session != retried.ID || r.Outcome != inputOutcomePending {
-		t.Errorf("record = %+v, want the retry's answer to complete it", r)
+	if r.Session != "" || r.Outcome != inputOutcomeError {
+		t.Errorf("record = %+v, want outcome error and no session", r)
 	}
 }
 
@@ -1147,38 +1137,6 @@ func TestCreateProof_APromptThatReplaysANoPromptSessionIsNotDelivered(t *testing
 	}
 }
 
-// Finding 4a. A slow first create pre-writes the key's record; a retry settles
-// it (the driver delivered a session); the slow first create then fails. The
-// error must not blank the settled session id.
-func TestCreateAudit_AnErrorDoesNotBlankASettledRecord(t *testing.T) {
-	st := newInputAuditStore()
-	at := time.Now()
-	hash := textSHA256("the text")
-	base := InputRecord{Machine: "owner", SHA256: hash, Bytes: len("the text"), Outcome: inputOutcomePending}
-	noProof := func() proofDecision { return proofDecision{} }
-
-	c1 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	c2 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	if c1.id != c1.keyID || c2.id == c2.keyID {
-		t.Fatalf("claims = %+v, %+v, want the key's record for the first and its own for the retry", c1, c2)
-	}
-	// The retry's driver delivered a session and settled the record.
-	st.settleCreate(c2, "s1", inputOutcomePending, hash, true)
-	// The slow first create finally errors.
-	st.settleCreate(c1, "", inputOutcomeError, "", false)
-
-	r := st.byID[c1.keyID]
-	if r == nil {
-		t.Fatal("the record vanished")
-	}
-	if r.Session != "s1" {
-		t.Errorf("the late error changed the session id to %q, want s1: %+v", r.Session, r)
-	}
-	if r.Outcome != inputOutcomePending {
-		t.Errorf("outcome = %q, want %q: an error must not overwrite a settled record", r.Outcome, inputOutcomePending)
-	}
-}
-
 // Finding 4b. A key that already produced a session, now ended: the retry is
 // refused with 409 and hands nothing over, so it adds no row — the earlier
 // record stands.
@@ -1559,9 +1517,9 @@ func TestCreateProof_TextHandedOverOnAReusedKeyKeepsItsRecord(t *testing.T) {
 	}
 }
 
-// The session check of an exact repeat: once a replay has given the key's record
-// its session, that record's decision is never taken again.
-func TestCreateProof_ASettledRecordLendsItsDecisionToNoLaterCreate(t *testing.T) {
+// Once a replay has shown that the key has a session, the key's first decision
+// is taken no more.
+func TestCreateProof_NothingIsLentAfterAReplayShowedASession(t *testing.T) {
 	iss := newProofIssuer(t)
 	d := newReplayCreateDriver()
 	d.failAfterDelivery["key-sc"] = true
@@ -1589,29 +1547,24 @@ func TestCreateProof_ASettledRecordLendsItsDecisionToNoLaterCreate(t *testing.T)
 	}
 }
 
-// The header check of an exact repeat: after a create with another header (here
-// none) has gone to the driver, the key's proven record can no longer be given a
-// session, which may be the one that other create made.
-func TestCreateProof_AReplayAfterAnotherCreateDoesNotCompleteTheProvenRecord(t *testing.T) {
+// The sequence that made a replay stop completing records. Two proofless creates
+// overlap, so one unproven session exists; a proven create for the key then
+// errors in the driver, and its exact retry replays that session. The errored
+// create delivered nothing to it, and its record must not name it.
+func TestCreateProof_AReplayNeverRecordsAnotherCallsSessionAsProven(t *testing.T) {
 	iss := newProofIssuer(t)
 	d := newReplayCreateDriver()
-	d.failOnce["key-hc"] = true
 	srv := createProofServerUsing(t, iss, d)
-	prompt := "who delivered it"
-	proof := iss.mint(t, proofFor{aud: "owner", target: "key-hc", verb: "create", text: prompt, id: "hc-1"})
+	prompt := "agent text"
+	overlapCreates(t, srv, d, "key-hc", prompt, nil)
 
-	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-hc", proofHeader(proof), createPromptBody(prompt))
+	proof := proofHeader(iss.mint(t, proofFor{aud: "owner", target: "key-hc", verb: "create", text: prompt, id: "hc-1"}))
+	d.failOnce["key-hc"] = true
+	status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-hc", proof, createPromptBody(prompt))
 	if status != http.StatusBadRequest {
-		t.Fatalf("first create status = %d, want 400: %s", status, raw)
+		t.Fatalf("the failing create status = %d, want 400: %s", status, raw)
 	}
-	d.failAfterDelivery["key-hc"] = true
-	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", "key-hc", nil, createPromptBody(prompt))
-	if status != http.StatusBadRequest {
-		t.Fatalf("proofless create status = %d, want 400: %s", status, raw)
-	}
-	// The proven create again, header and all: it replays the session the
-	// proofless create made.
-	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", "key-hc", proofHeader(proof), createPromptBody(prompt))
+	status, _, raw = postCreateProof(t, srv, "owner", "creator-token", "key-hc", proof, createPromptBody(prompt))
 	mustCreated(t, status, raw)
 
 	for _, r := range recordsForPrompt(t, srv, "owner", "auditor-token", prompt) {
@@ -1635,28 +1588,9 @@ func TestCreateAudit_AnotherTextNeverTakesTheStoredDecision(t *testing.T) {
 	c := st.claimCreate("owner", "k", textSHA256("b"), "h", at, base("b"), func() proofDecision {
 		return proofDecision{Refused: humanproof.CodeReplayed}
 	})
+	st.settleCreate(c, "s1", inputOutcomePending, false)
 	if r := st.byID[c.id]; r.Via != "" || r.ProofRefused != humanproof.CodeReplayed {
 		t.Errorf("record = %+v, want its own refusal", r)
-	}
-}
-
-// The session check on a replay: a second replay that answers another session
-// does not move the record.
-func TestCreateAudit_AReplayNeverMovesARecordToAnotherSession(t *testing.T) {
-	st := newInputAuditStore()
-	at := time.Now()
-	hash := textSHA256("the text")
-	base := InputRecord{Machine: "owner", SHA256: hash}
-	noProof := func() proofDecision { return proofDecision{} }
-
-	c1 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	st.settleCreate(c1, "", inputOutcomeError, "", false)
-	c2 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	c3 := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	st.settleCreate(c2, "s1", inputOutcomePending, hash, true)
-	st.settleCreate(c3, "s2", inputOutcomePending, hash, true)
-	if r := st.byID[c1.keyID]; r.Session != "s1" {
-		t.Errorf("record = %+v, want session s1", r)
 	}
 }
 
@@ -1774,38 +1708,26 @@ func TestCreateProof_AReplayAfterTheRecordWasPrunedProvesNothing(t *testing.T) {
 	}
 }
 
-// A replay gave the slow first claim's record a session before that claim's own
-// create turned out to have started another one. That delivery gets a record of
-// its own.
-func TestCreateAudit_ADeliveryWhoseRecordWasTakenGetsItsOwn(t *testing.T) {
-	st := newInputAuditStore()
-	at, hash := time.Now(), textSHA256("t")
-	base := InputRecord{Machine: "owner", SHA256: hash}
-	noProof := func() proofDecision { return proofDecision{} }
-
-	a := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	b := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	c := st.claimCreate("owner", "k", hash, "", at, base, noProof)
-	st.settleCreate(c, "s1", inputOutcomePending, hash, true)
-	st.settleCreate(b, "s1", inputOutcomePending, "", false)
-	st.settleCreate(a, "s2", inputOutcomePending, "", false)
-
-	seen := map[string]int{}
-	for _, r := range st.recs {
-		seen[r.Session]++
-	}
-	if seen["s2"] != 1 || st.byID[a.keyID].Session != "s1" {
-		t.Errorf("records per session = %v, want one for s2 and the key's record still on s1", seen)
-	}
+// syncRecorder notes, per line written to the log, whether a sync followed it.
+type syncRecorder struct {
+	auditLogFile
+	synced []bool
 }
 
-// A replay writes no session onto its own claim, not even for the moment before
-// that record is dropped: if the log cannot be rewritten, the line that stays
-// behind must not name a session this call never delivered to.
-func TestCreateAudit_AReplayedOwnClaimIsNeverGivenTheSessionOnDisk(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root writes to a read-only directory")
+func (f *syncRecorder) Write(p []byte) (int, error) {
+	f.synced = append(f.synced, false)
+	return f.auditLogFile.Write(p)
+}
+
+func (f *syncRecorder) Sync() error {
+	if n := len(f.synced); n > 0 {
+		f.synced[n-1] = true
 	}
+	return f.auditLogFile.Sync()
+}
+
+func durableAuditStore(t *testing.T) (*inputAuditStore, string) {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := state.Open(dir)
 	if err != nil {
@@ -1815,23 +1737,109 @@ func TestCreateAudit_AReplayedOwnClaimIsNeverGivenTheSessionOnDisk(t *testing.T)
 	if err := a.load(st); err != nil {
 		t.Fatal(err)
 	}
-	defer a.close()
-	hash := textSHA256("t")
-	c := a.claimCreate("owner", "k", hash, "h", time.Now(), InputRecord{Machine: "owner", SHA256: hash},
-		func() proofDecision { return proofDecision{Valid: true} })
+	t.Cleanup(func() { _ = a.close() })
+	return a, dir
+}
 
-	// Appends still reach the open file; the rewrite cannot make its new one.
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
+// The pending line is synced before the claim returns: a line only in the page
+// cache is not a record of a delivery that has already happened.
+func TestCreateAudit_ThePendingLineIsSynced(t *testing.T) {
+	a, _ := durableAuditStore(t)
+	rec := &syncRecorder{auditLogFile: a.f}
+	a.f = rec
+	a.claimCreate("owner", "k", textSHA256("t"), "", time.Now(), InputRecord{Machine: "owner", SHA256: textSHA256("t")},
+		func() proofDecision { return proofDecision{} })
+	if len(rec.synced) != 1 || !rec.synced[0] {
+		t.Errorf("lines synced = %v, want the one pending line, synced", rec.synced)
 	}
-	defer os.Chmod(dir, 0o700)
-	a.settleCreate(c, "s1", inputOutcomePending, hash, true)
+}
 
-	recs := loggedRecords(t, dir)
-	if len(recs) != 1 {
-		t.Fatalf("on-disk records = %+v, want the pending line the rewrite could not drop", recs)
+// Dropping a replayed create's record takes its line out of the log, so a
+// restart does not read it back.
+func TestCreateAudit_ADroppedRecordLeavesTheLog(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	c := a.claimCreate("owner", "k", textSHA256("t"), "", time.Now(), InputRecord{Machine: "owner", SHA256: textSHA256("t")},
+		func() proofDecision { return proofDecision{} })
+	a.settleCreate(c, "s1", inputOutcomePending, true)
+	if recs := loggedRecords(t, dir); len(recs) != 0 {
+		t.Errorf("on-disk records = %+v, want none", recs)
 	}
-	if recs[0].Session != "" {
-		t.Errorf("on-disk record = %+v, want no session", recs[0])
+}
+
+// The header check: a spent header that is not the key's first create's takes
+// nothing of that create's decision.
+func TestCreateProof_AnotherSpentHeaderTakesNoDecision(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "two proofs"
+	mk := func(id string) map[string]string {
+		return proofHeader(iss.mint(t, proofFor{aud: "owner", target: "key-2h", verb: "create", text: prompt, id: id}))
+	}
+	first, second := mk("2h-1"), mk("2h-2")
+	for _, h := range []map[string]string{first, second} {
+		d.failOnce["key-2h"] = true
+		status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-2h", h, createPromptBody(prompt))
+		if status != http.StatusBadRequest {
+			t.Fatalf("create status = %d, want 400: %s", status, raw)
+		}
+	}
+	status, sess, raw := postCreateProof(t, srv, "owner", "creator-token", "key-2h", second, createPromptBody(prompt))
+	mustCreated(t, status, raw)
+	for _, r := range recordsForPrompt(t, srv, "owner", "auditor-token", prompt) {
+		if r.Session == sess.ID && (r.Via != "" || r.ProofRefused != humanproof.CodeReplayed) {
+			t.Errorf("record = %+v, want the spent header refused", r)
+		}
+	}
+}
+
+// A retry that does not deliver is lent nothing: its record reads as the
+// verifier judged it.
+func TestCreateProof_ARetryThatDoesNotDeliverIsLentNothing(t *testing.T) {
+	iss := newProofIssuer(t)
+	d := newReplayCreateDriver()
+	srv := createProofServerUsing(t, iss, d)
+	prompt := "failed twice"
+	proof := proofHeader(iss.mint(t, proofFor{aud: "owner", target: "key-ft", verb: "create", text: prompt, id: "ft-1"}))
+	for range 2 {
+		d.failOnce["key-ft"] = true
+		status, _, raw := postCreateProof(t, srv, "owner", "creator-token", "key-ft", proof, createPromptBody(prompt))
+		if status != http.StatusBadRequest {
+			t.Fatalf("create status = %d, want 400: %s", status, raw)
+		}
+	}
+	var proven, refused int
+	for _, r := range recordsForPrompt(t, srv, "owner", "auditor-token", prompt) {
+		switch {
+		case r.Via == inputViaProof:
+			proven++
+		case r.ProofRefused == humanproof.CodeReplayed:
+			refused++
+		}
+	}
+	if proven != 1 || refused != 1 {
+		t.Errorf("proven %d, refused %d, want 1 and 1", proven, refused)
+	}
+}
+
+// Two exact retries in flight at once: the first to deliver takes the decision,
+// and the other, though it delivers too, is lent nothing.
+func TestCreateAudit_OneDecisionIsLentOnce(t *testing.T) {
+	st := newInputAuditStore()
+	at, hash := time.Now(), textSHA256("t")
+	base := InputRecord{Machine: "owner", SHA256: hash}
+	valid := func() proofDecision { return proofDecision{Valid: true} }
+	spent := func() proofDecision { return proofDecision{Refused: humanproof.CodeReplayed} }
+
+	st.settleCreate(st.claimCreate("owner", "k", hash, "h", at, base, valid), "", inputOutcomeError, false)
+	a := st.claimCreate("owner", "k", hash, "h", at, base, spent)
+	b := st.claimCreate("owner", "k", hash, "h", at, base, spent)
+	st.settleCreate(a, "s1", inputOutcomePending, false)
+	st.settleCreate(b, "s2", inputOutcomePending, false)
+	if r := st.byID[a.id]; r.Via != inputViaProof {
+		t.Errorf("first delivery = %+v, want the lent decision", r)
+	}
+	if r := st.byID[b.id]; r.Via != "" || r.ProofRefused != humanproof.CodeReplayed {
+		t.Errorf("second delivery = %+v, want its own refusal", r)
 	}
 }

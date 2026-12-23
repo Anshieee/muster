@@ -63,11 +63,18 @@ record of that finding.
    is dropped only when the driver says it replayed the key and handed nothing
    over. A create's proof is judged with `verb: "create"` and targets the
    `Idempotency-Key`, before the driver answers, so a valid proof sent with what
-   turns out to be a replay is spent. Only an exact retry of the key's first create, while none
-   of its attempts is seen to deliver, may take that first decision in place of
-   "this proof's id is spent", and only such a retry, when replayed, completes
-   the first record with the session it did not learn. Both rest on memory the
-   service does not keep across a restart. A relayed create is recorded on the
+   turns out to be a replay is spent. A
+   replay never completes or changes a record: it only drops its own. So a create
+   that failed or timed out after possible delivery keeps its record, with its
+   text hash and its own judged proof, outcome `error` or `unknown`, and no
+   session id, also when a retry later replays the session. That is all the
+   service knows: a replay names the key's session, not the call whose text
+   reached it, and completing an earlier record from it recorded sessions as
+   proven that a proofless create had delivered. A false `proof` for a session is
+   worse than a missing session id. Only an exact retry of the key's first create
+   (same text and header) that itself delivers, while the key has not been seen
+   to have a session, may take that first decision in place of "this proof's id
+   is spent"; it rests on memory the service does not keep across a restart. A relayed create is recorded on the
    owning machine, and on the entry machine only once, on success: a relayed
    create the peer refused, and a key whose memory has lapsed on the peer, leave
    no entry-machine record — the limit of "both ends" on this path. The create

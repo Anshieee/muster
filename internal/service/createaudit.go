@@ -20,9 +20,9 @@ import (
 //
 // # The rule
 //
-// A record may say "proof" only if THIS call's own proof was judged for the text
-// the driver says that session received. Once a record has a session id, that id
-// never changes. Text that was handed over has a record.
+// A record may say "proof" only if the proof was judged for the text its own
+// call handed to the driver. Once a record has a session id, that id never
+// changes. Text that was handed over has a record.
 //
 // # One path for every create
 //
@@ -31,31 +31,36 @@ import (
 // delivery accounted for. The first create for a key takes the key's id
 // (createRecordID); any later one takes a fresh id.
 //
-// The settle, after the driver answers:
+// The settle, after the driver answers, touches this call's record and no other.
+// A replay handed nothing over, so the record is dropped; anything else gets the
+// outcome, and the session if one was made.
 //
-//   - not a replay: this call's record gets the outcome, and the session if one
-//     was made;
-//   - a replay: nothing was handed over, so this call's record is dropped. The
-//     one thing a replay can still do is give the key's record, if an earlier
-//     call wrote it, the session that call did not learn.
+// So a create that failed or timed out after it may have delivered keeps a
+// record with no session id, even when a retry later replays the session it
+// made. A replay says which session the key has, not which call's text reached
+// it: completing an earlier record from it has recorded sessions as proven that
+// a create without a proof delivered. A missing session id is the better error.
 //
-// # The open create
+// # A person's own retry
 //
-// That last step, and reusing a spent proof, are both only for an exact repeat
-// of the key's first create. openCreate holds that create's header hash for as
-// long as the key has seen nothing but exact repeats of it and none has been
-// seen to deliver. It is kept in memory only: after a restart neither happens.
-//
-// A repeat also needs the key's record to hold the same text and no session. Its
-// proof is judged like any other; only when the verifier answers that the id is
-// already spent does the repeat take the decision that first use produced, so an
-// expired header stays expired.
+// A create that failed before delivering has spent its proof, so the verifier
+// answers its exact retry "replayed". The retry takes the key's first decision
+// in place of that answer, and only when all of this holds: it carries the same
+// proof header and text, the key has not been seen to have a session since the
+// first create (openCreate, in memory, so never across a restart), and the retry
+// itself delivers. It cannot lend a proof: nobody without the exact header gets
+// the decision, a call that hands nothing over keeps none of it, and an expired
+// header is answered "expired", not "replayed". Until the driver answers, the
+// record reads as the verifier judged it.
 
 // createClaim is what claimCreate wrote for a create, before the driver was
 // asked to do anything.
 type createClaim struct {
 	id    string // this call's own pending record
 	keyID string // createRecordID(machine, key)
+	// first is set for an exact repeat whose proof was answered "replayed": what
+	// its record becomes if the call turns out to deliver.
+	first *InputRecord
 }
 
 // createRecord assembles a create's record from the facts this machine knows,
@@ -92,82 +97,57 @@ func (a *inputAuditStore) claimCreate(machine fleet.MachineId, key, hash, header
 	if at.IsZero() {
 		at = now
 	}
-	keyID := createRecordID(machine, key)
-	prev, known := a.byID[keyID]
-	header, open := a.openCreate[keyID]
-	repeat := open && header == headerHash && prev.SHA256 == hash && prev.Session == ""
+	c := createClaim{keyID: createRecordID(machine, key)}
+	c.id = c.keyID
+	prev, known := a.byID[c.keyID]
+	if known {
+		c.id = a.nextIDLocked()
+	}
+	stamp := func(d proofDecision) InputRecord {
+		rec := createRecord(base, d)
+		rec.ID, rec.At, rec.Outcome = c.id, at.UTC(), inputOutcomePending
+		return rec
+	}
 
 	d := judge()
-	if repeat && d.Refused == humanproof.CodeReplayed {
-		d = decisionFromRecord(*prev)
+	header, open := a.openCreate[c.keyID]
+	if open && header == headerHash && prev.SHA256 == hash && d.Refused == humanproof.CodeReplayed {
+		first := stamp(decisionFromRecord(*prev))
+		c.first = &first
 	}
-	rec := createRecord(base, d)
-	rec.ID = keyID
-	if known {
-		rec.ID = a.nextIDLocked()
+	if !known {
+		a.openCreate[c.keyID] = headerHash
 	}
-	rec.At = at.UTC()
-	rec.Outcome = inputOutcomePending
-
-	switch {
-	case !known:
-		a.openCreate[keyID] = headerHash
-	case !repeat:
-		delete(a.openCreate, keyID)
-	}
+	rec := stamp(d)
 	a.adoptLocked(rec)
 	a.appendLocked(rec, true, now)
 	a.pruneLocked(now)
-	return createClaim{id: rec.ID, keyID: keyID}
+	return c
 }
 
 // settleCreate finishes a claim once the driver has answered. replayed means the
-// driver handed nothing over; replayedPromptHash is then the text the session it
-// answered with was first given (empty when that create carried no prompt).
-func (a *inputAuditStore) settleCreate(c createClaim, session, outcome, replayedPromptHash string, replayed bool) {
+// driver handed nothing over.
+func (a *inputAuditStore) settleCreate(c createClaim, session, outcome string, replayed bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := a.now()
-	if !replayed {
-		if r, ok := a.byID[c.id]; ok && r.Session != "" && r.Session != session {
-			// A replay gave this call's record another session while this call
-			// was still in the driver. What this call did gets its own record.
-			own := *r
-			own.ID, own.Session, own.Outcome = a.nextIDLocked(), session, outcome
-			a.adoptLocked(own)
-			a.appendLocked(own, true, now)
-			a.pruneLocked(now)
-		} else {
-			a.completeLocked(c.id, session, outcome, now)
-		}
-		if session != "" {
-			// Delivered: the open create's header proves nothing further.
-			delete(a.openCreate, c.keyID)
-		}
+	_, open := a.openCreate[c.keyID]
+	if replayed || session != "" {
+		// The key has a session now: its first decision is taken no more.
+		delete(a.openCreate, c.keyID)
+	}
+	if replayed {
+		a.forgetLocked(c.id)
 		return
 	}
-	// Only an earlier claim's record: a call whose own claim is the key's record
-	// delivered nothing, so it has nothing to complete.
-	if _, open := a.openCreate[c.keyID]; open && c.id != c.keyID && a.byID[c.keyID].SHA256 == replayedPromptHash {
-		a.completeLocked(c.keyID, session, outcome, now)
-	}
-	a.forgetLocked(c.id)
-}
-
-// completeLocked writes the final phase of a pending record, if it still exists
-// (it may have been pruned or capped while the create was in flight). Once a
-// record has a session id, that id never changes: a later, slower settle that
-// names a different session (or none) must not blank or replace it.
-func (a *inputAuditStore) completeLocked(id, session, outcome string, now time.Time) {
-	r, ok := a.byID[id]
+	r, ok := a.byID[c.id]
 	if !ok {
-		return
+		return // pruned or capped while in flight; nothing to complete
 	}
-	if r.Session != "" && session != r.Session {
-		return
+	if c.first != nil && open && session != "" {
+		*r = *c.first
 	}
 	r.Session, r.Outcome = session, outcome
-	a.appendLocked(*r, false, now)
+	a.appendLocked(*r, false, a.now())
 }
 
 // nextIDLocked mints a fresh record id, the same shape begin() uses for an

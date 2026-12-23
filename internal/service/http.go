@@ -1759,9 +1759,8 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				Direction:  svc.directionOf(r, machine),
 			}.withActing(actingOf(r))
 			if machine == svc.Self() {
-				// The proof header this call carries, hashed, is remembered
-				// with the record so an exact retry reuses the decision instead
-				// of spending the single-use proof again (muster #743).
+				// The proof header this call carries, hashed, is what tells an
+				// exact retry of the key's first create apart (createaudit.go).
 				headerHash := ""
 				if h := r.Header.Get(humanProofHeader); h != "" {
 					headerHash = textSHA256(h)
@@ -1802,7 +1801,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				// over; any other failure may have.
 				var fe *fleet.Error
 				ended := errors.As(err, &fe) && fe.Reason == fleet.ReasonReplayOfEndedSession
-				svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, "", ended)
+				svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, ended)
 			}
 			writeDriverError(w, machine, deadline, err)
 			return
@@ -1859,17 +1858,13 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				svc.publishLabels(svc.Self(), sess)
 			}
 		}
-		// muster #743: settle what the claim reserved, with the session the
-		// driver actually made, the outcome its delivery reported, and — on a
-		// replay — the text the answered session was first given, so this call's
-		// prompt is recorded only for the session that received it. The driver's
-		// own "was this a replay" bit decides whether the pending record is
-		// completed or dropped, so a retry that handed nothing over records
-		// nothing. A relayed create writes here that it forwarded the call; the
-		// machine that OWNS the session records there what it concluded about the
-		// proof (as with an input, both machines write their own log).
+		// muster #743: settle what the claim reserved with what the driver did. A
+		// replay handed nothing over, so its pending record is dropped. A relayed
+		// create writes here that it forwarded the call; the machine that OWNS the
+		// session records there what it concluded about the proof (as with an
+		// input, both machines write their own log).
 		if haveClaim {
-			svc.inputAudit.settleCreate(ownClaim, sess.ID, createPromptOutcome(sess), sess.ReplayedPromptHash, sess.Replayed)
+			svc.inputAudit.settleCreate(ownClaim, sess.ID, createPromptOutcome(sess), sess.Replayed)
 		}
 		if haveRelay {
 			relayRec.Session = sess.ID

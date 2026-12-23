@@ -1557,9 +1557,8 @@ controls any label in the text.
   `opencode`, the record not updated when the prompt later settles — so
   a create whose prompt never reached a driver still leaves a record (`error` if
   the driver failed after the attempt, `unknown` if the process died). A replay
-  of a spent key hands nothing over and leaves no new record; a replay by an
-  exact retry of a failed create completes that create's record with the session
-  and the outcome the replay reports (§3.3). A create refused for its own shape (a
+  of a spent key hands nothing over, leaves no new record and never completes or
+  changes an earlier one (§3.3). A create refused for its own shape (a
   missing `Idempotency-Key`, a prompt over the cap, an unresolvable runtime)
   never reaches a driver and leaves none.
 - **A relayed create is thinner than a relayed `input`.** On the entry machine
@@ -1763,14 +1762,19 @@ session's id and the initial prompt's `promptDelivery` as the driver reported it
 at the `201` (`pending` on the terminal runtime, `unknown` on `opencode`; not
 updated when the prompt later settles), so a create that fails after the
 handover still leaves an `error` record. A replay of a spent `Idempotency-Key`
-hands nothing over and leaves no second record. An **exact retry** of the key's
-first create (same text, same proof header, no other create for the key since,
-nothing seen delivered) takes the first use's decision where the verifier would
-answer that the proof's id is spent; an expired header is still refused as
-expired. Any other proof is judged before the driver answers, so a valid one is
-spent even when the call turns out to be a replay. If such a retry is a replay, it completes the failed create's record
-with the session and outcome the replay reports. Both are forgotten at a restart
-of the service. A peer that verifies signed relays but
+hands nothing over: its own pending record is dropped, and **no earlier record
+is completed or changed**. A create that failed or timed out after possible
+delivery therefore keeps its record (text hash, its own judged proof, outcome
+`error` or `unknown`, **no session id**), also when an exact retry later replays
+the session. The reason: a replay says which session the key has, not which
+call's text reached it, and a missing session id is a smaller error than a
+session recorded as proven when a create without a proof delivered it. Every
+proof is judged before the driver answers, so a valid one is spent even when the
+call turns out to be a replay. One case takes an earlier decision instead of
+"the proof's id is spent": an **exact retry** of the key's first create (same
+text, same proof header) that **itself delivers**, while the key has not been
+seen to have a session and the service has not restarted. An expired header is
+still refused as expired. A peer that verifies signed relays but
 predates #565 refuses a relayed create that carries the header (401, the header
 read as an unauthenticated assertion); a peer that has #565 but not #743 accepts
 it and ignores the header. The owning machine is the caller's to know, and the

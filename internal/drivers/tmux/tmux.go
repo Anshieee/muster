@@ -5692,10 +5692,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				// call delivered nothing new, so its prompt and proof must not
 				// be attributed to this session.
 				Replayed: true,
-				// The text this session was first given, empty when the create
-				// that started it carried no prompt — the fact the service needs
-				// to record a create's prompt only when it agrees.
-				ReplayedPromptHash: rec.PromptHash,
 			}, nil
 		}
 		if adopted, ok := d.resolvePending(ctx, key, rec); ok {
@@ -5710,8 +5706,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				// muster #743: a surviving session from an interrupted create
 				// is the same replay — this call started nothing.
 				Replayed: true,
-				// Its first prompt is the one the pending record held.
-				ReplayedPromptHash: rec.PromptHash,
 			}, nil
 		}
 		// Nothing was started, or nothing survives. Safe to proceed.
@@ -5922,14 +5916,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 
 	// Intent first. A crash between here and the session starting leaves a
 	// pending record, which the next attempt resolves by looking rather
-	// than guessing. The prompt hash is recorded with the intent (muster #743):
-	// a later replay reports it, so the service records this create's prompt
-	// only for the session that was first given it.
-	promptHash := ""
-	if spec.Prompt != "" {
-		promptHash = textHash(spec.Prompt)
-	}
-	if err := d.idem.reserve(key, name, string(spec.Cwd), promptHash); err != nil {
+	// than guessing.
+	if err := d.idem.reserve(key, name, string(spec.Cwd)); err != nil {
 		return fleet.Session{}, fmt.Errorf("create: recording intent: %w", err)
 	}
 

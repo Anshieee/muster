@@ -2,8 +2,6 @@ package tmux
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"sync"
 	"time"
 
@@ -70,19 +68,6 @@ type idemRecord struct {
 	// identity).
 	Cwd string    `json:"cwd,omitempty"`
 	At  time.Time `json:"at"`
-	// PromptHash is the lowercase-hex sha256 of the prompt the create for this
-	// key was FIRST given, empty when it carried none (muster #743). Kept (and
-	// persisted, since these keys survive a restart) so a replay reports it as
-	// ReplayedPromptHash and the service records a create's prompt only for the
-	// session that actually received it.
-	PromptHash string `json:"promptHash,omitempty"`
-}
-
-// textHash is the lowercase-hex sha256 of text, the same hash the service
-// records and compares (muster #743).
-func textHash(text string) string {
-	sum := sha256.Sum256([]byte(text))
-	return hex.EncodeToString(sum[:])
 }
 
 type idemFile struct {
@@ -130,26 +115,21 @@ func (s *idemStore) lookup(key string) (fleet.SessionRef, idemRecord, bool) {
 	return fleet.SessionRef{}, rec, true
 }
 
-// reserve records the intent to create, before anything is started. promptHash
-// is the hash of the prompt this create carries (empty when it carries none),
-// kept so a replay can report which text the session was first given.
-func (s *idemStore) reserve(key, name, cwd, promptHash string) error {
+// reserve records the intent to create, before anything is started.
+func (s *idemStore) reserve(key, name, cwd string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.keys[key] = idemRecord{Phase: idemPending, Name: name, Cwd: cwd, PromptHash: promptHash, At: s.now()}
+	s.keys[key] = idemRecord{Phase: idemPending, Name: name, Cwd: cwd, At: s.now()}
 	return s.saveLocked()
 }
 
-// complete records what the create produced, keeping the prompt hash the
-// reservation recorded (the reservation is replaced, and losing it would make
-// the key unable to say what its session was first given).
+// complete records what the create produced.
 func (s *idemStore) complete(key string, ref fleet.SessionRef) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev := s.keys[key]
 	s.keys[key] = idemRecord{
 		Phase: idemComplete, Machine: string(ref.Machine), ID: ref.ID,
-		Name: ref.Name, PromptHash: prev.PromptHash, At: s.now(),
+		Name: ref.Name, At: s.now(),
 	}
 	return s.saveLocked()
 }
