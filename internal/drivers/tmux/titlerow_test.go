@@ -7,6 +7,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // A session title wider than the pane leaves the rule above the input box with
@@ -48,6 +49,7 @@ func TestTitleRowIsTheTopOfTheInputBox(t *testing.T) {
 		{"no colour and no rule rune", stripEscapes(titledScreen(" some words", emptyRow)), composerClipped, ""},
 		{"a row painted otherwise than the box", titledScreen(plainInk+" some words ─", emptyRow), composerClipped, ""},
 		{"partly in another colour", titledScreen(" some \x1b[38;5;153mwords"+boxGrey+" ─", emptyRow), composerClipped, ""},
+		{"a title row's paint and ending over a row with an ordinary space", titledScreen(cutTitle, "❯ some words"), composerClipped, ""},
 
 		// A menu draws its highlighted option with the same marker and an
 		// ordinary space: text, marker row, rule is not an input box.
@@ -80,6 +82,58 @@ func TestAnUnprovenTopRowNamesItsOwnCause(t *testing.T) {
 	s := newScreen(titledScreen(plainInk+" some words ─", emptyRow))
 	if got := composerClippedCause(s); !strings.Contains(got, "top edge") || strings.Contains(got, "capture window") {
 		t.Errorf("cause = %q", got)
+	}
+}
+
+// oldPasteScreen is a box under a transcript that still shows an earlier
+// paste's row. top is the row above the prompt row.
+func oldPasteScreen(top string) string {
+	return "❯ [Pasted text #1 +20 lines]\n● done\n✻ Brewed for 1m 0s\n\n" + boxGrey + top + "\n" +
+		plainInk + emptyRow + "\n" + boxGrey + strings.Repeat("─", 80) + "\n" + plainInk + "  mode\n"
+}
+
+// A top row nobody can prove leaves the screen unreadable, not one whose every
+// row is the box: an earlier paste's row in the transcript is not this send's,
+// and nothing is submitted on it.
+func TestAnUnprovenTopRowNeverConfirmsADelivery(t *testing.T) {
+	unproven := oldPasteScreen(plainInk + " Allow this tool to run? ─")
+	if rows, scan := composerRegion(newScreen(unproven)); rows != nil || scan != composerClipped {
+		t.Fatalf("composerRegion = %q, %v, want no rows of a clipped screen", rows, scan)
+	}
+
+	f := twoSessions()
+	f.noEcho = true
+	f.setCapture("%1", oldPasteScreen("──── a name ─"))
+	changed := false
+	exec := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "load-buffer" && !changed {
+			changed = true
+			f.setCapture("%1", unproven)
+		}
+		return f.exec(ctx, name, args...)
+	}
+	d := New("testbox", withExec(exec), withNonce(func() string { return testNonce }),
+		withClock(newTestDriver(f).now))
+	got, err := d.Send(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: "alpha💬"},
+		"my new message", driver.SendOptions{Submit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed || submitsIn(f.callsSnapshot()) != 0 || got.Outcome == fleet.OutcomeQueued {
+		t.Fatalf("changed=%v submits=%d outcome=%q (%s), want no Enter", changed, submitsIn(f.callsSnapshot()), got.Outcome, got.Reason)
+	}
+}
+
+// The same screen after Enter: no rows to count a marker in is not a marker
+// that left the box.
+func TestAnUnreadableScreenIsNotASubmittedMarker(t *testing.T) {
+	f := twoSessions()
+	f.setCapture("%1", oldPasteScreen(plainInk+" Allow this tool to run? ─"))
+	d := newTestDriver(f)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if d.confirmSubmitted(ctx, "%1", pasteKey{index: 1, lines: 20}, 1) {
+		t.Fatal("confirmed a submit on a screen whose box could not be read")
 	}
 }
 
@@ -150,6 +204,7 @@ func TestScrollLabelBesideASessionName(t *testing.T) {
 		{"─── ↑ 14 more rows ──", false},
 		{"─── ↓ 14 more  a name… ─", false},
 		{"── ↑ 14 more  a name… and no rule at the end", false},
+		{"─── ↑ 14 more  words with no rule rune at the end", false},
 		{" ↑ 14 more  a line of prose about rules ─", false},
 	} {
 		if _, hidden, ok := composerScrollLabel(tc.line); ok != tc.ok || (ok && hidden != 14) {
@@ -177,6 +232,17 @@ func TestRedactionKeepsATitleRowsShape(t *testing.T) {
 		t.Errorf("a scrolled box's name survived: %q", got)
 	} else if _, _, ok := composerScrollLabel(got); !ok {
 		t.Errorf("redacted label no longer parses: %q", got)
+	}
+}
+
+// The closing rule of a titled box is kept as captured for its colour, unless
+// it carries a hyperlink, whose address is not this repository's to publish.
+func TestRedactionDropsAHyperlinkOnATitledBoxsClosingRule(t *testing.T) {
+	rule := strings.Repeat("─", 80)
+	raw := boxGrey + cutTitle + "\n" + plainInk + emptyRow + "\n" +
+		boxGrey + "\x1b]8;;https://example.invalid/private\x1b\\" + rule + "\x1b]8;;\x1b\\\n" + plainInk + "  mode"
+	if red := RedactCapture(raw); strings.Contains(red, "example.invalid") {
+		t.Fatalf("an address survived redaction: %q", red)
 	}
 }
 

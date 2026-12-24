@@ -5876,6 +5876,13 @@ box is there, and *absent* only for a shape that is not an input box. The same
 row is skipped by the readers of the transcript above the composer, because a
 title is a person's words.
 
+"Clipped" does not say which rows are the box. When the top row is the unproven
+one, or the pane's bottom edge cut the closing rule off, the transcript above is
+on screen and none of the rows may be taken for the box: a delivery is not
+confirmed on them, before Enter or after it. Without that rule an earlier
+paste's row in the transcript read as this delivery's own, and Enter was pressed
+on a screen nobody had identified.
+
 ### The pattern worth naming
 
 §5.7 — *absence and failure are different answers* — has now been discovered

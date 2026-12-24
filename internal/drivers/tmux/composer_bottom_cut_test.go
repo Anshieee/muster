@@ -62,6 +62,9 @@ func TestBottomCutComposerReadsClippedNotAbsent(t *testing.T) {
 		// A long session title leaves the opening rule one rule rune (muster#773).
 		{"a title row above the prompt row on the last row of the pane",
 			strings.Replace(full, strings.Repeat("─", 53)+" some-session ─\n❯", " a long made up title that is cut… ─\n❯\u00a0", 1), composerClipped},
+		// Without a title's ending, a marked prompt row alone is not a title row.
+		{"a plain row above a marked prompt row on the last row of the pane",
+			strings.Replace(full, strings.Repeat("─", 53)+" some-session ─\n❯", "plain words\n❯\u00a0", 1), composerAbsent},
 		{"a whole composer, its closing rule drawn", noticeScreen(noticeFullPane-3, "", rule, "  ⏵⏵ bypass permissions on"), composerFound},
 	} {
 		s := newScreenVisible(tc.raw, 24)
@@ -71,6 +74,19 @@ func TestBottomCutComposerReadsClippedNotAbsent(t *testing.T) {
 		if _, got := composerText(s); got != tc.want {
 			t.Errorf("%s: composerText = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// The last rule on a bottom-cut screen is the box's top, so what lies above it
+// is transcript: none of it is the box's, a marker there included.
+func TestBottomCutComposerHasNoRows(t *testing.T) {
+	raw := strings.Replace(noticeScreen(noticeFullPane, ""), "  transcript line", "❯ [Pasted text #1 +20 lines]", 1)
+	s := newScreenVisible(raw, 24)
+	if rows, scan := composerRegion(s); rows != nil || scan != composerClipped {
+		t.Fatalf("composerRegion = %q, %v, want no rows of a clipped screen", rows, scan)
+	}
+	if got := composerMarkers(s); len(got) != 0 {
+		t.Errorf("composerMarkers = %v, want none", got)
 	}
 }
 
