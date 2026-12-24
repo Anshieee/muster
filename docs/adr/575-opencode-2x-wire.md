@@ -489,6 +489,57 @@ the effort pin. The driver maps that `model.variant` to the message's variant; t
 echoes the variant it was handed, so the same empty-settings caveat above applies to what
 the pin may read as honoured.
 
+## Plugins on 2.x (muster #754)
+
+Measured on 2.6.6, Linux x64, on a server the test starts itself with the file watcher off
+(as the driver must start it), a stub model provider, and a guard plugin that is a plain
+object with no import. The tests are `TestV2Plugin_*` in
+`v2probe_plugin_integration_test.go`, and `TestV2Plugin_UnderTheSandbox` in
+`v2probe_plugin_linux_integration_test.go`.
+
+| Question | Result | Test (`TestV2Plugin_…`) |
+|---|---|---|
+| **1. Is a plugin named in the configuration loaded, from which paths, which file types?** | Yes, from the `plugins` list (1.x's `plugin` key is read too and joined to it), when the entry is a **directory**: an absolute path, a `file://` URL, a path relative to the configuration file, or `{package, options}` (the options reach `setup`). The entry file may be `index.js`, `.ts` or `.mjs`, or what `package.json` `exports` names. Also loaded with no listing: `.js` and `.ts` files and directories under `plugin/` or `plugins/` of a configuration directory (a lone `.mjs` there is not). **A listed single file, as a path or a `file://` URL, is ignored**: not listed, only a warning in the runtime's log. The module is `export default {id, setup}`; `@opencode/plugin` is supplied by the runtime, with nothing to install. | `WhichListedFilesAreLoaded` |
+| **2. Is it loaded before the first prompt is accepted?** | Yes. A prompt is held until every plugin's `setup` has ended, and so is the first prompt in each further folder: with a 4 s `setup`, 4 of 4 fresh servers refused the first call, and 4 of 4 second folders. A `setup` that never ends leaves the prompt request unanswered and no provider request is made. `GET /api/plugin` does not wait: it names a plugin once its `setup` has ended, with or without a prompt. | `TheFirstPromptWaitsForASlowPlugin`, `ASetupThatNeverEndsHoldsTheTurn`, `TheListNamesAPluginWithoutAPrompt` |
+| **3. Does its hook before a tool call run, and does a refusal stop the call?** | Yes. `ctx.tool.hook("execute.before", …)`; a throw or a rejection fails that call alone, the model is told why, and the turn goes on. It held for `shell` (1.x's `bash` never matches), `write`, a subagent's own calls and the calls a Code Mode script makes; a bug in the hook refuses too. **It is not asked about** an HTTP `fetch` from inside a Code Mode script, nor the shell command an automation runs later (only the `automation_create` call is). | `ARefusalInTheHookStopsTheCall`, `AWrongGuard`, `WhatTheHookIsAskedAbout` |
+| **4. Is a plugin that fails to load reported, or silently ignored?** | Reported, mostly. `GET /api/plugin?location[directory]=` lists it `failed` with a reason, and the runtime's log warns, for: a syntax error, a `setup` that throws, the 1.x shape, a missing import, a directory that is not there, an unknown hook name. Nothing goes to stdout or stderr. A directory with no entry file is not listed at all. **In every case the session starts and its calls run unguarded.** | `AFailureIsListedAndTheSessionRunsAnyway`, `AWrongGuard` |
+| **5. The same under the sandbox, with the plugin copied into the session's own folder?** | Yes, under the driver's own Linux profile: the copy loads and refuses with the network open, and loads with it closed (no package is fetched; a closed Linux profile allows no outbound connection, so no turn was run there). A listed directory outside the grants is left out with **no** entry. The session's shell can overwrite the copy: the folder already loaded keeps the old one, while a folder first used afterwards, and a restarted server, take the new one. | `UnderTheSandbox`, `ARunningSessionAndARewrittenGuard` |
+| **6. Do a project's own plugins load beside it, and can that be prevented?** | They load: `.opencode/plugin(s)` of the project and of the folders above it (not `.claude` or `.agents`). **A project can also switch the guard off**: `"plugins": ["-<id>"]` in its `opencode.json` removes a guard listed in the server's own configuration file, and a project plugin with the guard's id takes its place wherever the guard is listed. Two ways to prevent it, below. | `AProjectsOwnPlugins` |
+
+**Keeping a project's plugins away from a guard.** Either of these held against a project
+that removes the guard, one that takes its id, and one whose own policy allows every plugin:
+
+- A `plugin.use` policy in the server's own configuration file, deny `*` then allow the
+  guard's directory (a project's policy ranks below it), **and** the guard listed in
+  `OPENCODE_CONFIG_CONTENT`, which is applied after the project's configuration. The policy
+  alone does not stop removal by id; the inline listing alone does not stop a plugin taking
+  the id. A project's `"-*"` still removes the built-in tools and instructions, which leaves
+  a session that can do nothing rather than one that is unguarded.
+- `OPENCODE_DISABLE_PROJECT_CONFIG=1`. Simpler, and it also keeps the project's
+  `AGENTS.md` from the model.
+
+**Verdict: plugins can be offered on 2.x, and must stay refused until the driver does more
+than lift the refusal.** The loader the driver writes today (a single file, listed under
+`plugin`) would be ignored without an error, and the session would start unguarded. Offering
+them needs all of:
+
+1. A directory per plugin, listed under `plugins`, holding a 2.x-shaped module. A 1.x plugin
+   does not load and has to be rewritten: another export shape, hook name and tool name.
+2. A start that waits, with a limit, until `GET /api/plugin` lists every named plugin
+   `active`, and refuses otherwise. Nothing else stops a start whose guard did not load.
+3. The project kept away from it, one of the two ways above. With the inline listing the
+   driver has to own `OPENCODE_CONFIG_CONTENT`, which a session's environment entry can
+   supply today.
+4. The same limit as on 1.x, stated: a guard is not a boundary against a session that sets
+   out to defeat it. It can rewrite its copy, and the sandbox grants it that directory.
+5. For a guard meant to stand alone, with no asks (muster #656): it must also deal with
+   `execute` and `automation_create`, because a hook on `shell` sees neither a script's
+   `fetch` nor a scheduled command.
+
+Not measured: macOS; a plugin named as a package; a server with the file watcher on;
+whether a permission rule that denies `execute` or the automation tools removes them; and
+whether a sandbox can hold the copy read-only.
+
 ## The freeze is not fixed by 2.x
 
 With servers started together, 2.6.6 freezes as 1.19.6 does (20 of 20 each), and the
@@ -505,11 +556,13 @@ export FLEET_OPENCODE_INTEGRATION=1
 export FLEET_OPENCODE_V2_BIN=/path/to/opencode-2.6.6
 export FLEET_OPENCODE_V1_BIN=/path/to/opencode-1.19.6
 go test ./internal/drivers/opencode -run 'TestV2Probe_(Binary|Fixtures|Permission|Tool)' -v
+go test ./internal/drivers/opencode -run 'TestV2Plugin_' -v          # plugins (muster #754), about 5 min
 FLEET_OPENCODE_V2_RECORD=1 go test … -run TestV2Probe_Fixtures    # rewrite testdata/v2
 FLEET_OPENCODE_V2_BENCH=20 go test … -run 'TestV2Probe_(Speed|StartedTogether)' -v -timeout 2h
 ```
 
-The tests skip without the gate and a binary. They are Unix-only (`//go:build unix`).
+The tests skip without the gate and a binary. They are Unix-only (`//go:build unix`; the
+sandbox one is Linux-only).
 
 ## Consequences
 
