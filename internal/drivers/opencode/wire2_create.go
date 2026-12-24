@@ -103,9 +103,38 @@ func wire2RequestBody(body any, dir string) any {
 }
 
 // wire2AgentListRoute is a 2.x agent list unwrapped to the bare array the 1.x
-// caller (and wireAgent) decodes.
+// caller (and wireAgent) decodes. One field moves: 2.x lists an agent's pinned
+// model as `model:{id, providerID}` where 1.x says `modelID` (muster #797,
+// measured on 2.6.6). Left untranslated the pin reads as "none", and checkAgent
+// accepts an agent whose model the provider policy does not allow. A body that is
+// not a list of objects is handed back unwrapped and untouched.
 func wire2AgentListRoute(path string, raw []byte) ([]byte, error) {
-	return wire2Unwrap(raw), nil
+	body := wire2Unwrap(raw)
+	var list []map[string]json.RawMessage
+	if err := json.Unmarshal(body, &list); err != nil {
+		return body, nil
+	}
+	for _, a := range list {
+		var model map[string]json.RawMessage
+		if json.Unmarshal(a["model"], &model) != nil || model == nil {
+			continue
+		}
+		id, ok := model["id"]
+		if _, has := model["modelID"]; has || !ok {
+			continue
+		}
+		model["modelID"] = id
+		out, err := json.Marshal(model)
+		if err != nil {
+			return body, nil
+		}
+		a["model"] = out
+	}
+	out, err := json.Marshal(list)
+	if err != nil {
+		return body, nil
+	}
+	return out, nil
 }
 
 // wire2BuildAgent is the agent a 2.x create runs as when neither the create nor

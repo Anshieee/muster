@@ -179,6 +179,33 @@ func opencodeCompatEnv(dir string, getenv func(string) string) []string {
 	return out
 }
 
+// wire2CompatEnv is opencodeCompatEnv for a 2.x candidate, following
+// buildEnvFor and bypassSessionEnv: 2.x reads the file-watcher switch under its
+// own name (the 1.x one has no effect, docs/adr/575), needs no npm audit switch,
+// and keeps a project's configuration out of a pre-approved session by
+// environment. inline is the OPENCODE_CONFIG_CONTENT naming the check's own
+// model. Sorted, like the 1.x list.
+func wire2CompatEnv(dir string, getenv func(string) string, inline string) []string {
+	m := scopedEnv(dir)
+	m["PATH"] = strings.Join(systemPath(), string(os.PathListSeparator))
+	m["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+	m["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+	m["OPENCODE_DISABLE_FILEWATCHER"] = "1"
+	m["OPENCODE_CONFIG_CONTENT"] = inline
+	for k, v := range bypassSessionEnv(wire2) {
+		m[k] = v
+	}
+	if lang := getenv("LANG"); lang != "" {
+		m["LANG"] = lang
+	}
+	out := make([]string, 0, len(m))
+	for k, v := range m {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // opencodeCompatBaseEnv is the minimal environment `<candidate> --version` is
 // run under: a HOME, TMPDIR and XDG_* inside the probe's own scratch directory
 // (dir), so a runtime that writes a cache or a config while answering cannot

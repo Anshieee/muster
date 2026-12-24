@@ -1,0 +1,52 @@
+{
+ "location": {
+  "directory": "<dir>"
+ },
+ "data": [
+  {
+   "id": "build",
+   "name": "Build",
+   "mode": "primary",
+   "hidden": false,
+   "permissions": [
+    {
+     "action": "shell",
+     "resource": "*",
+     "effect": "allow"
+    },
+    {
+     "action": "external_directory",
+     "resource": "muster-readiness-<marker>/*",
+     "effect": "deny"
+    }
+   ]
+  },
+  {
+   "id": "probe",
+   "name": "probe",
+   "model": {
+    "id": "probe",
+    "providerID": "muster-compat"
+   },
+   "mode": "primary",
+   "hidden": false,
+   "permissions": [
+    {
+     "action": "shell",
+     "resource": "*",
+     "effect": "allow"
+    },
+    {
+     "action": "external_directory",
+     "resource": "muster-readiness-<marker>/*",
+     "effect": "deny"
+    },
+    {
+     "action": "shell",
+     "resource": "*",
+     "effect": "ask"
+    }
+   ]
+  }
+ ]
+}
