@@ -805,7 +805,8 @@ type createdFacts struct {
 // that belongs to an earlier run is closed as absent first, with its own values,
 // while one a listing wrote during this create is this session's and is kept. A
 // repeat changes nothing that is already stored; where nothing is, it stores its
-// launch marked as a repeat's (launchFacts.FromRepeat).
+// launch marked as a repeat's (launchFacts.FromRepeat). A repeat that adopted
+// its session (muster #757) first closes an earlier run's record the same way.
 func (h *historyStore) created(rt fleet.RuntimeId, s fleet.Session, c createdFacts) {
 	if s.ID == "" {
 		return
@@ -815,6 +816,16 @@ func (h *historyStore) created(rt fleet.RuntimeId, s fleet.Session, c createdFac
 	now := h.now()
 	k := labelKey{rt, s.ID}
 	if c.replayed {
+		// muster #757: an adopted session was never recorded by the create that
+		// started it, so a record under its id may be an earlier session's. It
+		// is closed before the sighting, so that nothing of it is read as this
+		// session's: not its model, its opener, its parent or its labels.
+		if a := s.Adopted; a != nil {
+			if r, ok := h.seen[k]; ok && (earlierRun(r, a.FirstAsked) || !sameRun(r, s.StartedAt, time.Time{})) {
+				delete(h.seen, k)
+				h.tombstoneLocked(r, now, fleet.ClosedByAbsent, "a new session was created under this id")
+			}
+		}
 		h.sightLocked(rt, s, now)
 		if r := h.seen[k]; r.Launch == nil && c.launch != nil {
 			launch := *c.launch

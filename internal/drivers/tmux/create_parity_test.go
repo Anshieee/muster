@@ -339,7 +339,9 @@ func TestBareExecIsAvailableAndNotTheDefault(t *testing.T) {
 	// Run directly, with no login shell: only env stands in front of it, to take
 	// the multiplexer's address out of its environment (#545).
 	got := agentArgv(argv)
-	want := []string{"env", "-u", "TMUX", "-u", "TMUX_PANE", "--", "claude"}
+	// muster #757: the mark that proves the session is this create's rides in
+	// the same env call, a bare exec having no wrapper to carry it.
+	want := []string{"env", "-u", "TMUX", "-u", "TMUX_PANE", "--", "MUSTER_CREATE=" + testNonce, "claude"}
 	if len(got) < len(want) || !reflect.DeepEqual(got[:len(want)], want) {
 		t.Errorf("with bare exec the agent must be run directly, got %v", got)
 	}

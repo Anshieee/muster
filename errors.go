@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ErrorKind is the closed set of wire error kinds (api-http.md §2).
@@ -114,7 +115,26 @@ type Error struct {
 	// (muster #268): the ids of the live sessions whose conversation id the
 	// caller addressed. A client reads it instead of parsing Message.
 	SessionIds []string `json:"sessionIds,omitempty"`
+
+	// RetryAfter is how long a retryable refusal asks the caller to leave before
+	// asking again. It travels as the Retry-After header, never in the body, so
+	// the service that writes the answer sets it and a relaying driver reads it
+	// back. Zero asks for nothing.
+	RetryAfter time.Duration `json:"-"`
+
+	// AskedNothing reports that the call this answers asked the runtime to start
+	// or send nothing (muster #757). Like Session.Replayed it is a fact about
+	// the CALL, meaningful only to the service that made it.
+	AskedNothing bool `json:"-"`
 }
+
+// ReasonCreateOutcomeUnknown marks the unreachable (504, retryable) a create
+// answers when it cannot say whether its session started (muster #757): the
+// start call's answer was lost, or an earlier call with the same
+// Idempotency-Key lost it and the session is not there yet. The key is kept, so
+// the caller's fix is to retry with the SAME key, after Retry-After when the
+// answer carries one.
+const ReasonCreateOutcomeUnknown = "create-outcome-unknown"
 
 // ReasonConversationId marks the ErrorNotFound a session-keyed read returns
 // when the id it was given is not a session id but IS the conversation id of a

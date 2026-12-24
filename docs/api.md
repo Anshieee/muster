@@ -1101,7 +1101,9 @@ proof, outcome `error` or `unknown`, **no session id** — even when a retry lat
 returns the session it made. A replay says which session the key has, not which
 call's text reached it, and a missing session id is better than a session wrongly
 recorded as proven. A query by `session` does not find such a record; query by
-the text's `sha256`.
+the text's `sha256`. A repeat that asked the runtime for nothing (it answered
+`create-outcome-unknown` before any new start, or gave up waiting for the first
+call) leaves no record either, and does not use up the first create's decision.
 
 A proof is judged before the driver answers, so a valid one is spent even when
 the call turns out to be a replay. The exception to "a spent proof is refused" is
@@ -1733,6 +1735,13 @@ outlives the session: it is kept for the closed-session retention period.
   started there.
 - An `Idempotency-Key` replay returns the session the first call made; its
   `carried` is whatever that first call reported, not a fresh decision.
+
+A create whose start got no answer (terminal runtime, muster #757) is `504`
+`unreachable`, `reason: "create-outcome-unknown"`, `retryable: true`, and keeps
+its key. Repeat the same call: it adopts the session the first one started
+(never typing its `prompt`, so `promptDelivery` is `refused`), answers the same
+`504` with `Retry-After` while it is too early to say, or starts again once a
+look has found nothing. See [`spec/api-http.md`](spec/api-http.md) §3.3.
 
 Replaying a spent `Idempotency-Key` against a session that has since ended is
 `409` (`reason: "replay-of-ended-session"`), not `201` — muster #234. The

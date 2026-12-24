@@ -25,6 +25,20 @@ func stateDriver(t *testing.T, f *fakeMux, dir string) *Driver {
 	)
 }
 
+// reserve writes a pending record in the shape an older build left: a name and a
+// working directory, with no attempt and no mark.
+func (s *idemStore) reserve(key, name, cwd string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keys[key] = idemRecord{Phase: idemPending, Name: name, Cwd: cwd, At: s.now()}
+	return s.saveLocked()
+}
+
+// pastTheQuietPeriod moves a stateDriver's clock past createSettleQuiet.
+func pastTheQuietPeriod(d *Driver) {
+	d.now = func() time.Time { return time.Unix(1785760000, 0).Add(createSettleQuiet + time.Second) }
+}
+
 // §10's actual requirement: retention must outlive the caller's retry window,
 // and a service restart is inside that window.
 func TestIdempotencyKeysSurviveARestart(t *testing.T) {
@@ -119,6 +133,8 @@ func TestInterruptedCreateThatStartedNothingProceeds(t *testing.T) {
 	}
 
 	d := stateDriver(t, f, dir)
+	// muster #757: a record found at start-up waits out the quiet period first.
+	pastTheQuietPeriod(d)
 	before := countCalls(f, "new-session")
 	if _, err := d.Create(context.Background(), testCaller, "key-d",
 		fleet.SessionSpec{Cwd: "/work/ghost", Name: "never-started"}); err != nil {
@@ -143,6 +159,7 @@ func TestPendingAdoptionCorroboratesMoreThanTheName(t *testing.T) {
 	}
 
 	d := stateDriver(t, f, dir)
+	pastTheQuietPeriod(d)
 	before := countCalls(f, "new-session")
 	if _, err := d.Create(context.Background(), testCaller, "key-e",
 		fleet.SessionSpec{Cwd: "/somewhere/else", Name: "alpha💬"}); err != nil {

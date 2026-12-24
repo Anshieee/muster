@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/futurelastic/muster/internal/sessionslice"
 )
@@ -29,8 +30,9 @@ func WithSessionSlice(l *sessionslice.Launcher) Option {
 //
 // A slice that turns the start down costs nothing: where the placed call failed
 // and there is no such session, the plain call is made once in its place. Where
-// there is one, or that cannot be told, the placed call's own error stands, and
-// a context that has ended asks the multiplexer nothing more.
+// there is one, or that cannot be told, the placed call's own error stands,
+// marked errStartUnsure so the create keeps its key (muster #757), and a context
+// that has ended asks the multiplexer nothing more.
 func (d *Driver) newSession(ctx context.Context, name string, args []string) ([]byte, error) {
 	if d.slice == nil {
 		return d.run(ctx, d.bin, args...)
@@ -56,5 +58,5 @@ func (d *Driver) newSession(ctx context.Context, name string, args []string) ([]
 	if ctx.Err() == nil && has != nil && (noServerRunning(has) || namesNoSuchSession(has)) {
 		return d.run(ctx, d.bin, args...)
 	}
-	return out, err
+	return out, fmt.Errorf("%w: %w", errStartUnsure, err)
 }
