@@ -178,6 +178,8 @@ GET /v1/health
         "listSnapshot": { "served": 0, "built": 0, "bypassed": 0 },   ← §3.2, counted since start
         "needsRecreation": { "<runtime>": { "leftAtStart": 3,   ← only when a runtime's last start left sessions
                                             "stillWaiting": 2 } },  waiting for their callers' environment (#510)
+        "stateBehind": { "labels": {                  ← only while a state document could not be saved (#776)
+                           "since": "..." } },
         "modules": { "enabled": ["relay-a", "relay-b"],   ← only when a delivery module is configured (#414)
                      "loaded": ["relay-a"],
                      "skipped": [ { "name": "relay-b",
@@ -592,8 +594,10 @@ PlanWindow {
   receives once it has seen a window (`five_hour` → `5h`, `seven_day` → `weekly`,
   `seven_day_<model>` → `<model>-weekly`), so a session reports them only when it was started
   with `statusLinePlanLimits` (§3.3) and the service's relay was its status line. The rows are
-  the machine's own sign-in: figures reported by sessions that run on a credential of their own
-  are not used. **There is one row per account the machine has been signed in to** (muster
+  the machine's own sign-in and its account folders (§3.1.3, muster #793): a session on an
+  account folder reports under that folder's sign-in, and a figure is taken from it only when
+  it is stamped with the address the folder is signed in to now. Figures reported by sessions
+  that were handed a token are not used. **There is one row per account the machine has been signed in to** (muster
   #632): a session keeps each account's figures under that account, so a login switch leaves
   the account that is gone its own row rather than merging the two. Each row names its account
   in `account: {email, plan}` — the email the engine's own account metadata holds and the plan
@@ -767,6 +771,24 @@ reads the key vanish cannot tell that from a machine that never had any. The nex
 resets both: it counts what *it* left, and a session revived in the meantime is left again
 (the environment is never kept). A build that predates #510 has no key, and a reader treats
 that as "unknown", not as "none".
+
+**`stateBehind` on `GET /v1/health` says which state documents could not be saved**
+(muster #776). The service keeps session labels and the session history in memory and writes
+each to a document in its state directory; a restart reads the documents. A save that fails
+(a full disk, a permission change, a value that will not encode) does not fail the request
+that caused it, so what the document lacks is in force until the process ends and then lost.
+The key is a map from document name, `labels` or `session-history`, to:
+
+- `since` — when the first save of the current run of failures happened. It does not move
+  while saves keep failing.
+
+An entry goes away with the next save of that document that succeeds. The service retries
+nothing by itself for this: a document is saved again when what it holds changes (the
+history also at a listing, five minutes after the last try), so an entry can outlast the
+fault. **The key is absent while neither document is behind**, and on a service with no
+state directory, which saves nothing. It carries no error text; the service log has that,
+one line when a document's saves start failing and one when they succeed again. A build that
+predates #776 has no key, and a reader treats that as "unknown", not as "up to date".
 
 **`quotaResume` on `GET /v1/health` says whether this service resumes cut-off
 sessions itself** (muster #623, §3.6): `{mode, runs}`. `mode` is `off` or `on`,
@@ -1220,6 +1242,7 @@ RuntimeAccount {
   reason?   : string              // one sentence for a person; present unless state is "ok"
   default   : bool                // the default account for new sessions
   sessions? : number              // live sessions this service started on it; absent when unknown
+  planLimits? : PlanLimits        // this account's plan figures and reset times (muster #793)
 }
 
 AccountDefault {
@@ -1242,6 +1265,19 @@ AccountDefault {
   screen into a turn ends it too. For an account folder, a new sign-in is read from that folder:
   from its sign-in file on Linux, and elsewhere from its state file, which the runtime also
   writes for other reasons.
+- **`planLimits` is this account's own** (muster #793): the value a `credentials` row carries,
+  with the same windows, `resetsAt` and `fetchedAt`. On the terminal runtime it is read from the
+  sessions running on this account's sign-in: the machine's own, or an account folder's. A
+  session handed a token reports for the token, so it speaks for no account here. Only figures
+  stamped with the address the account is signed in to now are shown (and those the relay could
+  not stamp). A session on an account folder started by a build before this one stamps its
+  figures with the machine's own address for as long as it runs, so they are shown nowhere.
+  Every row of the terminal runtime carries the field, saying `available: false` and why when
+  there is no figure; a row without it comes from a build before this one. A runtime with one
+  sign-in carries its `credentials` row's value.
+- **A usage limit is the account's.** A block is kept under the credential whose session was
+  refused, marks that account and its sessions alone, survives a restart, and ends only on
+  evidence from that same credential.
 - **`sessions`** counts the live sessions this service started on the account. A session handed
   a token and nothing else is bound to the token and counts on none. A session this service did
   not start is never guessed at. **Absent is not zero.** When the sessions cannot be listed the
@@ -1271,7 +1307,8 @@ AccountDefault {
   `account` is the account's opaque credential digest (`-` when none was reached), never its
   address.
 
-The `credentials` rows of `GET /v1/runtimes` are unchanged.
+The `credentials` rows of `GET /v1/runtimes` keep their shape; on the terminal runtime they
+now include the account folders' accounts (muster #793).
 
 ### 3.1.4 The metrics endpoint
 

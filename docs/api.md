@@ -165,7 +165,7 @@ every configured peer, exactly one hop — peers never recurse.
 | `PUT` | `/v1/machine-list` | Hand this machine a newer signed machine list; it is written and put in force live | `push-list` | this machine only |
 | `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/api-key` | Link (store, or rotate) · unlink a provider API key for a runtime; the value is passed once and never readable back | `credentials` | this machine only |
 | `POST` · `GET` · `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/subscription/login` · `…/login/{id}` · `…/subscription` | Start the subscription sign-in (the address, and the code for a device flow, to show a person) · the machine's state or one attempt · answer an attempt with the code the person was given · sign out | `credentials` | this machine only |
-| `GET` | `/v1/runtimes/{runtime}/accounts` | The accounts this machine holds for a runtime: state, sessions on each, which is the default | `read` | this machine only |
+| `GET` | `/v1/runtimes/{runtime}/accounts` | The accounts this machine holds for a runtime: state, plan figures, sessions on each, which is the default | `read` | this machine only |
 | `PUT` | `/v1/runtimes/{runtime}/accounts/default` | Name the default account; no running session is touched | `credentials` | this machine only |
 | `GET` | `/v1/debug/pprof/` · `…/{name}` | Profile this service's own process (CPU, trace, heap, goroutines); off unless the machine's config switches it on | `debug` | this machine only |
 | `GET` | `/v1/metrics` | Per-route and per-loop latency, per caller, over the last hour and the last day — JSON, or Prometheus text with `?format=prometheus` | `read` | this machine only |
@@ -212,6 +212,22 @@ relaunch failed, its context file is gone) is not counted: supplying the environ
 bring it back. **The key is absent when the last start left nothing**, and for a runtime that
 keeps no sessions across a restart. A build that predates #510 has no key either, so absence
 means "none left" only once `build` says the service carries it.
+
+**`stateBehind` is a state document that could not be saved** (#776). The service writes
+session labels and the session history to its state directory, and reads them back at a
+start. When a save fails, the request that caused it still succeeds, so this is where the
+failure shows. The key is a map from document name (`labels`, `session-history`) to when
+its saves began to fail:
+
+```json
+"stateBehind": { "session-history": { "since": "2026-05-04T11:20:07.5+09:00" } }
+```
+
+**Do not restart the service while the key is there** if you want what it holds: a restart
+reads the last document that was written. Fix what the service log names (it says why, once,
+when the failures start). The entry goes with the next save that succeeds, which happens
+when what the document holds changes (the history also at a listing, five minutes after the
+last try). The key is absent while nothing is behind.
 
 **`build.version` is the release the running code descends from** — the output
 of `git describe --tags` at the built commit, stamped at link time by
@@ -511,13 +527,15 @@ each naming its `account: {email, plan}` — and its figures are opt-in (#577):*
 reports the plan's windows only to its status line command, so they exist only for a session that
 was started with `statusLinePlanLimits` (below). A login switch keeps both accounts: each session
 holds its figures under the account they were recorded under, so the account that is gone keeps
-its own row rather than merging into the new one (#632). `plan` is the engine's own name for the
+its own row rather than merging into the new one (#632). An account folder's sign-in is a row
+too, once a session on it has reported (#793), and the account list carries the same
+`planLimits` on each account. `plan` is the engine's own name for the
 plan (`"pro"`, `"max"`, `"ultra"`, `"max_5x"`, `"max_20x"`, …) and is always present, null when it
 names none; a bare `max` means the engine named no rate-limit tier. The row of the sign-in that is
 current is always present,
 saying `{available: false, reason}` when it has no figures of its own. With nobody opted in the
-row says `{available: false, reason}` and the reason names the opt-in. It is the machine's own
-sign-in: sessions that were handed a credential of their own do not speak for it. **A status line
+row says `{available: false, reason}` and the reason names the opt-in. The rows are the machine's own
+sign-in and its account folders: sessions that were handed a token do not speak for either. **A status line
 redraw is not a reading** (#772): the engine redraws it with the figures of the session's last
 answer, so a session's figures are taken only when a new answer is seen, and each window comes from
 the session that read it last, not the one that redrew last. A session adds no figure until its

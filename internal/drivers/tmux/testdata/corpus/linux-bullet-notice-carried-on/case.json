@@ -1,0 +1,14 @@
+{
+  "name": "linux-bullet-notice-carried-on",
+  "for": "A usage-limit refusal, the runtime's automatic continue, then the agent's next answer behind the filled circle. Output below a notice makes the notice history; a driver that knows only the other bullet reads the old notice as a live block (#827).",
+  "source": "#827",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "idle"
+    }
+  ]
+}

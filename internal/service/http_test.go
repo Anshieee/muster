@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -1065,5 +1066,36 @@ func TestSendInput_RouteTerminalHumanRelayPrincipalNeedsNoFrom(t *testing.T) {
 	if resp.StatusCode == http.StatusBadRequest {
 		env := decodeError(t, resp)
 		t.Fatalf("a human-relay principal's route:terminal with no from was rejected: %s", env.Error.Message)
+	}
+}
+
+// muster #776: with the state directory gone both documents are behind, and
+// health names both. It answers while a store is held by a write that has not
+// returned: what health reads is not behind that lock.
+func TestHealth_NamesBothStateDocumentsBehindAndDoesNotWaitForAWrite(t *testing.T) {
+	dir, svc, srv := durableServer(t)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, raw := create(t, srv, testToken, map[string]string{"job": "a"}); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+
+	svc.history.mu.Lock()
+	defer svc.history.mu.Unlock()
+	svc.labels.mu.Lock()
+	defer svc.labels.mu.Unlock()
+	answered := make(chan map[string]time.Time, 1)
+	go func() { answered <- stateBehindSince(t, srv) }()
+	select {
+	case got := <-answered:
+		if len(got) != 2 || got["labels"].IsZero() || got["session-history"].IsZero() {
+			t.Errorf("stateBehind = %v, want labels and session-history, each with a time", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("GET /v1/health waited for a store's lock")
 	}
 }
