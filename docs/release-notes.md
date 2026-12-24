@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A turn waiting on the API is read as working** (muster #835): while the
+  runtime retries a request it draws a countdown in place of its spinner line
+  (`529 Overloaded · retrying in 3s · attempt 4/10`, `Waiting for API response ·
+  will retry in 4m 11s · check your network`), which the driver did not read, so
+  the session showed `idle` or `unknown` and could be sent more work (measured on
+  2.1.358 on Linux). **What to do:** nothing; upgrade the machines. Their
+  `status` for those screens changes to `working`.
+
 - **`choice` no longer types into a question card's text field** (muster #829):
   with the highlight on the free-text row, the option's digit was typed into it
   and the receipt read `submitted` while the question stayed up. The driver now

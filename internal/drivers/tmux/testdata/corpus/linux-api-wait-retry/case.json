@@ -1,0 +1,19 @@
+{
+  "name": "linux-api-wait-retry",
+  "for": "A stream that went silent: the API-wait row drawn in place of the spinner line. It carries \" for \", so it read as a finished turn and the session as idle (#835).",
+  "source": "#835",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run on a private multiplexer server against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+
+ [redacted]
+[redacted]
+ [redacted]
+
+[redacted]
+
+❯ <input>
+
+
+
+
+
+
+
+
+
+✻ Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED) ·
+  retrying in 1s · attempt 4/10
+  [redacted]
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · esc to interrupt
