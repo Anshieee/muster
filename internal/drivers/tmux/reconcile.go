@@ -785,8 +785,11 @@ func (d *Driver) noteStatuses(obs map[string]observation) {
 	changed := false
 	for id, rec := range prior {
 		o, live := obs[id]
-		// A sighting (noteSighting) has no status to record over the kept one.
-		if !live || o.status == "" {
+		// A sighting (noteSighting) has no status to record over the kept one,
+		// and a status seen on another run of the name is not this record's: a
+		// listing that read only other sessions still holds the old run's
+		// (muster #771).
+		if !live || o.status == "" || !o.created.Equal(rec.Created) {
 			// Keep the record: a session missing from THIS read may simply
 			// have been filtered out, and §12 decides what absence means, not
 			// this function.

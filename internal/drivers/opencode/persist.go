@@ -103,6 +103,11 @@ type sessionRecord struct {
 	// "no definition" and the record's version is unchanged; a build that does not
 	// know the field ignores it.
 	AgentSpec *recordedAgentSpec `json:"agentSpec,omitempty"`
+	// MessagingTool is what the session's server was started with of the service's
+	// messaging tool (muster #639), so a session found parked, or a runtime taken
+	// over, is described by what it has. Optional: a record from before it existed
+	// reads as a runtime that was never offered it.
+	MessagingTool *recordedMessaging `json:"messagingTool,omitempty"`
 	// PermissionMode is the posture the create asked for ("bypass", "auto" or
 	// empty), so a relaunch writes the same configuration and starts with the same
 	// arguments. A build that predates "auto" reads it as the ordinary mode, which

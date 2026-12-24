@@ -353,6 +353,10 @@ type CommandBuilder func(spec fleet.SessionSpec, contextFile string) []string
 //
 // The zero value is not usable; use New.
 type Driver struct {
+	// born is when this process's driver was made. A saved status from after it
+	// is this process's own, so nothing about it says a restart happened
+	// (savedBeforeStart, muster #771).
+	born time.Time
 	// links keeps which transcript line each delivery became (muster #738).
 	links driver.DeliveryLinks
 	// flights are the writes whose sends have not finished (muster #738).
@@ -1121,6 +1125,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	for _, o := range opts {
 		o(d)
 	}
+	d.born = d.now() // after the options: the clock is one of them
 	d.installServerBase()
 	d.installCommandChannel()
 	d.installServerRoute()
@@ -2631,8 +2636,9 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		}
 		c, captured := captures[r.paneID]
 		young := now.Sub(r.created) < startingWindow
+		d.noteRunLocked(r.session, r.created, r.cwd) // muster #771
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead, young, d.memoryLocked(r.session), now)
-		st, carried := d.stampSinceLocked(r.session, raw, now, captured)
+		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
 		st.CredentialGeneration = gen
 		st.Sandbox = d.sandboxStateFor(r.session) // muster #345: nil unless this session is confined
 		// Published so a caller can quote it back on a raw key (keys.go). It
@@ -3076,9 +3082,10 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		now := d.now()
 		c, captured := captures[r.paneID]
 		d.mu.Lock()
+		d.noteRunLocked(r.session, r.created, r.cwd) // muster #771
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead,
 			now.Sub(r.created) < startingWindow, d.memoryLocked(r.session), now)
-		st, carried := d.stampSinceLocked(r.session, raw, now, captured)
+		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
 		st.CredentialGeneration = d.credentialGeneration() // #12, same as List's per-session stamp
 		st.ScreenDigest = digest                           // see List's stamp of the same field
 		if st.WaitingOn == fleet.WaitingUnsentInput {      // #240, same as List
@@ -3746,7 +3753,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 				d.counters.incr(counterResumeRefusedEmptyComposerUnconfirmed)
 				return fleet.DeliveryReceipt{
 					Outcome: fleet.OutcomeUnknown,
-					Reason: d.withRestartNoteReason(ref.ID, "resumeIfStranded was set for a delivery "+
+					Reason: d.withRestartNoteReason(ref.ID, target.created, "resumeIfStranded was set for a delivery "+
 						"this driver stranded earlier, and the composer no longer holds it, but this "+
 						"driver could not confirm from its own transcript record that the runtime "+
 						"accepted it either — pasting it again here risks delivering a duplicate. "+
@@ -3892,7 +3899,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			if !landed {
 				return fleet.DeliveryReceipt{
 					Outcome: fleet.OutcomeUnknown,
-					Reason: d.withRestartNoteReason(ref.ID, "resumed a delivery this driver had "+
+					Reason: d.withRestartNoteReason(ref.ID, target.created, "resumed a delivery this driver had "+
 						"stranded earlier, but the composer could not be confirmed to hold a "+
 						"complete, attributable copy of it this time either — pressing submit now "+
 						"risks completing a partial paste instead of the full one; the record is "+
@@ -3925,7 +3932,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			if v := d.preSubmitCheck(ctx, target, text, resumeCheck); v != preSubmitOK {
 				return fleet.DeliveryReceipt{
 					Outcome: fleet.OutcomeUnknown,
-					Reason:  d.withRestartNoteReason(ref.ID, preSubmitReason(v, true)),
+					Reason:  d.withRestartNoteReason(ref.ID, target.created, preSubmitReason(v, true)),
 				}, nil
 			}
 			// muster #738: the write's own link, marked before the key if this
@@ -3964,7 +3971,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 				// a keystroke nobody checked.
 				return fleet.DeliveryReceipt{
 					Outcome: fleet.OutcomeUnknown,
-					Reason: d.withRestartNoteReason(ref.ID, "resumed a delivery this driver had "+
+					Reason: d.withRestartNoteReason(ref.ID, target.created, "resumed a delivery this driver had "+
 						"stranded earlier, but the submit could not be confirmed this time "+
 						"either ("+evidence+"); the record is kept — retry the same send with "+
 						"resumeIfStranded again"),
@@ -4265,7 +4272,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		if land.preempted {
 			return fleet.DeliveryReceipt{
 				Outcome: fleet.OutcomeUnknown,
-				Reason: d.withRestartNoteReason(ref.ID, "text was pasted, but a respond to this "+
+				Reason: d.withRestartNoteReason(ref.ID, target.created, "text was pasted, but a respond to this "+
 					"session arrived before it could be confirmed in the composer and was given "+
 					"priority; submit was not pressed. The text may be sitting in the composer "+
 					"unsent — once the respond is done, retry the same send with resumeIfStranded "+
@@ -4275,7 +4282,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		if land.dialog {
 			return fleet.DeliveryReceipt{
 				Outcome: fleet.OutcomeUnknown,
-				Reason: d.withRestartNoteReason(ref.ID, "text was pasted, but a selection menu "+
+				Reason: d.withRestartNoteReason(ref.ID, target.created, "text was pasted, but a selection menu "+
 					"appeared on this pane before it could be confirmed in the composer; submit "+
 					"was not pressed, so nothing answered that menu. The text may be sitting in "+
 					"the composer unsent — once the menu is answered, retry the same send with "+
@@ -4284,7 +4291,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		}
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeUnknown,
-			Reason: d.withRestartNoteReason(ref.ID, "text was delivered to the composer but "+
+			Reason: d.withRestartNoteReason(ref.ID, target.created, "text was delivered to the composer but "+
 				"did not render in time to be confirmed landed, and no single new paste "+
 				"marker could be attributed to this delivery alone; it may be sitting there "+
 				"unsent — retry the same send with resumeIfStranded to submit it"),
@@ -4328,7 +4335,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		d.keepLink(ref.ID, target.cwd, text, link.link.ID)
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeUnknown,
-			Reason:  d.withRestartNoteReason(ref.ID, preSubmitReason(v, false)),
+			Reason:  d.withRestartNoteReason(ref.ID, target.created, preSubmitReason(v, false)),
 		}, nil
 	}
 	if _, err := d.submitKeys(ctx, target.paneID); err != nil {
@@ -4423,13 +4430,13 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		if strings.HasPrefix(submitEvidence, differentTurnComposerEmptied) {
 			return fleet.DeliveryReceipt{
 				Outcome: fleet.OutcomeUnknown,
-				Reason: d.withRestartNoteReason(ref.ID, "the text landed and a submit was issued; "+
+				Reason: d.withRestartNoteReason(ref.ID, target.created, "the text landed and a submit was issued; "+
 					submitEvidence+". Read the session before sending it again"),
 			}, nil
 		}
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeUnknown,
-			Reason: d.withRestartNoteReason(ref.ID, "the text landed and was attributed to "+
+			Reason: d.withRestartNoteReason(ref.ID, target.created, "the text landed and was attributed to "+
 				"this delivery, and a submit was issued, but this delivery's own block did "+
 				"not clear and the composer did not empty — the submit did not register for "+
 				"it ("+submitEvidence+"). It is sitting there unsent"+composerDigestNote(unsentDigest)+
@@ -4783,7 +4790,7 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	// before touching the pane.
 	if attempts := d.futileClearAttempts(ref.ID, live.cwd, expectDigest); attempts > 0 {
 		if !opts.Force {
-			return fleet.Ack{}, d.withRestartNote(ref.ID, discardProvenFutile(attempts))
+			return fleet.Ack{}, d.withRestartNote(ref.ID, live.created, discardProvenFutile(attempts))
 		}
 		// muster#136: Force is the escape hatch discardProvenFutile's
 		// own refusal now names, reached only because attempts>0 — the
@@ -4802,7 +4809,7 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 			d.counters.incr(delivery.CounterPrefix + d.deliveryModule().Name() + "." + string(delivery.Discarded))
 			return fleet.Ack{Accepted: true}, nil
 		}
-		return fleet.Ack{}, d.withRestartNote(ref.ID, discardIncomplete(pending, left))
+		return fleet.Ack{}, d.withRestartNote(ref.ID, live.created, discardIncomplete(pending, left))
 	}
 
 	expectedLines, _ := composerVisualLines(sc)
@@ -4817,7 +4824,7 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 		d.counters.incr(delivery.CounterPrefix + d.deliveryModule().Name() + "." + string(delivery.Discarded))
 		return fleet.Ack{Accepted: true}, nil
 	}
-	return fleet.Ack{}, d.withRestartNote(ref.ID, discardIncomplete(pending, left))
+	return fleet.Ack{}, d.withRestartNote(ref.ID, live.created, discardIncomplete(pending, left))
 }
 
 // Composer reports what text is sitting unsent in a session's composer, with the
@@ -9405,9 +9412,10 @@ func (d *Driver) digestSinceLocked(id, digest string, now time.Time) time.Time {
 }
 
 // restoredWaitingInputSince reports whether the CURRENT waiting_input status
-// for id is known — either from this instance's own in-memory observation,
-// or from a record persisted to disk before this instance started — to
-// predate this service's current process, and since when.
+// of the run of id that started at created is known — either from this
+// instance's own in-memory observation, or from a record persisted to disk
+// before this instance started — to predate this service's current process, and
+// since when.
 //
 // This is the exact "restored" fact stampSinceLocked already computes for a
 // State/List read's Evidence line (see that function, immediately below):
@@ -9419,22 +9427,23 @@ func (d *Driver) digestSinceLocked(id, digest string, now time.Time) time.Time {
 // phrase, and do the correlation by hand — which is exactly what #124's
 // report spent two follow-up comments doing. This is factored out as its
 // own method (rather than inlined at Discard's call sites) so it reads the
-// SAME two sources stampSinceLocked reads, in the same order, and can never
+// SAME two sources stampSinceLocked reads, under the same rules, and can never
 // silently drift into a second, slightly different definition of
 // "restored".
 //
 // Locks d.mu itself — unlike stampSinceLocked, which assumes the caller
 // already holds it (it runs inside State/List's own locked section).
 // Discard does not hold d.mu at its call site, so this manages its own.
-func (d *Driver) restoredWaitingInputSince(id string) (time.Time, bool) {
+func (d *Driver) restoredWaitingInputSince(id string, created time.Time) (time.Time, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if prior, ok := d.observed[id]; ok && prior.status == fleet.StatusWaitingInput {
-		return prior.statusSince, prior.sinceRestored
+	if prior, ok := d.observed[id]; ok && prior.created.Equal(created) && prior.digest != "" {
+		// This instance has seen the screen: what it saw is the answer.
+		return prior.statusSince, prior.status == fleet.StatusWaitingInput && prior.sinceRestored
 	}
-	if rec, ok := d.persistedRecord(id); ok &&
+	if rec, ok := d.persistedRecord(id, created); ok &&
 		rec.Status == string(fleet.StatusWaitingInput) && !rec.StatusSince.IsZero() {
-		return rec.StatusSince, true
+		return rec.StatusSince, d.savedBeforeStart(rec)
 	}
 	return time.Time{}, false
 }
@@ -9453,8 +9462,8 @@ func (d *Driver) restoredWaitingInputSince(id string) (time.Time, bool) {
 // — that clause is specific to a stuck composer C-u cannot move; Send's own
 // Reason strings already say how to retry, and appending Discard's advice
 // there would be wrong for what the caller is looking at.
-func (d *Driver) restartNote(id string) (string, bool) {
-	since, restored := d.restoredWaitingInputSince(id)
+func (d *Driver) restartNote(id string, created time.Time) (string, bool) {
+	since, restored := d.restoredWaitingInputSince(id, created)
 	if !restored {
 		return "", false
 	}
@@ -9471,11 +9480,11 @@ func (d *Driver) restartNote(id string) (string, bool) {
 // of Discard's error checks that kind, and appending a note by plain string
 // concatenation instead would silently break that check for exactly the
 // sessions this note is meant to help.
-func (d *Driver) withRestartNote(id string, err error) error {
+func (d *Driver) withRestartNote(id string, created time.Time, err error) error {
 	if err == nil {
 		return err
 	}
-	note, ok := d.restartNote(id)
+	note, ok := d.restartNote(id, created)
 	if !ok {
 		return err
 	}
@@ -9492,8 +9501,8 @@ func (d *Driver) withRestartNote(id string, err error) error {
 // current process. Unlike withRestartNote this never wraps an error — every
 // Send call site below already returns (fleet.DeliveryReceipt, nil) on this
 // path, so there is no error kind to preserve.
-func (d *Driver) withRestartNoteReason(id, reason string) string {
-	note, ok := d.restartNote(id)
+func (d *Driver) withRestartNoteReason(id string, created time.Time, reason string) string {
+	note, ok := d.restartNote(id, created)
 	if !ok {
 		return reason
 	}
@@ -9508,7 +9517,17 @@ func (d *Driver) withRestartNoteReason(id, reason string) string {
 // captured is false when the read observed nothing (a driver malfunction, not
 // a status). Such a read is stamped from the start of the gap, and never
 // touches the last real observation — see recordObservationLocked (#278).
-func (d *Driver) stampSinceLocked(id string, st fleet.SessionState, now time.Time, captured bool) (fleet.SessionState, bool) {
+//
+// created is the start time of the session being read. The caller has already
+// dropped what was remembered of any other run of the name (noteRunLocked); the
+// saved record is compared here.
+//
+// The saved record is consulted only while this instance has not read this
+// run's screen (digest is empty: nothing yet, a probe, or failed captures).
+// Once it has, a status that differs from the remembered one is a change it saw
+// itself, and the saved one — a state read saves nothing — is out of date: no
+// restart stands between it and now (muster #771).
+func (d *Driver) stampSinceLocked(id string, created time.Time, st fleet.SessionState, now time.Time, captured bool) (fleet.SessionState, bool) {
 	since := now
 	restored := false
 	if prior, ok := d.observed[id]; !captured && ok && !prior.statusSince.IsZero() {
@@ -9523,13 +9542,15 @@ func (d *Driver) stampSinceLocked(id string, st fleet.SessionState, now time.Tim
 	if prior, ok := d.observed[id]; ok && prior.status == st.Status && !prior.statusSince.IsZero() {
 		since = prior.statusSince
 		restored = prior.sinceRestored
-	} else if rec, ok := d.persistedRecord(id); ok &&
+	} else if rec, saved := d.persistedRecord(id, created); saved && prior.digest == "" &&
 		rec.Status == string(st.Status) && !rec.StatusSince.IsZero() {
-		// No in-memory sighting, but the same status was recorded before this
-		// instance started. Carrying it is the difference between reporting a
-		// 14-hour stall and reporting the service's own uptime.
+		// No in-memory sighting, but the same status was recorded for this run:
+		// by the instance before this one, or by this one under the name the
+		// run had before something outside renamed it. Carrying it is the
+		// difference between reporting a 14-hour stall and reporting the
+		// service's own uptime.
 		since = rec.StatusSince
-		restored = true
+		restored = d.savedBeforeStart(rec)
 	}
 	st.Since = &since
 
@@ -9653,13 +9674,25 @@ func (d *Driver) reportedPrompt(id string) (promptSighting, bool) {
 	return seen, true
 }
 
-// persistedRecord reads one session's durable record. Caller holds d.mu.
-func (d *Driver) persistedRecord(id string) (sessionRecord, bool) {
+// persistedRecord reads the durable record of the run of id that started at
+// created. A record with another start time belongs to another session that
+// held the name, and one with none has never been matched to a run: neither is
+// returned (muster #771). Caller holds d.mu.
+func (d *Driver) persistedRecord(id string, created time.Time) (sessionRecord, bool) {
 	if d.store == nil {
 		return sessionRecord{}, false
 	}
 	rec, ok := d.loadRecords()[id]
-	return rec, ok
+	if !ok || !rec.Created.Equal(created) {
+		return sessionRecord{}, false
+	}
+	return rec, true
+}
+
+// savedBeforeStart reports whether rec's status was held before this driver was
+// made, which is what "carried from before this service restarted" claims.
+func (d *Driver) savedBeforeStart(rec sessionRecord) bool {
+	return !rec.StatusSince.After(d.born)
 }
 
 // walkHighlight moves an unnumbered menu's highlight from its current row to
