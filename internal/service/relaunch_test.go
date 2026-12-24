@@ -71,6 +71,8 @@ type rlRespond struct {
 type rlDriver struct {
 	stub.Driver
 	clock *rlClock
+	// replayed makes every create answer as a repeat of an earlier one.
+	replayed bool
 
 	mu       sync.Mutex
 	sessions map[string]*rlSession
@@ -194,7 +196,7 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 	}
 	if spec.Resume != "" {
 		yes := true
-		sess.ResumeOutcome = &fleet.ResumeOutcome{Requested: spec.Resume, Honoured: &yes}
+		sess.ResumeOutcome = &fleet.ResumeOutcome{Requested: spec.Resume, Honoured: &yes, Evidence: "rlDriver fixture"}
 	}
 	st := idleState()
 	if d.onStart != nil {
@@ -202,6 +204,7 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 	}
 	sess.State = st
 	d.sessions[name] = &rlSession{s: sess, state: st}
+	sess.Replayed = d.replayed
 	d.mu.Unlock()
 	if d.afterCreate != nil {
 		d.afterCreate(name)
@@ -1539,5 +1542,82 @@ func TestRelaunch_AReplyToAMarkedSessionIsRefused(t *testing.T) {
 	one.svc.relaunch.unmark("fake", "alice")
 	if a := one.replyTool(t, bob, 1, "pong"); a.isError {
 		t.Fatalf("after the mark is gone: %+v", a)
+	}
+}
+
+// muster #612: a relaunched session was opened by whoever opened the one it
+// replaces, not by whoever asked for the relaunch — also when the run adopts it
+// after a restart, and when preparing that adoption fails.
+func TestRelaunch_KeepsOpenerAndParent(t *testing.T) {
+	ops := Principal{Name: "ops", Token: testToken, Kind: PrincipalService, Grants: []Grant{
+		GrantRead, GrantCreate, GrantSend, GrantInterrupt, GrantClose, GrantRename, GrantLabel,
+		GrantModel, GrantEffort, GrantActingPerson}}
+	cfg := Config{AllowLocalMutations: true, Principals: []Principal{ops}}
+	moved := workProfile
+	moved.WritePaths = []fleet.AbsolutePath{"/srv/elsewhere"}
+
+	for _, point := range []string{"relaunched", "adopted after a restart", "adopted, preparation fails"} {
+		t.Run(point, func(t *testing.T) {
+			r := newRlRig(t, cfg)
+			code, raw := r.call(http.MethodPost, "/v1/machines/testbox/sessions", testToken,
+				fmt.Sprintf(`{"runtime":"rl","cwd":%q,"name":"work","sandbox":{"writePaths":["/srv/work"],"network":"closed"}}`, r.cwd),
+				withHeaders(map[string]string{"Idempotency-Key": "opened"},
+					withHeaders(actingHeaders("u-1", "idp"), actingSession("elsewhere", "lead"))))
+			if code != http.StatusCreated {
+				t.Fatalf("create: %d %s", code, raw)
+			}
+			r.d.reset()
+
+			var dir string
+			var left *rlDriver
+			if point != "relaunched" {
+				r.d.afterCreate = func(string) {
+					if left == nil {
+						dir, left = pictureOf(t, r)
+					}
+				}
+			}
+			id := r.start(`{}`).ID
+			run := r.finish(id)
+			if point != "relaunched" {
+				r = bootRlRig(t, dir, left, r.clock, r.cwd, cfg)
+				if point == "adopted, preparation fails" {
+					if err := r.svc.SetCreatePolicy(createpolicy.Policy{
+						sandboxRule(createpolicy.SandboxRequired, sessionenv.Scope{}, moved)}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				run = r.finish(id)
+				if n := len(left.createdSpecs()); n != 0 {
+					t.Fatalf("created %d more: the started session was not adopted", n)
+				}
+			}
+			if row := rowOf(t, run, "work"); row.State != fleet.RelaunchRowResumed {
+				t.Fatalf("row = %+v", row)
+			}
+			code, raw = r.call(http.MethodGet, "/v1/machines/testbox/sessions/work", testToken, "", nil)
+			if code != http.StatusOK {
+				t.Fatalf("read: %d %q", code, raw)
+			}
+			s := decodeSession(t, raw)
+			if got := opened(s.OpenedBy); got != "person u-1@idp on" {
+				t.Errorf("openedBy = %s", got)
+			}
+			if got := parented(s.Parent); got != "elsewhere/lead" {
+				t.Errorf("parent = %s", got)
+			}
+		})
+	}
+}
+
+// A create repeated under its key records nothing about what was asked, but the
+// launch is still there to relaunch from.
+func TestRelaunch_ARepeatStillHasItsRecipe(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.d.replayed = true
+	r.create("work", `"model":"m1"`)
+	r.d.reset()
+	if run := r.finish(r.start(`{}`).ID); rowOf(t, run, "work").State != fleet.RelaunchRowResumed {
+		t.Fatalf("rows = %+v", run.Sessions)
 	}
 }

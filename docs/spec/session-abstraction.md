@@ -1309,6 +1309,8 @@ Request {
   expect : Expectation
   runtimeHint? : RuntimeId  // the runtime the caller named for a session-addressed call (muster #461)
   humanProof? : string      // a signed human proof the caller carried, to be judged by the machine that owns the target (muster #743)
+  actingSession? : ParentSession  // the session a create was made from, verified where the call entered (muster #612)
+  sender?        : Opener         // what the entering machine verified its caller to be; id is the principal's name
 }
 
 Caller {
@@ -1374,6 +1376,10 @@ the one that first received the call — performs that judgement (§13.1). Absen
 means the call carries no proof, which is every call made before the field
 existed; and a proof is never required, so its absence changes no operation's
 outcome.
+
+`actingSession` and `sender` are set only on a `create` relayed to a peer. Both
+are what the entering machine verified, never what the caller said, and the
+owning machine judges them again (§2.12a).
 
 **What does not belong here:** deadlines, which the context already carries and
 §4.4 already governs — a second field would be a second source of truth about
@@ -2076,11 +2082,13 @@ against the model's own listed values (the `efforts` the models block reports,
 api-http.md §3.1); where the create could not check it, the pin stays unresolved
 with a reason of its own rather than take a name the runtime cannot vouch for.
 
-**`Session.agent`/`.model` are the APPLIED values now**, reported only when
-the driver observed them — the same real-answer rule `startedAt` already
-follows — never an echo of what was requested. What was requested lives in
-`pins.*.requested` instead, correctly labelled as a request rather than a
-fact.
+**`Session.agent` is the APPLIED value**, reported only when the driver
+observed it — the same real-answer rule `startedAt` already follows — never an
+echo of what was requested. **`Session.model` and `.effort` are not** (muster
+#611): they are what was asked through this service, and what a runtime was
+seen to run is `modelObserved` (§2.12a). A driver never fills `model` or
+`effort` from a create. What a create requested, and whether it was honoured,
+is also in `pins.*`.
 
 **Where the local driver reads `agent` from (muster #301).** Not from the
 create request — that memory lasts thirty minutes and exists only for a session
@@ -2099,6 +2107,57 @@ request is still on file and the process shows a value, `pins.agent` resolves:
 request, `source` is `observed`. A driver that cannot read it declares
 `reportsAgent: false` (§4.3), and an `agent` list filter then matches nothing
 there.
+
+### 2.12a What a session was asked, and who asked
+
+Five fields on `Session` and on the closed record are the service's own, kept on
+disk for as long as the record is: through a restart, a rename and the end of
+the session (muster #611, #612; ADR 611). A driver does not fill them, except
+`modelObserved`.
+
+```
+Opener {
+  kind     : "person" | "session" | "service" | "channel" | "unknown"
+  id?      : string     // the person, the session, or the principal
+  issuer?  : string     // a person only: what minted the id
+  machine? : MachineId  // where that session is, or where the call entered; absent for a person
+}
+
+ParentSession {
+  machine    : MachineId
+  id         : string
+  startedAt? : Timestamp  // that run's start, when known: an id can be reused
+}
+```
+
+| field | says |
+|---|---|
+| `model`, `effort` | the last value **set through this service**: a confirmed switch (api-http.md §3.3), else what the create asked. Never filled from an observation: a caller could not then tell a request from a report |
+| `modelObserved` | the model the runtime last named for a request of **this run**. Its spelling can differ from `model` (an alias against a full id). Never filled from a request |
+| `openedBy` | who opened the session: `Opener` |
+| `parent` | the session it was opened from: `ParentSession` |
+
+**`openedBy` is decided by the create's own request, once.** The first that
+applies wins: an honoured acting person (`person`); an honoured acting session
+(`session`); the calling principal's configured kind (`service`, `channel`);
+else `unknown`. `parent` is the honoured acting session, so a person acting from
+a session gives both. Nothing in a create body sets either, and no later call
+changes them. The claims are trusted under the `acting-person` rule
+(api-http.md §5). A relayed create is judged by what the peer says it verified,
+honoured only from a configured peer speaking for itself, and only as a service
+or a channel: the peer's own principal never says what its caller is.
+
+**A session's own credential reads only the kind of a person**, not the id or
+the issuer. Text a session reads can drive it, and it has no need of the name.
+
+**A missing value is better than a wrong one.** A record belongs to one run of
+an id, told apart by its start time, so a session never takes over what an
+earlier one under the same name was asked or who opened it. A create repeated
+under its idempotency key whose first answer was not recorded stores none of the
+four requested facts. A relaunched session keeps the opener and parent of the
+one it replaces. A record written before these fields, and a row from a peer
+built before them, lacks them; such a peer's `model` also has its older meaning,
+the observed value.
 
 ### 2.13 RuntimeSurfaceRef
 

@@ -944,7 +944,13 @@ func handleListSessions(svc *Service) http.HandlerFunc {
 		// with no body at all (muster #464; listsnapshot.go for what unchanged may
 		// mean and when this declines). Declining is not an error: the read below
 		// is exactly what every read used to be.
-		served, serr := svc.listFromSnapshot(r.Context(), requestFrom(r), scope, filter, detail, parseDeadline(r),
+		// muster #612: a session reads less of openedBy than other callers, so
+		// its answers are built and cached apart.
+		view := viewFull
+		if p, ok := principalOf(r); ok && p.isSession() {
+			view = viewSession
+		}
+		served, serr := svc.listFromSnapshot(r.Context(), requestFrom(r), scope, filter, detail, view, parseDeadline(r),
 			strings.Join(r.Header.Values("If-None-Match"), ","))
 		if serr != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: serr.Error()})
@@ -968,6 +974,9 @@ func handleListSessions(svc *Service) http.HandlerFunc {
 		}
 		if resumable {
 			col = col.WithFeed(cursor, epoch)
+		}
+		if view == viewSession {
+			col = sessionView(col)
 		}
 		if detail != DetailFull {
 			body, err := encodeList(col, detail)
@@ -1767,7 +1776,15 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		createStart := time.Now()
 		// muster #611: what tells this session's run from an earlier one under
 		// the same name is read before the driver is asked.
-		made := createOrigin{at: svc.history.now()}
+		// muster #612: who is opening it, from the request. A session served here
+		// is recorded with it; a create for a peer carries what was verified, for
+		// the owner to judge.
+		caller := svc.createCallerOf(r)
+		if via == resolvedPeer {
+			req.ActingSession = caller.acting
+			req.Sender = &fleet.Opener{Kind: caller.sender.Kind, ID: caller.sender.Name, Machine: caller.sender.Machine}
+		}
+		made := createOrigin{at: svc.history.now(), openedBy: caller.openedBy, parent: caller.parent}
 		sess, err := d.Create(ctx, req, key, spec)
 		driver.NotePhase(r.Context(), "create", createStart)
 		if err != nil {
@@ -1869,6 +1886,10 @@ func reservedEnvRefusal(d driver.Driver, machine fleet.MachineId, env map[string
 type createOrigin struct {
 	// at is the time read just before the driver was asked (muster #611).
 	at time.Time
+	// openedBy and parent are the request's, or on a relaunch the closed
+	// session's (muster #612).
+	openedBy *fleet.Opener
+	parent   *fleet.ParentSession
 }
 
 // completeCreate fills in what a driver's Create answer leaves out, and — for a
@@ -1916,7 +1937,7 @@ func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.
 		}
 		stored, added := s.labels.setIfAbsent(rt, sess.ID, sess.StartedAt, spec.Labels, since)
 		sess.Labels = stored
-		s.history.created(rt, *sess, createdFacts{launch: launch.facts, at: made.at, replayed: sess.Replayed})
+		s.history.created(rt, *sess, createdFacts{launch: launch.facts, at: made.at, replayed: sess.Replayed, openedBy: made.openedBy, parent: made.parent})
 		// muster #611: after the record, so that a session which exited during
 		// its own create ends that record and not an earlier one.
 		s.drainCreateExits(d, rt)

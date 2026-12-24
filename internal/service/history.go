@@ -118,6 +118,11 @@ type seenRecord struct {
 	// tell one run of an id from another (sameRun).
 	FirstSeen time.Time `json:"firstSeen,omitzero"`
 	CreatedAt time.Time `json:"createdAt,omitzero"`
+
+	// OpenedBy and Parent are written once, by the create that made the session
+	// (muster #612).
+	OpenedBy *fleet.Opener        `json:"openedBy,omitempty"`
+	Parent   *fleet.ParentSession `json:"parent,omitempty"`
 }
 
 // launchFacts is what a create through this service gave a session at launch
@@ -531,6 +536,7 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 func (r *seenRecord) startRun(at time.Time) {
 	r.Launch, r.ObsMode = nil, ""
 	r.SetModel, r.SetEffort, r.ObservedModel = "", "", ""
+	r.OpenedBy, r.Parent = nil, nil
 	r.StartedAt, r.CreatedAt, r.FirstSeen = nil, time.Time{}, at
 }
 
@@ -702,6 +708,8 @@ func (h *historyStore) appendClosedLocked(r *seenRecord, closedAt time.Time, by 
 		Model:         r.model(),
 		Effort:        r.effort(),
 		ModelObserved: r.ObservedModel,
+		OpenedBy:      r.OpenedBy,
+		Parent:        r.Parent,
 		Labels:        fleet.CopyLabels(r.Labels),
 		StartedAt:     r.StartedAt,
 		Conversation:  r.Conversation,
@@ -780,6 +788,10 @@ type createdFacts struct {
 	// replayed: the driver answered a repeat of an idempotency key with the
 	// session the key already has.
 	replayed bool
+	// openedBy and parent are who asked for the session (muster #612). A repeat
+	// says which session its key has, not who made it, so it sets neither.
+	openedBy *fleet.Opener
+	parent   *fleet.ParentSession
 }
 
 // created records a session this service just started, so a close that
@@ -819,6 +831,7 @@ func (h *historyStore) created(rt fleet.RuntimeId, s fleet.Session, c createdFac
 		h.seen[k] = r
 	}
 	r.CreatedAt = c.at
+	r.OpenedBy, r.Parent = c.openedBy, c.parent
 	// This answer IS this run's: a start it carries needs no test against it.
 	if s.StartedAt != nil {
 		r.StartedAt = s.StartedAt

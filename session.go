@@ -594,6 +594,12 @@ type Session struct {
 	// already held is an earlier session's, not this one's.
 	ModelObserved string `json:"modelObserved,omitempty"`
 
+	// OpenedBy and Parent are who opened the session and from which session
+	// (muster #612). Both absent means not recorded: started outside this
+	// service, or by an older build. See opener.go.
+	OpenedBy *Opener        `json:"openedBy,omitempty"`
+	Parent   *ParentSession `json:"parent,omitempty"`
+
 	// Pins states what this session's create asked to pin — Agent, Model,
 	// Effort — and, once it can be told, what the runtime actually applied
 	// (muster #84; see PinOutcome). Nil means none of the three was

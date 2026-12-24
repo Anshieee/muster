@@ -831,3 +831,45 @@ func TestValidateEffortsConfig(t *testing.T) {
 		}
 	}
 }
+
+// muster #612: a principal says what it is, so a session it opens can say what
+// opened it.
+func TestLoadConfigReadsAPrincipalKind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"principals": [
+		{"name": "bot", "token": "t1", "grants": ["read"], "kind": "service"},
+		{"name": "chat", "token": "t2", "grants": ["read"], "kind": "channel"},
+		{"name": "old", "token": "t3", "grants": ["read"]}
+	]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := cfg.principals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"bot": "service", "chat": "channel", "old": ""}
+	for _, p := range ps {
+		if p.Kind != want[p.Name] {
+			t.Errorf("principal %s: kind = %q, want %q", p.Name, p.Kind, want[p.Name])
+		}
+	}
+}
+
+// A person and a session are proven per request; a config cannot declare one.
+func TestPrincipalKind_RefusesUnknownAndPerson(t *testing.T) {
+	for _, kind := range []string{"person", "session", "unknown", "Service", "robot"} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		body := `{"principals": [{"name": "ui", "token": "t", "grants": ["read"], "kind": "` + kind + `"}]}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "kind") {
+			t.Errorf("kind %q: err = %v, want it refused", kind, err)
+		}
+	}
+}

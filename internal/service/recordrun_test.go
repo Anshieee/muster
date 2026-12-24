@@ -46,8 +46,15 @@ func asked(model, effort string) *launchFacts {
 func (r *runRig) make(id, model string) fleet.Session {
 	at := r.tick()
 	row := runRow(id, r.tick())
-	r.created(runKind, row, createdFacts{launch: asked(model, "high"), at: at})
+	by, from := openedAs(model)
+	r.created(runKind, row, createdFacts{launch: asked(model, "high"), at: at, openedBy: by, parent: from})
 	return row
+}
+
+// openedAs names an opener and a parent after tag, to tell one run's from
+// another's.
+func openedAs(tag string) (*fleet.Opener, *fleet.ParentSession) {
+	return &fleet.Opener{Kind: fleet.OpenerService, ID: tag}, &fleet.ParentSession{Machine: "testbox", ID: tag}
 }
 
 // said is what the service would report about a row.
@@ -102,6 +109,9 @@ func TestRecord_ReusedName(t *testing.T) {
 		if got := r.said(row); got.Model != "new" || got.ModelObserved != "" {
 			t.Errorf("the new session reads model %q observed %q, want new and nothing", got.Model, got.ModelObserved)
 		}
+		if got := r.said(row); got.OpenedBy == nil || got.OpenedBy.ID != "new" || got.Parent == nil || got.Parent.ID != "new" {
+			t.Errorf("the new session reads opener %+v parent %+v, want its own", got.OpenedBy, got.Parent)
+		}
 		if rec, ok := r.seenRecipe(runKind, row.ID); !ok || rec.Launch == nil || rec.Launch.Recipe.Model != "new" {
 			t.Errorf("the live record is not the new session's: %+v %v", rec, ok)
 		}
@@ -129,7 +139,8 @@ func TestRecord_ReusedName(t *testing.T) {
 		row := runRow("a", r.tick())
 		r.list(false, r.tick(), row)
 		r.tick()
-		r.created(runKind, row, createdFacts{launch: asked("new", ""), at: at})
+		by, from := openedAs("new")
+		r.created(runKind, row, createdFacts{launch: asked("new", ""), at: at, openedBy: by, parent: from})
 		onlyNew(t, r, row)
 		if len(r.closed) != 0 {
 			t.Errorf("closed = %v, want none", oldModels(r))
@@ -402,9 +413,10 @@ func TestHistory_LateExitCompletesTheClosedRecord(t *testing.T) {
 func TestSessionModel_ARepeatShowsNothing(t *testing.T) {
 	r := newRunRig()
 	row := runRow("a", r.tick())
-	r.created(runKind, row, createdFacts{launch: asked("m1", "high"), at: r.tick(), replayed: true})
-	if got := r.said(row); got.Model != "" || got.Effort != "" {
-		t.Errorf("model %q effort %q reported from a repeated create", got.Model, got.Effort)
+	by, from := openedAs("repeater")
+	r.created(runKind, row, createdFacts{launch: asked("m1", "high"), at: r.tick(), replayed: true, openedBy: by, parent: from})
+	if got := r.said(row); got.Model != "" || got.Effort != "" || got.OpenedBy != nil || got.Parent != nil {
+		t.Errorf("a repeated create reports model %q effort %q opener %+v parent %+v", got.Model, got.Effort, got.OpenedBy, got.Parent)
 	}
 	// It still relaunches like any other.
 	if rec, ok := r.seenRecipe(runKind, "a"); !ok || rec.Launch == nil || rec.Launch.Recipe.Model != "m1" {
@@ -417,8 +429,8 @@ func TestSessionModel_ARepeatShowsNothing(t *testing.T) {
 
 	// A repeat changes nothing already stored.
 	first := r.make("b", "m1")
-	r.created(runKind, first, createdFacts{launch: asked("other", "low"), at: r.tick(), replayed: true})
-	if got := r.said(first); got.Model != "m1" || got.Effort != "high" {
+	r.created(runKind, first, createdFacts{launch: asked("other", "low"), at: r.tick(), replayed: true, openedBy: by, parent: from})
+	if got := r.said(first); got.Model != "m1" || got.Effort != "high" || got.OpenedBy.ID != "m1" || got.Parent.ID != "m1" {
 		t.Errorf("a repeat changed the session: model %q effort %q", got.Model, got.Effort)
 	}
 }

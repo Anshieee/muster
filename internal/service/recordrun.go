@@ -282,6 +282,7 @@ func (h *historyStore) afterEndLocked(k labelKey, start *fleet.Timestamp, at, be
 		Labels: fleet.CopyLabels(c.Labels), StartedAt: c.StartedAt, Conversation: c.Conversation,
 		LastSeen: c.LastSeenAt,
 		SetModel: c.Model, SetEffort: c.Effort, ObservedModel: c.ModelObserved,
+		OpenedBy: c.OpenedBy, Parent: c.Parent,
 	}
 	h.seen[k] = r
 	return endRevived, revivedOf(r)
@@ -387,6 +388,12 @@ func (h *historyStore) describe(rt fleet.RuntimeId, s *fleet.Session) {
 	}
 	if e := r.effort(); e != "" {
 		s.Effort = e
+	}
+	if r.OpenedBy != nil {
+		s.OpenedBy = r.OpenedBy
+	}
+	if r.Parent != nil {
+		s.Parent = r.Parent
 	}
 	switch {
 	case s.ModelObserved == "":

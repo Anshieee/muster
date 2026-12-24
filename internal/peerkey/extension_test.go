@@ -152,3 +152,32 @@ func TestExtension_IsBoundToItsRequest(t *testing.T) {
 		t.Error("the new key does not check the extension")
 	}
 }
+
+// muster #612: the two headers a relayed create carries stay outside the
+// request's signed text too, so a peer built before them accepts the create.
+func TestSigned_AnOlderKeyedPeerAcceptsTheOpenerHeaders(t *testing.T) {
+	pub, path := newKey(t)
+	s, err := NewSigner(path, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := signed(t, s, http.MethodPost, extURI, extBody, "beta", map[string]string{
+		"Fleet-On-Behalf-Of": "webui", "Fleet-Acting-Person": "u-1", "Fleet-Acting-Issuer": "idp",
+		ActingSessionHeader: EncodeExtension([]byte(`{"machine":"alpha","id":"lead"}`)),
+		SenderHeader:        EncodeExtension([]byte(`{"kind":"service","name":"webui","machine":"alpha"}`)),
+	})
+	h := parsed(t, r)
+	if !ed25519.Verify(pub, oldSignedText(r, h), h.Sig) {
+		t.Error("an older peer's text does not verify")
+	}
+	values, failed := CheckExtensions(h, r, "beta", pub)
+	if len(failed) != 0 || values[ActingSessionHeader] == "" || values[SenderHeader] == "" {
+		t.Errorf("values %v failed %v, want both headers signed", values, failed)
+	}
+	// One header's value does not pass as the other's.
+	moved := r.Clone(r.Context())
+	moved.Header.Set(SenderHeader, r.Header.Get(ActingSessionHeader))
+	if _, failed := CheckExtensions(h, moved, "beta", pub); !slices.Equal(failed, []string{SenderHeader}) {
+		t.Errorf("a value moved between headers: failed %v", failed)
+	}
+}

@@ -711,14 +711,14 @@ func TestListSnapshot_FilterIsPartOfTheKey(t *testing.T) {
 
 func TestListKey_IsUnambiguous(t *testing.T) {
 	// Length-prefixed fields: two different filters cannot spell the same key.
-	a := newListKey(ScopeLocal, driver.ListFilter{CwdPrefix: "ab", Agent: "c"}, DetailFull)
-	b := newListKey(ScopeLocal, driver.ListFilter{CwdPrefix: "a", Agent: "bc"}, DetailFull)
-	c := newListKey(ScopeLocal, driver.ListFilter{Labels: map[string]string{"a": "b|1:c"}}, DetailFull)
-	d := newListKey(ScopeLocal, driver.ListFilter{Labels: map[string]string{"a": "b", "1": "c"}}, DetailFull)
+	a := newListKey(ScopeLocal, driver.ListFilter{CwdPrefix: "ab", Agent: "c"}, DetailFull, viewFull)
+	b := newListKey(ScopeLocal, driver.ListFilter{CwdPrefix: "a", Agent: "bc"}, DetailFull, viewFull)
+	c := newListKey(ScopeLocal, driver.ListFilter{Labels: map[string]string{"a": "b|1:c"}}, DetailFull, viewFull)
+	d := newListKey(ScopeLocal, driver.ListFilter{Labels: map[string]string{"a": "b", "1": "c"}}, DetailFull, viewFull)
 	if a == b || c == d || a == c {
 		t.Fatalf("colliding keys: %q %q %q %q", a, b, c, d)
 	}
-	if newListKey(ScopeLocal, driver.ListFilter{}, DetailFull) == newListKey(ScopeFleet, driver.ListFilter{}, DetailFull) {
+	if newListKey(ScopeLocal, driver.ListFilter{}, DetailFull, viewFull) == newListKey(ScopeFleet, driver.ListFilter{}, DetailFull, viewFull) {
 		t.Fatal("scope is not part of the key")
 	}
 }

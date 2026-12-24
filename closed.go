@@ -42,6 +42,10 @@ type ClosedSession struct {
 	// whose build predates the field simply omits it.
 	Agent AgentId `json:"agent,omitempty"`
 
+	// OpenedBy and Parent are the session's (muster #612).
+	OpenedBy *Opener        `json:"openedBy,omitempty"`
+	Parent   *ParentSession `json:"parent,omitempty"`
+
 	// Model, Effort and ModelObserved are Session's own fields as they stood
 	// when the session ended (muster #611), so a resume can start a session
 	// with the model this one had. Absent for what was never known, and from a
