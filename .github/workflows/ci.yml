@@ -250,8 +250,6 @@ jobs:
       # before it ships (#233). One file, not a hand-copied list of steps: a
       # local gate that reruns this list from memory is exactly how #230
       # reached trunk gofmt-dirty while build/vet/test all passed.
-      - name: TEMPORARY contract at count=10 (#802, reverted next commit)
-        run: go test -race ./internal/e2efake -count=10 -timeout 30m
       - name: gate (scripts/gate.sh)
         run: ./scripts/gate.sh
 
