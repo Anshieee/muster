@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A replayed create no longer rewrites an input audit log it cannot open on
+  every call** (muster #782): that rewrite now happens at most once a minute, as
+  a compaction does, and nothing rewrites the log after the service has closed
+  it, so a create that settles late cannot replace a file the next process is
+  writing to. A dropped record that no rewrite reached before the process ended
+  is read back as `unknown` with no session. **What to do:** nothing.
+
 - **The runtime's second question card is read** (muster #822): a card opening
   `Ask · <header>`, with a `Type something else` row and no chat row (measured on
   runtime 2.1.352 to 2.1.358). Before this a single question offered no

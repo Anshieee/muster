@@ -188,9 +188,17 @@ func (a *inputAuditStore) forgetLocked(id string) {
 	if err == nil {
 		return
 	}
-	// The record must not come back: with no drop line, rewrite the file
-	// without it.
-	if rerr := a.rewriteLocked(); rerr != nil {
+	// The record should not come back: with no drop line, rewrite the file
+	// without it. While the log stays closed that waits like a compaction
+	// (#782), and after close there is no rewrite at all. The record is gone
+	// from reads either way. Its pending line stays in the file until a later
+	// rewrite leaves it out; if none happens before the process ends, the next
+	// start reads it as unknown with no session.
+	ran, rerr := a.rewriteUnlessHeldLocked(a.now())
+	switch {
+	case !ran:
+		log.Printf("input audit: a replayed create record %s is still in the log: %v", id, err)
+	case rerr != nil:
 		log.Printf("input audit: could not drop a replayed create record %s: %v; %v", id, err, rerr)
 	}
 }
