@@ -1832,7 +1832,7 @@ these:
 | what the service finds | answer |
 |---|---|
 | the session that create started, under its name or a new one | `201`, that session, as a replay. It is finished as the create would have finished it: its options, any consented start-up question, its labels (the first create's). The `model`, `effort`, opener and parent of the create are not restored |
-| nothing, within 30 seconds of the unanswered call (or of the service's start, for a key found then) | `504` `create-outcome-unknown`, with `Retry-After` |
+| nothing, within 30 seconds of the unanswered call (or of the service's start, for a call still unanswered when the service stopped) | `504` `create-outcome-unknown`, with `Retry-After` |
 | nothing, later | a new attempt under the same name, so a session that arrives late is refused by the multiplexer as a duplicate, or found and adopted |
 | the sessions cannot be read | `504` `create-outcome-unknown`; nothing is started |
 
@@ -1872,7 +1872,10 @@ delivery therefore keeps its record (text hash, its own judged proof, outcome
 `error` or `unknown`, **no session id**), also when an exact retry later replays
 the session. The reason: a replay says which session the key has, not which
 call's text reached it, and a missing session id is a smaller error than a
-session recorded as proven when a create without a proof delivered it. Every
+session recorded as proven when a create without a proof delivered it. A repeat
+that asked the runtime for nothing (`create-outcome-unknown` before any new
+start, or one that gave up waiting for the first call) leaves no record and does
+not use up the first create's decision. Every
 proof is judged before the driver answers, so a valid one is spent even when the
 call turns out to be a replay. One case takes an earlier decision instead of
 "the proof's id is spent": an **exact retry** of the key's first create (same

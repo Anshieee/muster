@@ -72,6 +72,15 @@ func TestCreateMarkLiveRealMultiplexer(t *testing.T) {
 		t.Errorf("a mark no session holds: %+v, %v; want absent", hit, err)
 	}
 
+	// A grouped view of a session shows its start command under a second name,
+	// one that may be listed first.
+	if out, err := r.mux("-L", r.name, "new-session", "-d", "-t", "plain", "-s", "a-view"); err != nil {
+		t.Fatalf("grouped view: %q %v", out, err)
+	}
+	if hit, err := d.lookForStarted(ctx, idemRecord{Attempts: []idemAttempt{{Mark: marks["plain"], Name: "plain"}}}); err != nil || hit == nil || hit.name != "plain" {
+		t.Errorf("with a grouped view listed first: %+v, %v; want the session itself", hit, err)
+	}
+
 	_, err := start(ctx, "plain", []string{"sleep", "600"})
 	if err == nil {
 		t.Fatal("a second session of one name was accepted")

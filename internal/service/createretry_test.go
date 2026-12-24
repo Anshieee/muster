@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/drivers/stub"
+	"github.com/futurelastic/muster/internal/humanproof"
 )
 
 // muster #757, the service's half of a create whose answer was lost.
@@ -158,5 +160,55 @@ func TestARepeatThatAskedNothingLeavesNoInputRecord(t *testing.T) {
 	records := svc.inputAudit.query(inputAuditQuery{}).Records
 	if len(records) != 1 || records[0].Outcome != inputOutcomeError {
 		t.Errorf("records = %+v, want the first call's alone, outcome error", records)
+	}
+}
+
+// The first answer of a create is lost, the caller repeats too early, then
+// repeats again and the prompt is delivered. The early repeat asked nothing of
+// the runtime, so the delivery still takes the first proof's decision: it is the
+// person's own turn, not a spent proof.
+func TestAnEarlyRepeatDoesNotSpendThePersonsDecision(t *testing.T) {
+	iss := newProofIssuer(t)
+	calls := 0
+	d := &scriptedDriver{Driver: stub.Driver{DeadlineMs: 2000}, answer: func() (fleet.Session, error) {
+		calls++
+		if calls < 3 {
+			return fleet.Session{}, &fleet.Error{
+				Kind: fleet.ErrorUnreachable, Reason: fleet.ReasonCreateOutcomeUnknown,
+				Message: "create: not known", Retryable: true, AskedNothing: calls == 2,
+			}
+		}
+		return fleet.Session{SessionRef: fleet.SessionRef{Machine: "owner", ID: "s1", Name: "s1"}}, nil
+	}}
+	svc := New("owner")
+	keys := filepath.Join(t.TempDir(), "keys.json")
+	iss.keyList(t, keys)
+	svc.SetHumanProof(humanproof.NewVerifier([]string{keys}))
+	if err := svc.RegisterLocalDriver("stub", d); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: []Principal{
+		{Name: "creator", Token: "creator-token", Grants: []Grant{GrantCreate, GrantRead}},
+		{Name: "auditor", Token: "auditor-token", Grants: []Grant{GrantRead}},
+	}}))
+	t.Cleanup(srv.Close)
+
+	prompt, key := "signed once", "early-key"
+	proof := proofHeader(iss.mint(t, proofFor{aud: "owner", target: key, verb: "create", text: prompt, id: "early-1"}))
+	for range 3 {
+		postCreateProof(t, srv, "owner", "creator-token", key, proof, createPromptBody(prompt))
+	}
+	var delivered []InputRecord
+	records := recordsForPrompt(t, srv, "owner", "auditor-token", prompt)
+	for _, r := range records {
+		if r.Session == "s1" {
+			delivered = append(delivered, r)
+		}
+	}
+	if len(records) != 2 || len(delivered) != 1 {
+		t.Fatalf("records = %+v, want the lost call's and the delivery's", records)
+	}
+	if r := delivered[0]; !r.HumanRelay || r.Via != inputViaProof || r.ProofRefused != "" {
+		t.Errorf("delivery recorded as %+v, want the person's own turn", r)
 	}
 }

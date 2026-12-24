@@ -1822,13 +1822,18 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			// an input would. A relayed create records nothing here — whether
 			// the peer delivered is the peer's to say, and it does.
 			if haveClaim {
-				// An ended session's replay, and a repeat that could not yet
-				// settle an earlier call (#757), asked nothing of the runtime and
-				// handed nothing over; any other failure may have. The earlier
-				// call's own record stays.
+				// An ended session's replay handed nothing over, and neither did
+				// a repeat that could not yet settle an earlier call (#757): that
+				// one leaves the key as it was, and the earlier call's record
+				// stays. Any other failure may have delivered.
 				var fe *fleet.Error
-				nothing := errors.As(err, &fe) && (fe.Reason == fleet.ReasonReplayOfEndedSession || fe.AskedNothing)
-				svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, nothing)
+				switch {
+				case errors.As(err, &fe) && fe.AskedNothing:
+					svc.inputAudit.dropClaim(ownClaim)
+				default:
+					ended := fe != nil && fe.Reason == fleet.ReasonReplayOfEndedSession
+					svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, ended)
+				}
 			}
 			writeDriverError(w, machine, deadline, err)
 			return

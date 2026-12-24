@@ -164,23 +164,25 @@ func (d *Driver) lookForStarted(ctx context.Context, rec idemRecord) (*startedSe
 			}
 			continue
 		}
-		// The latest attempt whose session is there wins.
+		// The latest attempt whose session is there wins. A grouped view of a
+		// session shows the same start command under another name, so of two
+		// rows for one attempt the one under the attempt's own name is taken.
 		for i := len(rec.Attempts) - 1; i >= 0; i-- {
 			mark := rec.Attempts[i].Mark
 			if mark == "" || !strings.Contains(fields[2], mark) {
 				continue
 			}
-			if i > best {
-				if best >= 0 {
-					log.Printf("tmux: create: one idempotency key also started session %q, which is left as it is", hit.name)
-				}
+			other := fields[0]
+			if i > best || (i == best && fields[0] == rec.Attempts[i].Name) {
+				other = hit.name
 				best = i
 				hit = startedSession{name: fields[0], attempt: rec.Attempts[i], latest: i == len(rec.Attempts)-1}
 				if secs, err := strconv.ParseInt(fields[1], 10, 64); err == nil && secs > 0 {
 					hit.created = time.Unix(secs, 0)
 				}
-			} else if fields[0] != hit.name {
-				log.Printf("tmux: create: one idempotency key also started session %q, which is left as it is", fields[0])
+			}
+			if other != "" && other != hit.name {
+				log.Printf("tmux: create: one idempotency key's start also shows under session %q, which is left as it is", other)
 			}
 			break
 		}

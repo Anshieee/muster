@@ -1197,7 +1197,10 @@ once the service has looked and not found it, a new one. **Do not mint a fresh
 key** for this: that is how one request becomes two sessions. When the session
 you get was adopted, `promptDelivery` is `refused`: send the prompt with `input`
 if the session still needs it. Check `model` and `effort` on an adopted session
-if they matter to you; they are not restored.
+if they matter to you; they are not restored. A session that arrived late
+usually has no service credential of its own. And "not found" is all the service
+knows: a session that was deleted, or that ended, between your two calls is
+started again.
 
 **Same key + same body, but that session has since ended, is also a `409`**
 (muster #234) — not the plain `201` it used to be. Before this fix, a

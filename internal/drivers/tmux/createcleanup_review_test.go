@@ -285,8 +285,9 @@ func TestCreateWaitingOnItsKeyKeepsItsCallersDeadline(t *testing.T) {
 	defer cancel()
 	_, err := e.d.Create(ctx, testCaller, "one-key", e.spec("gamma"))
 	var fe *fleet.Error
-	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
-		t.Errorf("waiting create = %v, want a retryable unreachable", err)
+	// muster #757: a call that only waited asked the runtime for nothing.
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnreachable || !fe.Retryable || !fe.AskedNothing {
+		t.Errorf("waiting create = %v, want a retryable unreachable that asked nothing", err)
 	}
 	close(release)
 	if ferr := <-first; ferr != nil {

@@ -756,16 +756,24 @@ func TestAdoptionFinishesTheSession(t *testing.T) {
 	r.plans = []startPlan{startLostKilled}
 	spec := plainSpec(r, "gamma")
 	spec.Prompt, spec.Model, spec.TrustCwd = "do the thing", "some-model", true
+	spec.Labels = map[string]string{"job": "first"}
 	_, err := r.create("k", spec)
 	unknownOutcome(t, err)
 	r.f.setCapture("%gamma", fixtureTrustPrompt)
 
-	got, err := r.create("k", spec)
+	// The repeat differs in all that adoption must take from the first create.
+	repeat := spec
+	repeat.Model, repeat.TrustCwd = "another-model", false
+	repeat.Labels = map[string]string{"job": "repeat"}
+	got, err := r.create("k", repeat)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Pins == nil || got.Pins.Model == nil || got.Pins.Model.Requested != "some-model" {
 		t.Errorf("pins = %+v, want the first create's model", got.Pins)
+	}
+	if got.Adopted == nil || got.Adopted.Labels["job"] != "first" {
+		t.Errorf("adopted = %+v, want the first create's labels", got.Adopted)
 	}
 	if _, ok := r.d.createRecordFor("gamma", r.cwd); !ok {
 		t.Error("no create record was written")
@@ -960,5 +968,216 @@ func TestAReleasedNameStaysTakenForAListingUnderWay(t *testing.T) {
 	close(resume)
 	if got := <-second; got != "gamma-2" {
 		t.Errorf("the second claim got %q, want gamma-2", got)
+	}
+}
+
+// ---- adoption's side effects -----------------------------------------------
+
+func (r *retryEnv) optionSet(name, option string) bool {
+	return slices.ContainsFunc(r.f.callsSnapshot(), func(c []string) bool {
+		return len(c) > 3 && c[0] == "set-option" && c[2] == name && c[3] == option
+	})
+}
+
+func TestAdoptionRecordsTheCredentialAndTheEnvironment(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	spec := plainSpec(r, "gamma")
+	spec.Env = map[string]string{credentialVars[0]: "a-credential"}
+	_, err := r.create("k", spec)
+	unknownOutcome(t, err)
+	// What the session's shell writes as it starts.
+	record := r.attempts("k")[0].RecordPath
+	if err := os.WriteFile(record, []byte("/usr/bin\nSOME_VARIABLE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.create("k", spec); err != nil {
+		t.Fatal(err)
+	}
+	if !r.optionSet("gamma", credentialOption) {
+		t.Error("the credential was not recorded on the adopted session")
+	}
+	if !cmdWaitFor(5*time.Second, func() bool {
+		r.d.mu.Lock()
+		defer r.d.mu.Unlock()
+		return r.d.environments["gamma"].Known
+	}) {
+		t.Error("the environment of the adopted session was not captured")
+	}
+}
+
+// lanes puts a module host holding one lane, under gamma, on the driver. Its
+// context has ended, so launched marks the lane and starts nothing.
+func (r *retryEnv) lanes(rec laneRecord) *moduleHost {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h := &moduleHost{d: r.d, ctx: ctx, lanes: map[string]*laneRecord{"gamma": &rec}}
+	r.d.mods = h
+	return h
+}
+
+func TestAdoptionSettlesTheInputLane(t *testing.T) {
+	lane := func(h *moduleHost) (there, attaching bool) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		rec := h.lanes["gamma"]
+		return rec != nil && !rec.Closing, rec != nil && rec.attaching
+	}
+	lost := func(t *testing.T, r *retryEnv) {
+		t.Helper()
+		_, err := r.create("k", plainSpec(r, "gamma"))
+		unknownOutcome(t, err)
+	}
+	t.Run("the latest attempt's lane is attached", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startLostKilled}
+		lost(t, r)
+		h := r.lanes(laneRecord{Module: "m", LaneKey: "k"})
+		if _, err := r.create("k", plainSpec(r, "gamma")); err != nil {
+			t.Fatal(err)
+		}
+		if there, attaching := lane(h); !there || !attaching {
+			t.Errorf("lane there=%v attaching=%v, want it attached", there, attaching)
+		}
+	})
+	t.Run("a renamed session's lane is closed", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startLostKilled}
+		lost(t, r)
+		r.rename("gamma", "delta")
+		h := r.lanes(laneRecord{})
+		if _, err := r.create("k", plainSpec(r, "gamma")); err != nil {
+			t.Fatal(err)
+		}
+		if there, _ := lane(h); there {
+			t.Error("the lane under the old name is still open")
+		}
+	})
+	t.Run("an earlier attempt's replaced lane is closed", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startNever, startNever}
+		lost(t, r)
+		r.advance(pastQuiet)
+		lost(t, r)
+		r.addStarted(r.startArgs(0))
+		h := r.lanes(laneRecord{Module: "m", LaneKey: "k"})
+		if _, err := r.create("k", plainSpec(r, "gamma")); err != nil {
+			t.Fatal(err)
+		}
+		if there, attaching := lane(h); there || attaching {
+			t.Errorf("lane there=%v attaching=%v, want it closed", there, attaching)
+		}
+	})
+}
+
+// The options of a session that started are set even when the caller is gone by
+// the time the answer is read.
+func TestAStartedSessionIsFinishedAfterItsCallerHasGone(t *testing.T) {
+	r := newRetryEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	var cancelled []string
+	options := 0
+	r.setMux(func(c context.Context, args []string) ([]byte, error, bool) {
+		if args[0] == "set-option" {
+			mu.Lock()
+			options++
+			if c.Err() != nil {
+				cancelled = append(cancelled, args[3])
+			}
+			mu.Unlock()
+		}
+		out, err, handled := r.mux(c, args)
+		if args[0] == "new-session" {
+			cancel()
+		}
+		return out, err, handled
+	})
+	if _, err := r.d.Create(ctx, testCaller, "k", plainSpec(r, "gamma")); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if options == 0 || len(cancelled) != 0 {
+		t.Errorf("options set = %d, asked on an ended context: %v", options, cancelled)
+	}
+}
+
+// ---- what a later attempt may not do ---------------------------------------
+
+func TestARefusedSecondAttemptKeepsTheKeyAndTheFirstAttemptsFiles(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startNever, startRefused}
+	_, err := r.create("k", r.spec("gamma"))
+	unknownOutcome(t, err)
+	r.advance(pastQuiet)
+	if _, err := r.create("k", r.spec("gamma")); err == nil {
+		t.Fatal("setup: the second start was to be refused")
+	}
+	if n := len(r.attempts("k")); n != 1 {
+		t.Fatalf("attempts = %d, want the first one, still open", n)
+	}
+	for _, dir := range (&cleanupEnv{sandboxEnv: r.sandboxEnv}).dirs("gamma") {
+		if _, err := os.Stat(dir); err != nil {
+			t.Errorf("the first attempt may still start and its files are gone: %v", err)
+		}
+	}
+	r.addStarted(r.startArgs(0))
+	got, err := r.create("k", r.spec("gamma"))
+	if err != nil || got.ID != "gamma" || !got.Replayed {
+		t.Errorf("late first session = %+v, %v; want it adopted", got, err)
+	}
+}
+
+func TestNothingIsAskedWhenTheIntentCannotBeSaved(t *testing.T) {
+	r := newRetryEnv(t)
+	file := filepath.Join(filepath.Dir(r.root), idemFileName+".json")
+	_ = os.Remove(file)
+	if err := os.MkdirAll(filepath.Join(file, "in-the-way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.create("k", plainSpec(r, "gamma"))
+	if err == nil || !strings.Contains(err.Error(), "recording intent") || r.started() != 0 {
+		t.Errorf("err = %v, new-session ran %d times; want no start", err, r.started())
+	}
+	if _, _, found := r.d.idem.lookup("k"); found {
+		t.Error("the key holds an attempt that was never made")
+	}
+}
+
+func TestAClockSetBackDoesNotHoldTheKey(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startNever}
+	_, err := r.create("k", plainSpec(r, "gamma"))
+	unknownOutcome(t, err)
+	r.advance(-6 * time.Hour)
+	r.restart()
+	_, err = r.create("k", plainSpec(r, "gamma"))
+	if fe := unknownOutcome(t, err); fe.RetryAfter != createSettleQuiet {
+		t.Errorf("RetryAfter = %v, want the quiet period again", fe.RetryAfter)
+	}
+	r.advance(pastQuiet)
+	if _, err := r.create("k", plainSpec(r, "gamma")); err != nil || r.started() != 2 {
+		t.Errorf("after the quiet period: %v, %d starts; want a new attempt", err, r.started())
+	}
+}
+
+func TestAGroupedViewIsNotAdoptedInTheSessionsPlace(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	_, err := r.create("k", plainSpec(r, "gamma"))
+	unknownOutcome(t, err)
+	// A view of the same session: the same start command, listed first.
+	r.f.mu.Lock()
+	r.f.sessions = append([]fakeSession{{name: "a-view", paneID: "%gamma", cwd: r.cwd, pid: 900, created: 1785760000}}, r.f.sessions...)
+	r.f.mu.Unlock()
+	r.fmu.Lock()
+	r.cmds["a-view"] = r.cmds["gamma"]
+	r.fmu.Unlock()
+
+	got, err := r.create("k", plainSpec(r, "gamma"))
+	if err != nil || got.ID != "gamma" {
+		t.Errorf("adopted %q, %v; want gamma", got.ID, err)
 	}
 }

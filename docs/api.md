@@ -1081,7 +1081,9 @@ proof, outcome `error` or `unknown`, **no session id** — even when a retry lat
 returns the session it made. A replay says which session the key has, not which
 call's text reached it, and a missing session id is better than a session wrongly
 recorded as proven. A query by `session` does not find such a record; query by
-the text's `sha256`.
+the text's `sha256`. A repeat that asked the runtime for nothing (it answered
+`create-outcome-unknown` before any new start, or gave up waiting for the first
+call) leaves no record either, and does not use up the first create's decision.
 
 A proof is judged before the driver answers, so a valid one is spent even when
 the call turns out to be a replay. The exception to "a spent proof is refused" is

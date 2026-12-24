@@ -6183,7 +6183,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// directory and the CLI is told to load it; the directory goes again if the
 	// session never starts (agentSpecKept is set once it has).
 	var agentPlugin *agentSpecPrep
-	agentSpecKept := false
+	// muster #757: under a key with an earlier attempt still open, what is kept
+	// under this name may be that attempt's session's too, since it can arrive
+	// late. So none of it is removed when this attempt fails, and the sweeps
+	// take it once no listed session carries the name.
+	agentSpecKept := prior != nil
 	if spec.AgentSpec != nil {
 		prep, err := d.prepareAgentSpec(spec, name, &built)
 		if err != nil {
@@ -6199,7 +6203,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #577: with the opt-in on, the create's launch settings and the relay
 	// are one settings file, and that file is the session's only --settings.
 	var statusRelay *statusLinePrep
-	statusRelayKept := false
+	statusRelayKept := prior != nil
 	{
 		prep, err := d.prepareStatusLine(spec, name, &built)
 		if err != nil {
@@ -6224,7 +6228,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #345: confine the agent. Wrapped BEFORE the login shell, so the
 	// shell (which only reads the startup files, enters the directory and execs)
 	// stays outside and everything the agent starts is inside.
-	sandboxOK := false
+	sandboxOK := prior != nil
 	if spec.Sandbox != nil {
 		sandboxed := spec
 		if statusRelay != nil {
@@ -6397,14 +6401,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				hit, err := d.lookForStarted(look, *prior)
 				if err != nil {
 					d.idem.drop(key, mark)
-					sandboxOK, agentSpecKept, statusRelayKept = true, true, true
 					return fleet.Session{}, d.createOutcomeUnknown(
 						"the recorded session name is taken and the sessions could not be read", 0, false)
 				}
 				if hit != nil {
 					d.idem.drop(key, mark)
-					// The files under the name are the adopted session's now.
-					sandboxOK, agentSpecKept, statusRelayKept = true, true, true
 					return d.adoptStarted(look, req, key, *prior, hit, spec)
 				}
 			}

@@ -194,7 +194,9 @@ func (s *idemStore) settleAtStartLocked(now time.Time) {
 			r.Attempts = []idemAttempt{{Name: r.Name, At: r.At}}
 		}
 		for i := range r.Attempts {
-			if r.Attempts[i].UnknownAt.IsZero() {
+			// A time later than now was written before the clock was set back.
+			// Kept, it would hold the key for the size of that step.
+			if t := r.Attempts[i].UnknownAt; t.IsZero() || t.After(now) {
 				r.Attempts[i].UnknownAt = now
 			}
 		}
@@ -440,6 +442,8 @@ func (d *Driver) holdKey(ctx context.Context, key string) (release func(), err e
 					"and this call ran out of time waiting for it: %v", key, ctx.Err()),
 				Machine:   d.machine,
 				Retryable: true,
+				// muster #757: a call that only waited asked for nothing.
+				AskedNothing: true,
 			}
 		}
 	}
