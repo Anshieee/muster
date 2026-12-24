@@ -516,7 +516,7 @@ that removes the guard, one that takes its id, and one whose own policy allows e
   the id. A project's `"-*"` still removes the built-in tools and instructions, which leaves
   a session that can do nothing rather than one that is unguarded.
 - `OPENCODE_DISABLE_PROJECT_CONFIG=1`. Simpler, and it also keeps the project's
-  `AGENTS.md` from the model (muster #778).
+  `AGENTS.md` from the model, which the driver puts back itself (the next section).
 
 **Verdict: plugins can be offered on 2.x, and must stay refused until the driver does more
 than lift the refusal.** The loader the driver writes today (a single file, listed under
@@ -541,6 +541,49 @@ them needs all of:
 Not measured: macOS; a plugin named as a package; a server with the file watcher on;
 whether a permission rule that denies `execute` or the automation tools removes them; and
 whether a sandbox can hold the copy read-only.
+
+## A pre-approved session and the project's instructions (muster #778)
+
+The driver starts a pre-approved 2.x session with `OPENCODE_DISABLE_PROJECT_CONFIG=1`.
+Measured on 2.6.6, Linux x64, with `OPENCODE_DISABLE_CLAUDE_CODE=1` (which the driver
+sets on every session), markers looked for in the request the stub provider received:
+
+| What the project holds | Ordinary session | With the project configuration disabled |
+|---|---|---|
+| `AGENTS.md` in the working directory and in each folder up to the git root | given, nearest first | **not given** |
+| `AGENTS.md` above the git root | not given | not given |
+| outside git: `AGENTS.md` above the working directory | not given | not given |
+| `AGENTS.md` in a subfolder, after the `read` tool reads a file there | attached | attached |
+| `CLAUDE.md`, `CONTEXT.md`, `.opencode/AGENTS.md`, `AGENTS.local.md` | not given | not given |
+| the `instructions` list of the project's `opencode.json` | given | not given |
+| the `instructions` list of the server's own configuration | given | given |
+| an `AGENTS.md` that links outside the project | followed | not given |
+
+So a pre-approved 2.x session reads the project's `AGENTS.md` (working directory up to
+the git root), no other file of the project's configuration, and a subfolder's
+`AGENTS.md` on a read; a pre-approved 1.x session reads what an ordinary one does,
+because `--pure` leaves the project's configuration on.
+
+**The driver copies those files into the session's own directory and names the copies in
+the server's configuration** (`projectinstructions.go`), which still reaches the model
+with the project's configuration disabled, ahead of the operator's files. The plugins, agents and `opencode.json` stay out, which follows
+the parity ruling on #654: a session that asks nothing is not held to less of its
+project's instructions than one that asks. Because the driver reads as the service user,
+outside any sandbox, it refuses a link that leaves the project and gives a confined
+session nothing its sandbox does not open. A file it cannot give is logged and left out;
+it does not refuse the create. The text is a snapshot, taken again at each relaunch.
+
+The other way, keeping the project's configuration on and denying its plugins by
+policy (above), was not taken: it would still load the project's agents and
+`opencode.json`.
+
+Tests: the table is `TestV2Probe_WhatOfAProjectsInstructionsReachesTheModel` (the link
+row is in `TestV2Wire_APreApprovedSessionReadsTheProjectsInstructionsAndNothingElse`; an
+ordinary session following such a link was seen once, by hand). The driver is covered by
+the rest of `projectinstructions_integration_test.go` (gated; 1.19.6 and 2.6.6, create and
+relaunch, with an ordinary session as the control) and `projectinstructions_test.go`.
+Not measured: macOS; whether the runtime's own attaching of a subfolder's file follows a
+link.
 
 ## The freeze is not fixed by 2.x
 
