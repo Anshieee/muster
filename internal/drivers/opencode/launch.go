@@ -202,6 +202,13 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 			return nil, err
 		}
 	}
+	// muster #656: an auto session asks nothing, and the guard is what stands in
+	// for the asking. Judged here, against the definition this start read, so a
+	// relaunch of a session whose stored definition no longer names a plugin is
+	// refused rather than run with every tool approved and nothing checking it.
+	if spec.PermissionMode == permissionModeAuto && len(plugins) == 0 {
+		return nil, d.permissionModeRefusal(spec.PermissionMode, "its agent definition names no plugin, so there is no guard")
+	}
 	d.mu.RLock()
 	closed := d.closed
 	d.mu.RUnlock()
@@ -293,6 +300,9 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	}
 	var args []string
 	bypass := spec.PermissionMode == fleet.PermissionModeBypass
+	// muster #656: auto takes bypass's permission block and none of what follows
+	// from --pure below.
+	allowAll := preApproved(spec.PermissionMode)
 	// muster #283, #293, #298: the tool posture, the outside-directory rules
 	// (derived from the sandbox plan above) and the provider policy live in this
 	// session's own directory, never in a file another session would read. The
@@ -340,6 +350,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		if len(pluginURLs) > 0 {
 			configOpts = append(configOpts, withPlugins(pluginURLs))
 		}
+		// muster #656: afterStart then holds an auto session to having a guard.
+		if pluginsLoaded != nil {
+			pluginsLoaded.needsGuard = spec.PermissionMode == permissionModeAuto
+		}
 		if k := agentDef.def.Knowledge; k != nil {
 			configOpts = append(configOpts, withReadRoots(string(k.Home)))
 		}
@@ -348,10 +362,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// directory, so an ordinary session that is not pre-approved has to carry its
 	// own. The 1.x line has one, so this is asked for on the 2.x wire only and its
 	// file is unchanged.
-	if wire == wire2 && !bypass {
+	if wire == wire2 && !allowAll {
 		configOpts = append(configOpts, withOutsideAskDefault())
 	}
-	if err := writeSessionConfig(dir, bypass, plan, d.providers, agents, instructionPaths, configOpts...); err != nil {
+	if err := writeSessionConfig(dir, allowAll, plan, d.providers, agents, instructionPaths, configOpts...); err != nil {
 		driver.NotePhase(ctx, phaseConfig, configuring)
 		cleanup()
 		return nil, d.invalidStart(err)
@@ -435,8 +449,8 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		addNamedPluginHint(err, plugins)
 		return nil, d.startFailure(err)
 	}
-	if spec.PermissionMode == fleet.PermissionModeBypass {
-		srv.permission = fleet.PermissionModeBypass
+	if preApproved(spec.PermissionMode) {
+		srv.permission = fleet.PermissionModeState(spec.PermissionMode)
 	}
 	if plan != nil {
 		srv.sandbox = plan.state()

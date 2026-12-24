@@ -128,8 +128,8 @@ func handleRevive(svc *Service) http.HandlerFunc {
 				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#637)", Machine: machine})
 				return
 			}
-			// Whether this caller may start a session created in the bypass posture:
-			// the `send` grant, as for the create that asked for it. Without a
+			// Whether this caller may start a session created in the bypass posture or
+			// in `auto`: the `send` grant, as for the create that asked for it. Without a
 			// principal table (the legacy flag) mutating() has already decided.
 			p, hasPrincipal := principalOf(r)
 			spec.MayBypass = !hasPrincipal || p.Allows(GrantSend)

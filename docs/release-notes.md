@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`permissionMode: "auto"` on the opencode runtime** (muster #656): a session
+  that asks nothing, as `bypass` does, and whose tool calls a guard plugin checks
+  and may deny. Send it with an `agentSpec` whose `plugins` names one of this
+  machine's `opencode.plugins`; it needs the `send` grant. It is listed in
+  `createPermissionModes` only where a plugin is configured and the runtime is on
+  the 1.x line. At least one plugin the definition names must register a
+  `tool.execute.before` hook, or the create is refused. **What to do:** nothing,
+  unless you want it.
 - **The input audit no longer rewrites its log for each record** (muster #752):
   recording or dropping one record now appends a line, and the file is rewritten
   in batches, so an input costs the same however large the log is. An expired

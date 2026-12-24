@@ -2245,6 +2245,19 @@ for an ask that has since been resolved (muster #296; a runtime "question" is no
 `unsupported` with the reason); a list of asks that could not be read leaves the status as it was and says so in
 `evidence`, because an unasked question is not the answer "none".
 
+**A driver may offer `auto` as that posture with a guard attached** (muster #656). The local
+opencode driver does: `permissionMode: "auto"` pre-approves every tool exactly as `bypass` does,
+and the session loads the operator's plugins its definition names (`agentSpec.plugins`,
+session-abstraction.md §2.1), which see every tool call and may deny one with a reason. It is listed
+in `createPermissionModes` only while the machine has a plugin configured and the runtime line can
+load one, needs `send` as `bypass` does (a revive too), and is refused `unsupported`, with the
+reason in words and no `reason` field, where no plugin is named or loads, on the 2.x line, and in
+shared mode, and where no named plugin returns a `tool.execute.before` hook, the one that sees a
+call before it runs. It is never started as `bypass`, a relaunch and a revive are judged the same
+way, and `state.permissionMode` reads `auto`. The driver checks that the hook is there, not what it
+decides: which plugins may be named is the operator's choice. What follows for a `bypass` session in the paragraph
+below follows for an `auto` one.
+
 **A path outside the working directory is decided by the boundary, not asked** (muster #298). A
 `bypass` session inside an enforced sandbox is configured so that a tool naming a path the sandbox
 does not open is denied with an error the model can read, and a path the sandbox does open is
@@ -3220,7 +3233,7 @@ POST /v1/machines/{machine}/sessions/{id}/revive?runtime=
       reserves; or "contextRef" is not the file the session was created with; or a
       field this verb does not define is present
 → 401 unauthorized without the `create` grant (and, for a session created in the
-      permission-bypass posture, without `send`)
+      permission-bypass posture or in `auto`, without `send`)
 → 404 not_found if the machine has no session with that id
 → 409 conflict, reason `not-revivable`, not retryable — the session is not one a revive
       can bring back (see below)
@@ -3277,8 +3290,8 @@ is for any `unknown` session.
 
 It needs the **`create` grant** (§5): it starts a process on this machine with
 caller-supplied environment, which is what the create grant means. A session created in
-the permission-bypass posture is started only for a caller who also holds **`send`**, the
-pairing a create asking for that posture has, so a principal that may only create cannot
+the permission-bypass posture, or in `auto`, is started only for a caller who also holds
+**`send`**, the pairing a create asking for either has, so a principal that may only create cannot
 start what only a sender could have created. A call to a peer additionally needs `relay`,
 and the peer applies its own `create` and `send` to this service's credential; the
 environment is forwarded exactly as a create's is. A peer on a build without the route

@@ -505,10 +505,11 @@ type ReviveSpec struct {
 	// ContextRef, when set, must name the file the create named; it is a check, not
 	// a way to change the session's context. Empty means "the recorded one".
 	ContextRef fleet.AbsolutePath
-	// MayBypass is whether the caller may relaunch a session created in the
-	// permission-bypass posture: the service sets it from the principal's `send`
-	// grant, the same grant a create asking for that posture needs. It is never
-	// carried to a peer, which computes it from its own table.
+	// MayBypass is whether the caller may relaunch a session created to run its
+	// tools unasked, in the permission-bypass posture or in `auto`: the service
+	// sets it from the principal's `send` grant, the same grant a create asking
+	// for either needs. It is never carried to a peer, which computes it from its
+	// own table.
 	MayBypass bool
 }
 

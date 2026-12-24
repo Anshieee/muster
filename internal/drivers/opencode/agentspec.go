@@ -395,13 +395,13 @@ func writeAgentSpecFiles(dir string, r *renderedAgentSpec) (json.RawMessage, []s
 	return raw, paths, nil
 }
 
-// recordedPermissionMode is the permission mode a record keeps: "bypass" or empty
-// (sessionRecord.PermissionMode says so). The ordinary mode is what an absent value
-// already is (#329), and the service now asks for it by name when a definition says
-// `access: "ask"` (#509), so keeping it would make a relaunch read the record as a
-// pre-approved session that asked for no sandbox.
+// recordedPermissionMode is the permission mode a record keeps: "bypass", "auto"
+// (muster #656) or empty (sessionRecord.PermissionMode says so). The ordinary mode
+// is what an absent value already is (#329), and the service now asks for it by
+// name when a definition says `access: "ask"` (#509), so keeping it would make a
+// relaunch read the record as a pre-approved session that asked for no sandbox.
 func recordedPermissionMode(mode string) string {
-	if mode == fleet.PermissionModeBypass {
+	if preApproved(mode) {
 		return mode
 	}
 	return ""

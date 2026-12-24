@@ -303,7 +303,7 @@ func fakeSessionPlugins() {
 		return
 	}
 	mode, _ := os.ReadFile(".fake-plugins")
-	receiptLine := regexp.MustCompile(`writeFileSync\(("(?:[^"\\]|\\.)*"), ("(?:[^"\\]|\\.)*"),`)
+	receiptLine := regexp.MustCompile(`writeFileSync\(("(?:[^"\\]|\\.)*"), ("(?:[^"\\]|\\.)*") \+`)
 	for _, spec := range cfg.Plugin {
 		u, err := url.Parse(spec)
 		if err != nil {
@@ -328,7 +328,16 @@ func fakeSessionPlugins() {
 		if string(mode) == "stale" {
 			nonce = "0000000000000000"
 		}
-		_ = os.WriteFile(receipt, []byte(nonce), 0o600)
+		// The real loader asks the hooks the plugin returned; the stand-in asks the
+		// text of the copy beside the loader.
+		said := receiptNoGuard
+		copies, _ := filepath.Glob(strings.TrimSuffix(filepath.FromSlash(path), ".js") + "-plugin.*")
+		if len(copies) == 1 {
+			if text, err := os.ReadFile(copies[0]); err == nil && strings.Contains(string(text), guardHook) {
+				said = receiptGuard
+			}
+		}
+		_ = os.WriteFile(receipt, []byte(nonce+said), 0o600)
 	}
 }
 

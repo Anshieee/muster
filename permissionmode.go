@@ -76,7 +76,8 @@ const (
 	PermissionModePlan PermissionModeState = "plan"
 	// PermissionModeAuto: the runtime decides for itself what is safe to do
 	// without asking. Only available on some models and accounts — a build
-	// that does not offer it never lands here.
+	// that does not offer it never lands here. On opencode it is bypass's
+	// posture with a guard plugin that may deny a tool call (muster #656).
 	PermissionModeAuto PermissionModeState = "auto"
 	// PermissionModeDontAsk: any tool that is not pre-approved is denied, and
 	// the runtime never asks. It is narrower than default, not wider: what it

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,8 +39,8 @@ import (
 //   - An environment that does not name exactly the variables the create named. Fewer
 //     is the session relaunched with less than it had; more is a different session.
 //     Values cannot be checked, and are the caller's word as they were at create.
-//   - A bypass-posture session, for a caller without the `send` grant that a create
-//     asking for that posture needs: a create-only caller must not be able to start
+//   - A bypass-posture or `auto` session, for a caller without the `send` grant that
+//     a create asking for that posture needs: a create-only caller must not be able to start
 //     what only a sender could have created.
 //
 // # Concurrency
@@ -167,10 +168,11 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	if err != nil {
 		return fleet.Session{}, d.asRevive(err)
 	}
-	if rec.PermissionMode == fleet.PermissionModeBypass && !spec.MayBypass {
+	if preApproved(rec.PermissionMode) && !spec.MayBypass {
 		return fleet.Session{}, &fleet.Error{
 			Kind: fleet.ErrorUnauthorized, Machine: d.machine,
-			Message: "revive: this session was created in the permission-bypass posture, which a caller needs the send grant to start",
+			Message: "revive: this session was created pre-approved (permissionMode " + strconv.Quote(rec.PermissionMode) +
+				"), which a caller needs the send grant to start",
 		}
 	}
 	if err := d.checkRelaunchable(rec); err != nil {

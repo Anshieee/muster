@@ -34,8 +34,9 @@ import (
 // refuses the start rather than start without it:
 //
 //   - a name the operator has not configured;
-//   - a session that is pre-approved (the runtime is then started with --pure,
-//     which keeps the plugin out);
+//   - a bypass session (the runtime is then started with --pure, which keeps
+//     the plugin out). The pre-approved mode that keeps it is `auto` (muster
+//     #656, permission.go), which in turn is refused without one;
 //   - the 2.x line, whose plugin interface is another one;
 //   - a sandbox that allows loopback only (the runtime cannot fetch the package
 //     its plugins are built against);
@@ -48,7 +49,9 @@ import (
 // then stands. What the configuration lists is a small loader written by this
 // driver, which imports the copy, calls its one exported function and writes a
 // receipt carrying this start's nonce. The runtime does not say whether a plugin
-// loaded; the receipt does.
+// loaded; the receipt does. It also says whether the hooks that function returned
+// include the one that runs before a tool call, which an `auto` session requires
+// of at least one of its plugins (muster #656).
 //
 // What this is not: a boundary against the project the session works in (a
 // project's own plugins load too, muster #692), nor against a session set on
@@ -193,7 +196,7 @@ func (d *Driver) namedPlugins(def fleet.AgentSpec, spec fleet.SessionSpec, wire 
 	}
 	first := chosen[0].name
 	if spec.PermissionMode == fleet.PermissionModeBypass {
-		return nil, d.pluginRefusal(first, "a pre-approved session is started with --pure, which keeps the plugin out")
+		return nil, d.pluginRefusal(first, "a bypass session is started with --pure, which keeps the plugin out")
 	}
 	if wire == wire2 {
 		return nil, d.pluginRefusal(first, "this machine's runtime is on the 2.x line, which loads no plugin for a definition yet")
@@ -346,7 +349,21 @@ type pluginCheck struct {
 	nonce string
 	names []string // names[i] writes receipts/NN, NN = i+1
 	dir   string   // the receipts directory
+	// needsGuard is an auto session's demand (muster #656): at least one of the
+	// plugins must have the hook that sees a tool call before it runs.
+	needsGuard bool
 }
+
+// guardHook is the runtime's hook that runs before every tool call and can deny
+// it. A plugin without it checks nothing, whatever else it does (muster #656).
+const guardHook = "tool.execute.before"
+
+// What a loader writes after the nonce: whether the plugin's hooks include
+// guardHook. Both are spelled out, so a receipt read short is neither.
+const (
+	receiptGuard   = " guard"
+	receiptNoGuard = " no-guard"
+)
 
 func pluginNumber(i int) string { return fmt.Sprintf("%02d", i+1) }
 
@@ -416,7 +433,9 @@ func pluginLoader(module, receipt, nonce string) string {
 		"  const hooks = await found[0](input, options);\n" +
 		"  if (hooks === null || typeof hooks !== \"object\")\n" +
 		"    throw new Error(\"muster: the plugin function returned no hooks\");\n" +
-		"  writeFileSync(" + jsString(receipt) + ", " + jsString(nonce) + ", { mode: 0o600 });\n" +
+		"  const guard = typeof hooks[" + jsString(guardHook) + "] === \"function\";\n" +
+		"  writeFileSync(" + jsString(receipt) + ", " + jsString(nonce) + " + (guard ? " + jsString(receiptGuard) +
+		" : " + jsString(receiptNoGuard) + "), { mode: 0o600 });\n" +
 		"  return hooks;\n" +
 		"}\n"
 }
@@ -443,14 +462,20 @@ func (d *Driver) checkPlugins(ctx context.Context, srv *server) error {
 	}
 	deadline := time.Now().Add(pluginReceiptWait)
 	for {
-		missing := ""
+		missing, guarded := "", false
 		for i, name := range c.names {
-			if !hasReceipt(filepath.Join(c.dir, pluginNumber(i)), c.nonce) {
+			loaded, guard := readReceipt(filepath.Join(c.dir, pluginNumber(i)), c.nonce)
+			if !loaded {
 				missing = name
 				break
 			}
+			guarded = guarded || guard
 		}
 		if missing == "" {
+			if c.needsGuard && !guarded {
+				return d.permissionModeRefusal(permissionModeAuto, "none of the plugins its definition names has a "+
+					guardHook+" hook, so nothing would check a tool call (#656)")
+			}
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -465,14 +490,25 @@ func (d *Driver) checkPlugins(ctx context.Context, srv *server) error {
 	}
 }
 
-func hasReceipt(path, nonce string) bool {
+// readReceipt reports whether path holds this start's receipt, and whether the
+// plugin that wrote it has guardHook.
+func readReceipt(path, nonce string) (loaded, guard bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer f.Close()
-	got, err := io.ReadAll(io.LimitReader(f, int64(len(nonce))+1))
-	return err == nil && string(got) == nonce
+	got, err := io.ReadAll(io.LimitReader(f, int64(len(nonce)+len(receiptNoGuard))+1))
+	if err != nil {
+		return false, false
+	}
+	switch string(got) {
+	case nonce + receiptGuard:
+		return true, true
+	case nonce + receiptNoGuard:
+		return true, false
+	}
+	return false, false
 }
 
 // addNamedPluginHint tells the reader of a readiness timeout that this start also
