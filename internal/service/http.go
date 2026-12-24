@@ -2194,6 +2194,34 @@ func handleSendInput(svc *Service, cfg Config) http.HandlerFunc {
 // whether such a session exists, so its length is checked first.
 const maxSessionIDBytes = 512
 
+// maxSenderAgentBytes bounds from.agent (muster #760). The name is the caller's
+// own, and a held send keeps it in the holds file, so it is checked before
+// anything is stored. It is far above what a label prints (64 code points).
+const maxSenderAgentBytes = 256
+
+// rejectOverLongSender refuses a `from` whose caller-given parts are too long:
+// from.agent, and from.session, which is also the caller's own statement unless
+// a session credential stamps over it. machine is never the caller's to set.
+func rejectOverLongSender(from *fleet.MessageFrom, machine fleet.MachineId) *fleet.Error {
+	if from == nil {
+		return nil
+	}
+	for _, f := range []struct {
+		name, value string
+		limit       int
+	}{
+		{"from.agent", from.Agent, maxSenderAgentBytes},
+		{"from.session", from.Session, maxSessionIDBytes},
+	} {
+		if len(f.value) > f.limit {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Machine: machine,
+				Message: fmt.Sprintf("%s is %d bytes, over the %d-byte limit: nothing was delivered",
+					f.name, len(f.value), f.limit)}
+		}
+	}
+	return nil
+}
+
 // serveSend is POST …/input after its body is read, and the whole of a reply
 // (reply non-nil): the same grants, holds, labels and audit for both.
 func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config, body sendBody, reply *replyTarget) {
@@ -2220,6 +2248,12 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid,
 			Message: "text is required and must not be empty: nothing was delivered",
 			Machine: machine})
+		return
+	}
+	// #760: checked on the body as the caller wrote it, for a send and a reply
+	// alike, before the sender is stamped or anything records it.
+	if ferr := rejectOverLongSender(body.From, machine); ferr != nil {
+		writeError(w, ferr)
 		return
 	}
 	from := svc.stampSender(r, body.From)
@@ -2321,7 +2355,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// travels with it so a held send is matched to the person, not to the
 	// display name.
 	person, personID := "", ""
-	if driver.LabelName(driver.SenderLabel(from)) == "" {
+	if driver.PrintedSender(from) == "" {
 		if line := svc.personLine(proof); line != "" {
 			person, personID = line, proof.Claims.Person
 		}
@@ -2536,7 +2570,7 @@ func (svc *Service) labelledSender(r *http.Request, from *fleet.MessageFrom) *fl
 			out.Agent = p.Name
 		}
 	}
-	if driver.LabelName(driver.SenderLabel(&out)) == "" {
+	if driver.PrintedSender(&out) == "" {
 		out.Agent = "unidentified"
 	}
 	return &out

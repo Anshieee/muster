@@ -104,3 +104,18 @@ func TestSend_SameWordsToTwoRequestsPostTwice(t *testing.T) {
 		}
 	}
 }
+
+// muster #760: a long agent name leaves the session and the machine on the line
+// this runtime posts.
+func TestSend_ALongNameKeepsItsOriginInTheLabel(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k-760-1")
+	from := &fleet.MessageFrom{Agent: strings.Repeat("a", 80), Session: "s-1", Machine: "m"}
+	sendOne(t, d, ref, "hello", driver.SendOptions{From: from})
+	got := f.promptsFor(ref.ID)
+	want := "[from: " + strings.Repeat("a", 53) + "… · s-1 · m]\nhello"
+	if len(got) != 1 || got[0].text != want {
+		t.Errorf("prompts = %+v, want one: %q", got, want)
+	}
+}
