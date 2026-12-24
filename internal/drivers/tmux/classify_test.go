@@ -1353,6 +1353,57 @@ func TestHistoricalLimitNoticeIsIgnored(t *testing.T) {
 	}
 }
 
+// muster#827: the runtime draws ● where the macOS recordings have ⏺. The rows
+// are a real screen of 2.1.358 on Linux after a refusal, the automatic continue
+// and the next answer.
+func TestLimitNoticeWithOutputBelowIsHistoryOnEitherBullet(t *testing.T) {
+	const rule = "────────────────────"
+	for _, bullet := range []string{responseBullet, linuxResponseBullet} {
+		screen := "❯ carry on\n" +
+			"  ⎿  You've hit your 5-hour limit · resets 2:56am (Asia/Tokyo)\n\n" +
+			"∷ Usage limit reached · set to continue automatically at 2:56am\n\n" +
+			"∷ Usage limit reset · Continuing automatically\n\n" +
+			bullet + " Carried on.\n\n✻ Churned for 0s · done 2:58 AM\n\n" +
+			rule + "\n❯ \n" + rule + "\n"
+		if st := classifyAged(screen, true, false); st.Status != fleet.StatusIdle {
+			t.Errorf("%s: status = %s, want idle — the agent answered below the notice", bullet, st.Status)
+		}
+	}
+}
+
+// ● is also chrome. The effort indicator is drawn right-aligned between the
+// transcript and the composer, so on a refused screen it is the first row the
+// upward scan meets (real screen, 2.1.358). Read as agent output it would
+// report the refused session as idle.
+func TestLinuxBulletCountsOnlyInTheFirstColumn(t *testing.T) {
+	const rule = "────────────────────"
+	refused := "❯ carry on\n" +
+		"  ⎿  You've hit your 5-hour limit · resets 6:02am (Asia/Tokyo)\n\n" +
+		"∷ Usage limit reached · set to continue automatically at 6:02am\n\n" +
+		strings.Repeat(" ", 102) + "● high · /effort\n" +
+		rule + "\n❯ \n" + rule + "\n"
+	if st := classifyAged(refused, true, false); st.Status != fleet.StatusQuotaBlocked {
+		t.Errorf("status = %s, want quota_blocked — the indicator is not agent output", st.Status)
+	}
+
+	for _, tc := range []struct {
+		row    string
+		bullet string
+	}{
+		{"⏺ Done.", responseBullet},
+		{"  ⏺ Done.", responseBullet},
+		{"● Done.", linuxResponseBullet},
+		{"  ● high · /effort", ""},
+		{" ● Which color?", ""},
+		{"Done ● later", ""},
+	} {
+		bullet, _, ok := cutResponseBullet(tc.row)
+		if bullet != tc.bullet || ok != (tc.bullet != "") {
+			t.Errorf("cutResponseBullet(%q) = %q, %v; want %q", tc.row, bullet, ok, tc.bullet)
+		}
+	}
+}
+
 // The screen that prompted this: a turn that died on a transient server error
 // looks exactly like one that finished — error printed, spinner settled into
 // its finished form, composer empty. Both are idle, and idle is the status

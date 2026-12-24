@@ -69,6 +69,16 @@ const (
 	termAsking                   // a dialog is up
 )
 
+// termBullet is the glyph the scripted agent draws its rows behind: the one the
+// real runtime uses on this platform (muster#827), so each platform's run reads
+// its own screen.
+func termBullet() string {
+	if runtime.GOOS == "darwin" {
+		return "⏺"
+	}
+	return "●"
+}
+
 type termFake struct {
 	st     stamp
 	cwd    string
@@ -390,12 +400,12 @@ func (f *termFake) play() error {
 		case stepAssistant:
 			if err = f.flush(); err == nil {
 				f.text, f.textAgo = step.Text, step.Ago
-				f.lines = append(f.lines, "⏺ "+step.Text)
+				f.lines = append(f.lines, termBullet()+" "+step.Text)
 			}
 		case stepToolCall:
 			if err = f.flush(); err == nil {
 				f.toolID = f.newID("toolu")
-				f.lines = append(f.lines, "⏺ "+step.Tool+"(…)")
+				f.lines = append(f.lines, termBullet()+" "+step.Tool+"(…)")
 				err = f.write(f.says("fake-model", map[string]any{
 					"type": "tool_use", "id": f.toolID, "name": step.Tool, "input": step.Input}))
 			}
@@ -405,7 +415,7 @@ func (f *termFake) play() error {
 		case stepError:
 			if err = f.flush(); err == nil {
 				banner := "API Error: " + step.Text
-				f.lines = append(f.lines, "⏺ "+banner)
+				f.lines = append(f.lines, termBullet()+" "+banner)
 				row := f.says("<synthetic>", map[string]any{"type": "text", "text": banner})
 				row["isApiErrorMessage"], row["error"] = true, "server_error"
 				err = f.write(row)

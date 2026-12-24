@@ -5619,6 +5619,18 @@ your" or "You've reached your", with no spinner running. Past a bullet the other
 rows can be the agent's wrapped prose or a tool's output, and either can talk
 about a usage limit.
 
+**The bullet is two glyphs, one per platform** (muster#827). The recordings this
+driver was built on, from macOS, have `⏺`; runtime 2.1.358 on Linux draws `●`
+for the same rows. A driver that knows one reads every old notice on the other
+platform as a live block, returns no text above an open question, and reads an
+answer that merely mentions a usage limit as a refusal. Both are read, with one
+difference: `●` counts only in the first column, where the transcript draws it.
+The runtime also uses that glyph in chrome — the effort indicator
+`● high · /effort` is right-aligned just above the composer, the first row the
+upward scan meets on a refused screen. An earlier character was already chrome
+here (F42); matching this one at any indent would report a refused session as
+idle.
+
 **And the same corroboration must run in reverse.** A notice sits on screen long
 after the limit lifts, because nobody types into a session that refused them, so
 nothing overwrites it. Measured on a working machine: two sessions reporting
