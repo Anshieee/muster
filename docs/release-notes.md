@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **An opencode session with a large agent definition relaunches again**
+  (muster #762): a definition within the size limit could be stored over the
+  limit it is read back under, because JSON writes characters such as `<`, `>`,
+  `&`, quotes and line breaks longer than they are. Its session was then listed
+  `unknown` after a restart or a park. The read limit now covers the longest
+  encoding, so a session already stored that way comes back too.
+  **What to do:** nothing.
+
 - **A panic while a session's messages are read no longer ends the service**
   (muster #808): on the opencode runtime, the event feed's `session.record` read
   and the shared read of a session's message list run where nothing recovered

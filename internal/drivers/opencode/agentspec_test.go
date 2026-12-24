@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -358,6 +360,90 @@ func TestAgentSpec_ARelaunchRebuildsTheDefinitionAndRereadsTheIndex(t *testing.T
 	}
 	if !strings.HasPrefix(paths[0], dir) {
 		t.Errorf("the relaunch moved the definition out of the session's directory: %v", paths)
+	}
+}
+
+// muster #762: the stored definition is JSON, where one byte of text takes up to
+// six, so what a create accepted must still be inside the read bound.
+func TestAgentSpec_ADefinitionThatValidatesIsReadBackWhateverItsTextHolds(t *testing.T) {
+	// full is a definition at the total limit, every byte of its text c.
+	full := func(c string) fleet.AgentSpec {
+		// Led by a letter: an instruction of nothing but line breaks is empty.
+		part := "x" + strings.Repeat(c, fleet.AgentSpecMaxPromptBytes-1)
+		return fleet.AgentSpec{Name: "researcher", Prompt: part, Instructions: []string{part, part, part}}
+	}
+	markup := strings.Repeat("<a>", 20000)
+	// everything is every field at its limit at once, so the room left for what is
+	// not text is measured too. The knowledge paths need not exist to be stored.
+	everything := full("<")
+	everything.Description = strings.Repeat("<", fleet.AgentSpecMaxDescriptionBytes)
+	everything.Instructions[2] = everything.Instructions[2][:fleet.AgentSpecMaxPromptBytes-
+		fleet.AgentSpecMaxDescriptionBytes-fleet.AgentSpecMaxCommands]
+	everything.Model = strings.Repeat("<", fleet.AgentSpecMaxModelBytes)
+	everything.Access = fleet.AgentAccessSandboxed
+	home := "/" + strings.Repeat("&", 4000) // near the longest path a system opens
+	everything.Knowledge = &fleet.AgentKnowledge{
+		Home: fleet.AbsolutePath(home), Index: fleet.AbsolutePath(home + "/" + strings.Repeat("&", 90)), Write: true}
+	long := func(i int) string { return fmt.Sprintf("%064d", i) }
+	for i := range fleet.AgentSpecMaxCommands {
+		everything.Commands = append(everything.Commands, fleet.AgentCommand{Name: long(i), Prompt: "<"})
+	}
+	for i := range fleet.AgentSpecMaxMCPServers {
+		everything.McpServers = append(everything.McpServers, long(i))
+	}
+	for i := range fleet.AgentSpecMaxPlugins {
+		everything.Plugins = append(everything.Plugins, long(i))
+	}
+	for name, def := range map[string]fleet.AgentSpec{
+		"every field at its limit": everything,
+		"the measured case":        {Name: "researcher", Instructions: []string{markup, markup}},
+		"less than":                full("<"),
+		"ampersands":               full("&"),
+		"newlines":                 full("\n"),
+		"quotes":                   full(`"`),
+		"backslashes":              full(`\`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := def.Validate(); err != nil {
+				t.Fatalf("the definition is meant to be within the limits: %v", err)
+			}
+			dir := t.TempDir()
+			if _, _, err := writeAgentSpecFiles(dir, &renderedAgentSpec{def: def}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := loadAgentSpecDefinition(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, def) {
+				t.Error("the definition read back is not the one stored")
+			}
+		})
+	}
+}
+
+// muster #762, the reported failure end to end: a restarted service brings back a
+// session whose definition takes far more room stored than its text does.
+func TestAgentSpec_ADefinitionFullOfMarkupSurvivesARelaunch(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	state := t.TempDir()
+	markup := strings.Repeat("<a>", 20000)
+	d1 := newStateDriver(t, state)
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{AgentSpec: &fleet.AgentSpec{
+		Name: "researcher", Instructions: []string{markup, markup}}})
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	d2 := newStateDriver(t, state)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	got, ok := listed(t, d2)[sess.ID]
+	if !ok || got.State.Status == fleet.StatusUnknown {
+		t.Fatalf("the session was not relaunched: %+v", got.State)
+	}
+	paths := instructionPathsOf(sessionConfigOf(t, d2, sess.ID))
+	if len(paths) != 2 || readText(t, paths[0]) != markup || readText(t, paths[1]) != markup {
+		t.Errorf("the relaunched session lost its instructions: %d files", len(paths))
 	}
 }
 
