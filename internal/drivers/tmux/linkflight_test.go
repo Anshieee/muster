@@ -171,15 +171,19 @@ func TestDeliveryLink_IsStoredBeforeTheComposerIsRead(t *testing.T) {
 	typed := strings.Replace(idleFixtureFor("alpha"), "\n❯\n", "\n❯ half a thought\n", 1)
 	r.d.SetDeliveryLinks(slowLinks{memLinks: r.store, during: func() { r.mux.setCapture(pane, typed) }})
 
-	got := r.send("d1", "go on")
-	if got.Outcome != fleet.OutcomeRefused && got.Outcome != fleet.OutcomeDeferred {
-		t.Errorf("receipt = %+v, want the text kept out of a composer a person is typing into", got)
-	}
-	if n := r.mux.pasteLogLen(); n != 0 {
-		t.Errorf("pasted %d times onto typed text", n)
-	}
-	if links := r.store.all(); len(links) != 0 {
-		t.Errorf("a send that wrote nothing kept links %+v", links)
+	// A resume with nothing stranded pastes like any other send, so both.
+	for name, how := range map[string][]func(*driver.SendOptions){"a send": nil, "a resume": {resume}} {
+		r.mux.setCapture(pane, idleFixtureFor("alpha"))
+		got := r.send("d1", "go on", how...)
+		if got.Outcome != fleet.OutcomeRefused && got.Outcome != fleet.OutcomeDeferred {
+			t.Errorf("%s: receipt = %+v, want the text kept out of a composer a person is typing into", name, got)
+		}
+		if n := r.mux.pasteLogLen(); n != 0 {
+			t.Errorf("%s: pasted %d times onto typed text", name, n)
+		}
+		if links := r.store.all(); len(links) != 0 {
+			t.Errorf("%s: a send that wrote nothing kept links %+v", name, links)
+		}
 	}
 }
 
@@ -214,5 +218,32 @@ func TestRecordFollow_ALaneSendIsHeldAndCheckedEvenWhenUnknown(t *testing.T) {
 	}
 	if got := f.next(); got != "d1" {
 		t.Errorf("read after the send = %q, want d1\nlinks: %+v", got, store.all())
+	}
+}
+
+// A finish the service starts itself, pasting a write that never reached the
+// composer, keeps the sender of that write and only one link.
+func TestDeliveryLink_ARepasteWithNoCallerKeepsItsSender(t *testing.T) {
+	const text = "the message that was lost"
+	mux, d, ref := strandNeverRendered(t, text)
+	store := newMemLinks()
+	d.SetDeliveryLinks(store)
+	id := store.PutLink(driver.DeliveryLink{Delivery: "d1", Runtime: d.runtime, Run: linkRun(d.laneLocate(context.Background(), ref).target),
+		TextSHA256: linkText(text), Written: d.now()})
+	d.mu.Lock()
+	lost := d.stranded[ref.ID]
+	lost.LinkID = id
+	d.stranded[ref.ID] = lost
+	d.mu.Unlock()
+
+	got, err := d.Send(context.Background(), testCaller, ref, text, driver.SendOptions{Submit: true, ResumeIfStranded: true})
+	if err != nil || got.Outcome != fleet.OutcomeQueued {
+		t.Fatalf("resume = %+v, %v", got, err)
+	}
+	if n := pastesIn(mux.callsSnapshot()); n != 2 {
+		t.Fatalf("pastes = %d, want the lost one and this one", n)
+	}
+	if links := store.all(); len(links) != 1 || links[0].Delivery != "d1" || links[0].ID == id {
+		t.Errorf("links = %+v, want only the new write's, still d1", links)
 	}
 }

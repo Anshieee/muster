@@ -3554,7 +3554,8 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// screen read below. Finding its conversation costs a pane listing and a
 	// process lookup and storing it a synced write; between the read that says
 	// the composer is empty and the paste, that would be time for a person to
-	// start typing into. A resume makes its link where it knows what it resumes.
+	// start typing into. A resume that only submits what the composer holds
+	// writes nothing, and discards it.
 	var link linkWrite
 	pasted := false
 	defer func() {
@@ -3563,9 +3564,17 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		}
 		d.settleLink(link.link.ID)
 	}()
-	if !opts.ResumeIfStranded {
-		link = d.newLink(ctx, ref, target, text, opts.DeliveryID, paneLabelAdded(text, opts))
+	delivery := opts.DeliveryID
+	if opts.ResumeIfStranded && delivery == "" {
+		// A finish with no caller of its own that pastes a lost write again
+		// keeps the sender who wrote it.
+		if lost, ok := d.strandedRecordFor(ref.ID, target.cwd); ok && lost.NeverRendered && lost.Text == text {
+			if old, ok := d.linkByID(lost.LinkID, target); ok {
+				delivery = old.Delivery
+			}
+		}
 	}
+	link = d.newLink(ctx, ref, target, text, delivery, paneLabelAdded(text, opts))
 
 	screenNow := captures[target.paneID].screen()
 	if sc, ok := d.captureForClassify(ctx, target.paneID); ok {
@@ -3858,7 +3867,10 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 				}, nil
 			}
 			// muster #738: the write's own link, marked before the key if this
-			// caller is not the one who made it.
+			// caller is not the one who made it. The one made above was for a
+			// paste this branch does not do.
+			d.dropLink(link.link.ID)
+			d.settleLink(link.link.ID)
 			link := d.resumeLink(ctx, ref, target, resumeRecord.LinkID, opts.DeliveryID)
 			defer d.settleLink(link.link.ID)
 			if _, err := d.run(ctx, d.bin, "send-keys", "-t", target.paneID, "Space", "C-m"); err != nil {
@@ -4059,19 +4071,8 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// took. Everything confirmLandedV2 and confirmSubmittedV2 attribute to
 	// THIS delivery is a CHANGE relative to this snapshot; see markerCounts
 	// for why the presence of a marker was never enough on its own.
-	if opts.ResumeIfStranded {
-		delivery := opts.DeliveryID
-		if repasted != "" {
-			// Nothing of the first paste ever reached the runtime, so its link
-			// ends. A finish with no caller of its own keeps the sender who
-			// wrote it.
-			if old, ok := d.linkByID(repasted, target); ok && delivery == "" {
-				delivery = old.Delivery
-			}
-			d.dropLink(repasted)
-		}
-		link = d.newLink(ctx, ref, target, text, delivery, paneLabelAdded(text, opts))
-	}
+	// Nothing of a lost first paste ever reached the runtime, so its link ends.
+	d.dropLink(repasted)
 
 	// #180 H2: the pane's foreground process must be the runtime before
 	// anything is pasted — a shell under a composer frame the runtime left
