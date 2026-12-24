@@ -714,6 +714,8 @@ func (w *recordWalker) emit(group []fleet.RecordMessage, k int) int {
 // sub-task are once its call has an outcome. done reports that everything there is
 // was consumed; full that the page ran out of room.
 func (w *recordWalker) messages(recs []recordMessage, pos *recordCursor, force bool, marks *[]recordMark) (done, full bool, err error) {
+	recs = oneMessagePerID(recs)
+
 	// A call carried past its message (muster #699) is resolved from the whole
 	// list, before the walk resumes: a call of an older message must be able to
 	// complete even when the walk has moved on past it. It is resolved here, and
@@ -771,6 +773,35 @@ func (w *recordWalker) messages(recs []recordMessage, pos *recordCursor, force b
 		pos.W = carriedPends(pos.W) // ...and past the message after it, until it resolves
 	}
 	return true, false, nil
+}
+
+// oneMessagePerID returns recs with one message for each id (muster #800). The
+// cursor names a message by its id, so two copies of one id are two places it
+// cannot tell apart: the walk indexed parts[-1] on the second of two adjacent
+// copies, and sent a copy further on twice. The message keeps the place of its
+// first copy, so a cursor already past it does not send it again, and takes the
+// content of the last finished copy, else of the last copy: a late unfinished
+// copy must not hold back an answer that was already whole.
+//
+// It sees only what the read holds. If the copies are so far apart that a tail
+// window holds only the later one, a cursor resting on that id resumes after the
+// later copy.
+func oneMessagePerID(recs []recordMessage) []recordMessage {
+	at := make(map[string]int, len(recs))
+	out := make([]recordMessage, 0, len(recs))
+	for _, m := range recs {
+		j, repeat := at[m.id]
+		switch {
+		case m.id == "":
+			out = append(out, m) // not a message: the walk passes over it
+		case !repeat:
+			at[m.id] = len(out)
+			out = append(out, m)
+		case m.finished() || !out[j].finished():
+			out[j] = m
+		}
+	}
+	return out
 }
 
 // pageFull and pageOpen are what resolveCarried reports: whether the page ran out

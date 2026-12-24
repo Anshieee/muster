@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -890,4 +891,125 @@ func TestRecord_IsAdvertisedByImplementingTheInterfaces(t *testing.T) {
 	if _, ok := d.(driver.RecordMediaReader); !ok {
 		t.Fatal("the opencode driver does not implement driver.RecordMediaReader; the media route would answer unsupported")
 	}
+}
+
+// A message list that holds one id twice reads as one message (muster #800): in
+// the place of the first copy, with the content of the last finished copy, or of
+// the last copy when none is finished. The walker used to index parts[-1] on the
+// second of two adjacent copies, and to send a repeat further on twice.
+func TestRecordRepeatedID(t *testing.T) {
+	answer := func(text string) map[string]any { return tAsst("msg_a1", 2, 9, tText(text)) }
+	unfinished := func(text string) map[string]any { return tAsst("msg_a1", 2, 0, rSettled(text, 3, 4)) }
+	user := tUser("msg_u1", 1, "q1")
+	next := tUser("msg_u2", 10, "q2")
+
+	for _, tc := range []struct {
+		name     string
+		messages []map[string]any
+		want     []string
+	}{
+		{"adjacent user", []map[string]any{user, user, answer("a1")},
+			[]string{"text/user:q1", "text/assistant:a1"}},
+		{"adjacent assistant", []map[string]any{user, answer("a1"), answer("a1")},
+			[]string{"text/user:q1", "text/assistant:a1"}},
+		{"not adjacent", []map[string]any{user, answer("a1"), user},
+			[]string{"text/user:q1", "text/assistant:a1"}},
+		{"later copy has more text", []map[string]any{user, answer("a1"), next, answer("a1 and more")},
+			[]string{"text/user:q1", "text/assistant:a1 and more", "text/user:q2"}},
+		{"unfinished copy after a finished one", []map[string]any{user, answer("a1"), next, unfinished("a")},
+			[]string{"text/user:q1", "text/assistant:a1", "text/user:q2"}},
+		{"finished copy after an unfinished one", []map[string]any{user, unfinished("a"), answer("a1"), next},
+			[]string{"text/user:q1", "text/assistant:a1", "text/user:q2"}},
+		{"no finished copy", []map[string]any{user, unfinished("a"), unfinished("a and more")},
+			[]string{"text/user:q1", "text/assistant:a and more"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, d, ref := newRecordSession(t)
+			for _, m := range tc.messages {
+				f.addMessage(ref.ID, m)
+			}
+			if got := shapes(getRecord(t, d, ref, "", 0)); !eqStrings(got, tc.want) {
+				t.Fatalf("latest page = %q, want %q", got, tc.want)
+			}
+			got := getRecord(t, d, ref, startCursor(f, ref), 0)
+			if got := shapes(got); !eqStrings(got, tc.want) {
+				t.Fatalf("from the start = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("repeat added after a since read", func(t *testing.T) {
+		f, d, ref := newRecordSession(t)
+		f.addMessage(ref.ID, user)
+		f.addMessage(ref.ID, answer("a1"))
+		p := getRecord(t, d, ref, "", 0)
+		for _, again := range []map[string]any{answer("a1"), user} {
+			f.addMessage(ref.ID, again)
+			if got := getRecord(t, d, ref, p.Next, 0); len(got.Messages) != 0 {
+				t.Fatalf("a poll after a repeat sent %q", shapes(got))
+			}
+		}
+		f.addMessage(ref.ID, next)
+		if got, want := shapes(getRecord(t, d, ref, p.Next, 0)), []string{"text/user:q2"}; !eqStrings(got, want) {
+			t.Fatalf("after the repeats = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("backwards one entry at a time", func(t *testing.T) {
+		f, d, ref := newRecordSession(t)
+		for _, m := range []map[string]any{user, user, answer("a1"), next, answer("a1"), next} {
+			f.addMessage(ref.ID, m)
+		}
+		pg := getRecord(t, d, ref, "", 1)
+		got := shapes(pg)
+		for n := 0; pg.HasOlder != nil && *pg.HasOlder; n++ {
+			if n > 10 {
+				t.Fatalf("paging back does not end, read %q", got)
+			}
+			pg = getBefore(t, d, ref, pg.Prev, 1)
+			got = append(shapes(pg), got...)
+		}
+		if want := []string{"text/user:q1", "text/assistant:a1", "text/user:q2"}; !eqStrings(got, want) {
+			t.Fatalf("read backwards = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("in a sub-task session", func(t *testing.T) {
+		f, d, ref := newRecordSession(t)
+		addChild(f, ref.ID, "ses_child")
+		f.addMessage(ref.ID, user)
+		f.addMessage(ref.ID, tAsst("msg_a1", 2, 40, rTool("call_task", "task", rTaskDone("ses_child", 3, 30))))
+		child := tUser("msg_cu1", 4, "go look")
+		f.addMessage("ses_child", child)
+		f.addMessage("ses_child", child)
+		f.addMessage("ses_child", tAsst("msg_ca1", 5, 20, tText("found")))
+		want := []string{"|text/user:q1", "|tool/assistant:call_task:completed",
+			"call_task|text/user:go look", "call_task|text/assistant:found"}
+		if got := withParents(getRecord(t, d, ref, "", 0)); !eqStrings(got, want) {
+			t.Fatalf("record = %q, want %q", got, want)
+		}
+		if got := pageForward(t, f, d, ref, 1); !eqStrings(got, want) {
+			t.Fatalf("one at a time = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("adjacent on the 2.x wire", func(t *testing.T) {
+		list, err := json.Marshal(map[string]any{"data": []any{ // newest first, as 2.x serves it
+			wire2Assistant("msg_a1", []any{map[string]any{"type": "text", "text": "a1"}}),
+			wire2User("msg_u1", "q1"),
+			wire2User("msg_u1", "q1"),
+		}, "cursor": map[string]any{"next": nil}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &wire2StandIn{replyURI: func(w http.ResponseWriter, _ string) { _, _ = w.Write(list) }}
+		d, srv := newWire2Driver(t, s)
+		p, err := d.recordPage(context.Background(), srv, fleet.SessionRef{ID: "ses_1"}, time.UnixMilli(1), fleet.RecordQuery{}, 20)
+		if err != nil {
+			t.Fatalf("recordPage: %v", err)
+		}
+		if got, want := shapes(p), []string{"text/user:q1", "text/assistant:a1"}; !eqStrings(got, want) {
+			t.Fatalf("record = %q, want %q", got, want)
+		}
+	})
 }

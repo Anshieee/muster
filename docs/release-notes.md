@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A record that repeats a message id no longer ends the service** (muster
+  #800): on the opencode runtime, when the engine's message list held one id
+  twice in a row, a `…/record` read got a cut connection, and with an event
+  feed open the whole service ended. A repeat further on was returned twice.
+  Each id is now one message: in the place of its first copy, with the content
+  of its last finished copy, or of its last copy when none is finished.
+  `…/turns` is unchanged. **What to do:** nothing.
+
 - **A long sender keeps its session and machine on the label, and `from` has a
   size limit** (muster #760): on `…/input` and on a reply, a `from.agent` over 256
   bytes or a `from.session` over 512 is now `400`, and nothing is delivered or
