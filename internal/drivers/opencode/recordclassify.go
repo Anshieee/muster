@@ -152,6 +152,8 @@ type recordMessage struct {
 	parts     []recordPart
 }
 
+func (m *recordMessage) messageID() string { return m.id }
+
 // finished reports whether the runtime is done writing the message: it completed,
 // or it ended in an error and will write no more.
 func (m *recordMessage) finished() bool { return !m.assistant || m.completed > 0 || m.errored }

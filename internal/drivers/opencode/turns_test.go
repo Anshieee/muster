@@ -556,3 +556,81 @@ func TestTurns_ASecondReadFromTheStartReplacesTheFirst(t *testing.T) {
 		t.Fatalf("turns = %q, want %q (replaced, not appended)", texts(got), want)
 	}
 }
+
+// A message list that holds one id twice reads as one turn (muster #807), by the
+// rule the record reader has (muster #800): in the place of the first copy, with
+// the content of the last finished copy.
+func TestTurns_RepeatedID(t *testing.T) {
+	answer := func(text string) map[string]any { return tAsst("msg_a1", 2, 9, tText(text)) }
+	unfinished := func(text string) map[string]any { return tAsst("msg_a1", 2, 0, tText(text)) }
+	user := tUser("msg_u1", 1, "q1")
+	next := tUser("msg_u2", 10, "q2")
+	second := tAsst("msg_a2", 11, 19, tText("a2"))
+
+	for _, tc := range []struct {
+		name     string
+		messages []map[string]any
+		want     []string
+	}{
+		{"adjacent", []map[string]any{user, answer("a1"), answer("a1")}, []string{"a1"}},
+		{"not adjacent", []map[string]any{user, answer("a1"), next, answer("a1")}, []string{"a1"}},
+		{"keeps the first place", []map[string]any{user, answer("a1"), next, second, answer("a1")},
+			[]string{"a1", "a2"}},
+		{"later copy has more text", []map[string]any{user, answer("a1"), next, second, answer("a1 and more")},
+			[]string{"a1 and more", "a2"}},
+		{"unfinished copy after a finished one", []map[string]any{user, answer("a1"), next, unfinished("a")},
+			[]string{"a1"}},
+		{"finished copy after an unfinished one", []map[string]any{user, unfinished("a"), next, second, answer("a1")},
+			[]string{"a1", "a2"}},
+		{"no finished copy", []map[string]any{user, unfinished("a"), unfinished("a and more")}, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, d, ref := newRecordSession(t)
+			start := getTurns(t, d, ref, "", 0).Next
+			for _, m := range tc.messages {
+				f.addMessage(ref.ID, m)
+			}
+			if got := texts(getTurns(t, d, ref, "", 0)); !eqStrings(got, tc.want) {
+				t.Fatalf("latest page = %q, want %q", got, tc.want)
+			}
+			all := getTurns(t, d, ref, start, 0)
+			if got := texts(all); !eqStrings(got, tc.want) {
+				t.Fatalf("from the start = %q, want %q", got, tc.want)
+			}
+			if rest := getTurns(t, d, ref, all.Next, 0); len(rest.Turns) != 0 {
+				t.Fatalf("a read from the returned cursor sent %q", texts(rest))
+			}
+		})
+	}
+
+	t.Run("repeat added after a read", func(t *testing.T) {
+		f, d, ref := newRecordSession(t)
+		f.addMessage(ref.ID, user)
+		f.addMessage(ref.ID, answer("a1"))
+		p := getTurns(t, d, ref, "", 0)
+		f.addMessage(ref.ID, answer("a1"))
+		if got := getTurns(t, d, ref, p.Next, 0); len(got.Turns) != 0 {
+			t.Fatalf("a poll after a repeat sent %q", texts(got))
+		}
+		f.addMessage(ref.ID, next)
+		f.addMessage(ref.ID, second)
+		if got, want := texts(getTurns(t, d, ref, p.Next, 0)), []string{"a2"}; !eqStrings(got, want) {
+			t.Fatalf("after the repeat = %q, want %q", got, want)
+		}
+	})
+
+	// The cursor's message is repeated further on: the read resumes after its first
+	// place, so what lies between the two copies is not skipped.
+	t.Run("the cursor's message repeated after later turns", func(t *testing.T) {
+		f, d, ref := newRecordSession(t)
+		f.addMessage(ref.ID, user)
+		f.addMessage(ref.ID, answer("a1"))
+		p := getTurns(t, d, ref, "", 0)
+		f.addMessage(ref.ID, next)
+		f.addMessage(ref.ID, second)
+		f.addMessage(ref.ID, answer("a1"))
+		if got, want := texts(getTurns(t, d, ref, p.Next, 0)), []string{"a2"}; !eqStrings(got, want) {
+			t.Fatalf("since the first copy = %q, want %q", got, want)
+		}
+	})
+}
