@@ -311,8 +311,14 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// relaunch, so a changed operator setting applies from the next start. The
 	// operator's agents (muster #396) ride in the same file for the same reason.
 	configuring := time.Now()
-	// The operator's instruction files (muster #504) are copied into the session's own
-	// directory first, so the configuration names the copies this start took.
+	// muster #778: with the project's configuration disabled the runtime reads none of
+	// the project's AGENTS.md, so the service reads them here, ahead of the operator's
+	// files, the order the runtime itself takes them in. Read again on a relaunch.
+	if projectConfigDisabled(bypass, wire) {
+		instructions = append(d.projectInstructionsFor(spec.Cwd, plan), instructions...)
+	}
+	// The instruction files (the operator's, muster #504) are copied into the session's
+	// own directory first, so the configuration names the copies this start took.
 	instructionPaths, err := writeOperatorInstructions(dir, instructions)
 	if err != nil {
 		driver.NotePhase(ctx, phaseConfig, configuring)
