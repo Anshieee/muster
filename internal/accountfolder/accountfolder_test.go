@@ -584,3 +584,26 @@ func TestARecordDirectoryOutsideTheDefaultFolderIsStillRead(t *testing.T) {
 		}
 	}
 }
+
+// A person who keeps the default state file elsewhere keeps their link.
+func TestSyncWritesThroughALinkedDefaultStateFile(t *testing.T) {
+	e := newEnv(t)
+	a := e.prepare("a")
+	kept := filepath.Join(e.base, "kept.json")
+	if err := os.Rename(e.state, kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(kept, e.state); err != nil {
+		t.Fatal(err)
+	}
+	e.write(filepath.Join(a, ".claude.json"), `{"hasSeenTasksHint":true}`)
+	if _, err := e.f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(e.state); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link is gone: %v, %v", info.Mode(), err)
+	}
+	if !strings.Contains(e.read(kept), "hasSeenTasksHint") {
+		t.Errorf("the answer did not reach the linked file: %s", e.read(kept))
+	}
+}

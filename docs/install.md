@@ -944,6 +944,12 @@ used only by sandboxed sessions needs signing in again when the token expires. A
 the folder that leads somewhere else is not readable under `sandbox` unless you name its target in
 `readPaths`.
 
+Where the agent CLI is installed in a directory that also holds the state directory (the program
+under `~/.local/bin`, the state under `~/.local/state`), a `sandbox` session is granted the program
+and the directories beside the way to the state directory, never the state directory itself and not
+the loose files on the way. This applies with or without account folders. Name a file in `readPaths`
+if a session needs one of those.
+
 **Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
 inside the configuration folder.
 

@@ -52,6 +52,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/trustseed"
@@ -273,53 +275,71 @@ func (f *Folders) ForbiddenWrite(path string) string {
 	return ""
 }
 
+// maxNarrowed bounds what one narrowed grant is split into, so a crowded
+// directory on the way cannot make a policy too large to load.
+const maxNarrowed = 1000
+
 // Narrow stands in for a grant of path that the driver itself wants to make,
-// leaving out the account folders other than own: path alone when it reaches
-// none, otherwise what lies below it and reaches none, level by level. A path
-// that is itself inside the account folders cannot be narrowed.
+// leaving out the whole state directory, which holds the account folders and the
+// service's own files. A path that does not take it in stands as it is, unless it
+// reaches an account, which cannot be narrowed away. Otherwise the answer is the
+// directories beside the way down to it, level by level; what a session needs
+// inside it is granted by name.
+//
+// Only directories are listed. A file can be renamed away between the listing
+// and the launch, and a sandbox that opens what it grants then refuses to start.
+// A directory that cannot be listed, or a name that cannot be written into a
+// policy, is left out: less is granted, and the session still starts.
 //
 // links are the links met on the way. None is followed into a grant, since what
 // a link leads to was never part of path; the ones that reach no account are
 // returned for a sandbox that has to be told a link to let a program follow it.
 func (f *Folders) Narrow(path, own string) (grants, links []string, err error) {
-	if f == nil || f.Forbidden(path, own) == "" {
+	if f == nil {
 		return []string{path}, nil, nil
 	}
-	root := resolve(f.o.Root)
-	if covers(root, resolve(path)) {
-		return nil, nil, fmt.Errorf("%q lies in the account folders", path)
+	p := resolve(path)
+	hidden := []string{resolve(filepath.Dir(f.o.Root)), resolve(f.o.Root)}
+	takesIn := func(dir string) bool { return covers(dir, hidden[0]) || covers(dir, hidden[1]) }
+	isHidden := func(dir string) bool { return same(dir, hidden[0]) || same(dir, hidden[1]) }
+	if !takesIn(p) {
+		if f.Forbidden(path, own) != "" {
+			return nil, nil, fmt.Errorf("%q lies in the account folders", path)
+		}
+		return []string{path}, nil, nil
 	}
-	var walk func(dir string) error
-	walk = func(dir string) error {
-		entries, err := os.ReadDir(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil // nothing there to grant
+	var walk func(dir string)
+	walk = func(dir string) {
+		if isHidden(dir) {
+			return
 		}
-		if err != nil {
-			return fmt.Errorf("leaving the account folders out of %q: %w", path, err)
-		}
+		// What a partly read directory did return is still granted.
+		entries, _ := os.ReadDir(dir)
 		for _, e := range entries {
+			if !writable(e.Name()) {
+				continue
+			}
 			child := filepath.Join(dir, e.Name())
-			allowed := f.Forbidden(child, own) == ""
 			switch {
 			case e.Type()&fs.ModeSymlink != 0:
-				if allowed {
+				if len(links) < maxNarrowed && f.Forbidden(child, own) == "" {
 					links = append(links, child)
 				}
-			case allowed:
+			case !e.IsDir():
+			case takesIn(child):
+				walk(child)
+			case len(grants) < maxNarrowed:
 				grants = append(grants, child)
-			case e.IsDir() && covers(child, root):
-				if err := walk(child); err != nil {
-					return err
-				}
 			}
 		}
-		return nil
 	}
-	if err := walk(resolve(path)); err != nil {
-		return nil, nil, err
-	}
+	walk(p)
 	return grants, links, nil
+}
+
+// writable reports whether a name can be written into a sandbox policy as it is.
+func writable(name string) bool {
+	return utf8.ValidString(name) && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 
 // MayRead reports whether the driver may grant a session on own the entry name

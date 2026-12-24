@@ -261,7 +261,7 @@ func TestSandboxNarrowsItsOwnGrantAroundTheAccountFolders(t *testing.T) {
 	root := filepath.Dir(work)
 	prog := filepath.Join(prefix, "bin", "agent")
 	mkdirs(t, filepath.Dir(prog), filepath.Join(prefix, "lib"), filepath.Join(root, "other"),
-		filepath.Join(prefix, "state", "muster", "kept"))
+		filepath.Join(prefix, "state", "muster", "kept"), filepath.Join(prefix, "state", "beside"))
 	if err := os.WriteFile(prog, nil, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -281,9 +281,16 @@ func TestSandboxNarrowsItsOwnGrantAroundTheAccountFolders(t *testing.T) {
 			t.Errorf("granted %s, which reaches the account folders", p)
 		}
 	}
-	for _, want := range []string{"bin", "lib", filepath.Join("state", "muster", "kept")} {
+	// The program by name, and the directories beside the way to the state
+	// directory; nothing of the state directory itself.
+	for _, want := range []string{"bin", filepath.Join("bin", "agent"), "lib", filepath.Join("state", "beside")} {
 		if !slices.Contains(plan.Read, filepath.Join(real, want)) {
 			t.Errorf("narrowing lost %s: %v", want, plan.Read)
+		}
+	}
+	for _, p := range plan.Read {
+		if sandbox.CoversOrIs(filepath.Join(real, "state", "muster"), p) {
+			t.Errorf("granted %s, which is in the state directory", p)
 		}
 	}
 	// A link below a narrowed directory is not turned into a grant of what it
@@ -425,5 +432,129 @@ func TestCreateCarriesTheAnswersGivenSinceTheFolderWasMade(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(work, ".claude.json"))
 	if err != nil || !strings.Contains(string(b), "/work/later") {
 		t.Errorf("state file = %s, %v; want the trust given meanwhile", b, err)
+	}
+}
+
+// installedAboveState is a driver whose agent program lies under a prefix that
+// also holds the service's state directory, with no account folder made.
+func installedAboveState(t *testing.T) (e *sandboxEnv, prefix, prog string) {
+	t.Helper()
+	e, _ = newAccountEnvAt(t, func(cfg string) string {
+		prefix = filepath.Join(filepath.Dir(filepath.Dir(cfg)), "prefix")
+		return filepath.Join(prefix, "state", "muster", "accounts")
+	})
+	mkdirs(t, filepath.Join(prefix, "bin"), filepath.Join(prefix, "lib"), filepath.Join(prefix, "state", "muster"))
+	prefix, err := filepath.EvalSymlinks(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog = filepath.Join(prefix, "bin", "agent")
+	if err := os.WriteFile(prog, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return e, prefix, prog
+}
+
+func planFor(t *testing.T, e *sandboxEnv, prog, mechanism string) *sandbox.Plan {
+	t.Helper()
+	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(e.cwd), Sandbox: &fleet.SandboxSpec{}}
+	plan, err := e.d.planSandbox(spec, prog, e.cfg, newSandboxLayout(t.TempDir(), "gamma"), mechanism, false)
+	if err != nil {
+		t.Fatalf("the session did not start: %v", err)
+	}
+	if _, err := plan.Policy(); err != nil {
+		t.Fatalf("the plan cannot be written as a policy: %v", err)
+	}
+	return plan
+}
+
+// The Linux launcher refuses to start when a path it was told to grant has gone,
+// and the service's own temporary files go within moments.
+func TestSandboxNarrowedGrantSurvivesAFileThatGoes(t *testing.T) {
+	e, prefix, prog := installedAboveState(t)
+	var files []string
+	for _, rel := range []string{"notes.tmp", filepath.Join("state", "other.tmp"), filepath.Join("state", "muster", ".state-1.tmp")} {
+		p := filepath.Join(prefix, rel)
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, p)
+	}
+	if err := os.WriteFile(filepath.Join(e.cfg, "settings.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan := planFor(t, e, prog, sandbox.MechanismLinux)
+	for _, p := range files {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range append(append([]string(nil), plan.Read...), plan.Write...) {
+		if _, err := os.Stat(p); err != nil && sandbox.CoversOrIs(prefix, p) {
+			t.Errorf("the policy names %s, which has gone", p)
+		}
+	}
+}
+
+func TestSandboxGrantsLessWhereADirectoryCannotBeListed(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("permissions do not stop this user")
+	}
+	e, prefix, prog := installedAboveState(t)
+	closed := filepath.Join(prefix, "state")
+	mkdirs(t, filepath.Join(closed, "beside"))
+	if err := os.Chmod(closed, 0o100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) })
+	plan := planFor(t, e, prog, sandbox.MechanismLinux)
+	if !slices.Contains(plan.Read, filepath.Join(prefix, "lib")) {
+		t.Errorf("the rest of the grant was lost: %v", plan.Read)
+	}
+	for _, p := range plan.Read {
+		if sandbox.CoversOrIs(closed, p) {
+			t.Errorf("granted %s out of a directory that cannot be listed", p)
+		}
+	}
+}
+
+// Names a policy cannot carry, and more directories than one can hold.
+func TestSandboxNarrowedGrantLeavesOutWhatAPolicyCannotHold(t *testing.T) {
+	e, prefix, prog := installedAboveState(t)
+	for _, name := range []string{"line\nbreak", "not-utf8-\xff"} {
+		// A volume that will not take the name has nothing to leave out.
+		_ = os.Mkdir(filepath.Join(prefix, name), 0o700)
+	}
+	for i := range 1500 {
+		mkdirs(t, filepath.Join(prefix, "many-"+intToStr(i)))
+	}
+	for _, mechanism := range []string{sandbox.MechanismLinux, sandbox.Mechanism} {
+		plan := planFor(t, e, prog, mechanism)
+		if len(plan.Read) > 1100 {
+			t.Errorf("%s: %d read grants", mechanism, len(plan.Read))
+		}
+		for _, p := range plan.Read {
+			if strings.Contains(p, "\n") || strings.Contains(p, "\xff") {
+				t.Errorf("%s: %q cannot be written into a policy", mechanism, p)
+			}
+		}
+	}
+}
+
+// The private directory is the one write grant nothing checks on its way in, so
+// it is what shows that the finished plan is checked.
+func TestSandboxChecksTheFinishedPlan(t *testing.T) {
+	e, work := newAccountEnv(t)
+	other := filepath.Join(filepath.Dir(work), "other")
+	mkdirs(t, work, other)
+	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(e.cwd), Sandbox: &fleet.SandboxSpec{}}
+	for _, c := range []struct{ what, root, configDir string }{
+		{"another account's folder", other, e.cfg},
+		{"the session's own folder", work, work},
+	} {
+		layout := newSandboxLayout(c.root, "gamma")
+		mkdirs(t, layout.tmp)
+		_, err := e.d.planSandbox(spec, testAgentPath, c.configDir, layout, sandbox.MechanismLinux, false)
+		refused(t, "a private directory in "+c.what, err)
 	}
 }

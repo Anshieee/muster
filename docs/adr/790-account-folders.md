@@ -25,8 +25,12 @@ a session starts on it.
 - **Tool servers come from the default state file only.**
 - **A confined session is kept out.** What a folder holds decides what the next session on it may do,
   and through the answers what every account may. So a sandbox may read its own folder and the shared
-  entries, never writes any account folder, does not follow a link out of one, and its own default
-  grants are narrowed around the account root. A state file is read only when it is a plain file.
+  entries, never writes any account folder, and does not follow a link out of one. A state file is
+  read only when it is a plain file.
+- **A default grant that would take the state directory in leaves all of it out** (the agent installed
+  above it, say). Only directories beside the way down are listed: the service's own temporary files
+  come and go there, and a grant of a file that has gone stops the session on Linux. What a session
+  needs in the state directory is granted by name.
 - **One lock with the trust seeder** for the default state file, and a last check just before the
   rename.
 
@@ -41,6 +45,8 @@ A `CLAUDE_CONFIG_DIR` outside the account root keeps its old behaviour.
 - **Copy the configuration instead of linking it.** It drifts the first time a person edits either.
 - **Refuse a session whose default grants take the account root in.** An agent installed above the
   state directory would then never start confined.
+- **Leave out the account root only.** The rest of the state directory would be listed file by file,
+  and any of those may be gone by the launch.
 
 ## Limits
 

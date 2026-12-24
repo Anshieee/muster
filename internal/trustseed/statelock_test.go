@@ -63,3 +63,57 @@ func TestLockStateFileIsOneLockForTwoSpellings(t *testing.T) {
 		t.Fatal("the lock was never released")
 	}
 }
+
+func TestWriteFileIfUnchangedKeepsALinkAndRefusesANewOne(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs a privilege on Windows")
+	}
+	dir := t.TempDir()
+	target, link := filepath.Join(dir, "kept.json"), filepath.Join(dir, "state.json")
+	if err := os.WriteFile(target, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileIfUnchanged(link, []byte(`{"a":1}`), before); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the link is gone: %v", err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != `{"a":1}` {
+		t.Fatalf("target = %s, %v", b, err)
+	}
+
+	// A file that was plain when read, and a link to another one since.
+	plain, other := filepath.Join(dir, "plain.json"), filepath.Join(dir, "other.json")
+	for _, p := range []string{plain, other} {
+		if err := os.WriteFile(p, []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read, err := os.Stat(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(other, read.ModTime(), read.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileIfUnchanged(plain, []byte(`{"a":1}`), read); !errors.Is(err, ErrChanged) {
+		t.Errorf("err = %v, want ErrChanged", err)
+	}
+	if b, err := os.ReadFile(other); err != nil || string(b) != `{}` {
+		t.Errorf("written through a link put there since the read: %s, %v", b, err)
+	}
+}

@@ -295,8 +295,10 @@ Under `sandbox` the session may read its own folder and the shared entries, and 
 account's: a grant that covers the account root, or lies in another account's folder, is refused
 `invalid`, on the default account too, and a link leading out of the folder is not followed into a
 grant. No session is granted an account folder to write, its own included: a write grant or working
-directory inside one is refused. Where a default grant of the service's own would take the account
-root in (the directory the agent is installed in, say), it is narrowed around it.
+directory inside one is refused. Where a default grant of the service's own would take the state
+directory in (the directory the agent is installed in, say), it is narrowed to leave the whole state
+directory out: only the directories beside the way down to it are granted, and what the session needs
+inside it is granted by name.
 
 A session keeps the account it started on for as long as it runs. A later create that resumes its
 conversation without the variable starts on the default account; keeping the account across a resume

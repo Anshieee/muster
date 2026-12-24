@@ -935,10 +935,14 @@ func LockStateFile(path string) func() {
 var ErrChanged = errors.New("trustseed: state file changed since it was read")
 
 // WriteFileIfUnchanged replaces the file at path, keeping the mode of before,
-// unless its size or modification time differ from before. The comparison is
-// made after the new content is on disk, just ahead of the rename, so the
-// window left for another process's write is as small as this can make it. It
-// is not zero: the runtime takes no lock of ours.
+// unless it is no longer the file that was read: another file, size or
+// modification time. The comparison is made after the new content is on disk,
+// just ahead of the rename, so the window left for another process's write is as
+// small as this can make it. It is not zero: the runtime takes no lock of ours.
+//
+// A path that is a link stays a link: what it leads to is replaced. Renaming
+// over the link would leave a person who keeps the file elsewhere with two files
+// that drift apart.
 //
 // It mirrors internal/state.Store.Save's write discipline (temp file in the same
 // directory, fsynced, then renamed over the target) against an arbitrary path
@@ -946,9 +950,15 @@ var ErrChanged = errors.New("trustseed: state file changed since it was read")
 // file is the RUNTIME's, so its existing permission bits are preserved
 // explicitly rather than left to os.CreateTemp's default.
 func WriteFileIfUnchanged(path string, data []byte, before fs.FileInfo) error {
-	return writeFile(path, data, before.Mode(), func() error {
-		after, err := os.Stat(path)
-		if err != nil || !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	}
+	return writeFile(target, data, before.Mode(), func() error {
+		// Another file under the name, a link put there since the read
+		// included, is a change: nothing is written through it.
+		after, err := os.Stat(target)
+		if err != nil || !os.SameFile(after, before) || !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
 			return ErrChanged
 		}
 		return nil

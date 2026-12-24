@@ -18,8 +18,11 @@ every entry sits under the release that actually carries it.
   Also new on the terminal runtime, for every account: a `sandbox` grant or
   working directory that takes in `<state dir>/accounts`, or lies in another
   account's folder there, is refused `invalid`, and so is a write grant or
-  working directory inside any account folder. **What to do:** nothing, unless
-  you already pointed `CLAUDE_CONFIG_DIR` inside that directory, or grant
+  working directory inside any account folder, so a sandboxed session cannot
+  renew its sign-in there. Where the agent is installed above the state
+  directory, a sandboxed session on any account is no longer granted the state
+  directory, or the loose files beside the way to it. **What to do:** nothing,
+  unless you already pointed `CLAUDE_CONFIG_DIR` inside that directory, or grant
   sandboxed sessions the whole state directory or a folder above it.
 
 - **A failed turn no longer leaves the session refusing input** (muster #788):

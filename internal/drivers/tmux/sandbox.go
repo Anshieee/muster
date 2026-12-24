@@ -544,10 +544,12 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 	}
 	write = append(write, transcripts...)
 
-	// What the driver grants of its own accord can take the account folders in,
-	// an installation directory above the state directory for one. Those are
-	// narrowed around them, so the session still starts.
+	// What the driver grants of its own accord can take the state directory in,
+	// an installation directory above it for one, and with it the account
+	// folders. Such a grant is narrowed to leave the state directory out, so the
+	// session still starts.
 	var narrowed []string
+	split := false
 	for _, p := range read {
 		kept, through, err := d.accounts.Narrow(p, own)
 		if err != nil {
@@ -555,8 +557,14 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 		}
 		narrowed = append(narrowed, kept...)
 		links = append(links, through...)
+		split = split || len(kept) != 1 || kept[0] != p
 	}
 	read = narrowed
+	// Narrowing lists directories only, so a program that lay beside the way
+	// down is named.
+	if split {
+		read = append(read, sandbox.ResolvePath(prog))
+	}
 	// Only the link itself is added, and one that reaches an account is left
 	// out: it is never widened into what it leads to.
 	if !linux {
