@@ -385,6 +385,42 @@ func TestPublishNamesATransparencyLogOutageThatOutlastsTheBudget(t *testing.T) {
 	}
 }
 
+// A classifier must find a match near the top of an answer however long the rest
+// of it is (#823). `printf … | grep -q` under pipefail failed when grep matched
+// and exited while printf was still writing, so a match read as "no match". That
+// is a race on a two-line answer; on one far larger than a pipe buffer it
+// happens every time.
+func TestPublishClassifiersReadAMatchAtTheTopOfALongAnswer(t *testing.T) {
+	requireBash(t)
+	rest := strings.Repeat("\nnpm error one more line of a long log, enough of them to fill a pipe", 4096)
+	const published = "0|+ @owner/pkg@1.2.3"
+	for name, tc := range map[string]struct {
+		replies []string
+		code    int
+		calls   int
+		want    string
+	}{
+		"transparency-log 500": {[]string{npm404, tlog500 + rest, npm404, published}, 0, 4, "transient, retried 1"},
+		"network-shaped error": {[]string{npm404, "1|npm error code E503" + rest, npm404, published}, 0, 4, "transient, retried 1"},
+		"staged version":       {[]string{npm404, staged409 + rest}, 1, 2, "staged:"},
+		"publish conflict":     {[]string{npm404, "1|npm error code EPUBLISHCONFLICT" + rest}, 0, 2, "already on npm"},
+		"view E404":            {[]string{npm404 + rest, published}, 0, 2, "Published "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			fakeTool(t, dir, "npm", tc.replies...)
+			out, code := runGuard(t, dir, publishArgs(dir)...)
+			short := strings.ReplaceAll(out, rest, " […]")
+			if code != tc.code || !strings.Contains(out, tc.want) {
+				t.Errorf("exit %d, want %d with %q:\n%s", code, tc.code, tc.want, short)
+			}
+			if n := calls(t, dir, "npm"); n != tc.calls {
+				t.Errorf("npm called %d times, want %d", n, tc.calls)
+			}
+		})
+	}
+}
+
 // The workflow must call the script rather than carry a second, untested copy
 // of the same logic inline.
 func TestReleaseNpmWorkflowUsesTheGuardScript(t *testing.T) {

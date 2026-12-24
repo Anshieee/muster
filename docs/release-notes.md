@@ -19,6 +19,21 @@ every entry sits under the release that actually carries it.
   has none, so that call **hands the answers in**, and its receipt says so. A
   fleet needs both machines upgraded for both to read the card.
 
+- **A send is refused when the composer cannot be read just before the paste**
+  (muster #806): on the terminal runtime, when the screen cannot be captured,
+  shows no composer, or cuts the composer off so that none of its rows can be
+  told, the receipt is `refused`, nothing is pasted and no submit key is
+  pressed. Before, the send went on, and a block a person pasted in that gap
+  could be submitted as the service's own. A composer taller than the pane is
+  still read as far as it shows. **What to do:** send again; the reason names
+  what could not be read.
+
+- **A refused session no longer reads `idle` when its earlier output is still on
+  screen** (muster #826): on the terminal runtime, a usage-limit refusal with an
+  earlier answer or a tool call a few rows above it now reads `quota_blocked`,
+  carries `state.quota` and is counted as cut off, so the resume after the reset
+  reaches it. **What to do:** nothing.
+
 - **A record entry names who sent it** (muster #738): a user `text` entry of
   `GET …/record` that this service delivered now carries `sender`, and
   `labelLine` when a label line was written into the text. Both fields are

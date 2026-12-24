@@ -2491,11 +2491,20 @@ func usageLimit(s screen) (resetHint string, blocked bool) {
 	// What still separates a live block from a replayed one is what comes
 	// AFTER: a session that carried on has agent output below the notice, and
 	// agent output is marked by the runtime's own response bullet. Chrome —
-	// the status line, continuation lines, blanks — is not. So scan a window,
-	// and disqualify the notice if the agent said anything after it.
+	// the status line, continuation lines, blanks — is not. So scan a window
+	// upward, and stop at the bullet: with no notice below it, the agent said
+	// something after whatever is above.
+	//
+	// With a notice already found below it, the bullet is output from BEFORE
+	// the refusal — an earlier answer, or a tool call of the refused turn
+	// (muster#826). But the rows between are not all the runtime's: the
+	// agent's wrapped prose and its tool output sit under the same bullet and
+	// can say "usage limit" in any words. So past a bullet the block stands
+	// only on a row runtimeNoticeRow recognises, and never while a spinner is
+	// running, when such a row is a running turn's own output.
 	const liveTail = 8
-	var found bool
-	var hint string
+	var found, refused, running bool
+	var hint, refusedHint string
 	seen := 0
 	for i := end - 1; i >= 0 && seen < liveTail; i-- {
 		line := strings.ToLower(strings.TrimSpace(s.lines[i]))
@@ -2505,9 +2514,16 @@ func usageLimit(s screen) (resetHint string, blocked bool) {
 			continue
 		}
 		seen++
+		// Read as painted: statusLine keys on the verb's capital.
+		if busy, ok := statusLine(strings.TrimSpace(s.lines[i])); ok && busy {
+			running = true
+		}
 		// The runtime's response bullet means the agent produced output after
-		// whatever is above it — so anything found from here up is history.
+		// whatever is above it — so anything from here up is history.
 		if strings.HasPrefix(line, responseBullet) {
+			if refused && !running {
+				return refusedHint, true
+			}
 			return "", false
 		}
 		hit := (strings.Contains(line, "limit") &&
@@ -2527,14 +2543,33 @@ func usageLimit(s screen) (resetHint string, blocked bool) {
 		// and threw the reset time away, which is the one detail an operator
 		// wants.
 		found = true
-		if hint != "" {
-			continue
+		if hint == "" {
+			if h, ok := resetHintIn(line); ok {
+				hint = h
+			}
 		}
-		if h, ok := resetHintIn(line); ok {
-			hint = h
+		// The hint as it stood at the refusal's own row: a row above it is not
+		// part of the notice and must not lend it a reset time.
+		if runtimeNoticeRow(line) {
+			refused, refusedHint = true, hint
 		}
 	}
 	return hint, found
+}
+
+// runtimeNoticeRow reports whether a trimmed, lowercased row opens a refusal
+// the runtime itself drew: under its result gutter, in its own opening words
+// (measured: "⎿  You've hit your 5-hour limit · resets …"). Tool output shares
+// the gutter and prose shares the words; neither normally has both, because
+// what a tool printed, or what the agent wrote about a limit, does not open
+// with the runtime's sentence.
+func runtimeNoticeRow(line string) bool {
+	rest, ok := strings.CutPrefix(line, toolResultMarker)
+	if !ok {
+		return false
+	}
+	rest = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(rest)), "’", "'")
+	return strings.HasPrefix(rest, "you've hit your") || strings.HasPrefix(rest, "you've reached your")
 }
 
 // resetHintIn looks for the runtime's own words about when a limit lifts, in

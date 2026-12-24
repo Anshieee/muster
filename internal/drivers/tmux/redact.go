@@ -858,10 +858,17 @@ func redactNoticeLine(content string) (string, bool) {
 		return "/usage-credits to finish what you're working on.", true
 	case strings.Contains(lower, "limit") &&
 		(strings.Contains(lower, "hit your") || strings.Contains(lower, "reached") || strings.Contains(lower, "usage")):
+		notice := "You've hit your weekly limit"
 		if strings.Contains(lower, "resets ") || strings.Contains(lower, "try again ") || strings.Contains(lower, "available again ") {
-			return "You've hit your weekly limit · resets <redacted>", true
+			notice += " · resets <redacted>"
 		}
-		return "You've hit your weekly limit", true
+		// The gutter is kept on the runtime's own refusal, which usageLimit
+		// reads past earlier output only when it is there (muster#826), and
+		// added to nothing else: a tool's output must not replay as a refusal.
+		if runtimeNoticeRow(content) {
+			notice = toolResultMarker + "  " + notice
+		}
+		return notice, true
 	case strings.Contains(lower, "api error"):
 		reason := "API Error: <redacted>"
 		if strings.Contains(lower, "temporary") || strings.Contains(lower, "try again") {

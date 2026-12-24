@@ -562,3 +562,115 @@ func TestResumeIfStrandedProceedsWhenNoDigestWasRecordable(t *testing.T) {
 		t.Fatalf("outcome = %s (%s), want queued — an empty recorded digest must not block a legitimate resume", got.Outcome, got.Reason)
 	}
 }
+
+// --- muster#806: the read just before the paste --------------------------
+
+// baselineExec wraps next so that ONE read of alpha's screen just before the
+// paste — the first capture after the foreground check — is replaced: by err,
+// or by the given screen. Every other read is the fake's own.
+func baselineExec(f *fakeMux, next func(context.Context, string, ...string) ([]byte, error),
+	screenThen string, err error) func(context.Context, string, ...string) ([]byte, error) {
+	armed, done := false, false
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[len(args)-1] == paneForegroundFormat {
+			armed = true
+		}
+		if armed && !done && len(args) > 0 && args[0] == "capture-pane" {
+			done = true
+			if err != nil {
+				return nil, err
+			}
+			f.mu.Lock()
+			was := f.captures["%1"]
+			f.captures["%1"] = screenThen
+			f.mu.Unlock()
+			defer func() {
+				f.mu.Lock()
+				f.captures["%1"] = was
+				f.mu.Unlock()
+			}()
+		}
+		return next(ctx, name, args...)
+	}
+}
+
+func baselineDriver(f *fakeMux, screenThen string, err error) *Driver {
+	return New("testbox", withExec(baselineExec(f, f.exec, screenThen, err)),
+		withNonce(func() string { return testNonce }),
+		withClock(func() time.Time { return time.Unix(1785760000, 0) }))
+}
+
+// A read that failed or cannot identify the box is not a baseline: a person's
+// paste arriving in the gap would later count as this delivery's own, and Enter
+// would submit it. Refused with nothing pasted.
+func TestSendRefusesWhenTheReadBeforeThePasteCannotSeeTheBox(t *testing.T) {
+	for _, tc := range []struct {
+		name, screen string
+		err          error
+		reason       string
+	}{
+		{name: "box clipped", screen: "  transcript\n" + rule + "\n❯ ", reason: "cut off by the bottom edge"},
+		{name: "no box", screen: "  the runtime drew something else\n  and no composer", reason: "no composer could be identified"},
+		{name: "capture failed", err: errors.New("exit status 1"), reason: "could not be captured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := twoSessions()
+			d := baselineDriver(f, tc.screen, tc.err)
+			got, err := d.Send(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: "alpha💬"},
+				"hello there", driver.SendOptions{Submit: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Outcome != fleet.OutcomeRefused || !strings.Contains(got.Reason, tc.reason) {
+				t.Fatalf("outcome = %s (%s), want refused saying %q", got.Outcome, got.Reason, tc.reason)
+			}
+			if pastesIn(f.callsSnapshot()) != 0 || submitsIn(f.callsSnapshot()) != 0 {
+				t.Fatal("something was pasted or submitted without a baseline")
+			}
+		})
+	}
+}
+
+// The reads that do identify the box are still a baseline: an ordinary empty
+// box, and one taller than the pane, which reads clipped but still has rows.
+func TestSendTakesABaselineFromAReadableBox(t *testing.T) {
+	for _, tc := range []struct{ name, screen string }{
+		{name: "empty box", screen: idleFixtureFor("alpha")},
+		{name: "box taller than the pane", screen: clippedComposerFixture()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := twoSessions()
+			d := baselineDriver(f, tc.screen, nil)
+			got, err := d.Send(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: "alpha💬"},
+				"hello there", driver.SendOptions{Submit: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Outcome != fleet.OutcomeQueued || pastesIn(f.callsSnapshot()) != 1 || submitsIn(f.callsSnapshot()) != 1 {
+				t.Fatalf("outcome = %s (%s), pastes %d, submits %d — want queued, one paste, one Enter",
+					got.Outcome, got.Reason, pastesIn(f.callsSnapshot()), submitsIn(f.callsSnapshot()))
+			}
+		})
+	}
+}
+
+// Refusing the write of a lost paste again leaves its link for the retry, so
+// the service finishing it later still names who sent it.
+func TestSendRefusedBeforeARepasteKeepsTheSender(t *testing.T) {
+	r := newLinkRig(t)
+	r.store.facts["a"] = "A"
+	r.mux.noEcho = true
+	if got := r.send("a", "lost words"); got.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("setup: outcome = %s (%s)", got.Outcome, got.Reason)
+	}
+	r.mux.noEcho = false
+
+	r.d.run = baselineExec(r.mux, r.exec, "", errors.New("exit status 1"))
+	if got := r.send("", "lost words", resume); got.Outcome != fleet.OutcomeRefused {
+		t.Fatalf("outcome = %s (%s), want refused", got.Outcome, got.Reason)
+	}
+	if got := r.send("", "lost words", resume); got.Outcome != fleet.OutcomeQueued {
+		t.Fatalf("retry: outcome = %s (%s), want queued", got.Outcome, got.Reason)
+	}
+	r.wantWho("a")
+}
