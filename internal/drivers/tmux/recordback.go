@@ -408,12 +408,17 @@ func readRecordBeforeIdx(path, before string, limit int, session string, ix *rec
 			fleet.ErrAmbiguousTarget)
 	}
 
-	main := &recRead{src: recSource{path: path}, f: f, size: info.Size()}
-	main.sc = main.src.scope(conv)
+	// muster #738: nothing past an entry whose send is in flight.
+	var ls *recLinks
 	if len(links) > 0 {
-		main.sc.links = links[0]
+		ls = links[0]
 	}
-	mainScan, err := scanBack(main, "", cut.mainEnd, cut.key, limit, session, ix)
+	end := ls.end(info.Size())
+	main := &recRead{src: recSource{path: path}, f: f, size: end}
+	main.sc = main.src.scope(conv)
+	ls.read()
+	main.sc.links = ls
+	mainScan, err := scanBack(main, "", min(cut.mainEnd, end), cut.key, limit, session, ix)
 	if err != nil {
 		return fleet.RecordPage{}, err
 	}

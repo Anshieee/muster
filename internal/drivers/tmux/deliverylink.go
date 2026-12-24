@@ -70,6 +70,12 @@ func (d *Driver) linkSource(ctx context.Context, ref fleet.SessionRef, target *p
 	if src, ok := d.resolveTranscriptSource(ctx, ref, target); ok {
 		return src, conversationOfPath(src.path), true
 	}
+	return d.unresolvedLinkSource(ctx, ref, target)
+}
+
+// unresolvedLinkSource is linkSource for a session whose transcript did not
+// resolve: the file its runtime will write, as its own process names it.
+func (d *Driver) unresolvedLinkSource(ctx context.Context, ref fleet.SessionRef, target *paneRow) (src transcriptSource, conv string, existed bool) {
 	if d.conversations == nil {
 		return transcriptSource{}, "", false
 	}
@@ -97,12 +103,21 @@ func conversationOfPath(path string) string {
 
 // newLink stores the link of a text about to be written, before it is written.
 // delivery is the audit id of the call that asked for it, empty for a write no
-// call asked for.
+// call asked for. The write is in flight until the caller settles it
+// (settleLink).
 func (d *Driver) newLink(ctx context.Context, ref fleet.SessionRef, target *paneRow, text, delivery string, labelled bool) linkWrite {
 	if d.links == nil || target == nil {
 		return linkWrite{}
 	}
 	src, conv, existed := d.linkSource(ctx, ref, target)
+	return d.newLinkAt(ref, target, src, conv, existed, text, delivery, labelled)
+}
+
+// newLinkAt is newLink for a caller that has already found the file.
+func (d *Driver) newLinkAt(ref fleet.SessionRef, target *paneRow, src transcriptSource, conv string, existed bool, text, delivery string, labelled bool) linkWrite {
+	if d.links == nil || target == nil {
+		return linkWrite{}
+	}
 	w := linkWrite{src: src, existed: existed, link: driver.DeliveryLink{
 		Delivery:     delivery,
 		Runtime:      d.runtime,
@@ -114,6 +129,7 @@ func (d *Driver) newLink(ctx context.Context, ref fleet.SessionRef, target *pane
 		Written:      d.now(),
 	}}
 	w.link.ID = d.links.PutLink(w.link)
+	d.trackLink(w)
 	return w
 }
 
@@ -156,7 +172,9 @@ func (d *Driver) resumeLink(ctx context.Context, ref fleet.SessionRef, target *p
 		l.Mixed = true
 	}
 	d.links.PutLink(l)
-	return linkWrite{link: l, src: src, existed: existed}
+	w := linkWrite{link: l, src: src, existed: existed}
+	d.trackLink(w)
+	return w
 }
 
 // dropLink ends a link: its text was discarded or replaced, or nothing was ever
@@ -292,7 +310,8 @@ func nearAny(t time.Time, all []time.Time) bool {
 }
 
 // proveLink looks for the line a submitted write became and, when exactly one can
-// be it, keeps it on the link. Called only after the submit was accepted. It
+// be it, keeps it on the link. Called once a write was not rejected: the line is
+// the proof, so it is also looked for when the delivery's outcome is unknown. It
 // never changes the receipt.
 //
 // It waits for that line in one case only: the conversation had no file before
@@ -338,6 +357,34 @@ type recLinks struct {
 	conv, run string
 	links     []driver.DeliveryLink
 	same      func(a, b string) bool
+
+	// hold says where a read must stop short of size; load reads the links.
+	// The read calls hold first and load after it: a send that finishes between
+	// the two has stored its proof before the links are read.
+	hold func(size int64) (int64, bool)
+	load func() []driver.DeliveryLink
+
+	// probe makes this a search for the entry of a write in flight and nothing
+	// else; hit is the link it found one for.
+	probe []linkFlight
+	hit   string
+}
+
+// end is how much of a file of size bytes a read may serve.
+func (ls *recLinks) end(size int64) int64 {
+	if ls != nil && ls.hold != nil {
+		if at, held := ls.hold(size); held {
+			return at
+		}
+	}
+	return size
+}
+
+// read fetches the links, once end has been asked.
+func (ls *recLinks) read() {
+	if ls != nil && ls.load != nil {
+		ls.links = ls.load()
+	}
 }
 
 func (d *Driver) recordLinksOf(path string, target *paneRow) *recLinks {
@@ -345,15 +392,22 @@ func (d *Driver) recordLinksOf(path string, target *paneRow) *recLinks {
 		return nil
 	}
 	ls := &recLinks{conv: conversationOfPath(path), run: linkRun(target), same: d.links.SameSender}
-	for _, l := range d.links.Links(ls.conv, ls.run) {
-		if l.Runtime == d.runtime {
-			ls.links = append(ls.links, l)
+	ls.hold = d.holdAt(path)
+	ls.load = func() []driver.DeliveryLink {
+		var out []driver.DeliveryLink
+		for _, l := range d.links.Links(ls.conv, ls.run) {
+			if l.Runtime == d.runtime {
+				out = append(out, l)
+			}
 		}
-	}
-	if len(ls.links) == 0 {
-		return nil
+		return out
 	}
 	return ls
+}
+
+// holdAt is the hold of reads of one conversation file.
+func (d *Driver) holdAt(path string) func(int64) (int64, bool) {
+	return func(size int64) (int64, bool) { return d.linkHorizon(path, size) }
 }
 
 // judge marks the text entry of one user line. ts is the line's own time, which
@@ -382,6 +436,16 @@ func (ls *recLinks) judge(e *recEnvelope, ts time.Time, entries []recEntry) {
 		return
 	}
 	sha := linkText(full)
+
+	if ls.probe != nil {
+		for _, f := range ls.probe {
+			if f.sha == sha && !ts.Before(f.written.Truncate(time.Millisecond)) {
+				ls.hit = f.id
+				return
+			}
+		}
+		return
+	}
 
 	var proven *driver.DeliveryLink
 	for i := range ls.links {

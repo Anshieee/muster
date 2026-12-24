@@ -353,6 +353,8 @@ type CommandBuilder func(spec fleet.SessionSpec, contextFile string) []string
 type Driver struct {
 	// links keeps which transcript line each delivery became (muster #738).
 	links driver.DeliveryLinks
+	// flights are the writes whose sends have not finished (muster #738).
+	flights linkFlights
 
 	machine fleet.MachineId
 	runtime fleet.RuntimeId
@@ -3548,6 +3550,23 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// escapes and so read the composer's dim placeholder as text a human had
 	// typed — refusing delivery to any idle session showing a hint, and
 	// blaming an operator who did not exist.
+	// muster #738: the write's link is made before the write, and before the
+	// screen read below. Finding its conversation costs a pane listing and a
+	// process lookup and storing it a synced write; between the read that says
+	// the composer is empty and the paste, that would be time for a person to
+	// start typing into. A resume makes its link where it knows what it resumes.
+	var link linkWrite
+	pasted := false
+	defer func() {
+		if !pasted {
+			d.dropLink(link.link.ID) // nothing was written
+		}
+		d.settleLink(link.link.ID)
+	}()
+	if !opts.ResumeIfStranded {
+		link = d.newLink(ctx, ref, target, text, opts.DeliveryID, paneLabelAdded(text, opts))
+	}
+
 	screenNow := captures[target.paneID].screen()
 	if sc, ok := d.captureForClassify(ctx, target.paneID); ok {
 		screenNow = sc
@@ -3841,6 +3860,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			// muster #738: the write's own link, marked before the key if this
 			// caller is not the one who made it.
 			link := d.resumeLink(ctx, ref, target, resumeRecord.LinkID, opts.DeliveryID)
+			defer d.settleLink(link.link.ID)
 			if _, err := d.run(ctx, d.bin, "send-keys", "-t", target.paneID, "Space", "C-m"); err != nil {
 				return fleet.DeliveryReceipt{}, fmt.Errorf("send: submitting stranded text: %w", err)
 			}
@@ -4039,24 +4059,24 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// took. Everything confirmLandedV2 and confirmSubmittedV2 attribute to
 	// THIS delivery is a CHANGE relative to this snapshot; see markerCounts
 	// for why the presence of a marker was never enough on its own.
-	// muster #738: the write's link is made before the write. Ahead of the
-	// foreground check, so nothing slow sits between that check and the paste.
-	delivery := opts.DeliveryID
-	if repasted != "" {
-		// Nothing of the first paste ever reached the runtime, so its link ends.
-		// A finish with no caller of its own keeps the sender who wrote it.
-		if old, ok := d.linkByID(repasted, target); ok && delivery == "" {
-			delivery = old.Delivery
+	if opts.ResumeIfStranded {
+		delivery := opts.DeliveryID
+		if repasted != "" {
+			// Nothing of the first paste ever reached the runtime, so its link
+			// ends. A finish with no caller of its own keeps the sender who
+			// wrote it.
+			if old, ok := d.linkByID(repasted, target); ok && delivery == "" {
+				delivery = old.Delivery
+			}
+			d.dropLink(repasted)
 		}
-		d.dropLink(repasted)
+		link = d.newLink(ctx, ref, target, text, delivery, paneLabelAdded(text, opts))
 	}
-	link := d.newLink(ctx, ref, target, text, delivery, paneLabelAdded(text, opts))
 
 	// #180 H2: the pane's foreground process must be the runtime before
 	// anything is pasted — a shell under a composer frame the runtime left
 	// behind reads as an empty composer, and would receive the text.
 	if ok, why := d.foregroundIsRuntime(ctx, target); !ok {
-		d.dropLink(link.link.ID)
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
 			Reason:  why + "; nothing was pasted",
@@ -4074,6 +4094,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// pasteBracketed's own doc comment for the defect this closes and why a
 	// refusal, not a silent fallback to the old call, is what happens when
 	// bracketed paste cannot be confirmed available.
+	pasted = true
 	if err := d.pasteBracketed(ctx, target.paneID, text); err != nil {
 		if errors.Is(err, errBracketPasteUnavailable) {
 			d.dropLink(link.link.ID)

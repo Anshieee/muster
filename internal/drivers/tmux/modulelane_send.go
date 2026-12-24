@@ -518,14 +518,17 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 	// #491: where the session's transcript ends BEFORE the write, so a later look
 	// can say the text never reached it (modulelane_release.go). Best effort: a
 	// session whose transcript cannot be located keeps the plain hold.
-	src, srcOK := d.laneTranscript(ctx, ref)
+	loc := d.laneLocate(ctx, ref)
+	src, srcOK := loc.src, loc.ok
 	// muster #738: the write's link, made before it.
-	link := d.newLink(ctx, ref, d.linkTarget(ctx, ref), labelled, opts.DeliveryID, paneLabelAdded(labelled, opts))
+	link := d.newLinkAt(ref, loc.target, loc.linkSrc, loc.conv, loc.existed, labelled, opts.DeliveryID, paneLabelAdded(labelled, opts))
+	defer func() { d.settleLink(link.link.ID) }()
 	res, err := mod.deliver(ctx, delivery.Delivery{Req: req, Ref: ref, Text: labelled, Opts: opts}, &tr)
 	switch {
 	case err != nil || res.Declined != "" || res.Receipt.Outcome == fleet.OutcomeRefused:
 		d.dropLink(link.link.ID) // nothing was written, or the runtime rejected it
-	case res.Receipt.Outcome != fleet.OutcomeUnknown:
+	default:
+		// An unknown verdict too: the transcript decides.
 		d.proveLink(ctx, ref, link, labelled)
 	}
 	if err != nil {

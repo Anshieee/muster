@@ -764,6 +764,14 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 		return fleet.RecordPage{}, fmt.Errorf("%w: %v", fleet.ErrNoTurnRecord, err)
 	}
 
+	// muster #738: end is short of the file's size while a send in flight has not
+	// said which line its message became.
+	var ls *recLinks
+	if len(links) > 0 {
+		ls = links[0]
+	}
+	end := ls.end(info.Size())
+
 	var cur recCursor
 	if since != "" {
 		if cur, err = parseRecordCursor(since, conv); err != nil {
@@ -774,7 +782,7 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 				"%w: the cursor points past the end of this session's record (it was truncated or replaced since); read without `since` to start again",
 				fleet.ErrAmbiguousTarget)
 		}
-		if recordNothingNew(path, info.Size(), cur) {
+		if recordNothingNew(path, end, cur) {
 			// Nothing has been appended since the cursor: the page is empty, and
 			// the same cursor is handed back. The full scan — every sub-task
 			// sidecar, every followed file — is skipped (muster #652).
@@ -782,11 +790,10 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 		}
 	}
 
-	reads := []*recRead{{src: recSource{path: path}, f: f, size: info.Size()}}
+	reads := []*recRead{{src: recSource{path: path}, f: f, size: end}}
 	reads[0].sc = reads[0].src.scope(conv)
-	if len(links) > 0 {
-		reads[0].sc.links = links[0]
-	}
+	ls.read()
+	reads[0].sc.links = ls
 
 	// Which sub-task files this read follows. Their sidecars are read only for the
 	// ones that survive this choice.
@@ -913,7 +920,7 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 	page := fleet.RecordPage{Messages: msgs, Next: recordCursor(conv, main, now, listed), Format: fleet.RecordFormat}
 	if since == "" {
 		older := len(cands) > recordSourcesMax // sub-tasks left out of this read
-		page.Prev, older = olderOfTail(conv, reads, scans, order, info.Size(), older)
+		page.Prev, older = olderOfTail(conv, reads, scans, order, end, older)
 		page.HasOlder = &older
 	}
 	return page, nil
