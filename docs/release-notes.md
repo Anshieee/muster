@@ -15,6 +15,24 @@ every entry sits under the release that actually carries it.
   request that caused the save still succeeds. **What to do:** have a monitor
   that polls health treat `stateBehind` as a fault.
 
+- **A terminal session on Linux is read with the bullet it draws** (muster #827):
+  the runtime there draws `●` where the driver knew only `⏺` (measured on
+  2.1.358). Such a session could read `quota_blocked` from an old notice it had
+  already worked past, or from an answer that only mentioned a usage limit, and
+  `Turns` returned no text above an open question. **What to do:** nothing;
+  upgrade the machines that run sessions on Linux. Their `status` for those
+  screens changes to `idle`.
+
+- **Plan figures are filed under the account a session runs on** (muster #793):
+  the status line of a session on an account folder was told to read the
+  machine's own account file, so its figures carried the wrong address and were
+  then shown nowhere. Each account in `GET /v1/runtimes/{runtime}/accounts` now
+  has `planLimits` (figures and reset times), and the terminal runtime's
+  `credentials` rows include the account folders' accounts, so a machine may now
+  list more than one of them at once. A session already running on an account
+  folder keeps its old status line command and is shown with no figures until it
+  ends. **What to do:** restart such sessions.
+
 - **A send is no longer delivered unlabelled when `from.session` does not
   print** (muster #787): a session holding a code point this build's Unicode
   tables do not assign left a sender that is not a human relay with no

@@ -225,6 +225,7 @@ func TestFeedbackCardFooterMustBeExact(t *testing.T) {
 		{"a gap taller than the runtime leaves", cardOpts{gap: []string{"", "", "", "", "", "hint"}}},
 		{"a rule in the gap", cardOpts{gap: []string{"", rule}}},
 		{"agent output in the gap", cardOpts{gap: []string{"", "⏺ and then I said"}}},
+		{"agent output in the gap, linux bullet", cardOpts{gap: []string{"", "● and then I said"}}},
 		{"a box row in the gap", cardOpts{gap: []string{"│ stray │", ""}}},
 		{"a card shifted off the fence's column", cardOpts{indent: 2}},
 	} {
@@ -248,6 +249,15 @@ func TestFeedbackCardFooterMustBeExact(t *testing.T) {
 	plain := strings.NewReplacer("│", " ", "╭", " ", "╮", " ", "╰", " ", "╯", " ").Replace(raw)
 	if _, ok := liveFeedbackCard(newScreen(plain)); ok {
 		t.Error("read a card with no borders")
+	}
+}
+
+// The effort indicator is drawn in the gap with the same glyph as the Linux
+// bullet, right-aligned (muster#827). It does not take the card off the screen.
+func TestFeedbackCardSurvivesTheEffortIndicatorInTheGap(t *testing.T) {
+	raw := cardScreen(cardOpts{gap: []string{"", strings.Repeat(" ", 60) + "● high · /effort"}})
+	if _, ok := liveFeedbackCard(newScreen(raw)); !ok {
+		t.Fatalf("no card read from:\n%s", raw)
 	}
 }
 

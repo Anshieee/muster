@@ -1,0 +1,14 @@
+{
+  "name": "linux-bullet-usage-limit-under-earlier-answer",
+  "for": "A live refusal with the agent's earlier answer, behind the filled circle, a few rows above it. The bullet ends the scan and keeps the notice drawn under the result gutter (#826), on the glyph this runtime draws on Linux (#827).",
+  "source": "#827",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "quota_blocked"
+    }
+  ]
+}

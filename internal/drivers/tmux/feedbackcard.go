@@ -512,8 +512,8 @@ func liveFeedbackCard(s screen) (feedbackCard, bool) {
 			bottom = j
 			break
 		}
-		if isRule(line) || strings.HasPrefix(line, "│") || strings.HasPrefix(line, "╭") ||
-			strings.HasPrefix(line, responseBullet) {
+		_, _, said := cutResponseBullet(s.lines[j])
+		if said || isRule(line) || strings.HasPrefix(line, "│") || strings.HasPrefix(line, "╭") {
 			return feedbackCard{}, false
 		}
 	}

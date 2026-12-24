@@ -57,6 +57,28 @@ func TestPendingText_AgentTextAboveAnOpenPromptIsReturned(t *testing.T) {
 	}
 }
 
+// muster#827: the same block behind the bullet the runtime draws on Linux, above
+// the question card of a real 2.1.358 screen.
+func TestPendingText_AgentTextBehindTheLinuxBullet(t *testing.T) {
+	screen := "❯ zzask please\n\n" +
+		"● I looked at both layouts before asking.\n\n" +
+		"  The flat one is shorter, the nested one groups by owner.\n\n" +
+		pendingRule + "\n" +
+		"  Ask · Layout\n\n" +
+		"  Which layout?\n" +
+		"  ❯ 1. Flat\n" +
+		"       One list\n" +
+		"    2. Nested\n" +
+		"       Grouped\n" +
+		"    3. Type something else\n\n" +
+		"  ↑/↓ to navigate · enter to select · esc to cancel\n"
+	text, truncated, ok := aboveDialogText(t, screen)
+	want := "I looked at both layouts before asking.\n\nThe flat one is shorter, the nested one groups by owner."
+	if !ok || text != want || truncated {
+		t.Errorf("text = %q, truncated = %v, ok = %v; want %q", text, truncated, ok, want)
+	}
+}
+
 // The ruling's boundary: only the agent's own text. A block holding a tool
 // result, a tool call, a status line or an inbound message is left out whole.
 func TestPendingText_OnlyAgentTextIsReturned(t *testing.T) {
@@ -69,6 +91,8 @@ func TestPendingText_OnlyAgentTextIsReturned(t *testing.T) {
 		"a user message":               "❯ a human line directly above\n\n",
 		"a status line":                "✻ Churned for 5s\n\n",
 		"nothing above":                "",
+		"linux tool call with output":  "● Bash(ls -la)\n  ⎿  total 8\n\n",
+		"linux tool call, no output":   "● Read(notes.txt)\n\n",
 	}
 	for name, above := range cases {
 		t.Run(name, func(t *testing.T) {

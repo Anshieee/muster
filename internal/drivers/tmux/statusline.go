@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +15,8 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/accountfolder"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/statusline"
 )
 
@@ -64,7 +68,10 @@ const (
 	statusLineReasonNone = "no session started with statusLinePlanLimits has reported plan usage yet; the engine reports a " +
 		"window once it has seen it"
 	statusLineReasonOwnCredential = "the sessions started with statusLinePlanLimits run on credentials of their own; " +
-		"figures are reported for the machine's own sign-in only"
+		"figures are reported for the accounts this machine holds only"
+	statusLineReasonAccountNone = "no session on this account started with statusLinePlanLimits has reported plan usage " +
+		"yet; the engine reports a window once it has seen it"
+	statusLineReasonOtherSignIn = "the figures held for this account were reported under a sign-in it does not name now"
 )
 
 // statusLineConfig is what WithStatusLineRelay set.
@@ -177,7 +184,14 @@ func (d *Driver) prepareStatusLine(spec fleet.SessionSpec, name string, built *f
 		return nil, fmt.Errorf("create: preparing the status line relay: %w", err)
 	}
 	drop := func() { _ = os.RemoveAll(dir) }
-	merged, err := statusLineSettings(spec, d.statusLine.exe, dir, credentialIdentity(spec.Env), d.credentialPath)
+	// muster #793: the relay stamps each reading with the account it reads here,
+	// so it has to be the one this session runs on: an account folder's own
+	// state file, not the machine's.
+	accountPath := d.credentialPath
+	if folder, err := d.accountFolder(spec.Env); err == nil && folder != "" {
+		accountPath = accountfolder.StateFileIn(folder)
+	}
+	merged, err := statusLineSettings(spec, d.statusLine.exe, dir, credentialIdentity(spec.Env), accountPath)
 	if err != nil {
 		drop()
 		return nil, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: " + err.Error() + " (#577)", Machine: d.machine}
@@ -218,9 +232,10 @@ func statusLineSettings(spec fleet.SessionSpec, exe, dir, credential, accountPat
 
 // statusLineCommand is the shell command the engine runs for its status line. Every
 // word is quoted: the binary's and the directory's paths are the service's own, but
-// they may hold a space. accountPath is the engine's own account metadata file; the
-// relay reads it on every run (never at create) so a login switch mid-session is
-// seen, and it is passed only when the driver knows one.
+// they may hold a space. accountPath is the engine's account metadata file for the
+// folder the session runs on; the relay reads it on every run (never at create) so
+// a login switch mid-session is seen, and it is passed only when the driver knows
+// one.
 func statusLineCommand(exe, dir, credential, accountPath string, isolated bool) string {
 	parts := []string{shQuote(exe), "statusline-relay", "--dir", shQuote(dir), "--credential", shQuote(credential)}
 	if accountPath != "" {
@@ -295,25 +310,94 @@ func (d *Driver) sweepStatusLines(rows []paneRow) {
 	}
 }
 
+// sessionFigures is what the relayed sessions' files say.
+type sessionFigures struct {
+	// root is false when this driver has nowhere to keep figures.
+	root bool
+	// reporting is true when some session has a relay directory.
+	reporting bool
+	// byCredential holds each file's readings under the credential its session
+	// runs on. A file holding only a baseline adds none (muster #772).
+	byCredential map[string][]statusline.AccountReading
+}
+
+// readSessionFigures reads every session's figures file.
+func (d *Driver) readSessionFigures() sessionFigures {
+	out := sessionFigures{byCredential: map[string][]statusline.AccountReading{}}
+	root, why := d.statusLineRoot()
+	if why != "" {
+		return out
+	}
+	out.root = true
+	entries, _ := os.ReadDir(root)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		out.reporting = true
+		f, err := statusline.ReadFile(filepath.Join(root, e.Name(), statusline.FileName))
+		if err != nil || len(f.Accounts) == 0 {
+			continue
+		}
+		out.byCredential[f.Credential] = append(out.byCredential[f.Credential], f.Accounts...)
+	}
+	return out
+}
+
+// readingsUnder is the readings that belong to the sign-in a configuration folder
+// holds now, signedIn: those stamped with its address, and those the relay could
+// not stamp, which are given it. A reading stamped with another address is left
+// out rather than filed under an account it may not be of (muster #793): a
+// session started by a build that told its relay the machine's own state file
+// stamps the folder's figures with the machine's address for as long as it runs.
+func readingsUnder(readings []statusline.AccountReading, signedIn string) []statusline.AccountReading {
+	var out []statusline.AccountReading
+	for _, r := range readings {
+		if r.Account.Email == "" {
+			r.Account.Email = signedIn
+		}
+		if r.Account.Email == signedIn {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// folderSignIn is the account an account folder's state file names now, or the
+// zero account when it names none or cannot be read. A link is not followed.
+func folderSignIn(folder string) statusline.Account {
+	raw, err := accountfolder.ReadStateFile(accountfolder.StateFileIn(folder), false)
+	if err != nil {
+		return statusline.Account{}
+	}
+	a, err := statusline.ParseAccount(raw)
+	if err != nil {
+		return statusline.Account{}
+	}
+	return a
+}
+
 // Credentials implements driver.CredentialReporter for the terminal runtime (muster
-// #577, #632): one row per account the machine's own sign-in has reported under,
-// each naming that account (email, plan) and carrying that account's figures. The
-// account signed in now is always a row, even before it has reported any figures.
-// It reads files this service's own relay wrote and makes no request to the engine
-// or a provider.
+// #577, #632, #793): one row per account this machine's sign-ins have reported
+// under, each naming that account (email, plan) and carrying that account's
+// figures. The account signed in to the machine's own folder is always a row,
+// even before it has reported any figures. It reads files this service's own
+// relay wrote and the account folders' state files, and makes no request to the
+// engine or a provider.
 //
-// The rows are the machine's own sign-in. A session that was handed a credential of
-// its own (credentialVars) runs on another account whose figures a row would
-// misstate, so those sessions' figures are not used, and when they are all there is
-// the single row says so.
+// The rows are the machine's own sign-in and its account folders. A session that
+// was handed a token (credentialVars) runs on another account whose figures a
+// row would misstate, so those sessions' figures are not used, and when they are
+// all there is the single row says so.
 //
 // A machine whose person switches between two logins keeps two rows: the readings
 // the relay stamped with the account it was signed in to when it recorded them are
 // grouped by that account, never merged across a switch. A reading the relay could
 // not stamp (no account metadata to read) is attributed to whoever is signed in
-// now, so a build with no reader still reports one row as before.
+// now to the folder its session runs on, so a build with no reader still reports
+// one row as before.
 //
-// A row's plan (muster #732) is the plan the store names now for the account
+// A row's plan (muster #732) is the plan the store names now for an account
 // signed in now, so an idle session's older saved word never holds the row back;
 // another account's row takes its newest reading that names one (rowPlan).
 func (d *Driver) Credentials() []fleet.RuntimeCredential {
@@ -321,8 +405,8 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 		return nil
 	}
 	current := d.readCredentialAccount()
-	root, why := d.statusLineRoot()
-	if why != "" {
+	figures := d.readSessionFigures()
+	if !figures.root {
 		return []fleet.RuntimeCredential{d.credentialRow(current, &fleet.PlanLimits{Reason: statusLineReasonOff})}
 	}
 	type accountFigures struct {
@@ -331,36 +415,55 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 	}
 	var order []string
 	groups := map[string]*accountFigures{}
+	group := func(email string) *accountFigures {
+		g := groups[email]
+		if g == nil {
+			g = &accountFigures{account: statusline.Account{Email: email}}
+			groups[email] = g
+			order = append(order, email)
+		}
+		return g
+	}
+	for _, r := range figures.byCredential[credentialDefault] {
+		email := r.Account.Email
+		if email == "" {
+			email = current.Email
+		}
+		g := group(email)
+		g.readings = append(g.readings, r)
+	}
+	// signedIn is each address's account as a state file names it now; the
+	// machine's own wins over a folder signed in to the same address.
+	signedIn := map[string]statusline.Account{}
 	other := false
-	reporting := false
-	entries, _ := os.ReadDir(root)
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		reporting = true
-		f, err := statusline.ReadFile(filepath.Join(root, e.Name(), statusline.FileName))
+	rest := maps.Clone(figures.byCredential)
+	delete(rest, credentialDefault)
+	if len(rest) > 0 {
+		held, err := d.heldAccounts()
 		if err != nil {
-			continue
+			log.Printf("tmux: the account folders' plan figures are left out: %s", logtext.Text(err.Error(), logErrorMax))
 		}
-		if f.Credential != credentialDefault {
-			// A file holding only a baseline has reported no figures (muster #772).
-			other = other || len(f.Accounts) > 0
-			continue
-		}
-		for _, r := range f.Accounts {
-			account := r.Account
+		for _, a := range held {
+			readings, has := rest[a.digest]
+			if a.folder == "" || !has {
+				continue
+			}
+			delete(rest, a.digest)
+			account := folderSignIn(a.folder)
 			if account.Email == "" {
-				account = current
+				continue
 			}
-			g := groups[account.Email]
-			if g == nil {
-				g = &accountFigures{account: statusline.Account{Email: account.Email}}
-				groups[account.Email] = g
-				order = append(order, account.Email)
+			signedIn[account.Email] = account
+			if mine := readingsUnder(readings, account.Email); len(mine) > 0 {
+				g := group(account.Email)
+				g.readings = append(g.readings, mine...)
 			}
-			g.readings = append(g.readings, r)
 		}
+		// What no held account claims ran on a token.
+		other = err == nil && len(rest) > 0
+	}
+	if current.Email != "" {
+		signedIn[current.Email] = current
 	}
 	// noFigures is the reason a row carries when the machine can attribute no
 	// reading to it, by the same rule the single-row fallback used.
@@ -368,23 +471,22 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 		switch {
 		case other:
 			return &fleet.PlanLimits{Reason: statusLineReasonOwnCredential}
-		case reporting || d.statusLine.defaultOn:
+		case figures.reporting || d.statusLine.defaultOn:
 			return &fleet.PlanLimits{Reason: statusLineReasonNone}
 		}
 		return &fleet.PlanLimits{Reason: statusLineReasonOff}
 	}
 	// The machine's own sign-in is always a row, even before it has reported any
 	// figures: naming it is the point of the row (muster #632).
-	if current.Email != "" && groups[current.Email] == nil {
-		groups[current.Email] = &accountFigures{account: statusline.Account{Email: current.Email}}
-		order = append(order, current.Email)
+	if current.Email != "" {
+		group(current.Email)
 	}
 	if len(order) > 0 {
 		rows := make([]fleet.RuntimeCredential, 0, len(order))
 		for _, key := range order {
 			g := groups[key]
 			account := g.account
-			account.Plan = rowPlan(key, g.readings, current)
+			account.Plan = rowPlan(key, g.readings, signedIn[key])
 			limits := noFigures()
 			if len(g.readings) > 0 {
 				limits = mergedPlanLimits(g.readings, d.now())
@@ -395,6 +497,26 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 		return rows
 	}
 	return []fleet.RuntimeCredential{d.credentialRow(current, noFigures())}
+}
+
+// accountPlanLimits is one held account's figures for the account list (muster
+// #793): what the sessions on its own credential reported under the address it is
+// signed in to now. It is never nil.
+func (d *Driver) accountPlanLimits(a heldAccount, signedIn string, figures sessionFigures) *fleet.PlanLimits {
+	if !figures.root {
+		return &fleet.PlanLimits{Reason: statusLineReasonOff}
+	}
+	readings := figures.byCredential[a.digest]
+	mine := readingsUnder(readings, signedIn)
+	switch {
+	case len(mine) > 0:
+		return mergedPlanLimits(mine, d.now())
+	case len(readings) > 0:
+		return &fleet.PlanLimits{Reason: statusLineReasonOtherSignIn}
+	case figures.reporting || d.statusLine.defaultOn:
+		return &fleet.PlanLimits{Reason: statusLineReasonAccountNone}
+	}
+	return &fleet.PlanLimits{Reason: statusLineReasonOff}
 }
 
 // rowPlan is the plan a credentials row names. The account signed in now takes
