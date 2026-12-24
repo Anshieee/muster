@@ -341,6 +341,9 @@ func fakeSessionPlugins() {
 	}
 }
 
+// fakeLogLag is how long after its failed answer the stand-in logs the storage failure.
+const fakeLogLag = 100 * time.Millisecond
+
 // fakeInstructionUnreadable is what the stand-in records for an instruction path
 // it could not read.
 const fakeInstructionUnreadable = "<unreadable instruction file>"
@@ -357,10 +360,15 @@ func runFakeOpencode(args []string) {
 	if fileExists(".fake-fail-ready") {
 		os.Exit(3) // dies before it ever binds: the startup-failure case
 	}
-	if fileExists(".fake-slow-ready") {
+	if raw, err := os.ReadFile(".fake-slow-ready"); err == nil {
 		// Alive but not yet answering: the slow-start case (muster #476). Bounded,
-		// so a test that forgets to stop it does not leave it running for ever.
-		time.Sleep(20 * time.Second)
+		// so a test that forgets to stop it does not leave it running for ever. A
+		// test that wants a start that does finish writes how long it takes.
+		delay, err := time.ParseDuration(string(raw))
+		if err != nil {
+			delay = 20 * time.Second
+		}
+		time.Sleep(delay)
 	}
 	configuredAgents, agentsListed := fakeSessionAgents(*printLogs)
 	configuredMCP := fakeSessionMCP()
@@ -425,7 +433,13 @@ func runFakeOpencode(args []string) {
 		if marker, err := os.ReadFile(fmt.Sprintf(".fake-wedge-%d", os.Getpid())); err == nil &&
 			strings.HasPrefix(path, "/session") && path != "/session/status" {
 			if *printLogs && strings.Contains(string(marker), "sqlite") {
-				fmt.Fprintln(os.Stderr, "ERROR service=session.prompt SQLiteError: disk I/O error")
+				// After the answer, not before: nothing orders the two, and a test that
+				// assumes the line is in by then fails every time here instead of once on
+				// a loaded machine (muster #779).
+				go func() {
+					time.Sleep(fakeLogLag)
+					fmt.Fprintln(os.Stderr, "ERROR service=session.prompt SQLiteError: disk I/O error")
+				}()
 			}
 			http.Error(w, "the store failed", http.StatusInternalServerError)
 			return
