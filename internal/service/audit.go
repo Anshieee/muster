@@ -26,6 +26,11 @@ import (
 // interesting line of the two: permitted work is expected, and a pattern of
 // refusals is the first sign that a credential is somewhere it should not be.
 
+// sharedTokenActor is who the audit lines of a mutation name when there is no
+// principal table: the single shared token, which identifies no one further
+// (muster #784).
+const sharedTokenActor = "shared-token"
+
 // actorOf composes the audit actor through the SAME path that builds
 // Request.Caller, rather than reaching for Principal.Name directly.
 //

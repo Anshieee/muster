@@ -345,14 +345,17 @@ func mutating(svc *Service, cfg Config, next http.HandlerFunc) http.HandlerFunc 
 
 		// With a principal table, §6 requirement 3 is expressible as
 		// written: per verb, per identity. D6's host/client split survives
-		// as the difference between a verb grant and GrantRelay.
-		if p, ok := principalOf(r); ok {
-			need := grantForVerb(r)
-			if target != "" && target != svc.Self() {
-				need = GrantRelay
-			}
+		// as the difference between a verb grant and GrantRelay. Without
+		// one there is the shared token and the two flags.
+		p, table := principalOf(r)
+		need := grantForVerb(r)
+		if target != "" && target != svc.Self() {
+			need = GrantRelay
+		}
+		var denied *fleet.Error
+		if table {
 			if !p.Allows(need) {
-				denied := &fleet.Error{
+				denied = &fleet.Error{
 					Kind: fleet.ErrorUnauthorized,
 					Message: "principal " + p.Name + " does not hold the " +
 						string(need) + " grant (§6). Every grant defaults to " +
@@ -361,47 +364,43 @@ func mutating(svc *Service, cfg Config, next http.HandlerFunc) http.HandlerFunc 
 						string(need) + " to this principal's grants, not a bug.",
 					Machine: target,
 				}
-				logDenied(p, need, target, r, denied)
-				writeError(w, denied)
-				return
 			}
-			// After the grant check, so a caller who may not do this still hears
-			// that, and before anything runs (muster #508).
-			if refuseWhileReconciling(w, svc, target) {
-				return
+		} else {
+			// The audit lines name the token, never its value (muster #784).
+			p = Principal{Name: sharedTokenActor}
+			allowed, why := cfg.AllowLocalMutations,
+				"this host does not permit mutation of its own sessions (§6; FLEET_ALLOW_MUTATIONS)"
+			if need == GrantRelay {
+				allowed, why = cfg.AllowPeerRelay,
+					"this instance does not relay mutations to peers (§6; FLEET_ALLOW_RELAY). "+
+						"Note this is a separate grant from mutating local sessions: a hardened "+
+						"host may still be a full-featured client"
 			}
-			// Run first, then log what actually happened. Logging the
-			// authorization decision as though it were the outcome made a
-			// destroy and a refusal indistinguishable in the trail.
-			gw := &generationWriter{ResponseWriter: w, svc: svc}
-			aw := &auditWriter{ResponseWriter: gw}
-			logActingDrop(p, r)
-			func() {
-				defer gw.settle()
-				svc.unlessRelaunching(aw, r, next)
-			}()
-			logMutation(p, need, target, r, aw)
+			if !allowed {
+				denied = &fleet.Error{Kind: fleet.ErrorUnauthorized, Message: why, Machine: target}
+			}
+		}
+		if denied != nil {
+			logDenied(p, need, target, r, denied)
+			writeError(w, denied)
 			return
 		}
-
-		allowed, why := cfg.AllowLocalMutations,
-			"this host does not permit mutation of its own sessions (§6; FLEET_ALLOW_MUTATIONS)"
-		if target != "" && target != svc.Self() {
-			allowed, why = cfg.AllowPeerRelay,
-				"this instance does not relay mutations to peers (§6; FLEET_ALLOW_RELAY). "+
-					"Note this is a separate grant from mutating local sessions: a hardened "+
-					"host may still be a full-featured client"
-		}
-		if !allowed {
-			writeError(w, &fleet.Error{Kind: fleet.ErrorUnauthorized, Message: why, Machine: target})
-			return
-		}
+		// After the grant check, so a caller who may not do this still hears
+		// that, and before anything runs (muster #508).
 		if refuseWhileReconciling(w, svc, target) {
 			return
 		}
+		// Run first, then log what actually happened. Logging the
+		// authorization decision as though it were the outcome made a
+		// destroy and a refusal indistinguishable in the trail.
 		gw := &generationWriter{ResponseWriter: w, svc: svc}
-		defer gw.settle()
-		svc.unlessRelaunching(gw, r, next)
+		aw := &auditWriter{ResponseWriter: gw}
+		logActingDrop(p, r)
+		func() {
+			defer gw.settle()
+			svc.unlessRelaunching(aw, r, next)
+		}()
+		logMutation(p, need, target, r, aw)
 	}
 }
 

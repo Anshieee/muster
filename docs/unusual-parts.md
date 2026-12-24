@@ -100,5 +100,6 @@ that makes `send` safe for messages makes it useless for control.
 There is no unauthenticated mode — not on loopback, not in development. A
 service with no token refuses to start. The default bind is loopback on an
 ephemeral port, and binding all interfaces logs a warning that names the risk.
-Callers are named principals with per-verb grants; with a principal table,
-every mutation is audited with an actor, not an address.
+Callers are named principals with per-verb grants, and every mutation is audited
+with an actor, not an address: the principal's name, or `shared-token` on an
+install with a single token and no principal table.
