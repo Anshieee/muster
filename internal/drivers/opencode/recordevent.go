@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -41,6 +42,10 @@ import (
 //
 // A session that is parked, gone or unreadable at the window's end produces no
 // event: there is no cursor to give, and the next hint opens the next window.
+//
+// A read that panics is one that could not be read (muster #808). Nothing above a
+// timer's goroutine would recover it, so it is recovered here, and the service and
+// the subscription go on.
 
 // recordWindow is the longest a session's growth waits to be said. It is short
 // enough that a viewer follows a live session, and long enough that a burst of
@@ -134,8 +139,17 @@ func (s *subscription) recordWindowEnd(ref fleet.SessionRef) {
 }
 
 // readRecordHead is the read a window ends in. ok is false when there is no cursor
-// to give: the session is parked, gone or unreadable, or the subscription ended.
+// to give: the session is parked, gone or unreadable, the read panicked, or the
+// subscription ended.
 func (s *subscription) readRecordHead(ref fleet.SessionRef) (cursor string, started time.Time, ok bool) {
+	// muster #808: returning normally is what lets recordWindowEnd clear the
+	// in-flight mark; a session left marked would never be read again.
+	defer func() {
+		if p := recover(); p != nil {
+			s.d.sayPanic(fmt.Sprintf("the record read for session %s's event", ref.ID), p)
+			cursor, started, ok = "", time.Time{}, false
+		}
+	}()
 	if s.ctx.Err() != nil {
 		return "", time.Time{}, false
 	}
@@ -143,8 +157,8 @@ func (s *subscription) readRecordHead(ref fleet.SessionRef) (cursor string, star
 		return "", time.Time{}, false
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, busReadTimeout)
+	defer cancel()
 	cursor, started, err := s.d.recordHead(ctx, ref)
-	cancel()
 	if err != nil || cursor == "" || s.ctx.Err() != nil {
 		return "", time.Time{}, false
 	}

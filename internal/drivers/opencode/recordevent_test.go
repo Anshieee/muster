@@ -3,8 +3,12 @@ package opencode
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,6 +124,96 @@ func TestSubscribe_RecordEventOverARepeatedMessageID(t *testing.T) {
 	p := recordPayload(t, next(t, s))
 	if head := getRecord(t, d, ref, "", 0).Next; p.Cursor != head {
 		t.Fatalf("event cursor %q != the route's next %q", p.Cursor, head)
+	}
+}
+
+// panicOnce is a transport that panics on the next GET of one path once armed: a
+// defect inside a read, without one in the reader to lean on.
+type panicOnce struct {
+	next http.RoundTripper
+	path atomic.Pointer[string]
+}
+
+func (p *panicOnce) RoundTrip(r *http.Request) (*http.Response, error) {
+	if want := p.path.Load(); want != nil && r.Method == "GET" && r.URL.Path == *want && p.path.CompareAndSwap(want, nil) {
+		panic("injected panic in a read")
+	}
+	return p.next.RoundTrip(r)
+}
+
+// A panic inside the feed's record read costs that one event and no more: nothing
+// else on either goroutine would recover it, and the service would end (muster
+// #808). The session's read is run on the window's own goroutine; its message list
+// is read on the shared read's.
+func TestSubscribe_RecordReadPanicCostsOneEvent(t *testing.T) {
+	for _, tc := range []struct{ name, suffix string }{
+		{"on the window's goroutine", ""},
+		{"on the shared message read's goroutine", "/message"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeServer(t)
+			boom := &panicOnce{next: f.srv.Client().Transport}
+			var mu sync.Mutex
+			var logged []string
+			d, err := newDriverWithOptions(t, f,
+				WithHTTPClient(&http.Client{Transport: boom}),
+				WithLogf(func(format string, args ...any) {
+					mu.Lock()
+					defer mu.Unlock()
+					logged = append(logged, fmt.Sprintf(format, args...))
+				}))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			ref := createOne(t, d, "/work/x", "k1")
+			f.addMessage(ref.ID, tUser("msg_u1", 1, "q"))
+			s := subscribe(t, d, driver.SubscribeFilter{})
+			waitFor(t, "the bus connection", func() bool { return f.busConns() == 1 })
+
+			path := "/session/" + ref.ID + tc.suffix
+			boom.path.Store(&path)
+			f.emit(growthHint("message.updated", ref.ID))
+			waitFor(t, "the read to panic", func() bool { return boom.path.Load() == nil })
+			quiet(t, s, "the window whose read panicked")
+
+			mu.Lock()
+			said := strings.Join(logged, "\n")
+			mu.Unlock()
+			if !strings.Contains(said, "injected panic in a read") || !strings.Contains(said, ref.ID) {
+				t.Fatalf("the panic was not logged with its session: %q", said)
+			}
+
+			// The same subscription says the next growth: nothing is left marked as
+			// being read.
+			f.emit(growthHint("message.updated", ref.ID))
+			p := recordPayload(t, next(t, s))
+			if head := getRecord(t, d, ref, "", 0).Next; p.Cursor != head {
+				t.Fatalf("event cursor %q != the route's next %q", p.Cursor, head)
+			}
+		})
+	}
+}
+
+// A caller of the route waiting on a shared read that panicked is told, and the
+// next read is a new one (muster #808).
+func TestRecord_ASharedReadThatPanickedIsAnErrorNotTheEnd(t *testing.T) {
+	f := newFakeServer(t)
+	boom := &panicOnce{next: f.srv.Client().Transport}
+	d, err := newDriverWithOptions(t, f, WithHTTPClient(&http.Client{Transport: boom}))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ref := createOne(t, d, "/work/x", "k1")
+	f.addMessage(ref.ID, tUser("msg_u1", 1, "q"))
+
+	path := "/session/" + ref.ID + "/message"
+	boom.path.Store(&path)
+	_, err = d.Record(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref, fleet.RecordQuery{})
+	if err == nil || strings.Contains(err.Error(), "injected panic") {
+		t.Fatalf("Record over a panicking read: %v, want an error that does not carry the panic's value", err)
+	}
+	if got, want := shapes(getRecord(t, d, ref, "", 0)), []string{"text/user:q"}; !eqStrings(got, want) {
+		t.Fatalf("the next read = %q, want %q", got, want)
 	}
 }
 

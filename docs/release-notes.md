@@ -7,6 +7,19 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A panic while a session's messages are read no longer ends the service**
+  (muster #808): on the opencode runtime, the event feed's `session.record` read
+  and the shared read of a session's message list run where nothing recovered
+  them. Each is now recovered and logged with its stack. The feed skips that one
+  event and goes on; a request waiting on the shared read gets an error. No such
+  panic is known today. **What to do:** nothing.
+
+- **`…/turns` returns a repeated message id once** (muster #807): on the
+  opencode runtime, when the engine's message list held one assistant message id
+  twice, `…/turns` returned it as two turns. It now follows the record read's
+  rule: the place of the first copy, the content of the last finished one.
+  Whether an engine ever repeats an id is not verified. **What to do:** nothing.
+
 - **A usage-limit block knows when it resets, and the service can resume what it
   cut off** (muster #623): `state.quota` gains `resetsAt`, `state`
   (`reset_due`, two minutes after `resetsAt`) and `loginChanged`; a record's
@@ -28,7 +41,7 @@ every entry sits under the release that actually carries it.
   feed open the whole service ended. A repeat further on was returned twice.
   Each id is now one message: in the place of its first copy, with the content
   of its last finished copy, or of its last copy when none is finished.
-  `…/turns` is unchanged. **What to do:** nothing.
+  `…/turns` follows the same rule since #807. **What to do:** nothing.
 
 - **A long sender keeps its session and machine on the label, and `from` has a
   size limit** (muster #760): on `…/input` and on a reply, a `from.agent` over 256

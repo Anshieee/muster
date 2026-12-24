@@ -123,13 +123,7 @@ func (c *statusCache) endMessageRead(path string, fl *msgFlight) *msgFlight {
 // runMessageRead sends one shared read and then starts the one queued behind it.
 func (d *Driver) runMessageRead(srv *server, path string, fl *msgFlight) {
 	for fl != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), engineFlightMax)
-		var raw json.RawMessage
-		fl.err = d.exchangeBounded(ctx, srv, "GET", path, nil, &raw, false)
-		cancel()
-		if fl.err == nil {
-			fl.raw = raw
-		}
+		fl.raw, fl.err = d.messageRead(srv, path)
 		// Out of the slot first, announced second. The other order leaves a window
 		// in which a caller still finds this finished read in its slot, joins it
 		// under the unchanged record generation, and is handed an answer read
@@ -138,6 +132,29 @@ func (d *Driver) runMessageRead(srv *server, path string, fl *msgFlight) {
 		close(fl.done)
 		fl = next
 	}
+}
+
+// messageRead is the request of one shared read, and on the 2.x line the
+// translation of its answer.
+//
+// It runs on a goroutine of its own, so no caller's recovery covers it: a panic
+// here would end the service (muster #808). It becomes the error every waiter on
+// this read gets, and the slot is emptied as for any other failed read. The
+// panic's value is logged, never answered: it can quote what was being read.
+func (d *Driver) messageRead(srv *server, path string) (raw json.RawMessage, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			d.sayPanic("the read of GET "+path, p)
+			raw, err = nil, fmt.Errorf("opencode: the read of GET %s panicked; the service log has it", path)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), engineFlightMax)
+	defer cancel()
+	var answer json.RawMessage
+	if err := d.exchangeBounded(ctx, srv, "GET", path, nil, &answer, false); err != nil {
+		return nil, err
+	}
+	return answer, nil
 }
 
 // coalescedGet is do for a read of a message list.

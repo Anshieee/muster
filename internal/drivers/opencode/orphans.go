@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,6 +82,13 @@ func scopedDirIn(line, root string) (string, bool) {
 		return "", false
 	}
 	return m[1], true
+}
+
+// sayPanic logs a panic this driver recovered, with the stack that raised it: it
+// must be called from the deferred function that recovered, while that stack is
+// still there.
+func (d *Driver) sayPanic(what string, p any) {
+	d.say("opencode: %s panicked and was recovered: %v\n%s", what, p, debug.Stack())
 }
 
 // say writes one notice, when the driver was given somewhere to write it.
