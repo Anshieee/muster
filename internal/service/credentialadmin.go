@@ -184,7 +184,7 @@ func logCredentials(p Principal, target fleet.MachineId, r *http.Request, status
 			outcome = "not-found"
 		}
 	}
-	line := "audit: actor=" + strconv.Quote(actorOf(p, r)) + " verb=" + string(GrantCredentials) +
+	line := "audit: actor=" + strconv.Quote(auditActor(actorOf(p, r))) + " verb=" + string(GrantCredentials) +
 		" route=" + routeOf(r) + " target=" + string(target) + "/" + clipID(r.PathValue("runtime")) +
 		" provider=" + clipID(r.PathValue("provider")) + " kind=" + string(credentialKind(r)) +
 		" action=" + credentialAction(r) + " outcome=" + outcome

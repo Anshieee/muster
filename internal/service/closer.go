@@ -11,6 +11,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/logtext"
 )
 
 // The closer — muster #694.
@@ -835,7 +836,8 @@ func (s *Service) closerClose(ctx context.Context, cand closerCandidate) {
 		c.mu.Lock()
 		delete(c.notes, cand.id)
 		c.mu.Unlock()
-		log.Printf("muster: closer could not close session %q (%s): %v (#694)", cand.id, cand.reason, err)
+		log.Printf("muster: closer could not close session %q (%s): %s (#694)",
+			cand.id, cand.reason, logtext.Text(err.Error(), auditErrorMax))
 		if !unreadable {
 			s.closerBackoff(cand.id)
 		}

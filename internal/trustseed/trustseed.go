@@ -73,6 +73,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/futurelastic/muster/internal/logtext"
 )
 
 // The fields this package ensures on a project entry. Named once so a future
@@ -464,6 +466,9 @@ func (s *Seeder) SeedAll() (Result, error) {
 	return result, nil
 }
 
+// logPathMax bounds the folder a seed line names, in bytes (muster #759).
+const logPathMax = 1024
+
 // SeedPath ensures the trust and external-imports keys for one directory's
 // enclosing repository or worktree root — or the directory itself, when it sits inside no
 // repository at all, the same "only roots need a key" rule SeedAll applies
@@ -537,7 +542,8 @@ func (s *Seeder) logGranted(dir string, g grants) {
 	if len(questions) == 0 || s.logf == nil {
 		return
 	}
-	s.logf("trustseed: seeded %s at create: answered %s", dir, strings.Join(questions, " and "))
+	// dir is the folder a create asked for, in the caller's spelling (#759).
+	s.logf("trustseed: seeded %s at create: answered %s", logtext.Text(dir, logPathMax), strings.Join(questions, " and "))
 }
 
 // enclosingRoot walks up from dir looking for the nearest ancestor carrying

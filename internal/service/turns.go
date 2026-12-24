@@ -83,8 +83,8 @@ func handleTurns(svc *Service) http.HandlerFunc {
 		count := 0
 		pending := 0
 		defer func() {
-			log.Printf("audit: actor=%q verb=read-turns route=%s target=%s/%s turns=%d pending=%d outcome=%s status=%d from=%s%s%s%s",
-				callerFrom(r).Principal, routeOf(r), machine, id, count, pending, outcomeOf(aw.status), aw.status,
+			log.Printf("audit: actor=%q verb=read-turns route=%s target=%s turns=%d pending=%d outcome=%s status=%d from=%s%s%s%s",
+				auditActor(callerFrom(r).Principal), routeOf(r), auditTarget(machine, id), count, pending, outcomeOf(aw.status), aw.status,
 				from, moved, tookSuffix(r), aw.refusal.fields())
 		}()
 
@@ -180,8 +180,8 @@ func handleComposer(svc *Service) http.HandlerFunc {
 		w = aw
 		chars := 0
 		defer func() {
-			log.Printf("audit: actor=%q verb=read-composer route=%s target=%s/%s chars=%d outcome=%s status=%d%s",
-				callerFrom(r).Principal, routeOf(r), machine, id, chars, outcomeOf(aw.status), aw.status, aw.refusal.fields())
+			log.Printf("audit: actor=%q verb=read-composer route=%s target=%s chars=%d outcome=%s status=%d%s",
+				auditActor(callerFrom(r).Principal), routeOf(r), auditTarget(machine, id), chars, outcomeOf(aw.status), aw.status, aw.refusal.fields())
 		}()
 
 		req := requestFrom(r)

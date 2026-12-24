@@ -8,6 +8,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/logtext"
 )
 
 // The service finishes its own stranded delivery — muster #589, item 6 of the
@@ -236,7 +237,7 @@ func (s *Service) finishOne(d driver.Driver, f driver.StrandFinisher, k strandKe
 	tr.next = st.now().Add(st.retryWait)
 	s.noteStrandFinished(k, receipt)
 	if err != nil {
-		log.Printf("strands: finishing session %q failed: %v", k.session, err)
+		log.Printf("strands: finishing session %q failed: %s", k.session, logtext.Text(err.Error(), auditErrorMax))
 	}
 }
 
