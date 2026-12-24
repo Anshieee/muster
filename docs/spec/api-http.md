@@ -4021,6 +4021,15 @@ prompt, with its own nonce, answered with `{"choice": 1, "nonce": "..."}` like
 any other. So a client answering a one-question multi-select dialog makes two
 calls, and the receipt of the first says which screen it reached.
 
+The runtime draws a question card in two designs, and a session can show either
+(muster issue #822). The second opens `Ask · <header>`, or `Ask  <tabs>  Submit`,
+has no chat row, and ends a multi-select question's boxes with its own
+`Submit`/`Next` row; every field above reads the same on it. It differs in one
+thing a caller sees: **a lone multi-select question there has no review screen**.
+Its one step on is the `Submit` row, so the first call hands the answers in, the
+card leaves the screen, and the receipt says so. A client that reads the state
+again after `submitted`, and does not assume a review screen, handles both.
+
 Send `choices` **only** to a prompt reporting `multiSelect: true`. That is not
 style: a peer built before `choices` existed never reports `multiSelect`,
 would ignore the field, and would read the remaining `{"nonce": ...}` as
@@ -4034,7 +4043,7 @@ the state again and send the same set with the new nonce. The set names the
 end state, so boxes already flipped are not flipped twice.
 
 `state.prompt.freeText` — when true — says the question offers the runtime's
-free-text row (`Type something`) and that a driver can answer through it
+free-text row (`Type something`, or `Type something else`) and that a driver can answer through it
 (muster issue #206). The row is still one of `options`, at its own index, so
 the numbering a caller already relies on does not move; it is not one of the
 agent's choices, and a client drawing the options as a list should draw it as an

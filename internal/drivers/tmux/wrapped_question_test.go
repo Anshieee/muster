@@ -111,7 +111,7 @@ func TestAMultiSelectQuestionTallerThanTheWindowIsStillRecognised(t *testing.T) 
 			if !p.FreeText {
 				t.Error("freeText = false; the row directly after the boxes is the free-text row")
 			}
-			if got := multiSelectBoxes(p); got != 4 {
+			if got := multiSelectBoxes(p, false); got != 4 {
 				t.Errorf("boxes = %d, want 4", got)
 			}
 			if strings.Contains(p.Question, "│") {

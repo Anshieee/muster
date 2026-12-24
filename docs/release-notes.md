@@ -21,6 +21,18 @@ every entry sits under the release that actually carries it.
   older build is settled the old way (matched by name and directory). Running an
   older build again after this one reads an unsettled key without its attempts.
 
+- **The runtime's second question card is read** (muster #822): a card opening
+  `Ask · <header>`, with a `Type something else` row and no chat row (measured on
+  runtime 2.1.352 to 2.1.358). Before this a single question offered no
+  `freeText`, and a multi-select one was held as `unknown` or read as a menu
+  whose boxes nobody could tick. Both now report `multiSelect` and `freeText`
+  and can be answered. The header is no longer part of `question`, so that card's
+  `question` and `nonce` change. Cards of the other design read as before.
+  **What to do:** nothing to configure. A client should not assume `choices` is
+  always followed by a review screen: a lone multi-select question on this design
+  has none, so that call **hands the answers in**, and its receipt says so. A
+  fleet needs both machines upgraded for both to read the card.
+
 - **A create that ran out of time waiting for a tool server is now retryable**
   (muster #764): on the opencode runtimes, a create, a relaunch or a `revive`
   whose operator tool server was still `pending`, or not listed, when the wait

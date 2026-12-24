@@ -1,0 +1,33 @@
+{
+  "name": "question-card-ask-narrow-text-field",
+  "for": "A 44-column pane with the highlight on the free-text row. The hint drops its leading arrows and wraps, and reads 'enter to submit', which no footer matched: the card was held as unknown for as long as the field had the highlight.",
+  "source": "#822",
+  "redactedFrom": "real capture, redacted by corpus-redact (builds 2.1.352-2.1.358 draw it alike; taken on 2.1.358 against a stub model, 2026-12-25)",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": true,
+      "wantMultiSelect": false,
+      "wantOptions": [
+        "[redacted]",
+        "[redacted]",
+        "Type something else"
+      ]
+    },
+    {
+      "afterSeconds": 30,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": true,
+      "wantMultiSelect": false,
+      "wantOptions": [
+        "[redacted]",
+        "[redacted]",
+        "Type something else"
+      ]
+    }
+  ]
+}
