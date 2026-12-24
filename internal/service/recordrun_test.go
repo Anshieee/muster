@@ -6,6 +6,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -47,7 +48,11 @@ func (r *runRig) make(id, model string) fleet.Session {
 	at := r.tick()
 	row := runRow(id, r.tick())
 	by, from := openedAs(model)
-	r.created(runKind, row, createdFacts{launch: asked(model, "high"), at: at, openedBy: by, parent: from})
+	effort := "high"
+	if model == "old" {
+		effort = "low" // so an effort carried over from the old run shows
+	}
+	r.created(runKind, row, createdFacts{launch: asked(model, effort), at: at, openedBy: by, parent: from})
 	return row
 }
 
@@ -106,14 +111,24 @@ func TestRecord_ReusedName(t *testing.T) {
 	// want: the new session reads its own model and no other.
 	onlyNew := func(t *testing.T, r *runRig, row fleet.Session) {
 		t.Helper()
-		if got := r.said(row); got.Model != "new" || got.ModelObserved != "" {
-			t.Errorf("the new session reads model %q observed %q, want new and nothing", got.Model, got.ModelObserved)
+		if got := r.said(row); got.Model != "new" || got.Effort != "high" || got.ModelObserved != "" {
+			t.Errorf("the new session reads model %q effort %q observed %q, want new, high and nothing", got.Model, got.Effort, got.ModelObserved)
 		}
 		if got := r.said(row); got.OpenedBy == nil || got.OpenedBy.ID != "new" || got.Parent == nil || got.Parent.ID != "new" {
 			t.Errorf("the new session reads opener %+v parent %+v, want its own", got.OpenedBy, got.Parent)
 		}
 		if rec, ok := r.seenRecipe(runKind, row.ID); !ok || rec.Launch == nil || rec.Launch.Recipe.Model != "new" {
 			t.Errorf("the live record is not the new session's: %+v %v", rec, ok)
+		}
+	}
+	// The new run's own closed record has its own five, not the old one's.
+	closesAsNew := func(t *testing.T, r *runRig, row fleet.Session) {
+		t.Helper()
+		r.closedByRequest(runKind, row.ID, r.tick())
+		c := r.closed[len(r.closed)-1]
+		got := fmt.Sprintf("%s %s %q %s %s", c.Model, c.Effort, c.ModelObserved, opened(c.OpenedBy), parented(c.Parent))
+		if want := `new high "" service new@ on testbox/new`; got != want {
+			t.Errorf("the new session's closed record = %s, want %s", got, want)
 		}
 	}
 	oldModels := func(r *runRig) []string {
@@ -129,6 +144,7 @@ func TestRecord_ReusedName(t *testing.T) {
 		r.make("a", "old")
 		row := r.make("a", "new")
 		onlyNew(t, r, row)
+		defer closesAsNew(t, r, row)
 		if got := oldModels(r); len(got) != 1 || got[0] != "absent:old" {
 			t.Errorf("closed = %v, want the old run, absent, with its own model", got)
 		}
@@ -140,8 +156,9 @@ func TestRecord_ReusedName(t *testing.T) {
 		r.list(false, r.tick(), row)
 		r.tick()
 		by, from := openedAs("new")
-		r.created(runKind, row, createdFacts{launch: asked("new", ""), at: at, openedBy: by, parent: from})
+		r.created(runKind, row, createdFacts{launch: asked("new", "high"), at: at, openedBy: by, parent: from})
 		onlyNew(t, r, row)
+		defer closesAsNew(t, r, row)
 		if len(r.closed) != 0 {
 			t.Errorf("closed = %v, want none", oldModels(r))
 		}
@@ -154,6 +171,7 @@ func TestRecord_ReusedName(t *testing.T) {
 		r.tick()
 		r.list(true, began, old)
 		onlyNew(t, r, row)
+		defer closesAsNew(t, r, row)
 		if len(r.closed) != 0 {
 			t.Errorf("closed = %v, want none", oldModels(r))
 		}
@@ -170,6 +188,7 @@ func TestRecord_ReusedName(t *testing.T) {
 			}
 			r.captured(runKind, exits)
 			onlyNew(t, r, row)
+			defer closesAsNew(t, r, row)
 			if got := oldModels(r); len(got) != 1 || got[0] != "exit:" {
 				t.Errorf("start=%v: closed = %v, want one thin exit record", withStart, got)
 			}
@@ -181,6 +200,7 @@ func TestRecord_ReusedName(t *testing.T) {
 		r.captured(runKind, exitOf(old, r.tick()))
 		row := r.make("a", "new")
 		onlyNew(t, r, row)
+		defer closesAsNew(t, r, row)
 		if got := oldModels(r); len(got) != 1 || got[0] != "exit:old" {
 			t.Errorf("closed = %v, want the old run's exit with its own model", got)
 		}
@@ -201,6 +221,7 @@ func TestRecord_ReusedName(t *testing.T) {
 		row := r.make("a", "new")
 		r.closedByRequest(runKind, "a", asked)
 		onlyNew(t, r, row)
+		defer closesAsNew(t, r, row)
 	})
 	t.Run("switched before it ended", func(t *testing.T) {
 		r := newRunRig()
@@ -209,6 +230,7 @@ func TestRecord_ReusedName(t *testing.T) {
 		r.closedByRequest(runKind, "a", r.tick())
 		row := r.make("a", "new")
 		onlyNew(t, r, row)
+		defer closesAsNew(t, r, row)
 		if got := oldModels(r); len(got) != 1 || got[0] != "close:changed" {
 			t.Errorf("closed = %v, want the switched value", got)
 		}
@@ -306,8 +328,23 @@ func TestHistory_SlowListingAfterAnExit(t *testing.T) {
 	if got := r.said(row).Model; got != "" {
 		t.Errorf("model = %q, want none on the row's own record", got)
 	}
+	t.Run("both from outside this service", func(t *testing.T) {
+		r := newRunRig()
+		old := runRow("a", r.tick())
+		old.ModelObserved, old.Labels = "old-observed", map[string]string{"job": "old"}
+		r.list(true, r.tick(), old)
+		row := runRow("a", r.tick())
+		row.Labels = map[string]string{}
+		r.list(true, r.tick(), row)
+		got := r.said(row)
+		if got.Model != "" || got.Effort != "" || got.ModelObserved != "" || got.OpenedBy != nil || got.Parent != nil {
+			t.Errorf("the new session reads %+v, want nothing of the old one", got)
+		}
+		if len(r.closed) != 1 || r.closed[0].ModelObserved != "old-observed" || r.closed[0].Labels["job"] != "old" {
+			t.Errorf("closed = %+v, want the old run's record with what was seen of it", r.closed)
+		}
+	})
 }
-
 func TestHistory_ACloseThatDidNotTakeGivesItAllBack(t *testing.T) {
 	ends := map[string]func(r *runRig){
 		"closed here":            func(r *runRig) { r.closedByRequest(runKind, "a", r.tick()) },
@@ -337,6 +374,9 @@ func TestHistory_ACloseThatDidNotTakeGivesItAllBack(t *testing.T) {
 			got := r.said(row)
 			if got.Model != "m1" || got.Effort != "low" || got.ModelObserved != "vendor/m1" {
 				t.Errorf("model %q effort %q observed %q, want m1, low, vendor/m1", got.Model, got.Effort, got.ModelObserved)
+			}
+			if who := opened(got.OpenedBy) + " " + parented(got.Parent); who != "service m1@ on testbox/m1" {
+				t.Errorf("opener and parent = %s, want the create's", who)
 			}
 			if rec, ok := r.seenRecipe(runKind, "a"); !ok || rec.Launch == nil {
 				t.Error("the recipe did not come back")

@@ -431,7 +431,7 @@ func TestOpener_ASessionSeesOnlyTheKindOfAPerson(t *testing.T) {
 	srv, operator, session, addPeer := openerViews(t)
 	addPeer() // a fleet read with a peer is never cached
 	for token, want := range map[string]string{session: bareKind, operator: wholePerson} {
-		for _, query := range []string{"", "?detail=list"} {
+		for _, query := range []string{"", "?detail=summary", "?detail=list"} {
 			_, seen := listAs(t, srv, token, query, nil)
 			if len(seen) != 2 || seen[0] != want || seen[1] != want {
 				t.Errorf("%q: read %v, want %s for the local row and the peer's", query, seen, want)
@@ -546,7 +546,16 @@ func TestSessionRecord_AllFieldsEverywhere(t *testing.T) {
 	if len(list.Items()) != 1 {
 		t.Fatalf("list = %+v", list.Items())
 	}
-	for route, s := range map[string]fleet.Session{"list": list.Items()[0], "read": one} {
+	routes := map[string]fleet.Session{"list": list.Items()[0], "read": one}
+	for _, detail := range []string{"summary", "list"} {
+		var lean fleet.Collection[fleet.Session]
+		get("/v1/sessions?scope=local&detail="+detail, &lean)
+		if len(lean.Items()) != 1 {
+			t.Fatalf("detail=%s = %+v", detail, lean.Items())
+		}
+		routes["detail="+detail] = lean.Items()[0]
+	}
+	for route, s := range routes {
 		if got := of(s.Model, s.Effort, s.ModelObserved, s.OpenedBy, s.Parent, s.Labels); got != want {
 			t.Errorf("%s: %s, want %s", route, got, want)
 		}
@@ -581,5 +590,78 @@ func TestOpener_SessionCredentialClaimsNothing(t *testing.T) {
 	defer d.mu.Unlock()
 	if len(d.sessions) != 0 {
 		t.Errorf("it created %d sessions", len(d.sessions))
+	}
+}
+
+// revivingDriver is labelDriver that can also revive one session it holds aside.
+type revivingDriver struct {
+	*labelDriver
+	aside fleet.Session
+}
+
+func (d *revivingDriver) Revive(context.Context, fleet.Request, fleet.SessionRef, driver.ReviveSpec) (fleet.Session, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.sessions[d.aside.ID] = d.aside
+	return d.aside, nil
+}
+
+// A revive answers before any listing has seen the session again, and it was
+// recorded as ended: the answer still says all the record holds.
+func TestRevive_AnEndedSessionAnswersWithItsFields(t *testing.T) {
+	d := &revivingDriver{labelDriver: newLabelDriver()}
+	svc := New("owner")
+	if err := svc.RegisterLocalDriver("fake", d); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: openerPrincipals}))
+	t.Cleanup(srv.Close)
+	call := func(method, path string, body any, h map[string]string) (int, []byte) {
+		t.Helper()
+		return labelCall(t, method, srv.URL+path, "host-token", body, h)
+	}
+
+	code, raw := call(http.MethodPost, "/v1/machines/owner/sessions",
+		map[string]any{"cwd": "/work", "model": "m1", "effort": "high", "labels": map[string]string{"job": "x"}},
+		withHeaders(map[string]string{"Idempotency-Key": "revive"},
+			withHeaders(actingHeaders("u-1", "idp"), actingSession("elsewhere", "lead"))))
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, raw)
+	}
+	made := decodeSession(t, raw)
+	d.mu.Lock()
+	row := d.sessions[made.ID]
+	row.ModelObserved = "m1-full"
+	d.sessions[made.ID], d.aside = row, row
+	d.aside.ModelObserved = "" // the revive's own answer names no model
+	d.mu.Unlock()
+	call(http.MethodGet, "/v1/sessions?scope=local", nil, nil)
+	d.vanish(made.ID)
+	call(http.MethodGet, "/v1/sessions?scope=local", nil, nil)
+	closed := func() []fleet.ClosedSession {
+		t.Helper()
+		_, raw := call(http.MethodGet, "/v1/sessions/closed?scope=local", nil, nil)
+		var col fleet.Collection[fleet.ClosedSession]
+		if err := json.Unmarshal(raw, &col); err != nil {
+			t.Fatalf("closed: %s", raw)
+		}
+		return col.Items()
+	}
+	if got := closed(); len(got) != 1 || got[0].ClosedBy != fleet.ClosedByAbsent {
+		t.Fatalf("closed before the revive = %+v, want one absent record", got)
+	}
+
+	code, raw = call(http.MethodPost, "/v1/machines/owner/sessions/"+made.ID+"/revive",
+		map[string]any{"env": map[string]string{"K": "v"}}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("revive: %d %s", code, raw)
+	}
+	s := decodeSession(t, raw)
+	got := fmt.Sprintf("%s %s %s %s %s %v", s.Model, s.Effort, s.ModelObserved, opened(s.OpenedBy), parented(s.Parent), s.Labels)
+	if want := "m1 high m1-full person u-1@idp on elsewhere/lead map[job:x]"; got != want {
+		t.Errorf("revive answered %s, want %s", got, want)
+	}
+	if left := closed(); len(left) != 0 {
+		t.Errorf("closed after the revive = %+v, want none", left)
 	}
 }
