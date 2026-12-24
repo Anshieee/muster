@@ -952,6 +952,12 @@ and the directories beside the way to the state directory, never the state direc
 the loose files on the way. This applies with or without account folders. Name a file in `readPaths`
 if a session needs one of those.
 
+**Listing the accounts.** `GET /v1/runtimes/{runtime}/accounts` lists the default sign-in and one
+account per folder, with its state and the sessions on it, and
+`PUT /v1/runtimes/{runtime}/accounts/default` names the default one
+([api-http.md](spec/api-http.md#the-accounts-of-a-runtime)). A create does not read the default yet
+(muster #795): a session still starts on a folder only when `CLAUDE_CONFIG_DIR` names it.
+
 **Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
 inside the configuration folder.
 

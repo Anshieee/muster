@@ -332,6 +332,59 @@ type RuntimeCredentialAccount struct {
 	Plan *string `json:"plan"`
 }
 
+// AccountState is where one account stands (muster #792). The set is open on
+// read: a client treats a state it does not know as not usable.
+type AccountState string
+
+const (
+	// AccountOK: the sign-in is stored and nothing says it is refused or at a limit.
+	AccountOK AccountState = "ok"
+	// AccountLimited: the account is at a usage limit; ResetsAt says when it
+	// lifts, when the runtime said.
+	AccountLimited AccountState = "limited"
+	// AccountSignInRequired: a person has to sign in to the account again.
+	AccountSignInRequired AccountState = "sign-in-required"
+	// AccountUnknown: the service could not tell. Reason says why.
+	AccountUnknown AccountState = "unknown"
+)
+
+// RuntimeAccount is one account a machine holds for a runtime (muster #792). It
+// names nothing of one runtime, and carries no secret: the address appears only
+// in this authenticated answer, never in a log or an event.
+type RuntimeAccount struct {
+	// ID names the account on this machine and is stable. It is opaque.
+	ID string `json:"id"`
+	// Provider is the runtime's own id for the provider the account signs in to.
+	Provider string `json:"provider"`
+	// Account is the address and plan as the runtime reports them; absent when
+	// it names none.
+	Account *RuntimeCredentialAccount `json:"account,omitempty"`
+	// State is where the account stands now.
+	State AccountState `json:"state"`
+	// ResetsAt is when a limited account's limit lifts, when the runtime said.
+	ResetsAt *Timestamp `json:"resetsAt,omitempty"`
+	// Reason is one sentence for a person, present unless State is ok.
+	Reason string `json:"reason,omitempty"`
+	// Default is true on the runtime's default account for new sessions.
+	Default bool `json:"default"`
+	// Sessions is how many live sessions this service started on the account.
+	// Absent when the runtime does not say, which is not zero.
+	Sessions *int `json:"sessions,omitempty"`
+}
+
+// RuntimeAccounts is the answer of GET /v1/runtimes/{runtime}/accounts.
+type RuntimeAccounts struct {
+	Machine  MachineId        `json:"machine"`
+	Runtime  RuntimeId        `json:"runtime"`
+	Accounts []RuntimeAccount `json:"accounts"`
+}
+
+// AccountDefault names the default account: the body of
+// PUT /v1/runtimes/{runtime}/accounts/default, and its answer (muster #792).
+type AccountDefault struct {
+	ID string `json:"id"`
+}
+
 // PlanWindow is one usage window of a subscription plan.
 type PlanWindow struct {
 	// Window names the window: "5h", "weekly", or "<model>-<window>" for a window

@@ -73,6 +73,9 @@ type auditWriter struct {
 	// line can say how many bytes left (muster #653). Only logContentRead reads
 	// it; no other line uses it.
 	bytes int
+	// account is the opaque digest of the account a request named (muster #792),
+	// for the credentials audit line: never an address or an id.
+	account string
 }
 
 // noteOutcome is how a handler that answers 200 with a refusal receipt tells
