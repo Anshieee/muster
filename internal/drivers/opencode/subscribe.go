@@ -692,9 +692,9 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 			if p.Status.Type == "retry" {
 				key = fmt.Sprintf("retry:%d", p.Status.Attempt)
 			}
-			st := classify(true, *p.Status)
-			s.d.sawWorking(id)                          // muster #426
-			s.d.observeStatus(srv, id, true, *p.Status) // muster #458
+			st := s.d.stampSince(id, classify(true, *p.Status)) // muster #733
+			s.d.sawWorking(id)                                  // muster #426
+			s.d.observeStatus(srv, id, true, *p.Status)         // muster #458
 			s.state(ref, srv, key, st)
 		case "idle":
 			if !s.holdIdle(ref, srv) {
@@ -729,8 +729,8 @@ func (s *subscription) handle(srv *server, ev busEvent) {
 		s.d.publish(known, ref, fleet.Event{
 			Machine: s.d.machine,
 			Kind:    fleet.EventSessionClosed,
-			Payload: fleet.SessionStatePayload{Ref: ref, State: fleet.InferredState(fleet.StatusDead,
-				"the runtime reported the session deleted", nil), FinalUsage: s.d.finalFor(id)},
+			Payload: fleet.SessionStatePayload{Ref: ref, State: s.d.stampSince(id, fleet.InferredState(fleet.StatusDead,
+				"the runtime reported the session deleted", nil)), FinalUsage: s.d.finalFor(id)},
 		})
 	}
 }
@@ -760,6 +760,7 @@ func (s *subscription) subagent(srv *server, child, root string, ev busEvent, p 
 			}
 			t.kids[child] = srv
 			s.mu.Unlock()
+			s.d.endIdleStretch(root) // muster #733: its sub-task is its own work
 			return true
 		case "idle":
 			return s.releaseIdle(srv, root, child)
@@ -934,6 +935,8 @@ func (s *subscription) state(ref fleet.SessionRef, srv *server, key string, st f
 // record says — the same read State makes.
 func (s *subscription) idle(ref fleet.SessionRef, srv *server) {
 	s.d.observeStatus(srv, ref.ID, false, wireStatus{}) // muster #458
+	// muster #733: timed when the end was heard, before the reads below.
+	st := s.d.stampSince(ref.ID, classify(false, wireStatus{}))
 	s.mu.Lock()
 	t := s.track[ref.ID]
 	if t != nil && t.last == "idle" {
@@ -946,7 +949,6 @@ func (s *subscription) idle(ref fleet.SessionRef, srv *server) {
 	}
 	s.mu.Unlock()
 
-	st := classify(false, wireStatus{})
 	// muster #426: what this turn's end turned out to be is kept for listings, under
 	// the generation read before the reads below so a turn that starts meanwhile wins.
 	gen := s.d.turnGen(ref.ID)
@@ -991,7 +993,7 @@ func (s *subscription) failure(ref fleet.SessionRef, srv *server, e *wireAssista
 	t.last = "" // a failure is news even to a session already reported idle
 	s.mu.Unlock()
 
-	st := classify(false, wireStatus{})
+	st := s.d.stampSince(ref.ID, classify(false, wireStatus{}))
 	st.LastTurn = turn
 	s.d.noteTurn(ref.ID, s.d.turnGen(ref.ID), turnRead{turn: turn, settled: true}, true) // muster #426
 	s.state(ref, srv, "idle", st)
@@ -1068,7 +1070,7 @@ func (d *Driver) announceCreated(srv *server, info knownSession, ref fleet.Sessi
 		// muster #437: what the create response carries, so the announcement and the
 		// response agree — requested, and unresolved until a turn's record shows it.
 		Pins:  pinOutcomeFrom(info.specAgent, info.specModel, info.specEffort, turnEvidence{}, "", info.specEffortChecked),
-		State: classify(false, wireStatus{}),
+		State: d.stampSince(ref.ID, classify(false, wireStatus{})),
 		// muster #378.
 		Conversation: info.conversationRef(),
 	}
@@ -1097,8 +1099,8 @@ func (d *Driver) announceClosed(srv *server, known knownSession, ref fleet.Sessi
 	d.publish(known, ref, fleet.Event{
 		Machine: d.machine,
 		Kind:    fleet.EventSessionClosed,
-		Payload: fleet.SessionStatePayload{Ref: ref, State: fleet.InferredState(fleet.StatusDead,
-			"the session was closed", nil), FinalUsage: d.finalFor(ref.ID)},
+		Payload: fleet.SessionStatePayload{Ref: ref, State: d.stampSince(ref.ID, fleet.InferredState(fleet.StatusDead,
+			"the session was closed", nil)), FinalUsage: d.finalFor(ref.ID)},
 	})
 }
 

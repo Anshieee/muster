@@ -604,21 +604,24 @@ func blockedOnAsk(ask *wirePermissionAsk) fleet.SessionState {
 // withPermission refines a state classify gave a session that is not idle: if the
 // runtime is holding an ask for it, the session is blocked, not busy. Any other
 // status is returned unchanged.
-func (d *Driver) withPermission(ctx context.Context, srv *server, id string, st fleet.SessionState) fleet.SessionState {
+//
+// asked is false when the runtime could not be asked, so a working state says
+// nothing about whether the turn is stopped on an ask (stampBusy).
+func (d *Driver) withPermission(ctx context.Context, srv *server, id string, st fleet.SessionState) (_ fleet.SessionState, asked bool) {
 	if st.Status != fleet.StatusWorking {
-		return st
+		return st, true
 	}
 	ask, err := d.pendingAskShared(ctx, srv, id)
 	if err != nil {
 		st.Evidence += " (whether the runtime is waiting on a permission ask could not be read: " + err.Error() + ")"
-		return st
+		return st, false
 	}
 	if ask == nil {
-		return st
+		return st, true
 	}
 	blocked := blockedOnAsk(ask)
-	blocked.Since, blocked.LastTurn = st.Since, st.LastTurn
-	return blocked
+	blocked.LastTurn = st.LastTurn
+	return blocked, true
 }
 
 // wireQuestionAsk is one entry of GET /question: a structured question the
@@ -715,5 +718,6 @@ func (d *Driver) answerAsk(ctx context.Context, srv *server, id string, resp fle
 			Reason:  answered + "; the runtime reported that it did not process the reply",
 		}, nil
 	}
+	d.endWait(id) // muster #733
 	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeSubmitted, Reason: answered}, nil
 }
