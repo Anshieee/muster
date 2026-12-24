@@ -62,6 +62,7 @@ type harness struct {
 	be   Backend
 	cwd  string
 	id   string
+	svc  *service.Service
 	srv  *httptest.Server
 	stop func()
 }
@@ -94,6 +95,7 @@ func (h *harness) open() {
 		stopDriver()
 		h.t.Fatal(err)
 	}
+	h.svc = svc
 	h.srv = httptest.NewServer(service.NewMux(svc, service.Config{Principals: []service.Principal{{
 		Name: "tester", Token: contractToken,
 		Grants: []service.Grant{service.GrantRead, service.GrantCreate, service.GrantSend,

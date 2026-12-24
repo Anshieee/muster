@@ -3,7 +3,10 @@ package e2efake
 // A scenario is what an engine does, said in words every engine has. A fake
 // plays it in its own runtime's record format.
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 type stepKind string
 
@@ -18,6 +21,9 @@ const (
 	// stepAsk stops the turn until the ask is answered.
 	stepAsk   stepKind = "ask"
 	stepError stepKind = "error"
+	// stepLimit is the account refusing the turn: a usage limit, in the words
+	// the step carries.
+	stepLimit stepKind = "limit"
 	// stepBarrier stops the turn until the test releases the named barrier.
 	stepBarrier stepKind = "barrier"
 	// stepIdle ends the turn.
@@ -40,6 +46,9 @@ type Step struct {
 	Ask     string   `json:"ask,omitempty"`
 	Options []string `json:"options,omitempty"`
 	Barrier string   `json:"barrier,omitempty"`
+	// Ago dates the answer or the refusal back by this much. A case that needs
+	// an old one cannot wait for it, and has no clock to set.
+	Ago time.Duration `json:"ago,omitempty"`
 }
 
 // Scenario is the turns an engine plays; each prompt starts the next one.
@@ -55,6 +64,9 @@ func says(text string) Step     { return Step{Kind: stepAssistant, Text: text} }
 func idle() Step                { return Step{Kind: stepIdle} }
 func fails(message string) Step { return Step{Kind: stepError, Text: message} }
 func barrier(name string) Step  { return Step{Kind: stepBarrier, Barrier: name} }
+func limited(words string, ago time.Duration) Step {
+	return Step{Kind: stepLimit, Text: words, Ago: ago}
+}
 func result(output string) Step { return Step{Kind: stepToolResult, Text: output} }
 func calls(tool, input string) Step {
 	return Step{Kind: stepToolCall, Tool: tool, Input: json.RawMessage(input)}
