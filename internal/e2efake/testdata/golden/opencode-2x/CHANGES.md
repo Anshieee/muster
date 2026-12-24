@@ -4,15 +4,15 @@ One line per golden: file, SHA-256, reason. A changed golden needs its new hash 
 new reason, or `TestGoldenReasons` fails. Each of these was first recorded equal, byte
 for byte, to its `opencode-1x` golden: both lines read the same through the service.
 
-echo_once.json c9147519a979e60198c9364124f20747769ecee857c7b904efc1a7b7cee3129f first recording: one user entry and one assistant entry
+echo_once.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 first recording: one user entry and one assistant entry; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
 echo_none.json db7d687253f9001a35c57c6aaf3ca3f5a05dc41c58e964e40e04cdbe0e45494a first recording: the engine never wrote the sent message, so the record has no user entry (expected failure)
-echo_late.json 2f37a783a9899539abcaf6f5bc466ff7c75d3cd25305969c7405b38904dbff39 first recording: the engine wrote the sent message after its answer, and the record keeps that order (expected failure)
-echo_twice.json c9147519a979e60198c9364124f20747769ecee857c7b904efc1a7b7cee3129f first recording: the engine listed one message id twice and the record holds it once (#800)
-send_idle.json c9147519a979e60198c9364124f20747769ecee857c7b904efc1a7b7cee3129f first recording: a send to an idle session
-second_send.json 05a8fb4d1b9add8ad7080535d862dfd144a68de450f9f70c3d17e01031e628b5 first recording: two exchanges in order
-send_after_error.json 697f4b463643007d072152faa6e545496ee85a28387fbe4a3bd614e7690bf170 first recording: the message that ended in an error is left out
-tool_call.json b3b97f910c31fd0c6de79fae76ec5f34d7e5dbeb8270a11fa89c1414e0af7dc5 first recording: the call and its result are one completed entry
-question_respond.json c18cd019fcd0bbb5525b1709a72db71e35212ac282755e53b184d12bcddea064 first recording: the turn is parked on the question, so only the sent message is there
-permission_respond.json 6283ee181af45fcf43587745a7c2024a35b4ca3565b06629482693a3b2f3bf24 first recording: the exchange after the ask was answered
-interrupt.json 7cdba2dfabce302322a4ea436c891e47b513f052975d905f98db194365dd2101 first recording: the cut message is left out and the next exchange follows
-close.json c9147519a979e60198c9364124f20747769ecee857c7b904efc1a7b7cee3129f first recording: the last reading before the session was closed
+echo_late.json 65db9f1b1f204be043d5c835841e415510cbfdeda19ab3127050d2374e6fe534 first recording: the engine wrote the sent message after its answer, and the record keeps that order (expected failure); each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+echo_twice.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 first recording: the engine listed one message id twice and the record holds it once (#800); each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+send_idle.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 first recording: a send to an idle session; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+second_send.json 911ac8f1571d4fdde3b4a76ff8b41ac21078826fce75ee079a13ce0e99ae3ba1 first recording: two exchanges in order; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+send_after_error.json 9861088895b7d7ea63af9e4956e8fd22d08317b9063222e9aa29a5ac8122826d first recording: the message that ended in an error is left out; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+tool_call.json 057f1d481d7c6aacc1593c2c0d45927d4db0f299e5ce69983b50c6a2c263b544 first recording: the call and its result are one completed entry; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+question_respond.json 324445b100634180a0e0d23a160fb1ebab188116058287c2534b2c51ac839164 first recording: the turn is parked on the question, so only the sent message is there; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+permission_respond.json fd450427d556c97d44ec83f98248a4fea1a7e5a3e19e00c9fc670cf3ec05caf7 first recording: the exchange after the ask was answered; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+interrupt.json 3de83259905b293649c7908eb5d8431e723433d18f584d20a69004fcef7f8028 first recording: the cut message is left out and the next exchange follows; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)
+close.json abc5b0234128f0bef6ad79bd19c707c0527a757a28f97c9c96765fa813361455 first recording: the last reading before the session was closed; each delivered user entry names its sender, here `unknown` because the caller has no configured kind (#738)

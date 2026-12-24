@@ -215,6 +215,21 @@ func (h *watchHub) forward(g *watchGen) {
 	}
 }
 
+// poke tells every stream watching a conversation's file that it is worth
+// another look although nothing was written to it (muster #738).
+func (h *watchHub) poke(conv string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for path, watchers := range h.paths {
+		if conversationOfPath(path) != conv {
+			continue
+		}
+		for w := range watchers {
+			w.push(path)
+		}
+	}
+}
+
 // fail retires a backend whose wait broke. Every stream is told about every path
 // it held, so each re-syncs: the re-add builds a new backend, and the watches
 // come back without a restart.

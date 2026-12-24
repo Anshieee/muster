@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -176,10 +177,37 @@ func handleRecord(svc *Service, refuse bool) http.HandlerFunc {
 		if page.Format == 0 {
 			page.Format = fleet.RecordFormat
 		}
+		svc.nameSenders(&page)
 		entries = len(page.Messages)
 		// A record is read on purpose and is not something a cache should hold.
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, page)
+	}
+}
+
+// nameSenders turns what a driver found an entry to belong to into its sender
+// (muster #738). An entry whose delivery keeps no sender reads as one this
+// service cannot say anything of: no sender and no label line, which come and go
+// together. A relayed page carries the owner's fields already and no delivery,
+// so it passes through.
+func (svc *Service) nameSenders(page *fleet.RecordPage) {
+	cloned := false
+	for i := range page.Messages {
+		id := page.Messages[i].Delivery
+		if id == "" {
+			continue
+		}
+		// A driver may hand out a slice it keeps.
+		if !cloned {
+			page.Messages, cloned = slices.Clone(page.Messages), true
+		}
+		m := &page.Messages[i]
+		m.Delivery = ""
+		if sender := svc.inputAudit.senderOf(id); sender != nil {
+			m.Sender = sender
+		} else {
+			m.LabelLine = ""
+		}
 	}
 }
 

@@ -93,6 +93,16 @@ func (f *Fixture) object(m map[string]any, ctx string) map[string]any {
 			out[key] = f.walk(val, "t")
 		case "error":
 			out[key] = val
+		case "sender":
+			// Who sent an entry names a principal, a session or a person
+			// (muster #738): its kind is shape, its name is not.
+			shaped := f.walk(val, ctx)
+			if s, ok := shaped.(map[string]any); ok {
+				if _, named := s["name"]; named {
+					s["name"] = "<field>"
+				}
+			}
+			out[key] = shaped
 		case "kind", "role", "model", "format", "truncated", "status", "name", "type":
 			out[key] = val
 		default:

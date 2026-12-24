@@ -5,7 +5,11 @@
         "at": "present",
         "kind": "text",
         "role": "user",
-        "text": "hello there"
+        "text": "hello there",
+        "sender": {
+          "kind": "unknown",
+          "machine": "owner"
+        }
       },
       {
         "at": "present",

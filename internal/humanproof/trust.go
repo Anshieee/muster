@@ -175,3 +175,15 @@ func (v *Verifier) Verify(proof string, in Input) (Claims, string) {
 	}
 	return c, ""
 }
+
+// Lapsed returns the claims of a proof that fails only because it is spent or
+// expired: its issuer, signature and binding to this call are good. It spends
+// nothing. It says who a repeat of a call is from, and nothing else: a lapsed
+// proof never makes a call that person's.
+func (v *Verifier) Lapsed(proof string, in Input) (Claims, bool) {
+	c, code := judge(proof, v.Trust.Keys(), in, func(id string) bool { return v.Replay.Seen(id, in.NowMs) })
+	if code != CodeExpired && code != CodeReplayed {
+		return Claims{}, false
+	}
+	return c, true
+}
