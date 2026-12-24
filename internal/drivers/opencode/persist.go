@@ -103,8 +103,10 @@ type sessionRecord struct {
 	// "no definition" and the record's version is unchanged; a build that does not
 	// know the field ignores it.
 	AgentSpec *recordedAgentSpec `json:"agentSpec,omitempty"`
-	// PermissionMode is the posture the create asked for ("bypass" or empty), so
-	// a relaunch writes the same configuration and starts with the same argument.
+	// PermissionMode is the posture the create asked for ("bypass", "auto" or
+	// empty), so a relaunch writes the same configuration and starts with the same
+	// arguments. A build that predates "auto" reads it as the ordinary mode, which
+	// asks: narrower, never wider.
 	PermissionMode string `json:"permissionMode,omitempty"`
 	// ContextRef is the PATH of the context file the create named (muster #371),
 	// never its text: a restart reads the file again, so the record holds nothing

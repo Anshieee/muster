@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`permissionMode: "auto"` on the opencode runtime** (muster #656): a session
+  that asks nothing, as `bypass` does, and whose tool calls a guard plugin checks
+  and may deny. Send it with an `agentSpec` whose `plugins` names one of this
+  machine's `opencode.plugins`; it needs the `send` grant. It is listed in
+  `createPermissionModes` only where a plugin is configured and the runtime is on
+  the 1.x line. **What to do:** nothing, unless you want it. Note that every
+  plugin a definition names counts as its guard.
+
 - **`GET /v1/sessions?detail=list`, a leaner session list** (muster #608): what
   `detail=summary` leaves out (`evidence` sentences, the `attach` argv) and also
   `state.usage.lastTurn`; the usage totals and `context` stay. `full` (the

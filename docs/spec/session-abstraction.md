@@ -206,7 +206,9 @@ relaunch**: a server or plugin removed since then stops the relaunch, which keep
 
 **A named plugin is there or the session is not** (muster #631). A plugin has a say over every tool
 call, so a definition names one to be bound by it, and each of these refuses the start `unsupported`:
-a pre-approved session (`access` `allow` or `sandboxed`, an unattended posture); a runtime line that
+a bypass session (`access` `allow` or `sandboxed`, an unattended posture, `permissionMode: "bypass"`;
+the pre-approved mode that keeps a plugin is `permissionMode: "auto"`, muster #656, sent without
+`access`); a runtime line that
 loads none; a sandbox that allows loopback only; a file that cannot be read; a file the session
 itself could replace; a plugin that did not report it loaded. **No refusal of a definition that names
 a plugin carries the reason `agent-spec-unsupported`** — these, a part a runtime does not translate,
@@ -591,7 +593,7 @@ PermissionMode =
   | "default"         // the runtime's ordinary mode (its own indicator calls it "manual")
   | "acceptEdits"     // file edits accepted without asking
   | "plan"            // read and plan, do not act
-  | "auto"            // the runtime decides what is safe to do without asking; not offered on every model
+  | "auto"            // never asks, and something other than the person decides: the terminal runtime's own judgement (not offered on every model), or on opencode a guard plugin that may deny a tool call (muster #656)
   | "bypass"          // stops asking before it acts — the same word `SessionSpec.permissionMode` takes at create time
   | "dontAsk"         // denies any tool no rule has already allowed and never asks; entered at launch, left by the runtime's own cycle key and not re-entered by it
   | "unknown"         // an indicator area was read and named no mode — a real answer, never a guess
@@ -2679,7 +2681,7 @@ DriverCapabilities {
   deliversRawKeys : boolean   // can deliver a raw key event to a screen (§3 `keys`) and populate `screenDigest` (§2.3)
   observesControlChannel: boolean // can report `controlChannel` (§2.3); absent state is answerable only against this
   createPermissionModes?: string[] // the `permissionMode` values a create accepts on this driver (§2.1), a subset of default|acceptEdits|plan|auto|bypass|dontAsk; absent = the driver did not say (an older peer, or one not reached), which is unknown, never "none"
-  observesPermissionMode: boolean // can report `permissionMode` (§2.3); absent state is answerable only against this. A driver may report it from a posture it configured itself (the local opencode driver reports `bypass`, muster #283) and leave it absent for a session it set nothing on; and a driver may honour `permissionMode: "bypass"` for a caller holding `send`, with or without a `sandbox` (§2.1, muster #655), refusing `unsupported` only where it cannot enforce a named sandbox or a mode that cannot confine one session
+  observesPermissionMode: boolean // can report `permissionMode` (§2.3); absent state is answerable only against this. A driver may report it from a posture it configured itself (the local opencode driver reports `bypass`, muster #283, or `auto`, muster #656) and leave it absent for a session it set nothing on; and a driver may honour `permissionMode: "bypass"` for a caller holding `send`, with or without a `sandbox` (§2.1, muster #655), refusing `unsupported` only where it cannot enforce a named sandbox or a mode that cannot confine one session
   observesStall   : boolean   // judges a `working` session stalled (`stalled`, §2.3, muster #391) and answers a send to one `stalled` (§2.4); absent stalled is answerable only against this: true = "not judged stalled" (not "healthy"), false = this driver never looks
   reportsUsage    : boolean   // can read `usage` (§2.3, muster #285) from its runtime; absent usage is answerable only against this: true = "not yet known", false = never
   reportsContext  : boolean   // can read `usage.context` (§2.3, muster #313), the size of the context the newest request carried, from its runtime; separate from `reportsUsage` because a runtime can report summed spend without per-request figures; absent context is answerable only against this: true = "not yet known", false = never

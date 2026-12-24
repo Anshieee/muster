@@ -508,8 +508,8 @@ func (d *Driver) serverShellFor(rec *sessionRecord) *server {
 	// so a state read, an adoption probe or a revive translates against the right
 	// line. A record from before the field existed reads as the 1.x line.
 	srv.wire = wireFromRecordName(rec.Wire)
-	if spec.PermissionMode == fleet.PermissionModeBypass {
-		srv.permission = fleet.PermissionModeBypass
+	if preApproved(spec.PermissionMode) {
+		srv.permission = fleet.PermissionModeState(spec.PermissionMode)
 	}
 	if spec.Sandbox != nil {
 		if pc := spec.Sandbox.PackageCache; pc != nil && pc.Mode != fleet.PackageCacheShared && rec.CacheCopy == "" {

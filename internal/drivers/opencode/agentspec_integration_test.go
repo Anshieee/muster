@@ -162,6 +162,106 @@ func TestIntegration_ANamedGuardPluginDeniesAToolCall(t *testing.T) {
 	guardDenies(t, ctx, d, rec, stub, nil)
 }
 
+// muster #656: an auto session is not asked about what an ordinary one parks on,
+// and its guard still denies — in the session and in a sub-agent it starts.
+func TestIntegration_AnAutoSessionAsksNothingAndItsGuardStillDenies(t *testing.T) {
+	v1, _ := integrationRuntimes(t)
+	if v1 == "" {
+		t.Skip("no 1.x binary")
+	}
+	stub, rec := v2RecordingStub(t)
+	d, _ := integrationDriver(t, v1, guardDriverOptions(t)...)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+
+	cwd, outside := t.TempDir(), t.TempDir()
+	start := func(key, mode, prompt string) fleet.Session {
+		t.Helper()
+		sess, err := d.Create(ctx, testReq, key, fleet.SessionSpec{
+			Cwd: fleet.AbsolutePath(cwd), Model: "stub/m", Env: v2StubEnv(t, stub, false), PermissionMode: mode,
+			Prompt:    prompt,
+			AgentSpec: &fleet.AgentSpec{Name: "guarded", Plugins: []string{"guard"}},
+		})
+		if err != nil {
+			t.Fatalf("Create %s: %v", key, err)
+		}
+		t.Cleanup(func() { _, _ = d.Close(context.Background(), testReq, sess.SessionRef) })
+		return sess
+	}
+	waitFor := func(what string, done func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(90 * time.Second)
+		for !done() {
+			if time.Now().After(deadline) {
+				t.Fatalf("never happened: %s", what)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	idle := func(sess fleet.Session) func() bool {
+		return func() bool { return stateOf(t, d, sess.ID).Status == fleet.StatusIdle }
+	}
+	send := func(sess fleet.Session, text string) {
+		t.Helper()
+		waitFor("the session is idle", idle(sess))
+		if _, err := d.Send(ctx, testReq, sess.SessionRef, text, driver.SendOptions{Submit: true}); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+	}
+
+	// The control: the same write outside the working directory parks an ordinary
+	// session, so the auto session's passing it means something.
+	asks := filepath.Join(outside, "ordinary.txt")
+	ordinary := start("k-ordinary", "", "TOOL:bash touch "+asks)
+	waitFor("the ordinary session parks on an ask", func() bool {
+		return stateOf(t, d, ordinary.ID).Status == fleet.StatusWaitingInput
+	})
+	if fileExists(asks) {
+		t.Error("the ordinary session wrote outside without an answer")
+	}
+
+	free := filepath.Join(outside, "auto.txt")
+	auto := start("k-auto", permissionModeAuto, "TOOL:bash touch "+free)
+	waitFor("the auto session writes outside without being asked", func() bool { return fileExists(free) })
+	if st := stateOf(t, d, auto.ID); st.PermissionMode != fleet.PermissionModeAuto || st.Prompt != nil {
+		t.Errorf("state = %+v, want permissionMode auto and no prompt", st)
+	}
+
+	send(auto, "TOOL:bash touch FORBIDDEN.txt")
+	waitForRequest(t, rec, "GUARD-DENIED-9b2c")
+	if fileExists(filepath.Join(cwd, "FORBIDDEN.txt")) {
+		t.Error("the denied command ran")
+	}
+
+	// A sub-agent's tool calls go past the same guard. The allowed one is the
+	// control: without it, a sub-agent that never ran would read as denied.
+	task := func(command string) string {
+		return `TOOL:task {"description":"probe","subagent_type":"general","prompt":"TOOL:bash ` + command + `"}`
+	}
+	send(auto, task("touch child.txt"))
+	waitFor("the sub-agent runs a command", func() bool { return fileExists(filepath.Join(cwd, "child.txt")) })
+	waitFor("the parent turn ends", idle(auto))
+	rec.mu.Lock()
+	before := len(rec.bodies)
+	rec.mu.Unlock()
+	send(auto, task("touch FORBIDDEN-child.txt"))
+	waitFor("the guard refuses the sub-agent's command", func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		for _, b := range rec.bodies[before:] {
+			// The sub-agent's own request: its history starts at the task's prompt,
+			// not at the parent's, so it does not carry the parent's earlier denial.
+			if body := string(b); strings.Contains(body, "GUARD-DENIED-9b2c") && !strings.Contains(body, "auto.txt") {
+				return true
+			}
+		}
+		return false
+	})
+	if fileExists(filepath.Join(cwd, "FORBIDDEN-child.txt")) {
+		t.Error("the sub-agent's denied command ran")
+	}
+}
+
 func TestIntegration_APluginThatDoesNotLoadRefusesTheCreate(t *testing.T) {
 	v1, _ := integrationRuntimes(t)
 	if v1 == "" {

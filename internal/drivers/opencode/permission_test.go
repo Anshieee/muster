@@ -199,7 +199,8 @@ func TestBypassInSharedModeIsRefused(t *testing.T) {
 
 func TestAnyOtherPermissionModeIsRefused(t *testing.T) {
 	d, _ := newIsolatedDriver(t)
-	for _, mode := range []string{"acceptEdits", "plan", "auto"} {
+	// "auto" is judged on its own (muster #656, automode_test.go).
+	for _, mode := range []string{"acceptEdits", "plan", "dontAsk"} {
 		_, err := d.Create(context.Background(), testReq, "k-other-"+mode, fleet.SessionSpec{
 			Cwd: fleet.AbsolutePath(t.TempDir()), PermissionMode: mode,
 		})

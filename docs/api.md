@@ -23,7 +23,7 @@ open.
 with its own credential and its own list of grants: `read`, `create`, `send`,
 `interrupt`, `close`, `rename`, `discard`, `keys`, `label`, `remote-control`, `model`, `effort`, `relay`,
 `push-list`, `debug`, `record`, `credentials`. (`create` also gates `…/revive`: it starts a process with
-caller-supplied environment, and a bypass-posture session needs `send` as well. A paced relaunch needs
+caller-supplied environment, and a bypass or `auto` session needs `send` as well. A paced relaunch needs
 `close`, `create` and `send` together.)
 Every grant defaults to denied. ⚠️ `record` reads a session's **whole record**, and
 nothing implies it — see `GET …/record` below. ⚠️ `keys` is the one that can **escalate** a session (it delivers
@@ -158,7 +158,7 @@ every configured peer, exactly one hop — peers never recurse.
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
 | `POST` | `…/{id}/effort` | Switch a running session's effort level, to a value the runtime advertises | `effort` | yes |
-| `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` (and `send` for a bypass session) ⚠️ | yes |
+| `POST` | `…/{id}/revive` | Bring a session a restart left `unknown` back, handing over the environment it was created with | `create` (and `send` for a bypass or `auto` session) ⚠️ | yes |
 | `DELETE` | `/v1/machines/{machine}/sessions/{id}` | Destroy the session | `close` | yes |
 | `POST` · `GET` · `DELETE` | `/v1/runtimes/{runtime}/relaunch` · `…/relaunch/{id}` | Close and resume every session of a runtime, a few at a time · read the run · cancel what is not closed yet | `close` + `create` + `send` · `read` · `close` | this machine only |
 | `GET` | `/v1/machine-list` | The owner-signed machine list this machine has in force, byte for byte | `read` | this machine only |
@@ -1499,7 +1499,9 @@ carries `Cache-Control: no-store`.
 unrecognised value is a `400`; one the runtime does not list is refused
 `unsupported`. Only `acceptEdits`, `auto` and `bypass` need `send` — `default`,
 `plan` and `dontAsk` (which denies whatever no rule has already allowed) need
-`create` alone.
+`create` alone. On the `opencode` runtime `auto` (#656) asks nothing and is given
+only to a create whose `agentSpec.plugins` names a plugin the machine's operator
+configured; a create without one is refused `unsupported`.
 
 `201` with the session. Five fields — `trustCwd`, `consents`, `permissionMode`,
 `mcpConfig`, `settings` — additionally require the `send` grant on top of `create`, because

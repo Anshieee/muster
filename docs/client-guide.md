@@ -1113,8 +1113,8 @@ its rules.
 this runtime: a client cannot add a tool server. The operator of a machine can define
 some (`opencode.mcp` in the machine's configuration file,
 [`install.md`](install.md#tool-servers-the-operator-gives-opencode-sessions)) and say
-which sessions get each by agent, marker or permission mode; a `bypass` session gets
-one only where the operator named `bypass` for it. You pass nothing on the create. The
+which sessions get each by agent, marker or permission mode; a `bypass` or `auto` session
+gets one only where the operator named `bypass` for it. You pass nothing on the create. The
 runtime lists such a server's tools like any other, under the posture and the provider
 policy the session already has. A server the machine meant for your session that cannot
 be given to it, or that the runtime does not connect, refuses the create
@@ -1417,7 +1417,10 @@ overwrite.
 
 **`permissionMode`** takes `default`, `acceptEdits`, `plan`, `auto`, `bypass` or `dontAsk`;
 read `createPermissionModes` from `/v1/runtimes` to see which a runtime accepts
-and grey out the rest. `acceptEdits`, `auto` and `bypass` need the `send` grant
+and grey out the rest. On the `opencode` runtime `auto` (#656) asks nothing, as `bypass` does,
+and a guard plugin checks every tool call: send it with an `agentSpec` whose `plugins` names one
+the machine's operator configured, and no `access`. It is refused without one. Show a refusal to
+the person; do not retry it as `bypass`, which would run the session without the guard. `acceptEdits`, `auto` and `bypass` need the `send` grant
 like a consent does: a session in those modes acts with less asking than a plain
 create, which is a larger authority than starting one; `default`, `plan` and `dontAsk` need
 `create` alone. An unrecognised value is refused, not passed through to the

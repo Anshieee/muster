@@ -2229,6 +2229,18 @@ for an ask that has since been resolved (muster #296; a runtime "question" is no
 `unsupported` with the reason); a list of asks that could not be read leaves the status as it was and says so in
 `evidence`, because an unasked question is not the answer "none".
 
+**A driver may offer `auto` as that posture with a guard attached** (muster #656). The local
+opencode driver does: `permissionMode: "auto"` pre-approves every tool exactly as `bypass` does,
+and the session loads the operator's plugins its definition names (`agentSpec.plugins`,
+session-abstraction.md §2.1), which see every tool call and may deny one with a reason. It is listed
+in `createPermissionModes` only while the machine has a plugin configured and the runtime line can
+load one, needs `send` as `bypass` does (a revive too), and is refused `unsupported`, with the
+reason in words and no `reason` field, where no plugin is named or loads, on the 2.x line, and in
+shared mode. It is never started as `bypass`, a relaunch is judged the same way, and
+`state.permissionMode` reads `auto`. The driver cannot tell a guard from any other plugin: which
+ones may be named is the operator's choice. What follows for a `bypass` session in the paragraph
+below follows for an `auto` one.
+
 **A path outside the working directory is decided by the boundary, not asked** (muster #298). A
 `bypass` session inside an enforced sandbox is configured so that a tool naming a path the sandbox
 does not open is denied with an error the model can read, and a path the sandbox does open is

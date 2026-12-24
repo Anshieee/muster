@@ -34,8 +34,9 @@ import (
 // refuses the start rather than start without it:
 //
 //   - a name the operator has not configured;
-//   - a session that is pre-approved (the runtime is then started with --pure,
-//     which keeps the plugin out);
+//   - a bypass session (the runtime is then started with --pure, which keeps
+//     the plugin out). The pre-approved mode that keeps it is `auto` (muster
+//     #656, permission.go), which in turn is refused without one;
 //   - the 2.x line, whose plugin interface is another one;
 //   - a sandbox that allows loopback only (the runtime cannot fetch the package
 //     its plugins are built against);
@@ -193,7 +194,7 @@ func (d *Driver) namedPlugins(def fleet.AgentSpec, spec fleet.SessionSpec, wire 
 	}
 	first := chosen[0].name
 	if spec.PermissionMode == fleet.PermissionModeBypass {
-		return nil, d.pluginRefusal(first, "a pre-approved session is started with --pure, which keeps the plugin out")
+		return nil, d.pluginRefusal(first, "a bypass session is started with --pure, which keeps the plugin out")
 	}
 	if wire == wire2 {
 		return nil, d.pluginRefusal(first, "this machine's runtime is on the 2.x line, which loads no plugin for a definition yet")

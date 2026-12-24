@@ -43,6 +43,20 @@ import (
 // file another session would also read: the environment is built, so the user's
 // config is not in it.
 //
+// # Auto: pre-approval with a guard (muster #656)
+//
+// `permissionMode: "auto"` asks nothing, exactly as bypass does, and writes the
+// same permission block and outside-directory rules. What differs is what stands
+// in for the asking: the session's agent definition names at least one of the
+// operator's plugins (operatorplugins.go), which sees every tool call and may
+// deny it with a reason. So an auto session is started WITHOUT --pure, which
+// would keep that plugin out, and it is otherwise the command line of an ordinary
+// session. It is refused, never started as bypass, where no guard can be attached:
+// no definition naming a plugin, none configured on this machine, the 2.x line,
+// or shared mode. A relaunch is judged the same way again (launch.go). Which
+// plugin is a guard is the operator's choice of what to list: the driver cannot
+// read one, and only checks that each named one loaded.
+//
 // # A path outside the working directory (muster #298)
 //
 // The three families above are not the only thing a bypass session is asked
@@ -417,6 +431,53 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 	return nil
 }
 
+// permissionModeAuto is the create-time spelling of the guarded pre-approved
+// mode (muster #656): the same word state.permissionMode reports for it.
+const permissionModeAuto = string(fleet.PermissionModeAuto)
+
+// preApproved reports whether a session in mode runs its tools without asking:
+// bypass, and auto (muster #656), which is that posture with a guard plugin
+// attached. Everything that follows from "nothing is asked" goes through here;
+// what follows from --pure or from bypass's own word does not.
+func preApproved(mode string) bool {
+	return mode == fleet.PermissionModeBypass || mode == permissionModeAuto
+}
+
+// autoUnavailable is why this machine can attach no guard to a session, so that
+// auto cannot be offered here (muster #656). Empty when it can. Shared mode is
+// judged by the caller, which refuses bypass for the same reason.
+func (d *Driver) autoUnavailable() string {
+	if d.plugins.Len() == 0 {
+		return "this machine's operator has configured no plugin (opencode.plugins), so there is no guard to attach"
+	}
+	if !d.declaresPlugins() {
+		return "this machine's runtime is on the 2.x line, which loads no plugin for a definition yet, so there is no guard to attach"
+	}
+	return ""
+}
+
+// createPermissionModes is what this driver declares a create may ask for. auto
+// is listed only where a guard can be attached (muster #656); whether a given
+// create names one is judged by the create.
+func (d *Driver) createPermissionModes() []string {
+	modes := []string{string(fleet.PermissionModeDefault)}
+	if d.shared == nil && d.autoUnavailable() == "" {
+		modes = append(modes, permissionModeAuto)
+	}
+	return append(modes, fleet.PermissionModeBypass)
+}
+
+// permissionModeRefusal is the refusal of a create's permissionMode. No Reason is
+// set and no other mode is suggested: a client that fell back to bypass would run
+// the session without the guard it asked for.
+func (d *Driver) permissionModeRefusal(mode, why string) error {
+	return &fleet.Error{
+		Kind:    fleet.ErrorUnsupported,
+		Message: "create: permissionMode " + fmt.Sprintf("%q", mode) + " is refused: " + why,
+		Machine: d.machine,
+	}
+}
+
 // checkPermissionMode decides whether a create asking for permissionMode may
 // proceed. Nil when it did not ask, or asked for the ordinary mode (#329: that
 // is what an absent value already is, so nothing changes). A non-nil error is the refusal to return as-is.
@@ -428,21 +489,26 @@ func writeSessionConfig(dir string, bypass bool, plan *sandboxPlan, providers pr
 // earlier in Create, with the capability's own reason, so bypass never reaches a
 // session that asked to be confined and was not.
 func (d *Driver) checkPermissionMode(spec fleet.SessionSpec) error {
-	if spec.PermissionMode == "" || spec.PermissionMode == string(fleet.PermissionModeDefault) {
+	mode := spec.PermissionMode
+	if mode == "" || mode == string(fleet.PermissionModeDefault) {
 		return nil
 	}
-	refuse := func(why string) error {
-		return &fleet.Error{
-			Kind:    fleet.ErrorUnsupported,
-			Message: "create: permissionMode " + fmt.Sprintf("%q", spec.PermissionMode) + " is refused: " + why,
-			Machine: d.machine,
-		}
-	}
-	if spec.PermissionMode != fleet.PermissionModeBypass {
-		return refuse("this driver accepts only \"default\" and \"bypass\"")
+	if !preApproved(mode) {
+		return d.permissionModeRefusal(mode, "this driver accepts only \"default\", \"auto\" and \"bypass\"")
 	}
 	if d.shared != nil {
-		return refuse("shared mode runs one runtime for every session, so a permission posture cannot be given to one of them")
+		return d.permissionModeRefusal(mode, "shared mode runs one runtime for every session, so a permission posture cannot be given to one of them")
+	}
+	if mode != permissionModeAuto {
+		return nil
+	}
+	// muster #656: auto is bypass's posture with a guard. No guard, no auto.
+	if why := d.autoUnavailable(); why != "" {
+		return d.permissionModeRefusal(mode, why)
+	}
+	if spec.AgentSpec == nil || len(spec.AgentSpec.Plugins) == 0 {
+		return d.permissionModeRefusal(mode, "it asks nothing, so it is given only to a session with a guard: "+
+			"send an agentSpec whose plugins name one this machine's operator configured (#656)")
 	}
 	return nil
 }

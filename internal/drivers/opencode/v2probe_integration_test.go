@@ -116,7 +116,8 @@ func v2Sum(t *testing.T, bin string) string {
 // answers is chosen by a marker in the last user message:
 //
 //	TOOL:<name> <arg>   a tool call (the shell tool takes a command; question and
-//	                    the runtime's own `subagent` tool — muster #697 — take JSON)
+//	                    the runtime's own `subagent` tool — muster #697 — take JSON,
+//	                    as does 1.x's `task`)
 //	SLOW                one word every 500 ms for half a minute, so a turn can be aborted
 //	FAILTURN            a 400 the runtime does not retry
 //	anything else       the text "done ok"
@@ -257,7 +258,7 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 		spec := strings.TrimSpace(last[strings.Index(last, "TOOL:")+len("TOOL:"):])
 		name, arg, _ := strings.Cut(spec, " ")
 		var args any = map[string]any{"command": arg, "description": "probe"}
-		if name == "question" || name == "subagent" || name == "write" || name == "read" {
+		if name == "question" || name == "subagent" || name == "task" || name == "write" || name == "read" {
 			// These call a tool whose arguments are JSON (a question's options, a
 			// subagent's agent/description/prompt, the file-writing tool's
 			// path/content, the file-reading tool's path/offset/limit), so the

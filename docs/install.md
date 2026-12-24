@@ -1176,7 +1176,8 @@ authority than starting a session).
   **A `bypass` session is excluded unless `permissionModes` names `"bypass"`**: left
   out, it means `["default"]`. Naming an agent or a marker that happens to run in
   `bypass` is not naming `bypass`. A remote server acts outside any sandbox by
-  nature, so naming `bypass` for one is the operator accepting that.
+  nature, so naming `bypass` for one is the operator accepting that. An `auto` session
+  (#656) counts as `bypass` here: it runs a server's tools without asking too.
 - **It never widens policy.** A definition is checked against a fixed list of keys and
   written into the session's own configuration under `mcp` and nowhere else. It cannot
   carry `permission`, `tools`, `agent` or `provider`, `oauth` or `enabled`; each is
@@ -1262,8 +1263,17 @@ none.
   directory, a writable knowledge home, a sandbox's write paths and a shared package cache. A file the
   session could replace, directly or through a symbolic link on the way, refuses the start.
 - **What refuses.** A `bypass` session (the runtime is started with `--pure`, which keeps the plugin
-  out), the 2.x runtime line, a sandbox with a closed network, and a file that is missing or
-  unreadable.
+  out; `auto`, below, is the pre-approved mode that keeps it), the 2.x runtime line, a sandbox with
+  a closed network, and a file that is missing or unreadable.
+- **`permissionMode: "auto"` is a session that asks nothing and has a guard** (#656). It gets the
+  same permission block as `bypass` and needs the `send` grant as `bypass` does, is started without
+  `--pure`, and must have an `agentSpec.plugins` naming at least one plugin listed here. Without one
+  it is refused; it is never started as `bypass`. A relaunch is held to the same rule. `/v1/runtimes`
+  lists `auto` for this runtime only while this machine has a plugin configured and the runtime line
+  can load one. **The service cannot tell a guard from any other plugin**: every plugin a definition
+  names counts, so what an `auto` session is checked by is what you list here. Without a sandbox,
+  nothing but that plugin stands between an `auto` session and the machine, the operator's plugin
+  files included: keep them unwritable by the service user, or require a sandbox with `createPolicy`.
 - **The package registry must be reachable on a session's first start**: the runtime fetches the
   package plugins are built against into the session's own directory, about 64 MB of disk per session
   that has a plugin. Setting `npm_config_audit=true` for sessions brings back a long wait in that

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -167,10 +168,11 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	if err != nil {
 		return fleet.Session{}, d.asRevive(err)
 	}
-	if rec.PermissionMode == fleet.PermissionModeBypass && !spec.MayBypass {
+	if preApproved(rec.PermissionMode) && !spec.MayBypass {
 		return fleet.Session{}, &fleet.Error{
 			Kind: fleet.ErrorUnauthorized, Machine: d.machine,
-			Message: "revive: this session was created in the permission-bypass posture, which a caller needs the send grant to start",
+			Message: "revive: this session was created pre-approved (permissionMode " + strconv.Quote(rec.PermissionMode) +
+				"), which a caller needs the send grant to start",
 		}
 	}
 	if err := d.checkRelaunchable(rec); err != nil {

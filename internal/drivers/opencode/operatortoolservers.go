@@ -124,7 +124,9 @@ const (
 //
 // PermissionModes is the bypass axis. Empty means `["default"]`: a bypass session
 // (#283) is excluded unless the list names "bypass". Naming an agent or a marker
-// that happens to run in bypass does not name it: the mode is its own word.
+// that happens to run in bypass does not name it: the mode is its own word. An
+// auto session (muster #656) is judged as "bypass": it runs a server's tools
+// without asking too, and a guard plugin is no reason to widen who gets one.
 type ToolServerScope struct {
 	sessionenv.Scope
 	PermissionModes []string
@@ -137,7 +139,7 @@ func (s ToolServerScope) Matches(rt fleet.RuntimeId, spec fleet.SessionSpec) boo
 		return false
 	}
 	mode := toolServerModeDefault
-	if spec.PermissionMode == fleet.PermissionModeBypass {
+	if preApproved(spec.PermissionMode) {
 		mode = toolServerModeBypass
 	}
 	modes := s.PermissionModes
