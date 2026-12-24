@@ -68,3 +68,27 @@ func TestFromLine_ALongSenderKeepsItsOrigin(t *testing.T) {
 		}
 	}
 }
+
+// muster #787: whatever from holds, what Labelable returns has a label line, and
+// a from that already had one is not changed.
+func TestLabelableAlwaysPrints(t *testing.T) {
+	values := []string{"", "  ", "ok", "\u200b", "[]", "x\u0378",
+		strings.Repeat("a", 80), strings.Repeat("a", 80) + "\u0378", "\u0378" + strings.Repeat("a", 80)}
+	for _, agent := range values {
+		for _, session := range values {
+			for _, machine := range values {
+				from := fleet.MessageFrom{Agent: agent, Session: session, Machine: fleet.MachineId(machine), RelayOfHuman: true}
+				got := Labelable(from)
+				if PrintedSender(&got) == "" {
+					t.Errorf("Labelable(%q, %q, %q) = %+v, which prints nothing", agent, session, machine, got)
+				}
+				if PrintedSender(&from) != "" && got != from {
+					t.Errorf("Labelable(%q, %q, %q) changed a printable sender: %+v", agent, session, machine, got)
+				}
+				if !got.RelayOfHuman {
+					t.Errorf("Labelable(%q, %q, %q) lost RelayOfHuman", agent, session, machine)
+				}
+			}
+		}
+	}
+}
