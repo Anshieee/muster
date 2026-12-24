@@ -679,6 +679,9 @@ type Driver struct {
 	// means none, and every method is then a no-op. See accounts.go.
 	accountsCfg *AccountFolderOptions
 	accounts    *accountfolder.Folders
+	// signInInFile says the runtime keeps a configuration folder's sign-in in a
+	// file there, so the file's absence means signed out (muster #792).
+	signInInFile bool
 
 	// sessionEnv is this machine's declared identity for its sessions —
 	// muster issue #94. Nil/empty means unconfigured, the same
@@ -1493,6 +1496,9 @@ type paneRow struct {
 	// started with none of its own, or one whose option could not be set. Every
 	// reader takes the empty value as credentialDefault (rowCredential).
 	credential string
+	// account is the id of the account folder Create started the session on
+	// (accountOption, muster #792), or "" for none or when none was recorded.
+	account string
 	// activity and sig are the pane's last-output second and the fingerprint made
 	// of it (capturereuse.go, #449). Zero and empty unless the listing asked for
 	// them and the multiplexer answered: reuse never applies to a pane without.
@@ -1661,6 +1667,10 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 		// this service keeps, so it is as durable as the session, follows a
 		// rename, and cannot be lost to a read that rewrites the record file.
 		"#{" + credentialOption + "}",
+		// muster #792: the account folder the session was started on
+		// (accountOption), so the account list counts it without asking anything
+		// else.
+		"#{" + accountOption + "}",
 	}
 	// muster #449: the activity fingerprint, asked for only by a driver that will
 	// use it, so every other listing is the one it always was.
@@ -2347,22 +2357,26 @@ func parseRows(out, sep string) ([]paneRow, error) {
 		}
 		f := strings.Split(line, sep)
 		// 9 fields before muster #269 added the launch option, 10 before #490
-		// added the credential; accepted so a listing from a multiplexer wrapper
-		// that predates either still parses. A driver that reuses captures (#449)
-		// asks for six more after them.
+		// added the credential, 11 before #792 added the account; accepted so a
+		// listing from a multiplexer wrapper that predates any of them still
+		// parses. A driver that reuses captures (#449) asks for six more after
+		// them.
 		base := len(f)
-		if base > 11 {
+		if base > 12 {
 			base -= captureReuseFields
 		}
-		if base != 9 && base != 10 && base != 11 {
-			return nil, fmt.Errorf("parseRows: expected 11 fields, got %d in %q", len(f), line)
+		if base < 9 || base > 12 {
+			return nil, fmt.Errorf("parseRows: expected 12 fields, got %d in %q", len(f), line)
 		}
-		launchRC, credential := "", ""
+		launchRC, credential, account := "", "", ""
 		if base >= 10 {
 			launchRC = strings.TrimSpace(f[9])
 		}
 		if base >= 11 {
 			credential = strings.TrimSpace(f[10])
+		}
+		if base >= 12 {
+			account = strings.TrimSpace(f[11])
 		}
 		var activity int64
 		var sig string
@@ -2388,6 +2402,7 @@ func parseRows(out, sep string) ([]paneRow, error) {
 			managed:    f[8] == "1",
 			launchRC:   launchRC,
 			credential: credential,
+			account:    account,
 			activity:   activity,
 			sig:        sig,
 		})
@@ -6327,6 +6342,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if credential := credentialIdentity(spec.Env); credential != credentialDefault {
 		if _, err := d.run(ctx, d.bin, "set-option", "-t", name, credentialOption, credential); err != nil {
 			log.Printf("tmux: create %q: could not record which credential it runs on, its quota will be tracked with the ambient one: %s", name, logtext.Text(err.Error(), logErrorMax))
+		}
+	}
+	// muster #792: name the account folder the session runs on, so the account
+	// list can count it. Best-effort: without it the session is counted by its
+	// credential's name, which finds it unless it was also handed a token.
+	if account != "" {
+		if _, err := d.run(ctx, d.bin, "set-option", "-t", name, accountOption, filepath.Base(account)); err != nil {
+			log.Printf("tmux: create %q: could not record which account folder it runs on: %s", name, logtext.Text(err.Error(), logErrorMax))
 		}
 	}
 	// #185: the process exists now, so the module can be asked to attach —

@@ -400,6 +400,13 @@ func ReadAccount(path string) Account {
 	if err != nil {
 		return Account{}
 	}
+	a, _ := ParseAccount(data)
+	return a
+}
+
+// ParseAccount is ReadAccount for a caller that has read the file itself and
+// has to tell a file that names no account from one that is not JSON.
+func ParseAccount(data []byte) (Account, error) {
 	var doc struct {
 		OAuthAccount *struct {
 			EmailAddress              string `json:"emailAddress"`
@@ -411,8 +418,8 @@ func ReadAccount(path string) Account {
 		} `json:"oauthAccount"`
 		SubscriptionType string `json:"subscriptionType"`
 	}
-	if json.Unmarshal(data, &doc) != nil {
-		return Account{}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return Account{}, err
 	}
 	var a Account
 	var display, userTier, orgTier string
@@ -425,7 +432,7 @@ func ReadAccount(path string) Account {
 	// An account is named by its email: with none there is no account to report,
 	// and a bare top-level plan is not attributed to anyone.
 	if a.Email == "" {
-		return Account{}
+		return Account{}, nil
 	}
 	var base string
 	if doc.OAuthAccount != nil {
@@ -435,7 +442,7 @@ func ReadAccount(path string) Account {
 		base = planName("", doc.SubscriptionType, "")
 	}
 	a.Plan = maxTier(base, userTier, orgTier)
-	return a
+	return a, nil
 }
 
 // planName is the base plan word the engine's metadata names, as the engine

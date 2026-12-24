@@ -134,6 +134,11 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginStatus(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginCode(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription", withAuth(svc, cfg, credentialsGate(svc, handleSignOut(svc))))
+	// The accounts of a runtime (muster #792). The list is a read; naming the
+	// default decides what new sessions bill, so it is behind the credentials
+	// grant. Local to this machine, never relayed.
+	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts", withAuth(svc, cfg, reading(handleAccounts(svc))))
+	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/default", withAuth(svc, cfg, credentialsGate(svc, handleDefaultAccount(svc))))
 	// A read in every sense but the verb: it carries a body and changes nothing,
 	// so it needs only the read grant (grantForVerb, #344).
 	mux.HandleFunc("POST /v1/posture/dry-run", withAuth(svc, cfg, reading(handlePostureDryRun(svc))))

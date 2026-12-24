@@ -124,7 +124,7 @@ func credentialsGate(svc *Service, next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !p.Allows(GrantCredentials) {
-			logCredentials(p, svc.Self(), r, 0)
+			logCredentials(p, svc.Self(), r, 0, "")
 			writeError(w, &fleet.Error{
 				Kind: fleet.ErrorUnauthorized, Machine: svc.Self(),
 				Message: "principal " + p.Name + " does not hold the credentials grant (§6). " +
@@ -136,7 +136,7 @@ func credentialsGate(svc *Service, next http.HandlerFunc) http.HandlerFunc {
 		}
 		aw := &auditWriter{ResponseWriter: w}
 		next(aw, r)
-		logCredentials(p, svc.Self(), r, aw.status)
+		logCredentials(p, svc.Self(), r, aw.status, aw.account)
 	}
 }
 
@@ -174,7 +174,9 @@ func credentialKind(r *http.Request) fleet.CredentialKind {
 // logCredentials writes the audit line of a credentials request: who, which verb,
 // where, which provider and kind, what it did and how it ended — never a value, a
 // code or a sign-in attempt's id. status 0 is a refusal for want of the grant.
-func logCredentials(p Principal, target fleet.MachineId, r *http.Request, status int) {
+// The line of an accounts request (muster #792) names the account by account, its
+// digest, in place of a provider and kind, and "-" where none was reached.
+func logCredentials(p Principal, target fleet.MachineId, r *http.Request, status int, account string) {
 	outcome := "DENIED"
 	if status != 0 {
 		outcome = outcomeOf(status)
@@ -184,10 +186,17 @@ func logCredentials(p Principal, target fleet.MachineId, r *http.Request, status
 			outcome = "not-found"
 		}
 	}
+	what := " provider=" + clipID(r.PathValue("provider")) + " kind=" + string(credentialKind(r)) +
+		" action=" + credentialAction(r)
+	if isAccountsPath(r.URL.Path) {
+		if account == "" {
+			account = "-"
+		}
+		what = " account=" + account + " action=default-account"
+	}
 	line := "audit: actor=" + strconv.Quote(auditActor(actorOf(p, r))) + " verb=" + string(GrantCredentials) +
 		" route=" + routeOf(r) + " target=" + string(target) + "/" + clipID(r.PathValue("runtime")) +
-		" provider=" + clipID(r.PathValue("provider")) + " kind=" + string(credentialKind(r)) +
-		" action=" + credentialAction(r) + " outcome=" + outcome
+		what + " outcome=" + outcome
 	if status != 0 {
 		line += " status=" + strconv.Itoa(status)
 	}

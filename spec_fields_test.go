@@ -69,6 +69,9 @@ var specDocPaths = []string{
 // docs/spec". Add a type here when you give it one; the zero value is
 // enough, reflection only looks at field names and json tags.
 var specFieldTypes = map[string]any{
+	"RuntimeAccount":     RuntimeAccount{},
+	"RuntimeAccounts":    RuntimeAccounts{},
+	"AccountDefault":     AccountDefault{},
 	"SessionSpec":        SessionSpec{},
 	"SessionRef":         SessionRef{},
 	"SessionState":       SessionState{},

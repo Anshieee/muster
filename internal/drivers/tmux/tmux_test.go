@@ -447,6 +447,9 @@ type fakeSession struct {
 	// credential the session was started with, "" when none was recorded.
 	// Emitted as the listing's eleventh field.
 	credential string
+	// account models accountOption (muster #792): the account folder the session
+	// was started on, "" when none was recorded. Emitted as the twelfth field.
+	account string
 	// activity is #{window_activity} (muster #449): the epoch second of the pane's
 	// last output. Zero models a multiplexer that does not report it, and leaves the
 	// fingerprint fields empty. cursorX, cursorY and history stand for the rest of
@@ -591,7 +594,7 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			}
 			fields := []string{
 				s.name, s.paneID, s.cwd, itoa(s.pid), itoa64(s.created), dead,
-				itoa(s.deadStatus), s.title, managed, s.launchRC, s.credential,
+				itoa(s.deadStatus), s.title, managed, s.launchRC, s.credential, s.account,
 			}
 			// The fingerprint comes only when the listing asked for it, as the
 			// real multiplexer answers a format it was given (#449).

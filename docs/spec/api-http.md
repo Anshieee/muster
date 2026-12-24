@@ -1193,6 +1193,74 @@ or refused by the driver — is
 It names what was done and to which provider and kind, and never a value, a code or an
 attempt id.
 
+#### The accounts of a runtime
+
+A machine can hold more than one account of one person for a runtime (muster #792). Two
+routes list them and name the default one. The shape is the same for every runtime and names
+nothing of any one.
+
+| Method | Path | Grant | Does |
+|---|---|---|---|
+| `GET` | `/v1/runtimes/{runtime}/accounts` | `read` | The accounts this machine holds for the runtime |
+| `PUT` | `/v1/runtimes/{runtime}/accounts/default` | `credentials` | Name the default account |
+
+```
+RuntimeAccounts {
+  machine  : string
+  runtime  : string
+  accounts : RuntimeAccount[]     // empty when the runtime has no sign-in
+}
+
+RuntimeAccount {
+  id        : string              // stable on this machine; opaque
+  provider  : string              // the runtime's own id for the provider
+  account?  : RuntimeCredentialAccount   // the address and plan as the runtime reports them
+  state     : "ok" | "limited" | "sign-in-required" | "unknown"   // open on read
+  resetsAt? : timestamp           // when a limited account's limit lifts, when the runtime said
+  reason?   : string              // one sentence for a person; present unless state is "ok"
+  default   : bool                // the default account for new sessions
+  sessions? : number              // live sessions this service started on it; absent when unknown
+}
+
+AccountDefault {
+  id : string                     // the request body of the PUT, and its answer
+}
+```
+
+- **An address appears only here** and on the credentials view (#632): in no log line and in no
+  event. This is why the list is an authenticated read and a session's own credential does not
+  reach it.
+- **`state`.** `limited` is the credential's usage-limit block (`QuotaBlock`, §3.6 of the
+  abstraction); a `resetsAt` in the past means the service has not yet seen the account serve
+  again. `sign-in-required` is a sign-in the service finds missing, or one the provider was seen
+  to refuse. `unknown` is a sign-in the service could not read: it is not `ok` and not signed
+  out. A client treats a state it does not know as not usable. The list is read from what the
+  service already holds: it runs no program of the runtime and asks no provider, so a sign-in
+  revoked elsewhere reads `ok` until a session is refused on it.
+- **`sessions`** counts the live sessions this service started on the account. A session handed
+  a token and nothing else is bound to the token and counts on none. A session this service did
+  not start is never guessed at. **Absent is not zero.** When the sessions cannot be listed the
+  whole request fails (`unreachable`); it never answers with counts of zero.
+- **Exactly one account is the default** where the runtime keeps a list: the machine's own
+  sign-in until another is named, and again when the named one is no longer held. Naming the
+  default writes one record and touches no running session. **A create does not read it yet**:
+  starting a session on a named or default account, and keeping it there, is muster #795. Until
+  then a create starts where it did before.
+- **A runtime with one sign-in** lists it, built from its `credentials` rows: the subscription
+  sign-in only (a key is not an account), `default` when it is the only one, no `sessions`.
+  Naming its default answers `501 unsupported`. A runtime that reports no `credentials` at all
+  answers `501 unsupported` to the list too: saying nothing is not "none held".
+- **The terminal runtime** lists the machine's own sign-in first, then one account per account
+  folder. A folder nobody has signed in to is listed `sign-in-required`, without an address.
+- **Local only**, like the credentials routes. A request whose `machine` query names another
+  machine is refused `501 unsupported`, and nothing is relayed to a peer.
+- **The audit line** of the `PUT`:
+  `audit: actor=… verb=credentials route=… target=<machine>/<runtime> account=<digest> action=default-account outcome=…`.
+  `account` is the account's opaque credential digest (`-` when none was reached), never its
+  address.
+
+The `credentials` rows of `GET /v1/runtimes` are unchanged.
+
 ### 3.1.4 The metrics endpoint
 
 The service times every route it serves and its own internal loops, per caller,
@@ -5040,8 +5108,9 @@ the only one, which is why the list has no `since=`.
   `…/runtimes/{runtime}/credentials/…`, §3.1.3). A holder can link an API key (which
   travels in a request body, so reach the service only over a channel you trust: loopback
   or a TLS-terminating front, as for every bearer token), start or read a subscription
-  sign-in attempt, and remove either — and so decides which provider account this
-  machine's sessions bill. It changes no session and never returns a credential. Its own
+  sign-in attempt, and remove either — and name the default account
+  (`PUT …/runtimes/{runtime}/accounts/default`, muster #792) — and so decides which provider
+  account this machine's sessions bill. It changes no session and never returns a credential. Its own
   grant, not a rider on `create` or `keys`: who may change this machine's engine
   credentials is a local decision, the same shape as `push-list` and `debug`. Denied by
   default like every grant, not implied by anything — not `read`, `send` or `relay`, not
