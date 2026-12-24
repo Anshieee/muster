@@ -1053,6 +1053,17 @@ func validateConfigExtras(cfg *fileConfig, getenv func(string) string) error {
 	if cfg.InputAuditRetentionDays < 0 {
 		return fmt.Errorf("inputAuditRetentionDays must be positive, got %d", cfg.InputAuditRetentionDays)
 	}
+	// The resume text (muster #623) is sent like any input, so it has to fit the
+	// same limit; and a resume that cannot remember whom it sent to could send
+	// twice after a restart.
+	mode, text := cfg.quotaResume()
+	if limit := service.EffectiveMaxInputBytes(cfg.MaxInputBytes); len(text) > limit {
+		return fmt.Errorf("quota.resumeText is %d bytes, over the input limit of %d", len(text), limit)
+	}
+	if mode == fleet.QuotaResumeOn && getenv("FLEET_STATE_DIR") == "" {
+		return errors.New("quota.resumeAfterReset is on but FLEET_STATE_DIR is unset: " +
+			"the resume keeps whom it has sent to in this machine's state directory")
+	}
 	// Per-session credentials (muster #637) are kept in this machine's state
 	// directory, owner-only, because a token file is how the session reads its
 	// own credential. A machine that switches the feature on with nowhere to
