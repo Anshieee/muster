@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A state document that cannot be saved now says so** (muster #776): a failed
+  save of the session labels or the session history was discarded, and the next
+  restart lost what had not been written. The service now logs it, once when the
+  saves start failing and once when they succeed again, and `GET /v1/health`
+  names each document that is behind, and since when, under `stateBehind`. The
+  request that caused the save still succeeds. **What to do:** have a monitor
+  that polls health treat `stateBehind` as a fault.
+
 - **A send is no longer delivered unlabelled when `from.session` does not
   print** (muster #787): a session holding a code point this build's Unicode
   tables do not assign left a sender that is not a human relay with no

@@ -4,9 +4,11 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/state"
 )
 
@@ -66,9 +68,63 @@ type labelKey struct {
 }
 
 type labelStore struct {
-	mu   sync.Mutex
-	recs map[labelKey]*labelRecord
-	st   *state.Store
+	mu    sync.Mutex
+	recs  map[labelKey]*labelRecord
+	st    *state.Store
+	saved saveStanding
+}
+
+// saveStanding is whether one store's document is behind what the service holds
+// (muster #776): what a save could not write is in force for this process and
+// gone at the next start. The labels and the session history each have one.
+//
+// The store's mutex orders the writes. A reader takes only the atomic, so
+// GET /v1/health never waits behind a write that hangs.
+type saveStanding struct {
+	// since is when the current run of failed saves began; nil while the last
+	// save succeeded.
+	since atomic.Pointer[time.Time]
+}
+
+// note records how one save of doc ended. It logs only when the outcome changes,
+// so a disk that stays full says so once and not on every save.
+func (s *saveStanding) note(doc string, at time.Time, err error) {
+	since := s.since.Load()
+	switch {
+	case err != nil && since == nil:
+		s.since.Store(&at)
+		log.Printf("state: saving the %s document failed, so a restart now would lose what it lacks; GET /v1/health reports it until a save succeeds: %s (#776)",
+			doc, logtext.Text(err.Error(), auditErrorMax))
+	case err == nil && since != nil:
+		s.since.Store(nil)
+		log.Printf("state: the %s document is saved again; it had been behind since %s (#776)",
+			doc, since.Format(time.RFC3339))
+	}
+}
+
+// behindHealth is one document's entry under `stateBehind` on GET /v1/health.
+type behindHealth struct {
+	Since string `json:"since"`
+}
+
+// stateBehind names the state documents whose last save failed, and since when
+// (muster #776). Nil when none is behind, so health omits the key.
+func (s *Service) stateBehind() map[string]behindHealth {
+	var out map[string]behindHealth
+	for doc, saved := range map[string]*saveStanding{
+		historyStateName: &s.history.saved,
+		labelStateName:   &s.labels.saved,
+	} {
+		since := saved.since.Load()
+		if since == nil {
+			continue
+		}
+		if out == nil {
+			out = map[string]behindHealth{}
+		}
+		out[doc] = behindHealth{Since: since.Format(time.RFC3339Nano)}
+	}
+	return out
 }
 
 func newLabelStore() *labelStore {
@@ -99,7 +155,7 @@ func (ls *labelStore) load(st *state.Store) error {
 // saveLocked writes the whole document. Callers hold ls.mu. A failed write is
 // deliberately not fatal to the request that caused it: the labels are in
 // force for this process either way, and the next successful write carries
-// them.
+// them. Until then saved says the document is behind (#776).
 func (ls *labelStore) saveLocked() {
 	if ls.st == nil {
 		return
@@ -114,7 +170,7 @@ func (ls *labelStore) saveLocked() {
 		}
 		return recs[i].ID < recs[j].ID
 	})
-	_ = ls.st.Save(labelStateName, recs)
+	ls.saved.note(labelStateName, time.Now(), ls.st.Save(labelStateName, recs))
 }
 
 // findLocked returns the record for a live session, or nil. An empty runtime

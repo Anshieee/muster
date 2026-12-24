@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -751,5 +753,122 @@ func TestLabels_RapidRestartsKeepEveryLabel(t *testing.T) {
 	srv.Close()
 	if err := lock.Release(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// blockDocument puts a directory with a file in it where a state document goes,
+// so that every save of that document fails at its rename. The returned func
+// takes it away again.
+func blockDocument(t *testing.T, dir, doc string) (unblock func()) {
+	t.Helper()
+	path := filepath.Join(dir, doc+".json")
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(path, "blocked"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// durableServer is a label server whose service keeps its state in dir.
+func durableServer(t *testing.T) (dir string, svc *Service, srv *httptest.Server) {
+	t.Helper()
+	dir = t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = NewWithState("test-machine", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, svc, labelServer(t, svc, newLabelDriver(), tokenCfg())
+}
+
+// stateBehindSince reads `stateBehind` off GET /v1/health: document name to the
+// instant it has been behind since. Nil when the key is absent.
+func stateBehindSince(t *testing.T, srv *httptest.Server) map[string]time.Time {
+	t.Helper()
+	raw, ok := healthRaw(t, srv)["stateBehind"]
+	if !ok {
+		return nil
+	}
+	var got map[string]struct {
+		Since time.Time `json:"since"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("stateBehind = %s: %v", raw, err)
+	}
+	out := map[string]time.Time{}
+	for doc, e := range got {
+		out[doc] = e.Since
+	}
+	return out
+}
+
+// muster #776: a labels save that fails is logged once however often it goes on
+// failing, health names the document and since when, and both end with the next
+// save that succeeds. The write that could not be saved is still answered.
+func TestLabels_AFailedSaveIsLoggedOnceAndShownOnHealth(t *testing.T) {
+	dir, _, srv := durableServer(t)
+	logs := captureLog(t)
+	code, raw := create(t, srv, testToken, map[string]string{"job": "a"})
+	if code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, raw)
+	}
+	id := decodeSession(t, raw).ID
+	write := func(v string) {
+		t.Helper()
+		if code, raw := postLabels(t, srv, testToken, id, "", map[string]any{"job": v}); code != http.StatusOK {
+			t.Fatalf("label write = %d %s", code, raw)
+		}
+	}
+	const failed, again = "saving the labels document failed", "the labels document is saved again"
+	if got := stateBehindSince(t, srv); got != nil {
+		t.Fatalf("stateBehind = %v before any save failed, want the key absent", got)
+	}
+
+	unblock := blockDocument(t, dir, "labels")
+	before := time.Now()
+	write("b")
+	after := time.Now()
+	got := stateBehindSince(t, srv)
+	since := got["labels"]
+	if len(got) != 1 || since.Before(before) || since.After(after) {
+		t.Fatalf("stateBehind = %v, want only labels, since a time between %s and %s", got, before, after)
+	}
+	write("c")
+	write("d")
+	if got := stateBehindSince(t, srv)["labels"]; !got.Equal(since) {
+		t.Errorf("since moved from %s to %s while the saves kept failing", since, got)
+	}
+	if n := strings.Count(logs.String(), failed); n != 1 {
+		t.Errorf("three failed saves logged %d time(s), want 1:\n%s", n, logs)
+	}
+
+	unblock()
+	write("e")
+	if got := stateBehindSince(t, srv); got != nil {
+		t.Errorf("stateBehind = %v after a save succeeded, want the key absent", got)
+	}
+	write("f")
+	if n := strings.Count(logs.String(), again); n != 1 {
+		t.Errorf("the recovery logged %d time(s), want 1:\n%s", n, logs)
+	}
+
+	// The next run of failures is a new one, and is logged.
+	blockDocument(t, dir, "labels")
+	write("g")
+	if got := stateBehindSince(t, srv)["labels"]; !got.After(since) {
+		t.Errorf("since = %s for a second run of failures, want later than %s", got, since)
+	}
+	if n := strings.Count(logs.String(), failed); n != 2 {
+		t.Errorf("two runs of failures logged %d time(s), want 2:\n%s", n, logs)
 	}
 }
