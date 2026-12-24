@@ -115,6 +115,10 @@ type apiErrorFact struct {
 	// when this driver happened to read the file. For a clean turn read by
 	// latestServedEntry it is that turn's timestamp, zero when it has none.
 	at time.Time
+	// loginChangedAt is when the runtime recorded that the login changed, if it
+	// did so after the entry above (#623). Zero otherwise. It is set whatever
+	// the verdict is.
+	loginChangedAt time.Time
 }
 
 // reasonSentence is fact.text cut to one sentence for display — the record
@@ -140,7 +144,12 @@ type apiErrorRecordEntry struct {
 	IsAPIErrorMessage bool   `json:"isApiErrorMessage"`
 	Error             string `json:"error"`
 	Timestamp         string `json:"timestamp"`
-	Message           struct {
+	// Subtype and Content are read on a `system` line only, for the runtime's
+	// login-changed line (#623). Raw, so another line's shape cannot fail the
+	// decode of this one.
+	Subtype string          `json:"subtype"`
+	Content json.RawMessage `json:"content"`
+	Message struct {
 		// Model is who wrote the entry: a model's name for an answer the
 		// account served, syntheticModel for text the runtime composed itself.
 		Model   string `json:"model"`
@@ -155,6 +164,35 @@ type apiErrorRecordEntry struct {
 // response requested". Nothing served by the account wrote it, so it is no
 // evidence that the account answered anything.
 const syntheticModel = "<synthetic>"
+
+// The runtime's own line when the login it was started with is replaced while it
+// waits out a limit (#623): "Automatic continue stopped · your login changed or
+// ended · send a prompt to continue", a `system` entry of subtype
+// "informational". Both halves are matched and the separator between them is
+// not. Only this entry counts: an agent or a person quoting the sentence is in
+// some other kind of line.
+const (
+	loginChangedPrefix = "Automatic continue stopped"
+	loginChangedReason = "your login changed"
+)
+
+// loginChangedLine reports when e is the runtime's login-changed line, and when
+// it was written.
+func loginChangedLine(e *apiErrorRecordEntry) (time.Time, bool) {
+	if e.Type != "system" || e.Subtype != "informational" {
+		return time.Time{}, false
+	}
+	var words string
+	if json.Unmarshal(e.Content, &words) != nil ||
+		!strings.HasPrefix(words, loginChangedPrefix) || !strings.Contains(words, loginChangedReason) {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, e.Timestamp)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return at, true
+}
 
 // latestAPIError reads the tail of one runtime record and reports what its
 // most recent assistant-role entry says.
@@ -242,6 +280,7 @@ func latestAssistantEntry(path string, answersOnly bool) (apiErrorFact, recordVe
 	}
 
 	inspected := 0
+	var loginChangedAt time.Time // the newest login-changed line passed on the way back
 	for i := len(lines) - 1; i >= 0 && inspected < recordTailCandidates; i-- {
 		inspected++
 		var entry apiErrorRecordEntry
@@ -251,6 +290,9 @@ func latestAssistantEntry(path string, answersOnly bool) (apiErrorFact, recordVe
 			// the same allowance for the same reason: the runtime appends,
 			// and a reader may arrive mid-write).
 			continue
+		}
+		if at, ok := loginChangedLine(&entry); ok && loginChangedAt.IsZero() {
+			loginChangedAt = at
 		}
 		if entry.Type != "assistant" {
 			continue
@@ -265,25 +307,26 @@ func latestAssistantEntry(path string, answersOnly bool) (apiErrorFact, recordVe
 		// against on the screen side.
 		if !entry.IsAPIErrorMessage {
 			at, _ := time.Parse(time.RFC3339Nano, entry.Timestamp)
-			return apiErrorFact{at: at}, recordCleanTurn
+			return apiErrorFact{at: at, loginChangedAt: loginChangedAt}, recordCleanTurn
 		}
 		ts, err := time.Parse(time.RFC3339Nano, entry.Timestamp)
 		if err != nil {
 			// The record found the right line but not a fact we can act
 			// on: honestly unresolvable rather than a guessed time.
-			return apiErrorFact{}, recordUnavailable
+			return apiErrorFact{loginChangedAt: loginChangedAt}, recordUnavailable
 		}
 		var text string
 		if len(entry.Message.Content) > 0 {
 			text = entry.Message.Content[0].Text
 		}
 		return apiErrorFact{
-			category: entry.Error,
-			text:     text,
-			at:       ts,
+			category:       entry.Error,
+			text:           text,
+			at:             ts,
+			loginChangedAt: loginChangedAt,
 		}, recordAPIError
 	}
-	return apiErrorFact{}, recordUnavailable
+	return apiErrorFact{loginChangedAt: loginChangedAt}, recordUnavailable
 }
 
 // resetHint extracts the runtime's own reset time out of this fact's text,
@@ -758,6 +801,7 @@ func (d *Driver) quotaEvidence(credential string, sessions []fleet.Session) quot
 			// trusted either: an un-openable record proves nothing.
 			continue
 		}
+		d.noteLoginChanged(credential, f.loginChangedAt)
 		switch {
 		case v == recordAPIError && f.category == "rate_limit":
 			seeRefusal(f)
@@ -868,6 +912,19 @@ func (d *Driver) servedAt(credential string) time.Time {
 		return a.served
 	}
 	return time.Time{}
+}
+
+// noteLoginChanged remembers the newest login change a session's record shows on
+// this credential (#623).
+func (d *Driver) noteLoginChanged(credential string, at time.Time) {
+	if at.IsZero() {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if a := d.accountLocked(credential); at.After(a.loginChanged) {
+		a.loginChanged = at
+	}
 }
 
 // noteRefused remembers the newest refusal a RECORD dated on this credential,

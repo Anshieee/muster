@@ -7802,6 +7802,10 @@ type quotaAccount struct {
 	// refusedText is the record's own text for the refusal at refused, kept so
 	// a later listing without that session still reports its reset words.
 	refusedText string
+	// loginChanged is the newest time any session on this credential had the
+	// runtime record that the login changed (#623). A block dated before it
+	// reports LoginChanged. Memory only: the line stays in the record.
+	loginChanged time.Time
 	// generation is the credential store's modification time when a refused
 	// block began (muster #614), zero when the store could not be read then or is
 	// not configured. A refused block needs a changed store AND a served turn to
@@ -7894,6 +7898,12 @@ func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint 
 			resetHint = h
 		}
 		a.block = &fleet.QuotaBlock{Credential: credential, Since: ev.refusal, ResetHint: resetHint}
+		if ev.fact.at.Equal(ev.refusal) {
+			// The reset time comes from the same words as the hint, and is
+			// absent when they carry none (#623): a time left over from an older
+			// refusal would read as due at once.
+			a.block.ResetsAt = resetsAtOf(ev.fact.text, ev.fact.at)
+		}
 		a.sinceObserved = true
 		a.raisedBy = quotaRaiser{}
 		d.saveQuotaLocked()
@@ -7918,7 +7928,15 @@ func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint 
 			a.raisedBy = quotaRaiser{}
 		}
 		a.block.Since = ev.refusal
+		a.block.ResetsAt = nil // it belonged to the refusal this one replaces (#623)
 		a.sinceObserved = false
+		d.saveQuotaLocked()
+	case recordRefusal && ev.refusalObserved && a.block != nil && a.sinceObserved &&
+		a.block.ResetsAt == nil && ev.fact.at.Equal(a.block.Since) &&
+		resetsAtOf(ev.fact.text, ev.fact.at) != nil:
+		// The same refusal read again, on a block that carries no time: one an
+		// older build saved, which did not read it (#623).
+		a.block.ResetsAt = resetsAtOf(ev.fact.text, ev.fact.at)
 		d.saveQuotaLocked()
 	case a.block != nil && ev.sawLimit && hint != "" && a.block.ResetHint == "":
 		// A later notice may carry a reset time the first one did not.
@@ -8024,8 +8042,39 @@ func (d *Driver) quotaBlockFor(credential string) (*fleet.QuotaBlock, bool) {
 	if a == nil || a.block == nil {
 		return nil, false
 	}
-	q := *a.block
+	q := a.wireBlock(d.now())
 	return &q, a.sinceObserved
+}
+
+// quotaResetGrace is how long past the reported reset time a block waits before
+// it reads reset_due (#623). The runtime prints whole minutes, and its clock and
+// the account's need not agree to the second.
+const quotaResetGrace = 2 * time.Minute
+
+// wireBlock is the account's block as it is reported now: the stored facts, plus
+// the two that are worked out on each read and never stored (#623). The caller
+// holds d.mu and has checked there is a block.
+func (a *quotaAccount) wireBlock(now time.Time) fleet.QuotaBlock {
+	q := *a.block
+	if q.ResetsAt != nil {
+		at := *q.ResetsAt
+		q.ResetsAt = &at
+		if !now.Before(at.Add(quotaResetGrace)) {
+			q.State = fleet.QuotaResetDue
+		}
+	}
+	q.LoginChanged = a.loginChanged.After(q.Since)
+	return q
+}
+
+// resetsAtOf is the reset time a refusal's words carry, nil when they carry none
+// this service can place. ref is when the record says the refusal was written.
+func resetsAtOf(text string, ref time.Time) *time.Time {
+	at, ok := resetTimeIn(text, ref, time.Local)
+	if !ok {
+		return nil
+	}
+	return &at
 }
 
 // blockInForce reports whether credential currently has a remembered block of
@@ -8060,10 +8109,11 @@ func noticeOnScreen(st fleet.SessionState) bool {
 func (d *Driver) quotaBlocks() []fleet.QuotaBlock {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	now := d.now()
 	var out []fleet.QuotaBlock
 	for _, a := range d.quotas {
 		if a.block != nil {
-			out = append(out, *a.block)
+			out = append(out, a.wireBlock(now))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Credential < out[j].Credential })
@@ -8145,6 +8195,9 @@ type quotaPersistedBlock struct {
 	Since         time.Time `json:"since"`
 	ResetHint     string    `json:"resetHint,omitempty"`
 	SinceObserved bool      `json:"sinceObserved,omitempty"`
+	// ResetsAt is the reset time the refusal's words carried (#623). A file
+	// without it gets it back when the same refusal is read again.
+	ResetsAt time.Time `json:"resetsAt,omitzero"`
 	// Cause and Generation are a refused credential's (muster #614). A file
 	// without them is a usage limit, as every block before them was.
 	Cause      fleet.QuotaCause `json:"cause,omitempty"`
@@ -8156,9 +8209,12 @@ type quotaPersistedBlock struct {
 	RaisedByCreated time.Time `json:"raisedByCreated,omitzero"`
 }
 
-func (d *Driver) saveQuotaLocked() {
+// saveQuotaLocked writes the quota facts. The error matters only to a caller
+// that must not act until they are on disk (ClaimResume); every other caller
+// keeps what it has in memory and writes again at the next change.
+func (d *Driver) saveQuotaLocked() error {
 	if d.store == nil {
-		return
+		return nil
 	}
 	var p quotaPersisted
 	for credential, a := range d.quotas {
@@ -8168,8 +8224,13 @@ func (d *Driver) saveQuotaLocked() {
 		if p.Credentials == nil {
 			p.Credentials = map[string]quotaPersistedBlock{}
 		}
+		var resetsAt time.Time
+		if a.block.ResetsAt != nil {
+			resetsAt = *a.block.ResetsAt
+		}
 		p.Credentials[credential] = quotaPersistedBlock{
-			Since: a.block.Since, ResetHint: a.block.ResetHint, SinceObserved: a.sinceObserved,
+			ResetsAt: resetsAt,
+			Since:    a.block.Since, ResetHint: a.block.ResetHint, SinceObserved: a.sinceObserved,
 			Cause: a.block.Cause, Generation: a.generation,
 			RaisedBy: a.raisedBy.id, RaisedByCreated: a.raisedBy.created,
 		}
@@ -8184,9 +8245,10 @@ func (d *Driver) saveQuotaLocked() {
 		p.CutOffs[id] = quotaPersistedCutOff{
 			Credential: c.credential, Created: c.created,
 			Refusal: c.refusal, EndedAt: c.endedAt, ResetHint: c.hint,
+			ResetsAt: c.resetsAt, Claimed: c.claimed,
 		}
 	}
-	_ = d.store.Save("quota", p)
+	return d.store.Save("quota", p)
 }
 
 func (d *Driver) loadQuota() {
@@ -8208,6 +8270,10 @@ func (d *Driver) loadQuota() {
 		}
 		a := d.accountLocked(credential)
 		a.block = &fleet.QuotaBlock{Credential: credential, Since: b.Since, ResetHint: b.ResetHint, Cause: b.Cause}
+		if !b.ResetsAt.IsZero() {
+			at := b.ResetsAt
+			a.block.ResetsAt = &at
+		}
 		a.sinceObserved = b.SinceObserved
 		a.generation = b.Generation
 		a.raisedBy = quotaRaiser{id: b.RaisedBy, created: b.RaisedByCreated}
@@ -8221,7 +8287,7 @@ func (d *Driver) loadQuota() {
 			d.cutOffs[id] = &quotaCutOff{
 				credential: c.Credential, created: c.Created,
 				refusal: c.Refusal, hint: c.ResetHint, observed: true,
-				endedAt: c.EndedAt,
+				endedAt: c.EndedAt, resetsAt: c.ResetsAt, claimed: c.Claimed,
 			}
 		}
 		d.mu.Unlock()

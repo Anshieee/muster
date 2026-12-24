@@ -59,6 +59,13 @@ type quotaCutOff struct {
 	// refusal cannot re-create a cut-off a send already answered; live() is
 	// what decides whether it still counts.
 	endedAt time.Time
+	// resetsAt is when this refusal's own words say the limit lifts, zero when
+	// they carry no time (#623).
+	resetsAt time.Time
+	// claimed is the refusal a resume has already been spent on (#623): a
+	// session is resumed at most once for one refusal. Written only by
+	// ClaimResume and ReleaseResume.
+	claimed time.Time
 }
 
 // live reports whether a cut-off still counts: the refusal must be newer than
@@ -96,6 +103,15 @@ func (d *Driver) setCutOff(id string, c *quotaCutOff) {
 		d.cutOffs = map[string]*quotaCutOff{}
 	}
 	cp := *c
+	if cur := d.cutOffs[id]; cur != nil && cur.created.Equal(cp.created) {
+		// c was worked out from an entry read before this lock was taken, and a
+		// claim or a send may have landed since (#623). The claim on disk is the
+		// one that counts, and a send never moves backwards.
+		cp.claimed = cur.claimed
+		if cur.endedAt.After(cp.endedAt) {
+			cp.endedAt = cur.endedAt
+		}
+	}
 	d.cutOffs[id] = &cp
 	d.saveQuotaLocked()
 }
@@ -214,6 +230,8 @@ type cutOffRecord struct {
 	// hint is the runtime's own reset words off that refusal, when it carried
 	// any.
 	hint string
+	// resetsAt is the time those words name, zero when they name none (#623).
+	resetsAt time.Time
 }
 
 // readCutOffRecord reads one session's record the way the cut-off rule needs
@@ -230,6 +248,9 @@ func (d *Driver) readCutOffRecord(path string) cutOffRecord {
 		rec.refused = true
 		rec.at = f.at
 		rec.hint = f.resetHintText()
+		if at := resetsAtOf(f.text, f.at); at != nil {
+			rec.resetsAt = *at
+		}
 	}
 	return rec
 }
@@ -256,10 +277,10 @@ func cutOffNext(prev *quotaCutOff, credential string, created time.Time, st flee
 			}
 			next := &quotaCutOff{
 				credential: credential, created: created,
-				refusal: rec.at, hint: rec.hint, observed: true,
+				refusal: rec.at, hint: rec.hint, resetsAt: rec.resetsAt, observed: true,
 			}
 			if prev != nil {
-				next.endedAt = prev.endedAt
+				next.endedAt, next.claimed = prev.endedAt, prev.claimed
 				switch {
 				case !prev.observed:
 					// The previous entry was the screen's first sighting, only
@@ -273,6 +294,7 @@ func cutOffNext(prev *quotaCutOff, credential string, created time.Time, st flee
 					}
 				case prev.refusal.After(next.refusal):
 					next.refusal, next.hint, next.observed = prev.refusal, prev.hint, prev.observed
+					next.resetsAt = prev.resetsAt
 				default:
 					if next.hint == "" {
 						next.hint = prev.hint
@@ -308,7 +330,7 @@ func cutOffNext(prev *quotaCutOff, credential string, created time.Time, st flee
 		next.hint = q.ResetHint
 	}
 	if prev != nil {
-		next.endedAt = prev.endedAt
+		next.endedAt, next.claimed = prev.endedAt, prev.claimed
 		if prev.refusal.After(next.refusal) {
 			next.refusal, next.hint = prev.refusal, prev.hint
 		}
@@ -328,7 +350,9 @@ func sameCutOff(a, b *quotaCutOff) bool {
 		a.refusal.Equal(b.refusal) &&
 		a.hint == b.hint &&
 		a.observed == b.observed &&
-		a.endedAt.Equal(b.endedAt)
+		a.endedAt.Equal(b.endedAt) &&
+		a.resetsAt.Equal(b.resetsAt) &&
+		a.claimed.Equal(b.claimed)
 }
 
 // settleCutOffs settles every session on one credential's own cut-off from
@@ -569,4 +593,8 @@ type quotaPersistedCutOff struct {
 	Refusal   time.Time `json:"refusal"`
 	EndedAt   time.Time `json:"endedAt,omitzero"`
 	ResetHint string    `json:"resetHint,omitempty"`
+	// ResetsAt and Claimed are a resume's (#623). Claimed must survive a
+	// restart: it is what stops a second send for the same refusal.
+	ResetsAt time.Time `json:"resetsAt,omitzero"`
+	Claimed  time.Time `json:"claimed,omitzero"`
 }
