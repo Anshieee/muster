@@ -1888,6 +1888,7 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		p.Nonce = promptNonce(p)
 	}
 	shape.closed, shape.onClosing = closing, onClosing
+	shape.ask = askCard
 	p.MultiSelect = (tabBar || closing) && multiSelectBoxes(p, closing) > 0
 	p.FreeText = freeTextOffered(p, shape)
 	preview := ""
