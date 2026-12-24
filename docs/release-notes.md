@@ -19,6 +19,13 @@ every entry sits under the release that actually carries it.
   changed `prompt`, for example) must send the same body again, or mint a fresh
   key.
 
+- **A session with reduced motion is read as working** (muster #832): with that
+  setting on, the runtime draws its running status line as `● Nucleating…`, which
+  the driver did not read, so a turn in progress showed `unknown` and then
+  `idle`, and could be sent more work (measured on 2.1.358 on Linux). **What to
+  do:** nothing; upgrade the machines. Their `status` for those screens changes
+  to `working`.
+
 - **`muster compat --opencode` judges a 2.x build** (muster #797): it spoke only
   the 1.x routes, so 2.6.6 could not be certified. A 2.x candidate is now checked
   over its own wire, with one turn against a model the check serves on loopback:
