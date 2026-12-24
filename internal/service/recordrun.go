@@ -66,7 +66,10 @@ type revivedRun struct {
 //	both start times                         they are equal
 //	the event's start; record has CreatedAt  the start is not before CreatedAt, cut
 //	                                         to the second (one runtime reports
-//	                                         whole seconds)
+//	                                         whole seconds), and not after
+//	                                         FirstSeen: the record was written once
+//	                                         the session existed, so one that started
+//	                                         later is another
 //	no event start; record has CreatedAt     at is not before CreatedAt
 //	no event start; record has a start       at is not before that start
 //	neither time on the record or the event  always: the id is all there is
@@ -81,6 +84,9 @@ func sameRun(r *seenRecord, start *fleet.Timestamp, at time.Time) bool {
 			}
 		case !r.CreatedAt.IsZero():
 			if start.Before(r.CreatedAt.Truncate(time.Second)) {
+				return false
+			}
+			if !r.FirstSeen.IsZero() && start.After(r.FirstSeen) {
 				return false
 			}
 		}

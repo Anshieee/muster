@@ -1781,7 +1781,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// the owner to judge.
 		caller := svc.createCallerOf(r)
 		if via == resolvedPeer {
-			req.ActingSession = caller.acting
+			req.ActingSession = caller.parent
 			req.Sender = &fleet.Opener{Kind: caller.sender.Kind, ID: caller.sender.Name, Machine: caller.sender.Machine}
 		}
 		made := createOrigin{at: svc.history.now(), openedBy: caller.openedBy, parent: caller.parent}
@@ -2944,6 +2944,9 @@ func handleLabels(svc *Service) http.HandlerFunc {
 			return
 		}
 
+		// muster #611: read before the evidence below. A close that completes
+		// after that evidence was read is newer than it, and stands.
+		began := svc.history.now()
 		// The live session, read the way handleGetSession reads it: from a
 		// listing, because that is where startedAt is.
 		var live *fleet.Session
@@ -2976,7 +2979,6 @@ func handleLabels(svc *Service) http.HandlerFunc {
 		// muster #611: the write answers before any listing may have shown that
 		// a session recorded as ended is alive, so it restores it first: the
 		// patch then applies to the labels the session really has.
-		began := svc.history.now()
 		svc.restoreLabels(svc.history.resume(resolvedRuntime, id, live.StartedAt, began))
 
 		merged, err := svc.labels.merge(resolvedRuntime, id, live.StartedAt, body.Labels)

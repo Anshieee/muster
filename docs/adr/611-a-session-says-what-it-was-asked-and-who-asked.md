@@ -32,8 +32,12 @@ log only, which records a principal, not a person or a parent session.
 5. **One record, one run.** What is stored under an id belongs to the run that
    was asked for it, told apart by start time, so a reused name inherits nothing.
    Where it cannot be told, the field is left out: a missing value is better than
-   a wrong one.
-6. **A session's own credential reads only the kind of a person.**
+   a wrong one. A create's answer need not carry a start time; until a listing
+   brings one, a session that started after the record was written is another
+   one, for the record and for its labels. An operation that reads a listing
+   times itself from before that read.
+6. **A session's own credential reads only the kind of a person**, and the same
+   of a kind this build does not know.
 
 ## Alternatives rejected
 
@@ -53,3 +57,16 @@ log only, which records a principal, not a person or a parent session.
 sets `kind`, hosts read `unknown` unless they name a person or a session. A
 create repeated after its first answer was lost records none of the requested
 facts.
+
+## Known limits
+
+- A close or a rename carries no start time. If a session made here ends unseen
+  and another is started under its name from outside before any listing, closing
+  or renaming that one acts on the first one's record.
+- A run can get two closed records when another create, or a listing, takes its
+  captured exit before its own record exists: one `exit` without the facts, one
+  `absent` with them. A listing did this before these fields too.
+- If the clock steps back between a session's start and the write of its record,
+  the session lists without its stored facts.
+- An acting-session id that is not valid UTF-8 is stored altered, not dropped.
+- A list built while a relaunch runs can lack the new fields for up to 5 seconds.

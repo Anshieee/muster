@@ -1133,6 +1133,9 @@ func (s *Service) publishLabels(machine fleet.MachineId, sess fleet.Session) {
 func (s *Service) clearDoneOnAcceptedInput(machine fleet.MachineId, runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp) {
 	// Accepted input is also what restarts the closer's quiet clock (muster #694).
 	s.noteInput(id)
+	// muster #611: read before the label record is, so a close completing from
+	// here on is newer than what this writes back.
+	began := s.history.now()
 	labels, recordedAt, changed := s.labels.clear(runtime, id, startedAt, fleet.LabelDone)
 	if !changed {
 		return
@@ -1152,7 +1155,7 @@ func (s *Service) clearDoneOnAcceptedInput(machine fleet.MachineId, runtime flee
 		SessionRef: fleet.SessionRef{Machine: machine, ID: id},
 		StartedAt:  recordedAt,
 		Labels:     labels,
-	}, s.history.now())
+	}, began)
 	s.publishLabels(machine, fleet.Session{
 		SessionRef: fleet.SessionRef{Machine: machine, ID: id},
 		StartedAt:  recordedAt,

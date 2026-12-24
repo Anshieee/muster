@@ -147,7 +147,17 @@ func (ls *labelStore) findLocked(runtime fleet.RuntimeId, id string, startedAt *
 	if r.StartedAt != nil && startedAt != nil && !r.StartedAt.Equal(*startedAt) {
 		return k, nil
 	}
+	if r.startedAfterWrite(startedAt) {
+		return k, nil
+	}
 	return k, r
+}
+
+// startedAfterWrite reports that start is of a later session than the one a
+// create wrote this record for, while the record knows no start time of its own.
+// The record was written once that session existed (muster #611).
+func (r *labelRecord) startedAfterWrite(start *fleet.Timestamp) bool {
+	return r.StartedAt == nil && !r.CreatedAt.IsZero() && start != nil && start.After(r.UpdatedAt)
 }
 
 // get returns a copy of a session's labels, never nil.
@@ -387,7 +397,8 @@ func (ls *labelStore) retain(runtime fleet.RuntimeId, live []fleet.Session, list
 			// The id is live. A different start time means the name now
 			// holds a different run (§5.4): nothing about the old run —
 			// including its labels — describes this one.
-			if r.StartedAt != nil && s.StartedAt != nil && !r.StartedAt.Equal(*s.StartedAt) {
+			if r.StartedAt != nil && s.StartedAt != nil && !r.StartedAt.Equal(*s.StartedAt) ||
+				r.startedAfterWrite(s.StartedAt) {
 				delete(ls.recs, k)
 				dropped++
 				changed = true

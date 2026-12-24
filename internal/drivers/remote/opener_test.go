@@ -65,7 +65,7 @@ func (d *creatingDriver) Close(_ context.Context, _ fleet.Request, ref fleet.Ses
 
 // creatingHop is two services, the entry machine relaying to the owner with a
 // token or by signing.
-func creatingHop(t *testing.T, signed bool) (entry, owner *httptest.Server) {
+func creatingHop(t *testing.T, signed bool) (entry, owner *httptest.Server, toOwner *Driver) {
 	t.Helper()
 	grants := []service.Grant{service.GrantRead, service.GrantCreate, service.GrantClose, service.GrantActingPerson}
 	peer := service.Principal{Name: "entry", Token: "entry-on-owner", Grants: grants}
@@ -101,7 +101,11 @@ func creatingHop(t *testing.T, signed bool) (entry, owner *httptest.Server) {
 	t.Cleanup(owner.Close)
 
 	svcA := service.New("entry")
-	if err := svcA.RegisterPeerDriver("owner", New("owner", owner.URL, auth, WithSelf("entry"))); err != nil {
+	if err := svcA.RegisterLocalDriver("stub", &creatingDriver{Driver: stub.Driver{DeadlineMs: 2000}, sessions: map[string]fleet.Session{}}); err != nil {
+		t.Fatal(err)
+	}
+	toOwner = New("owner", owner.URL, auth, WithSelf("entry"))
+	if err := svcA.RegisterPeerDriver("owner", toOwner); err != nil {
 		t.Fatal(err)
 	}
 	all := []service.Grant{service.GrantRead, service.GrantCreate, service.GrantClose, service.GrantRelay}
@@ -109,11 +113,39 @@ func creatingHop(t *testing.T, signed bool) (entry, owner *httptest.Server) {
 		{Name: "webui", Token: "webui-token", Grants: append(append([]service.Grant(nil), all...), service.GrantActingPerson)},
 		{Name: "botsvc", Token: "botsvc-token", Kind: service.PrincipalService, Grants: all},
 		{Name: "plain", Token: "plain-token", Grants: all},
+		{Name: strings.Repeat("n", 3000), Token: "longname-token", Kind: service.PrincipalService, Grants: all},
 		{Name: "reader", Token: "reader-token", Grants: []service.Grant{service.GrantRead}},
 		{Name: "auditor", Token: "auditor-a", Grants: []service.Grant{service.GrantRead}},
 	}}))
 	t.Cleanup(entry.Close)
-	return entry, owner
+	return entry, owner, toOwner
+}
+
+// The entry machine knows when the acting session started, and the child keeps
+// it: the parent's name alone would not tell it from a later session's.
+func TestOpener_ARelayedChildKeepsItsParentsStart(t *testing.T) {
+	for _, signed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("signed=%v", signed), func(t *testing.T) {
+			entry, _, _ := creatingHop(t, signed)
+			create := func(machine, key string, h map[string]string) fleet.Session {
+				t.Helper()
+				h["Idempotency-Key"] = key
+				code, raw := callAt(t, entry, http.MethodPost, "/v1/machines/"+machine+"/sessions", "webui-token", `{"cwd":"/work"}`, h)
+				var made fleet.Session
+				if code != http.StatusCreated || json.Unmarshal(raw, &made) != nil {
+					t.Fatalf("create on %s: %d %s", machine, code, raw)
+				}
+				return made
+			}
+			lead := create("entry", "lead", map[string]string{})
+			child := create("owner", "child", map[string]string{
+				peerkey.ActingSessionHeader: peerkey.EncodeExtension([]byte(`{"machine":"entry","id":"` + lead.ID + `"}`)),
+			})
+			if lead.StartedAt == nil || child.Parent == nil || child.Parent.StartedAt == nil || !child.Parent.StartedAt.Equal(*lead.StartedAt) {
+				t.Errorf("parent = %+v, want the start %v", child.Parent, lead.StartedAt)
+			}
+		})
+	}
 }
 
 func callAt(t *testing.T, srv *httptest.Server, method, path, token, body string, h map[string]string) (int, []byte) {
@@ -165,6 +197,8 @@ func TestOpener_AcrossAPeer(t *testing.T) {
 		{"a session with the longest id", "webui-token", map[string]string{peerkey.ActingSessionHeader: longActing},
 			"session|" + long + "||entry from entry/" + long},
 		{"a service", "botsvc-token", nil, "service|botsvc||entry"},
+		// A name too long for the header is left out of it, not sent cut.
+		{"a service with a very long name", "longname-token", nil, "unknown|||"},
 		{"nobody in particular", "plain-token", map[string]string{
 			// Neither claim is this caller's to make.
 			peerkey.ActingSessionHeader: acting,
@@ -174,7 +208,7 @@ func TestOpener_AcrossAPeer(t *testing.T) {
 	for _, signed := range []bool{false, true} {
 		for i, c := range cases {
 			t.Run(fmt.Sprintf("signed=%v/%s", signed, c.name), func(t *testing.T) {
-				entry, owner := creatingHop(t, signed)
+				entry, owner, toOwner := creatingHop(t, signed)
 				h := map[string]string{"Idempotency-Key": fmt.Sprintf("hop-%v-%d", signed, i)}
 				for k, v := range c.headers {
 					h[k] = v
@@ -191,6 +225,11 @@ func TestOpener_AcrossAPeer(t *testing.T) {
 					}
 				}
 				check("create", said(made.OpenedBy, made.Parent))
+				// A claim the relay could not send must not be read as the
+				// peer failing.
+				if n := toOwner.down.fails; n != 0 {
+					t.Errorf("the peer is counted as failing: %d", n)
+				}
 
 				machines := map[string]struct {
 					srv           *httptest.Server
@@ -230,7 +269,7 @@ func TestOpener_AcrossAPeer(t *testing.T) {
 // The acting person was carried on every relayed verb but a create.
 func TestActingPersonCrossesOnACreate(t *testing.T) {
 	for _, signed := range []bool{false, true} {
-		entry, owner := creatingHop(t, signed)
+		entry, owner, _ := creatingHop(t, signed)
 		code, raw := callAt(t, entry, http.MethodPost, "/v1/machines/owner/sessions", "webui-token",
 			`{"cwd":"/work","prompt":"first words"}`, map[string]string{"Idempotency-Key": "person-create",
 				"Fleet-Acting-Person": "u-7", "Fleet-Acting-Issuer": "idp"})

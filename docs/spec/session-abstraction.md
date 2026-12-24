@@ -2148,11 +2148,14 @@ honoured only from a configured peer speaking for itself, and only as a service
 or a channel: the peer's own principal never says what its caller is.
 
 **A session's own credential reads only the kind of a person**, not the id or
-the issuer. Text a session reads can drive it, and it has no need of the name.
+the issuer, and the same of any kind it does not know. Text a session reads can
+drive it, and it has no need of the name.
 
 **A missing value is better than a wrong one.** A record belongs to one run of
-an id, told apart by its start time, so a session never takes over what an
-earlier one under the same name was asked or who opened it. A create repeated
+an id, told apart by its start time (before a listing has brought one: a session
+that started after the record was written is another), so a session never takes
+over what an earlier one under the same name was asked or who opened it. A create
+repeated
 under its idempotency key whose first answer was not recorded stores none of the
 four requested facts. A relaunched session keeps the opener and parent of the
 one it replaces. A record written before these fields, and a row from a peer

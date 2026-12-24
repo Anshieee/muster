@@ -115,21 +115,32 @@ func (h *historyStore) startOf(id string) *fleet.Timestamp {
 	return &at
 }
 
+// knownNotAPerson reports the kinds a session's credential reads in full. The set
+// is open: a kind a newer peer adds is not known to name no person.
+func knownNotAPerson(k fleet.OpenerKind) bool {
+	switch k {
+	case fleet.OpenerSession, fleet.OpenerService, fleet.OpenerChannel, fleet.OpenerUnknown:
+		return true
+	}
+	return false
+}
+
 // sessionView is a listing as a session's own credential reads it (muster #612):
-// that a person opened a session, not which one. Text a session reads can drive
-// it, and it has no need of the name. It works on a copy, after peers have
-// answered, so it covers their rows too.
+// that a person opened a session, not which one, and the same of any kind it
+// does not know. Text a session reads can drive it, and it has no need of the
+// name. It works on a copy, after peers have answered, so it covers their rows
+// too.
 func sessionView(col fleet.Collection[fleet.Session]) fleet.Collection[fleet.Session] {
 	items := col.Items()
 	var out []fleet.Session
 	for i, s := range items {
-		if s.OpenedBy == nil || s.OpenedBy.Kind != fleet.OpenerPerson {
+		if s.OpenedBy == nil || knownNotAPerson(s.OpenedBy.Kind) {
 			continue
 		}
 		if out == nil {
 			out = append(out, items...)
 		}
-		out[i].OpenedBy = &fleet.Opener{Kind: fleet.OpenerPerson}
+		out[i].OpenedBy = &fleet.Opener{Kind: s.OpenedBy.Kind}
 	}
 	if out == nil {
 		return col

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -582,7 +583,8 @@ func TestOpener_SessionCredentialClaimsNothing(t *testing.T) {
 	d := newLabelDriver()
 	_, srv, store, _ := sessionCredRig(t, d)
 	code, raw := labelCall(t, http.MethodPost, srv.URL+"/v1/machines/test-machine/sessions", mintBare(t, store, "me"),
-		map[string]any{"cwd": "/work"}, withHeaders(map[string]string{"Idempotency-Key": "own"}, actingSession("test-machine", "me")))
+		map[string]any{"cwd": "/work"}, withHeaders(map[string]string{"Idempotency-Key": "own"},
+			withHeaders(actingHeaders("u-1", "idp"), actingSession("test-machine", "me"))))
 	if code != http.StatusUnauthorized || !strings.Contains(string(raw), "session-credential") {
 		t.Errorf("create with a session's credential: %d %s", code, raw)
 	}
@@ -590,6 +592,110 @@ func TestOpener_SessionCredentialClaimsNothing(t *testing.T) {
 	defer d.mu.Unlock()
 	if len(d.sessions) != 0 {
 		t.Errorf("it created %d sessions", len(d.sessions))
+	}
+}
+
+// A kind this build does not know, from a newer peer, is not known to be no
+// person: a session's credential reads the kind and nothing that names it.
+func TestSessionView_AnUnknownKindIsReduced(t *testing.T) {
+	var items []fleet.Session
+	for _, kind := range []fleet.OpenerKind{"person", "delegate", "session", "service", "channel", "unknown"} {
+		items = append(items, fleet.Session{
+			SessionRef: fleet.SessionRef{Machine: "m", ID: string(kind)},
+			OpenedBy:   &fleet.Opener{Kind: kind, ID: "n", Issuer: "i", Machine: "m"},
+		})
+	}
+	col, err := fleet.NewCollection(items, []fleet.SourceStatus{{Machine: "m", Status: fleet.SourceOK}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"person": "person @ on", "delegate": "delegate @ on",
+		"session": "session n@i on m", "service": "service n@i on m",
+		"channel": "channel n@i on m", "unknown": "unknown n@i on m",
+	}
+	for _, s := range sessionView(col).Items() {
+		if got := opened(s.OpenedBy); got != want[s.ID] {
+			t.Errorf("%s: a session reads %q, want %q", s.ID, got, want[s.ID])
+		}
+	}
+}
+
+// listedThenDriver runs then once, after a listing has read its rows and before
+// the caller of List sees them.
+type listedThenDriver struct {
+	*labelDriver
+	mu   sync.Mutex
+	then func()
+}
+
+func (d *listedThenDriver) List(ctx context.Context, req fleet.Request, f driver.ListFilter) (fleet.Collection[fleet.Session], error) {
+	col, err := d.labelDriver.List(ctx, req, f)
+	d.mu.Lock()
+	then := d.then
+	d.then = nil
+	d.mu.Unlock()
+	if then != nil {
+		then()
+	}
+	return col, err
+}
+
+// A label write reads a listing to find the session. A close that completes
+// after that read is newer than the evidence, and stands.
+func TestLabelWrite_ACloseDuringItsListingStands(t *testing.T) {
+	d := &listedThenDriver{labelDriver: newLabelDriver()}
+	svc := New("owner")
+	if err := svc.RegisterLocalDriver("fake", d); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(NewMux(svc, Config{AllowLocalMutations: true, Principals: openerPrincipals}))
+	t.Cleanup(srv.Close)
+	call := func(method, path string, body any, h map[string]string) (int, []byte) {
+		t.Helper()
+		return labelCall(t, method, srv.URL+path, "host-token", body, h)
+	}
+	code, raw := call(http.MethodPost, "/v1/machines/owner/sessions",
+		map[string]any{"cwd": "/work", "model": "m1"}, map[string]string{"Idempotency-Key": "late-label"})
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, raw)
+	}
+	path := "/v1/machines/owner/sessions/" + decodeSession(t, raw).ID
+	call(http.MethodGet, "/v1/sessions?scope=local", nil, nil)
+	closed := func() []fleet.ClosedSession {
+		t.Helper()
+		_, raw := call(http.MethodGet, "/v1/sessions/closed?scope=local", nil, nil)
+		var col fleet.Collection[fleet.ClosedSession]
+		if err := json.Unmarshal(raw, &col); err != nil {
+			t.Fatalf("closed: %s", raw)
+		}
+		return col.Items()
+	}
+
+	var at time.Time
+	d.then = func() {
+		req, _ := http.NewRequest(http.MethodDelete, srv.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer host-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		resp.Body.Close()
+		if got := closed(); resp.StatusCode >= 300 || len(got) != 1 {
+			t.Errorf("close: %d, closed %+v", resp.StatusCode, got)
+		} else {
+			at = got[0].ClosedAt
+		}
+	}
+	call(http.MethodPost, path+"/labels", map[string]any{"labels": map[string]any{"job": "x"}}, nil)
+
+	for _, when := range []string{"after the write", "after the next listing"} {
+		got := closed()
+		if len(got) != 1 || got[0].ClosedBy != fleet.ClosedByClose || !got[0].ClosedAt.Equal(at) {
+			t.Errorf("%s: closed = %+v, want the close as it was recorded at %s", when, got, at)
+		}
+		call(http.MethodGet, "/v1/sessions?scope=local", nil, nil)
 	}
 }
 

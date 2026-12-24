@@ -42,6 +42,31 @@ type labelDriver struct {
 	pendingExits []driver.CapturedExit
 }
 
+// A create whose answer carried no start time leaves a label record that any
+// start would match. A session that started after the record was written is not
+// the one created (muster #611).
+func TestLabels_AStartAfterTheWriteIsAnotherRun(t *testing.T) {
+	stored := func() *labelStore {
+		ls := newLabelStore()
+		ls.setIfAbsent("rt", "a", nil, map[string]string{"job": "old"}, time.Now().Add(-time.Second))
+		return ls
+	}
+	own := fleet.Timestamp(time.Now().Add(-time.Second).Truncate(time.Second))
+	later := fleet.Timestamp(time.Now().Add(3 * time.Hour))
+
+	if got := stored().get("rt", "a", &later); len(got) != 0 {
+		t.Errorf("a later session reads %v, want none", got)
+	}
+	if got := stored().get("rt", "a", &own); got["job"] != "old" {
+		t.Errorf("the created session reads %v, want its labels", got)
+	}
+	ls := stored()
+	ls.retain("rt", []fleet.Session{{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &later}}, time.Now().Add(time.Second))
+	if got := ls.get("rt", "a", nil); len(got) != 0 {
+		t.Errorf("after a listing showing a later session, the record holds %v, want it gone", got)
+	}
+}
+
 func newLabelDriver() *labelDriver {
 	return &labelDriver{
 		Driver:   stub.Driver{DeadlineMs: 2000},

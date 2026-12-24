@@ -1902,6 +1902,9 @@ func (d *Driver) transportFailure(ctx context.Context, req fleet.Request, method
 	return ferr
 }
 
+// maxSenderNameBytes is the longest caller name an owner reads from a relay.
+const maxSenderNameBytes = 128
+
 // setExtension puts v on a request as an extension header, which the signer
 // signs when this driver authenticates by key.
 //
@@ -1959,6 +1962,11 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 			Name    string           `json:"name,omitempty"`
 			Machine fleet.MachineId  `json:"machine,omitempty"`
 		}{from.Kind, from.ID, from.Machine}
+		// The owner reads no longer a name, and a much longer one cannot be
+		// signed: it is left out, never cut, and the owner reads "unknown".
+		if len(said.Name) > maxSenderNameBytes {
+			said.Name = ""
+		}
 		if err := setExtension(httpReq, peerkey.SenderHeader, said); err != nil {
 			return err
 		}

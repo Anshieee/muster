@@ -92,6 +92,9 @@ func TestSameRun(t *testing.T) {
 		{"different starts", seenRecord{StartedAt: ts(0)}, ts(time.Second), none, false},
 		{"a start in the create's second", seenRecord{CreatedAt: base}, ts(-500 * time.Millisecond), none, true},
 		{"a start before the create", seenRecord{CreatedAt: base}, ts(-time.Second), none, false},
+		{"a start before the record was written", seenRecord{CreatedAt: base, FirstSeen: at(2 * time.Second)}, ts(time.Second), none, true},
+		{"a whole-second start of the second it was written in", seenRecord{CreatedAt: base, FirstSeen: at(2 * time.Second)}, ts(1500 * time.Millisecond), none, true},
+		{"a start after the record was written", seenRecord{CreatedAt: base, FirstSeen: at(2 * time.Second)}, ts(3 * time.Second), none, false},
 		{"an event before the create", seenRecord{CreatedAt: base}, nil, at(-time.Millisecond), false},
 		{"an event after the create", seenRecord{CreatedAt: base}, nil, at(0), true},
 		{"an event before the start", seenRecord{StartedAt: ts(0)}, nil, at(-time.Millisecond), false},
@@ -235,6 +238,57 @@ func TestRecord_ReusedName(t *testing.T) {
 			t.Errorf("closed = %v, want the switched value", got)
 		}
 	})
+	// No runtime's create answer is promised to carry a start time, and until a
+	// listing brings one the record has only the create's times.
+	unlisted := func(r *runRig) {
+		at := r.tick()
+		row := fleet.Session{SessionRef: fleet.SessionRef{ID: "a", Name: "a"}, Cwd: "/work"}
+		by, from := openedAs("old")
+		r.tick()
+		r.created(runKind, row, createdFacts{launch: asked("old", "low"), at: at, openedBy: by, parent: from})
+	}
+	t.Run("an outside session takes the name before any listing", func(t *testing.T) {
+		r := newRunRig()
+		unlisted(r)
+		r.clock = r.clock.Add(3 * time.Hour)
+		row := runRow("a", r.tick())
+		if got := r.said(row); got.Model != "" || got.OpenedBy != nil || got.Parent != nil {
+			t.Errorf("before any listing the outside session reads %+v, want nothing of the old one", got)
+		}
+		r.list(true, r.tick(), row)
+		if got := r.said(row); got.Model != "" || got.Effort != "" || got.OpenedBy != nil || got.Parent != nil {
+			t.Errorf("the outside session reads %+v, want nothing of the old one", got)
+		}
+		if got := oldModels(r); len(got) != 1 || got[0] != "absent:old" {
+			t.Errorf("closed = %v, want the first run, absent, with its own model", got)
+		}
+	})
+	t.Run("the first listing of a create that answered no start time", func(t *testing.T) {
+		r := newRunRig()
+		at := r.clock
+		unlisted(r)
+		row := runRow("a", at.Add(3*time.Second).Truncate(time.Second))
+		r.list(true, r.tick(), row)
+		if got := r.said(row); got.Model != "old" || got.OpenedBy == nil || len(r.closed) != 0 {
+			t.Errorf("its own row reads %+v, closed %v, want the create's facts", got, oldModels(r))
+		}
+	})
+	t.Run("both from outside this service", func(t *testing.T) {
+		r := newRunRig()
+		old := runRow("a", r.tick())
+		old.ModelObserved, old.Labels = "old-observed", map[string]string{"job": "old"}
+		r.list(true, r.tick(), old)
+		row := runRow("a", r.tick())
+		row.Labels = map[string]string{}
+		r.list(true, r.tick(), row)
+		got := r.said(row)
+		if got.Model != "" || got.Effort != "" || got.ModelObserved != "" || got.OpenedBy != nil || got.Parent != nil {
+			t.Errorf("the new session reads %+v, want nothing of the old one", got)
+		}
+		if len(r.closed) != 1 || r.closed[0].ModelObserved != "old-observed" || r.closed[0].Labels["job"] != "old" {
+			t.Errorf("closed = %+v, want the old run's record with what was seen of it", r.closed)
+		}
+	})
 }
 
 func TestHistory_SwitchOfAnEarlierRunIsDropped(t *testing.T) {
@@ -328,22 +382,6 @@ func TestHistory_SlowListingAfterAnExit(t *testing.T) {
 	if got := r.said(row).Model; got != "" {
 		t.Errorf("model = %q, want none on the row's own record", got)
 	}
-	t.Run("both from outside this service", func(t *testing.T) {
-		r := newRunRig()
-		old := runRow("a", r.tick())
-		old.ModelObserved, old.Labels = "old-observed", map[string]string{"job": "old"}
-		r.list(true, r.tick(), old)
-		row := runRow("a", r.tick())
-		row.Labels = map[string]string{}
-		r.list(true, r.tick(), row)
-		got := r.said(row)
-		if got.Model != "" || got.Effort != "" || got.ModelObserved != "" || got.OpenedBy != nil || got.Parent != nil {
-			t.Errorf("the new session reads %+v, want nothing of the old one", got)
-		}
-		if len(r.closed) != 1 || r.closed[0].ModelObserved != "old-observed" || r.closed[0].Labels["job"] != "old" {
-			t.Errorf("closed = %+v, want the old run's record with what was seen of it", r.closed)
-		}
-	})
 }
 func TestHistory_ACloseThatDidNotTakeGivesItAllBack(t *testing.T) {
 	ends := map[string]func(r *runRig){

@@ -871,7 +871,8 @@ To say which session it acts from, a host holding `acting-person` sends
 `Fleet-Acting-Session: v=<base64url>` of
 `{"machine":"…","id":"…","startedAt":"…"}` (`startedAt` optional). Set a
 principal's kind in the config, `"kind": "service"` or `"channel"`; see
-`docs/install.md`. A session's own credential reads only the `kind` of a person.
+`docs/install.md`. A session's own credential reads only the `kind` of a person, or of a kind it
+does not know.
 
 `model` and `effort` on the same records are what was asked through this service
 (the create, then each confirmed switch); `modelObserved` is what the runtime
