@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -456,7 +457,8 @@ type wire2ConfigDocument struct {
 // wire2PolicyEntry is one 2.x configuration `policies` entry (muster #710).
 // Measured on 2.6.6, `disabled_providers`, `enabled_providers` and the driver's
 // own provider policy all arrive as `{action:"provider.use", effect, resource}`,
-// where `resource` is a provider id or `*` and `effect` is `allow` or `deny`.
+// where `resource` is a pattern over provider ids, carried as written
+// (wire2ResourceMatches, muster #748), and `effect` is `allow` or `deny`.
 type wire2PolicyEntry struct {
 	Action   string `json:"action"`
 	Effect   string `json:"effect"`
@@ -492,19 +494,41 @@ func wire2ConfigPolicies(doc []byte) []wire2PolicyEntry {
 	return wire2PolicyEntries(d.Policies)
 }
 
+// wire2ResourceMatches reports whether a 2.x rule's `resource` pattern matches
+// s, as the runtime matches it (muster #748, measured on 2.6.6): "*" is any run
+// of characters (none, and "/", included), "?" is exactly one, a `\` on either
+// side reads as "/", a pattern ending in " *" also matches without that tail,
+// and every other character matches itself, case-sensitively. So there are no
+// classes, no braces and no escape.
+//
+// It is not matchGlob: that one is the grammar of the driver's OWN provider
+// policy, which gives "?" and `\` no meaning.
+func wire2ResourceMatches(pattern, s string) bool {
+	slash := func(v string) string { return strings.ReplaceAll(v, `\`, "/") }
+	expr := regexp.QuoteMeta(slash(pattern))
+	expr = strings.ReplaceAll(expr, `\*`, ".*")
+	expr = strings.ReplaceAll(expr, `\?`, ".")
+	if head, ok := strings.CutSuffix(expr, " .*"); ok {
+		expr = head + "( .*)?"
+	}
+	matched, err := regexp.MatchString("(?s)^"+expr+"$", slash(s))
+	return err == nil && matched
+}
+
 // wire2ProviderDenied reports whether the configuration's policies deny using
 // provider, by the runtime's own rule (measured on 2.6.6, muster #710): a
-// `provider.use` entry whose `resource` is the provider or `*` matches, and the
-// LAST match wins (`deny *` then `allow stub` allows stub). An entry this driver
-// cannot read — another `action`, an `effect` it does not know — does not match,
-// so it denies nothing; a provider no entry names is not denied.
+// `provider.use` entry whose `resource` pattern matches the provider
+// (wire2ResourceMatches, muster #748) applies to it, and the LAST match wins
+// (`deny *` then `allow stub` allows stub). An entry this driver cannot read —
+// another `action`, an `effect` it does not know — does not match, so it denies
+// nothing; a provider no entry matches is not denied.
 func wire2ProviderDenied(policies []wire2PolicyEntry, provider string) bool {
 	denied := false
 	for _, p := range policies {
 		if p.Action != "provider.use" {
 			continue
 		}
-		if p.Resource != provider && p.Resource != "*" {
+		if !wire2ResourceMatches(p.Resource, provider) {
 			continue
 		}
 		switch p.Effect {
