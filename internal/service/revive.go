@@ -139,13 +139,18 @@ func handleRevive(svc *Service) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
 		defer cancel()
 
+		began := svc.history.now()
 		sess, err := reviver.Revive(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, spec)
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return
 		}
 		if via != resolvedPeer {
+			// muster #611: a revive answers before any listing has restored a
+			// session recorded as ended.
+			svc.restoreLabels(svc.history.resume(resolvedRuntime, sess.ID, sess.StartedAt, began))
 			sess.Labels = svc.labels.get(resolvedRuntime, sess.ID, sess.StartedAt)
+			svc.history.describe(resolvedRuntime, &sess)
 		}
 		writeJSON(w, http.StatusOK, sess)
 	}

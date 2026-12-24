@@ -945,7 +945,9 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		local, pending = nil, nil
 	}
 	for rt, d := range local {
-		listedAt := time.Now()
+		// The history's clock, so "before this listing" means the same on
+		// both sides.
+		listedAt := s.history.now()
 		its, srcs := s.callList(ctx, req, s.self, d, filter, callerDeadline)
 		// Only a complete, unfiltered answer may prune: anything narrower
 		// proves nothing about which sessions are gone (§5.7). Neither does a
@@ -1006,7 +1008,19 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		for i := range its {
 			its[i].Labels = s.labels.get(rt, its[i].ID, its[i].StartedAt)
 		}
-		s.history.observe(rt, its, complete, listedAt, exits)
+		// muster #611: a row can show that a session recorded as ended is
+		// alive, and then its labels go back.
+		for _, back := range s.history.observe(rt, its, complete, listedAt, exits) {
+			labels := s.restoreLabels(&back)
+			for i := range its {
+				if its[i].ID == back.id {
+					its[i].Labels = labels
+				}
+			}
+		}
+		for i := range its {
+			s.history.describe(rt, &its[i])
+		}
 		items = append(items, its...)
 		sources = append(sources, srcs...)
 	}
@@ -1073,6 +1087,15 @@ func allSourcesOK(srcs []fleet.SourceStatus) bool {
 	return true
 }
 
+// restoreLabels puts a revived run's labels back into the label store, and
+// returns what the session carries now. Nil in, nil out.
+func (s *Service) restoreLabels(back *revivedRun) map[string]string {
+	if back == nil {
+		return nil
+	}
+	return s.labels.restore(back.runtime, back.id, back.startedAt, back.labels)
+}
+
 // publishLabels announces a session's complete label map (session.labels,
 // muster #153).
 func (s *Service) publishLabels(machine fleet.MachineId, sess fleet.Session) {
@@ -1110,6 +1133,9 @@ func (s *Service) publishLabels(machine fleet.MachineId, sess fleet.Session) {
 func (s *Service) clearDoneOnAcceptedInput(machine fleet.MachineId, runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp) {
 	// Accepted input is also what restarts the closer's quiet clock (muster #694).
 	s.noteInput(id)
+	// muster #611: read before the label record is, so a close completing from
+	// here on is newer than what this writes back.
+	began := s.history.now()
 	labels, recordedAt, changed := s.labels.clear(runtime, id, startedAt, fleet.LabelDone)
 	if !changed {
 		return
@@ -1129,7 +1155,7 @@ func (s *Service) clearDoneOnAcceptedInput(machine fleet.MachineId, runtime flee
 		SessionRef: fleet.SessionRef{Machine: machine, ID: id},
 		StartedAt:  recordedAt,
 		Labels:     labels,
-	})
+	}, began)
 	s.publishLabels(machine, fleet.Session{
 		SessionRef: fleet.SessionRef{Machine: machine, ID: id},
 		StartedAt:  recordedAt,

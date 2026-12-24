@@ -344,7 +344,8 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 			continue
 		}
 		if f.Credential != credentialDefault {
-			other = true
+			// A file holding only a baseline has reported no figures (muster #772).
+			other = other || len(f.Accounts) > 0
 			continue
 		}
 		for _, r := range f.Accounts {
@@ -400,21 +401,24 @@ func (d *Driver) Credentials() []fleet.RuntimeCredential {
 // the plan the engine's store names as read now, when it names one, so a saved
 // reading from before a plan change never holds the row at the old word. Any
 // other account — and a signed-in account whose store names no plan — takes the
-// plan of its newest reading that names one, by fetchedAt, never the order the
-// session directories happen to be read in (muster #732). Empty when nothing
-// names one.
+// plan of its newest reading that names one, never the order the session
+// directories happen to be read in (muster #732). Newest is by the reading's
+// proven read time, and by fetchedAt only between readings that have none, so a
+// reading an older build re-stamped on an idle redraw ranks below a proven one
+// (muster #772). Empty when nothing names one.
 func rowPlan(email string, readings []statusline.AccountReading, current statusline.Account) string {
 	if email == current.Email && current.Plan != "" {
 		return current.Plan
 	}
 	var plan string
-	var at time.Time
+	var proven, saved time.Time
 	for _, r := range readings {
 		if r.Account.Plan == "" {
 			continue
 		}
-		if plan == "" || r.FetchedAt.After(at) {
-			plan, at = r.Account.Plan, r.FetchedAt
+		p := r.ProvenAt()
+		if plan == "" || p.After(proven) || (p.Equal(proven) && r.FetchedAt.After(saved)) {
+			plan, proven, saved = r.Account.Plan, p, r.FetchedAt
 		}
 	}
 	return plan

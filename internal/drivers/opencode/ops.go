@@ -1393,17 +1393,22 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		// muster #437: the pins and the observed model, which only a create and a
 		// repeat of it used to report. One request, for one session read by id.
 		pins, model := d.pinsOfRead(readCtx, info, id, filter.ID != "", live)
+		// muster #611: a read that asked for no message record still shows what
+		// the usage memory holds, at no request.
+		if model == "" {
+			model = d.observedModel(id, startedAt)
+		}
 		sess := fleet.Session{
 			SessionRef: fleet.SessionRef{Machine: d.machine, ID: id, Name: info.name},
 			StartedAt:  &startedAt,
 			Runtime:    d.runtime,
 			Cwd:        info.cwd,
 			Agent:      fleet.AgentId(info.agent),
-			Model:      model,
 			Pins:       pins,
 			State:      st,
 			// muster #378: the session's own id, captured at create.
-			Conversation: info.conversationRef(),
+			Conversation:  info.conversationRef(),
+			ModelObserved: model,
 		}
 		if matchesFilter(sess, filter) {
 			out = append(out, sess)

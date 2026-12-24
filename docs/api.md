@@ -510,9 +510,14 @@ names none; a bare `max` means the engine named no rate-limit tier. The row of t
 current is always present,
 saying `{available: false, reason}` when it has no figures of its own. With nobody opted in the
 row says `{available: false, reason}` and the reason names the opt-in. It is the machine's own
-sign-in: sessions that were handed a credential of their own do not speak for it. A window whose
-reset time has passed is left out until the engine reports it again, and `fetchedAt` is the newest
-reading used, so compare it against now to tell which rows are current. See `docs/spec/api-http.md`.
+sign-in: sessions that were handed a credential of their own do not speak for it. **A status line
+redraw is not a reading** (#772): the engine redraws it with the figures of the session's last
+answer, so a session's figures are taken only when a new answer is seen, and each window comes from
+the session that read it last, not the one that redrew last. A session adds no figure until its
+first answer after a start, a cleared conversation or a login switch (up to the second answer after
+a switch). A window whose reset time has passed is left out until the engine reports it again, and
+`fetchedAt` is the newest read time used, so compare it against now to tell which rows are current.
+See `docs/spec/api-http.md`.
 
 **`packageCachePolicy` says which default package-cache seeds reach the runtime** (#499): a list of
 `{seed, managers, allowFullCopy, appliesTo?, enforceable}`, one per rule of the machine's `createPolicy`
@@ -843,6 +848,35 @@ from a configured peer that holds `acting-person` there. The principal must hold
 `acting-person` or no entry can match; `muster doctor` (row
 `principals.human-relay-for`) warns when it does not. The key is read on a config
 reload, no restart.
+
+### Who opened a session (`openedBy`, `parent`)
+
+Every session and closed record says who opened it and from which session, from
+what the service verified about the create (muster #612). No field of the body
+sets them.
+
+```json
+"openedBy": { "kind": "person", "id": "u-1", "issuer": "idp" },
+"parent":   { "machine": "machine-a", "id": "lead", "startedAt": "..." }
+```
+
+| `openedBy.kind` | when | also carries |
+|---|---|---|
+| `person` | an honoured acting person (above) | `id`, `issuer` |
+| `session` | an honoured acting session, with no person | `id`, `machine` |
+| `service`, `channel` | the calling principal is configured with that `kind` | `id` (its name), `machine` |
+| `unknown` | none of the above | nothing |
+
+To say which session it acts from, a host holding `acting-person` sends
+`Fleet-Acting-Session: v=<base64url>` of
+`{"machine":"…","id":"…","startedAt":"…"}` (`startedAt` optional). Set a
+principal's kind in the config, `"kind": "service"` or `"channel"`; see
+`docs/install.md`. A session's own credential reads only the `kind` of a person, or of a kind it
+does not know.
+
+`model` and `effort` on the same records are what was asked through this service
+(the create, then each confirmed switch); `modelObserved` is what the runtime
+was last seen to run.
 
 ### Retiring the vouched paths (`humanRelay`)
 
@@ -2698,8 +2732,8 @@ are the narrow alternative: each is its own grant (`model`, `effort`), neither i
   was typed.
 - **The session reports it once confirmed:** `model` and `effort` on the session
   read the value of a switch the runtime's own record confirmed (the receipt's
-  `reason` says so). They are in memory only: after a
-  service restart they read empty, meaning "not known", not "none".
+  `reason` says so), and keep it across a restart of the service, a rename and
+  the end of the session. What the runtime was seen to run is `modelObserved`.
 - **Grants:** `model` and `effort`, denied by default and not in the set `muster
   service install` enrols, because they change what a session spends. A call to a
   peer additionally needs `relay`, and the peer applies its own grant.

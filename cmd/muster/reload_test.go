@@ -1038,3 +1038,31 @@ func TestRestartOnlyNamesTheRecordSwitch(t *testing.T) {
 		}
 	}
 }
+
+// muster #612: a changed kind reaches the running service, and is named in the
+// reload line.
+func TestReload_PrincipalKind(t *testing.T) {
+	r := newReloadRig(t, rlDoc(rlPrincipal("bot", "tok", "read")))
+	kind := func() string {
+		for _, p := range r.rl.table.Snapshot() {
+			if p.Name == "bot" {
+				return p.Kind
+			}
+		}
+		return "gone"
+	}
+	if got := kind(); got != "" {
+		t.Fatalf("kind before the edit = %q", got)
+	}
+	bot := rlPrincipal("bot", "tok", "read")
+	bot["kind"] = "service"
+	putCfg(t, r.path, rlDoc(bot))
+	r.rl.check("test")
+	if got := kind(); got != service.PrincipalService {
+		t.Errorf("kind after the reload = %q", got)
+	}
+	_, _, changed := principalDiff([]service.Principal{{Name: "bot"}}, r.rl.table.Snapshot())
+	if len(changed) != 1 {
+		t.Errorf("a changed kind is not reported: %v", changed)
+	}
+}

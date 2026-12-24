@@ -16,7 +16,7 @@ import (
 type (
 	// Usage is a session's token and cost account. There is no model or
 	// provider here: a session's usage is a property of the session, and the
-	// applied model/effort live on the session itself (see Session.Model).
+	// session's model and effort live on the session itself (see Session.Model).
 	Usage struct {
 		Input      int64    `json:"input"`
 		Output     int64    `json:"output"`
@@ -70,12 +70,15 @@ type (
 		// of an `agentSpec.name`, when the runtime can read it back. Empty
 		// until the driver observed it, which is what X1 checks.
 		Agent string `json:"agent"`
-		// Model and Effort are the applied values — what the runtime is
-		// actually using — not an echo of what create or a switch requested.
-		// They are empty until the driver observed them, which is what lets
-		// L6 poll the session after a switch and prove the change happened.
+		// Model and Effort are the values last set through the service, by
+		// create or by a confirmed switch — never proof of what the runtime
+		// runs. A switch is stored only once the runtime confirmed it, which is
+		// what lets L6 poll the session after one.
 		Model  string `json:"model"`
 		Effort string `json:"effort"`
+		// ModelObserved is the model the runtime itself last named for this
+		// run; empty until it named one.
+		ModelObserved string `json:"modelObserved"`
 	}
 
 	// SessionList is `GET /v1/sessions`.

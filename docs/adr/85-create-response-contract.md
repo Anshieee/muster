@@ -32,7 +32,8 @@ failure are different answers):
 
 - `pins` (#84) — per-pin requested value and, once it can be told, whether
   the runtime is honouring it. `session.agent`/`.model` are redefined as the
-  APPLIED values, never an echo of the request.
+  APPLIED values, never an echo of the request. (For `model`, ADR 611 changed
+  this: it is what was asked, and the applied value is `modelObserved`.)
 - `runtimeSurface` (#85) — a sibling of `ConversationRef`, not an extension
   of the local-attach hint (see "Alternatives considered"). Four states
   rather than three: unlike a conversation lookup, "not yet resolved" and
