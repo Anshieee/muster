@@ -267,7 +267,7 @@ Stated plainly so nobody rediscovers them the expensive way.
   can safely let it edit anything there: repository state is a non-goal (§1),
   so nothing here prevents two machines editing one working tree, or two
   supervisors claiming one piece of work. Measured, not theorised. See
-  [`docs/adoption.md`](docs/adoption.md) §2 — it is the one thing that must be
+  [`docs/adoption.md`](adoption.md) §2 — it is the one thing that must be
   answered before a supervisor's *write* path is cut over.
 - **Spawn cost is not measured.** `GET /v1/metrics` reports per route, stream
   and loop ([`metrics.md`](metrics.md)), but subprocess spawn cost — known to
