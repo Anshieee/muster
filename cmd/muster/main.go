@@ -438,6 +438,14 @@ func main() {
 		}
 		return
 	}
+	// human-proof (muster #742) edits humanProof.trust in the config file.
+	if handled, err := runHumanProof(args, os.Getenv, os.Stdout); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
+	}
 	// Anything else on the command line is refused here, before any startup
 	// work (muster #177). The service is configured by its environment
 	// alone, so the only way to start it is with no arguments at all; a
@@ -1667,6 +1675,7 @@ func usageTop() string {
 		"       muster compat --claude|--opencode PATH   check a candidate runtime build (muster compat --help)",
 		"       muster service install|status|uninstall  set up this binary as a per-user service (muster service -h)",
 		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal)",
+		"       muster human-proof trust|untrust|list    the key lists whose signed human proofs are believed (muster human-proof -h)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",
 		"       muster machine-list keygen|create|sign|verify|show|push|fetch   the owner-signed machine list (muster machine-list -h)",
 		"       muster grant login|import|status|logout   sign this machine in to a ChatGPT subscription once (muster grant -h)",

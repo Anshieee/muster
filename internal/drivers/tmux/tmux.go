@@ -5854,6 +5854,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// outcome was never learned and its session is not there (muster #757).
 	var prior *idemRecord
 	if ref, rec, found := d.idem.lookup(key); found {
+		// muster #758: asked before anything else is looked at, so another
+		// body is refused whatever became of the first one's session.
+		if fleet.BodyChanged(rec.BodyDigest, req.BodyDigest) {
+			return fleet.Session{}, fleet.KeyReusedError(key, d.machine)
+		}
 		if rec.Phase == idemComplete {
 			// muster #234: a completed key's session can have ended since
 			// it was recorded — the process exited, someone killed it from a
@@ -6374,7 +6379,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// new-session may have been asked. A crash from here on leaves one, which
 	// the next call resolves by looking rather than guessing. When it cannot be
 	// written, nothing is asked.
-	if err := d.idem.attempt(key, string(spec.Cwd), spec.Labels, attempt); err != nil {
+	if err := d.idem.attempt(key, string(spec.Cwd), req.BodyDigest, spec.Labels, attempt); err != nil {
 		d.mods.abandon(name)
 		if envPath != "" {
 			_ = os.Remove(envPath)

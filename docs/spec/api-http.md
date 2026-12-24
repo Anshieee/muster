@@ -65,8 +65,10 @@ work as gone while it is running fine on an unreachable host.
 
 **`reason` further classifies some bodies beyond what `kind` alone
 distinguishes**, so a caller can branch without parsing `message`. Absent
-unless a case documents one. Two cases do today:
+unless a case documents one. Among them:
 
+- `idempotency-key-reused` on a `conflict` — a create whose `Idempotency-Key`
+  was first used with another body (§3.3, muster #758).
 - `replay-of-ended-session` on a `conflict` — `create`'s own (§3.3). It also
   carries `session` (the ended session's own ref) and `closedAt` (when this
   machine observed the absence, an upper bound on the true end — the same rule
@@ -1975,7 +1977,8 @@ Idempotency-Key: <caller-supplied, required>
         "identityAssertion": {"asserted": "...", "drifted": null, "evidence": "..."},
         "state": {...} }
 → 200 (same body) if the key was already seen — the existing session
-→ 409 if the key was seen with a different body
+→ 409 { "kind": "conflict", "reason": "idempotency-key-reused" }
+        if the key was seen with a different body
 → 409 { "kind": "conflict", "reason": "replay-of-ended-session",
         "session": {"machine": "...", "id": "...", "name": "..."},
         "closedAt": "..." } if the key was already seen with the SAME body and
@@ -2051,6 +2054,30 @@ predates #565 refuses a relayed create that carries the header (401, the header
 read as an unauthenticated assertion); a peer that has #565 but not #743 accepts
 it and ignores the header. The owning machine is the caller's to know, and the
 "never fails the create" promise holds only there (§5).
+
+**A key belongs to the body it was first used with (muster #758).** A repeat
+under the same key with a different body is `409` `conflict`, `reason:
+"idempotency-key-reused"`, `retryable: false`: nothing is started and nothing is
+delivered, and the key keeps its first meaning. This holds while the first
+create is still running (the second call waits for it first), while its outcome
+is unsettled (below), and after its session has ended. Send the first body again
+to get the first answer, or mint a fresh key for the new request.
+
+"The same body" is the same request, not the same bytes. Key order and white
+space do not matter; a member this service does not read is ignored; a field
+left out is the same as its zero value or an empty list or object.
+`remoteControl` and `statusLinePlanLimits` keep the difference between absent
+and `false`. The comparison is made on the body as received, before this
+machine's posture lowering and create policies, so a policy that changed between
+two calls does not turn a repeat into another request. Headers are not part of
+the body. On a relayed create the owning machine compares the body the relaying
+machine sent it.
+
+A key stored without a body digest — written by an earlier version, or by a
+create the service issued itself — is answered as a repeat. The terminal runtime
+keeps the digest across a restart; a runtime that keeps its keys in memory only
+forgets both together. Keys are per runtime, so the same key sent to another
+runtime is not compared.
 
 **A replay whose recorded session has since ended is `409`, not the ordinary
 `201` (muster #234).** Before this, a same-key-same-body replay answered
