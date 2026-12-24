@@ -2504,7 +2504,10 @@ A user `text` entry that this service delivered carries `sender`, and `labelLine
 line was written into the text (muster #738; session-abstraction.md §2.16 has the rules). Both are
 read from the input audit of the machine that owns the session, so they end with its retention,
 and a relaying machine passes on what the owner answered. A peer built before them, as owner or as
-relay, leaves both out.
+relay, leaves both out. While a send on the terminal runtime has not yet checked which line its
+message became, every page ends before that entry — forwards, backwards and the newest page — and
+`next` stays before it; the hold lasts at most ten seconds from the write, and a `session.record`
+says when it ends (§2.16).
 
 **What a runtime emits is the allow-list of its own reader**, held where the record
 is read and nowhere downstream. The terminal runtime emits (muster #442, ADR 442):
@@ -4736,8 +4739,10 @@ the next append. It is opaque and not comparable with another cursor.
   driver's own (one pass of the terminal runtime's stream; about 250 ms for `opencode`);
   a client must not rely on a number. A burst of appends is one event.
 - **A hint.** The record can grow by something the reader leaves out or has not yet
-  settled, and the pull is then an empty page, a normal answer (§2.16). `opencode` sends
-  no event whose cursor equals the last it sent for the session.
+  settled, and the pull is then an empty page, a normal answer (§2.16). The terminal
+  runtime's page also ends before an entry whose send is still running (§3.2, muster #738),
+  and a second event follows when that hold ends although the record did not grow.
+  `opencode` sends no event whose cursor equals the last it sent for the session.
 - **A replaced conversation is an event** with a cursor of the new one: a client's old
   cursor is a conflict against it (§2.16) and it starts again without `since`.
 - **Authority.** The feed is read under `read`, so the event is; the content stays under

@@ -30,6 +30,16 @@ grant) and on the input audit.
    the principal that started the run, who wrote none of it. No `sender` would
    have read as "not delivered by this service", which is untrue.
 
+9. **An entry whose send is still running is not served yet** (terminal runtime).
+   The transcript line can be written before the send has checked it, and a client
+   that follows by cursor never reads an entry again. So every page ends before it,
+   for at most ten seconds, and the event feed says when the send finished. Only
+   the send's own check names a sender.
+10. **A spent or expired proof still says whose retry it is.** A proof works once,
+    so a retried request cannot prove its person again. When spent or expired is
+    all that is wrong with it, its person id matches the retry to the first send,
+    and is used for nothing else.
+
 ## Rejected
 
 - **Reading the label back out of the text.** Anyone can type one, and most
@@ -38,6 +48,10 @@ grant) and on the input audit.
   wrong name is worse than none.
 - **A marker written into the message.** It changes what the model reads and what
   the person sees, and it can be copied.
+- **Checking the evidence again at read time**, to serve a held entry at once.
+  A read could name an entry that the send's own check then refuses, such as a
+  second line with the same words.
+- **Serving `unknown` first and correcting it later.** No cursor goes back.
 - **Naming the opening prompt, `turns`, live events and sub-task entries.** Left
   for later; request and reply fields are muster #739.
 

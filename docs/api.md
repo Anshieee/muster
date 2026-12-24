@@ -1338,6 +1338,12 @@ message's text or from `from`'s names: a typed `[from: …]` line changes nothin
 - **The machine prefers no answer to a wrong one.** Identical texts delivered by two
   senders at nearly the same time, a stuck text that someone else submitted, or a
   message that no longer holds exactly what was delivered read `unknown` or nothing.
+- **A new entry can be a few seconds late on the terminal runtime.** The runtime can
+  record a message before the send that wrote it has checked which line it became. Until
+  that send finishes, a page of the record ends before the entry, for at most ten seconds,
+  and a `session.record` follows when it does. It holds for every reader, so a cursor never
+  passes an entry that would read differently a moment later. Past the ten seconds the
+  entry is served as the record then stands.
 - **It expires.** `sender` and `labelLine` live in the input audit
   (`inputAuditRetentionDays`, default 14); after that an entry has neither.
 - **Sending your own credential is what gets a session named.** A session that sends
@@ -1484,8 +1490,10 @@ cursor}` and **nothing else**: no entry, no text, no count.
   must not rely on a number.
 - **It is a hint.** The record can grow by something the reader leaves out, or by
   something not yet settled (`opencode` holds an unsettled part), and the pull is then
-  an empty page: a normal answer. `opencode` sends no event whose cursor equals the
-  last one it sent for that session.
+  an empty page: a normal answer. The terminal runtime's page also ends before an
+  entry whose send is still running (*Who sent an entry*), and a second event follows
+  when that send finishes. `opencode` sends no event whose cursor equals the last one
+  it sent for that session.
 - **A new conversation is an event too.** When a session's conversation is replaced (a
   `/clear`), your cursor is `409` against it; the event tells you to start again
   without `since`.

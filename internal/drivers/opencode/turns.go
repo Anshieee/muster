@@ -53,6 +53,10 @@ import (
 // last turn is still the final report, and a caller that wants the whole reply
 // concatenates.
 //
+// A list that holds one id twice reads as one message (muster #807), by the record
+// reader's rule (oneMessagePerID): the cursor names a message by its id, so the
+// copies are one place.
+//
 // # The cursor
 //
 // The runtime pages its message list from the tail with `limit` and backwards
@@ -177,6 +181,9 @@ func (d *Driver) readTurnRecords(ctx context.Context, srv *server, id string, fr
 		for _, r := range raw {
 			recs = append(recs, classifyMessage(r))
 		}
+		// Before the anchor is looked for: indexOfRec and the scan must see one
+		// place for each id.
+		recs = oneMessagePerID(recs)
 		whole := window == 0 || len(raw) < window
 
 		switch {
@@ -222,6 +229,12 @@ type turnRec struct {
 	held      bool // an assistant message the runtime has not finished
 	turn      *fleet.Turn
 }
+
+func (r *turnRec) messageID() string { return r.id }
+
+// finished reports whether the runtime is done writing the message, as
+// recordMessage.finished does.
+func (r *turnRec) finished() bool { return !r.held }
 
 // scanTurns walks recs from index `from` and returns the turns in them, oldest
 // first, and the id of the last message it consumed (anchor when it consumed

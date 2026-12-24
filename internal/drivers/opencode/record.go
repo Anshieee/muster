@@ -786,22 +786,34 @@ func (w *recordWalker) messages(recs []recordMessage, pos *recordCursor, force b
 // It sees only what the read holds. If the copies are so far apart that a tail
 // window holds only the later one, a cursor resting on that id resumes after the
 // later copy.
-func oneMessagePerID(recs []recordMessage) []recordMessage {
+//
+// The turns reader holds to the same rule (muster #807), so the record and turns
+// routes answer one conversation alike.
+func oneMessagePerID[M any, P listedMessage[M]](recs []M) []M {
 	at := make(map[string]int, len(recs))
-	out := make([]recordMessage, 0, len(recs))
+	out := make([]M, 0, len(recs))
 	for _, m := range recs {
-		j, repeat := at[m.id]
+		id := P(&m).messageID()
+		j, repeat := at[id]
 		switch {
-		case m.id == "":
+		case id == "":
 			out = append(out, m) // not a message: the walk passes over it
 		case !repeat:
-			at[m.id] = len(out)
+			at[id] = len(out)
 			out = append(out, m)
-		case m.finished() || !out[j].finished():
+		case P(&m).finished() || !P(&out[j]).finished():
 			out[j] = m
 		}
 	}
 	return out
+}
+
+// listedMessage is one message of the runtime's list, as either reader classified
+// it.
+type listedMessage[M any] interface {
+	*M
+	messageID() string // empty when the runtime gave no readable one
+	finished() bool    // the runtime is done writing it
 }
 
 // pageFull and pageOpen are what resolveCarried reports: whether the page ran out
