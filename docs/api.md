@@ -376,7 +376,8 @@ another principal.
 
 `session` (`{machine, id}`) is present only when the credential is a session's
 own (#637, [ADR 637](adr/637-a-session-holds-its-own-credential.md)): the
-principal is `session:<machine>/<id>`, the credential may list and send only,
+principal is `session:<machine>/<id>`, the credential may list, send and read
+how its own held sends ended,
 and `session` names the session it belongs to, with no `name`.
 
 `?machine=` defaults to this machine, answered `source: "observed"` from its own
@@ -2131,7 +2132,8 @@ remembered id. `capabilities.reportsConversation` says whether a runtime looks.
 { "text": "…", "submit": true, "resumeIfStranded": false,
   "replaceIfStranded": false, "expect": "<composerDigest>",
   "from": { "agent": "…", "session": "…", "relayOfHuman": false },
-  "route": "auto" }   // or "terminal", or an enabled module's name
+  "route": "auto",    // or "terminal", or an enabled module's name
+  "turn": "start" }   // or "next": never start a turn (#749)
 ```
 
 Returns `200` with a **delivery receipt** — always `200`, even on refusal.
@@ -2151,6 +2153,27 @@ session closes, even when a new one takes its name.
 
 The session id in the path is at most 512 bytes; a longer one is `400` and
 nothing is recorded.
+
+**`turn`** (optional, #749) says whether the message may start a turn. `"start"`,
+the default, delivers it now, and an idle session starts working on it. `"next"`
+never starts one: the service keeps the message and answers `deferred` with a
+`holdId`, and the session reads it inside the next turn something else starts (a
+working session, in the turn it is running). Use it for news that is not worth
+waking a session for.
+
+- An ordinary send made after it is not held back by it. Several waiting
+  messages arrive together, oldest first, each with its own sender's line.
+- It persists, follows a rename, can be cancelled and expires like any hold
+  (`deferredExpiryHours`). `GET …/holds` shows the open ones and, for 24 hours,
+  how each ended: an `expired` one was never written.
+- A session that cannot take it answers `refused`, or `501 unsupported` where the
+  runtime does not declare `deliversNextTurn`. It is never sent as an ordinary
+  message instead. A peer that predates the field is answered `501`.
+- On the terminal runtime only a session this service started can take one, and
+  a delivery holds at most 9600 characters with the sender's line.
+- `400` with `submit: false`, `resumeIfStranded`, `replaceIfStranded`,
+  `expect` or a `route` other than `auto`.
+- It is always labelled with its sender, a `human-relay` caller's too.
 
 **`route`** (optional, #184) chooses the delivery path: `"auto"` (the default —
 omitted and `""` mean the same), `"terminal"`, or — when the machine has enabled
@@ -2368,7 +2391,7 @@ credential may only answer a request it received.
 
 The Model Context Protocol over streamable HTTP, on loopback only, authenticated
 by a session's own credential. Tools: `list_sessions()`,
-`send_message(session, text, machine?, expectsReply?)`, `reply(number, text)`.
+`send_message(session, text, machine?, expectsReply?, turn?)`, `reply(number, text)`.
 An agent answers by number with `reply`; it needs no address. Only a message's
 first line carries the service's number. The full contract, and what each tool
 call is served as, is in [the specification](spec/api-http.md), §3.4.

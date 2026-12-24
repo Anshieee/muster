@@ -420,6 +420,7 @@ func (d *Driver) clearNameLeftovers(ctx context.Context, name string, listed, wr
 	d.dropSandbox(name)
 	d.dropAgentSpec(name)
 	d.dropStatusLine(name)
+	d.dropNextTurn(name)
 	return nil
 }
 
@@ -439,6 +440,7 @@ func (d *Driver) hasNameLeftovers(name string) bool {
 	if root, why := d.statusLineRoot(); why == "" {
 		dirs = append(dirs, statusLineDirFor(root, name))
 	}
+	dirs = append(dirs, d.nextTurnDirs(name)...)
 	for _, dir := range dirs {
 		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 			return true

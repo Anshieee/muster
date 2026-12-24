@@ -80,6 +80,13 @@ func (e *UnavailableError) Retryable() bool { return e.Cause.Retryable() }
 type SendOptions struct {
 	Submit bool
 
+	// NextTurn (muster #749) asks that the message wait for the session's next
+	// turn and never start one. Only a RELAYING driver is ever handed it, to
+	// forward to the machine that owns the session: that machine's service
+	// keeps the message and delivers it through NextTurnDeliverer, so a local
+	// driver's Send never sees it.
+	NextTurn bool
+
 	// ResumeIfStranded completes a delivery this driver already made and
 	// could not confirm.
 	//

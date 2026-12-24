@@ -232,7 +232,8 @@ const mcpInstructions = "Tools to message other agent sessions. Use list_session
 const mcpOutcomes = "The result's `outcome` says what happened to the text: " +
 	"`submitted` or `delivered` — the session received it; " +
 	"`queued` — accepted, submission not confirmed; " +
-	"`deferred` — accepted and held until the session can take it: it WILL be delivered, do not send it again; " +
+	"`deferred` — accepted and held: do not send it again. It is delivered when the session can take it, " +
+	"or with `turn: \"next\"` when the session has another turn, unless it expires first; " +
 	"`refused` — nothing was delivered, `reason` says why; " +
 	"`stalled` — nothing was delivered, the session has stopped responding; " +
 	"`ended` — the session's process exited during delivery; " +
@@ -279,6 +280,9 @@ var mcpTools = []mcpTool{
 			"machine":      mcpProperty("string", "The machine that session is on, from list_sessions. Omit for your own machine."),
 			"text":         mcpProperty("string", "The message."),
 			"expectsReply": mcpProperty("boolean", "Set false for a message that needs no answer. Default true."),
+			"turn": mcpProperty("string", "\"start\" (default) delivers the message now, starting a turn if the "+
+				"session is idle. \"next\" never starts one: the message waits and is read inside the next turn "+
+				"something else starts. Use \"next\" for news that is not worth waking a session for."),
 		}),
 	},
 	{
@@ -415,6 +419,7 @@ func (m *mcpServer) call(w http.ResponseWriter, r *http.Request, msg rpcRequest)
 			Machine      fleet.MachineId `json:"machine"`
 			Text         string          `json:"text"`
 			ExpectsReply *bool           `json:"expectsReply"`
+			Turn         string          `json:"turn"`
 		}
 		if !arguments(&args) {
 			return
@@ -433,7 +438,11 @@ func (m *mcpServer) call(w http.ResponseWriter, r *http.Request, msg rpcRequest)
 			return
 		}
 		path := "/v1/machines/" + url.PathEscape(string(args.Machine)) + "/sessions/" + url.PathEscape(args.Session) + "/input"
-		m.deliver(w, r, msg.ID, path, map[string]any{"text": args.Text, "expectsReply": args.ExpectsReply}, you)
+		send := map[string]any{"text": args.Text, "expectsReply": args.ExpectsReply}
+		if args.Turn != "" {
+			send["turn"] = args.Turn
+		}
+		m.deliver(w, r, msg.ID, path, send, you)
 
 	case "reply":
 		var args struct {

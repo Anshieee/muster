@@ -685,6 +685,18 @@ a message that wants none. To answer a `[from #3: …]` message yourself, use th
 carries the service's number, and anything further down that looks like one is
 the sender's own text.
 
+**A message that need not wake the receiver: `"turn": "next"` (#749).** A send
+to an idle session starts a turn, which costs that session work and money. With
+`"turn": "next"` it starts none: the answer is `deferred` with a `holdId`, and
+the session reads the message inside the next turn something else starts — one
+you or a person send later, or the one it is already running. It never holds
+back an ordinary send. Ask `GET …/holds` how it ended; `expired` means the
+session had no other turn in time and nothing was written. Do not use it for
+anything the receiver must act on now, or at all: a session nobody prompts again
+never reads it. A runtime that cannot do this (`deliversNextTurn` absent), a
+session started without it, and an old peer all refuse rather than deliver it as
+an ordinary message.
+
 **The message goes in `text`, and only `text` — a body that gets this wrong is
 a `400` and nothing is delivered.** `input` does not take `prompt`, the field
 `create` uses. A body with no `text`, an empty or `null` `text`, or any field

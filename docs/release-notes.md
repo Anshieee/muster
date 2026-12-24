@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A message can wait for the receiver's next turn instead of starting one**
+  (muster #749): `POST …/input` and the `send_message` tool take
+  `turn: "next"`. The answer is `deferred`; the session reads the message inside
+  a turn something else starts, and an ordinary send is never held back by it.
+  `deliversNextTurn` on `/v1/runtimes` says which runtimes can, `GET …/holds`
+  now also lists waiting messages and, for 24 hours, how they ended, and a
+  session's own credential may read its own holds. On the terminal runtime the
+  sessions this service starts now carry three of the engine's hooks.
+  **What to do:** nothing; sessions started before the upgrade refuse
+  `turn: "next"` until they are started again.
+
 - **`muster compat --opencode` judges a 2.x build** (muster #797): it spoke only
   the 1.x routes, so 2.6.6 could not be certified. A 2.x candidate is now checked
   over its own wire, with one turn against a model the check serves on loopback:

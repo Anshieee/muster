@@ -238,6 +238,9 @@ type Driver struct {
 	// `statusLinePlanLimits` create field (muster #594), learned and trusted exactly
 	// like supportsSandbox — see requireStatusLinePlanLimits.
 	supportsStatusLinePlanLimits *bool
+	// supportsNextTurn is what the peer's /v1/health said about a send's
+	// `turn: "next"` (muster #749) — see requireNextTurn.
+	supportsNextTurn *bool
 	// launchSettingsOutsideBypass is the key list the peer's /v1/health
 	// advertised for `settings` on a session NOT in bypass mode (muster #254).
 	// Nil means the peer has not answered or predates #254 — whose `settings`
@@ -726,6 +729,9 @@ type peerHealthBody struct {
 	// statusLinePlanLimits create field (muster #577, #594): the same bare-flag
 	// shape, for the same reason.
 	SupportsStatusLinePlanLimits *bool `json:"supportsStatusLinePlanLimits"`
+	// SupportsNextTurn is absent on a peer that predates a send's `turn`
+	// (muster #749).
+	SupportsNextTurn *bool `json:"supportsNextTurn"`
 }
 
 // learnHealthLocked stores everything a health answer says that this driver
@@ -741,6 +747,7 @@ func (d *Driver) learnHealthLocked(h peerHealthBody) {
 	d.supportsSandbox = h.SupportsSandbox
 	d.supportsLaunchSettings = h.SupportsLaunchSettings
 	d.supportsStatusLinePlanLimits = h.SupportsStatusLinePlanLimits
+	d.supportsNextTurn = h.SupportsNextTurn
 	d.launchSettingsOutsideBypass = h.LaunchSettingsOutsideBypass
 }
 
@@ -946,6 +953,36 @@ func (d *Driver) requireStatusLinePlanLimits(ctx context.Context, req fleet.Requ
 			Message: fmt.Sprintf("peer %s does not carry statusLinePlanLimits (older build); the create was not sent, "+
 				"because that peer would accept it and silently start a session that reports no plan figures; "+
 				"leave out statusLinePlanLimits, or send it to a peer that carries it", d.machine),
+			Machine: d.machine,
+		}
+	}
+	return nil
+}
+
+// requireNextTurn refuses relaying a message that must not start a turn to a
+// peer that would not know that (muster #749): it could deliver it as an
+// ordinary send, which is what the caller asked for it not to be. Only a
+// positive cached answer is trusted; anything else is asked again. The peer then
+// answers for its own session's runtime.
+func (d *Driver) requireNextTurn(ctx context.Context, req fleet.Request) error {
+	d.mu.RLock()
+	supported := d.supportsNextTurn
+	d.mu.RUnlock()
+	if supported != nil && *supported {
+		return nil
+	}
+	h, err := d.peerHealth(ctx, req)
+	if err != nil {
+		return fmt.Errorf("remote: could not confirm %s carries turn \"next\", so the message was not sent: %w", d.machine, err)
+	}
+	d.mu.Lock()
+	d.learnHealthLocked(h)
+	d.mu.Unlock()
+	if h.SupportsNextTurn == nil || !*h.SupportsNextTurn {
+		return &fleet.Error{
+			Kind: fleet.ErrorUnsupported,
+			Message: fmt.Sprintf("peer %s does not carry turn \"next\" (older build); the message was not sent, "+
+				"because it could only be delivered there as an ordinary send that starts a turn", d.machine),
 			Machine: d.machine,
 		}
 	}
@@ -2130,7 +2167,15 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 		Expect            string             `json:"expect,omitempty"`
 		From              *fleet.MessageFrom `json:"from,omitempty"`
 		Route             string             `json:"route,omitempty"`
+		Turn              string             `json:"turn,omitempty"`
 	}{Text: text, Submit: opts.Submit, ResumeIfStranded: opts.ResumeIfStranded, ReplaceIfStranded: opts.ReplaceIfStranded, Expect: opts.ExpectComposerDigest, From: opts.From, Route: routeWireValue(opts.Route)}
+	// muster #749: asked before anything crosses.
+	if opts.NextTurn {
+		if err := d.requireNextTurn(ctx, req); err != nil {
+			return fleet.DeliveryReceipt{}, err
+		}
+		body.Turn = "next"
+	}
 
 	var out fleet.DeliveryReceipt
 	path := fmt.Sprintf("/v1/machines/%s/sessions/%s/input",

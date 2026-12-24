@@ -426,6 +426,12 @@ type Driver struct {
 	// statusLineSwept is the last sweep of its directories, under sandboxMu.
 	statusLine      statusLineConfig
 	statusLineSwept time.Time
+	// nextTurnExe is the service's own binary, which a session's hooks run so a
+	// waiting message reaches it (muster #749, WithNextTurnHook). Empty
+	// refuses such a message. nextTurnSwept is the last sweep of its
+	// directories, under sandboxMu.
+	nextTurnExe   string
+	nextTurnSwept time.Time
 	// recIndex is the append-only offset index of each conversation's record
 	// (muster #651); recIndexSwept is the last sweep of its directory, under
 	// sandboxMu. Nil when there is no state directory to keep an index in.
@@ -1367,8 +1373,10 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// --strict-mcp-config for IsolateConfiguration; a caller's own builder
 		// is not promised to.
 		IsolatesConfiguration: d.buildsClaudeArgv,
-		ConfirmsDelivery:      false,
-		SupportsResume:        true,
+		// muster #749: the session's own hooks take what waits for a next turn.
+		DeliversNextTurn: d.nextTurnRoot() != "",
+		ConfirmsDelivery: false,
+		SupportsResume:   true,
 		SupportsPin: fleet.PinSupport{
 			Model:  true,
 			Effort: true,
@@ -2530,6 +2538,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	d.sweepSandbox(rows)       // muster #345: private directories nobody owns any more
 	d.sweepAgentSpecs(rows)    // muster #509: and agent definitions
 	d.sweepStatusLines(rows)   // muster #577: and status line figures
+	d.sweepNextTurns(rows)     // muster #749: and the waiting messages' directories
 	d.sweepRecordIndexes(rows) // muster #651: and record offset indexes
 	d.idem.sweep()             // muster #757: and expired create keys, with their staged files
 	driver.NotePhase(ctx, "list.reap", phase)
@@ -5594,6 +5603,8 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	// not already cover — see rekeySessionState's own doc comment for why
 	// each of the four needs a rename move at all.
 	d.rekeySessionState(ref.ID, to)
+	// muster #749: the hooks keep their directory; only whose it is changes.
+	d.renameNextTurn(ref.ID, to)
 
 	return fleet.RenameAck{Accepted: true}, nil
 }
@@ -5626,6 +5637,7 @@ func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fl
 	d.dropSandbox(ref.ID)
 	d.dropAgentSpec(ref.ID)   // muster #509: and its agent definition
 	d.dropStatusLine(ref.ID)  // muster #577: and its relayed plan usage
+	d.dropNextTurn(ref.ID)    // muster #749: and what waited for its next turn
 	d.dropRecordIndex(ref.ID) // muster #651: and its record's offset index
 	return fleet.Ack{Accepted: true}, nil
 }
@@ -6242,7 +6254,22 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			}()
 		}
 	}
+	// muster #749: the hooks that deliver a waiting message, in the same one
+	// settings file. The directory is this attempt's alone, so an earlier
+	// attempt still open under this name is no reason to keep it.
+	nextTurnKept := false
+	waiting := d.prepareNextTurn(name, &built, statusRelay)
+	if waiting != nil {
+		defer func() {
+			if !nextTurnKept {
+				waiting.drop()
+			}
+		}()
+	}
 	argv := d.build(built, contextFile)
+	if waiting != nil {
+		argv = insertAfterProgram(argv, waiting.args)
+	}
 	if agentPlugin != nil {
 		argv = insertAfterProgram(argv, agentPlugin.args)
 	}
@@ -6257,6 +6284,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		sandboxed := spec
 		if statusRelay != nil {
 			sandboxed.Sandbox = withStatusLineGrant(sandboxed.Sandbox, d.statusLine.exe, statusRelay.dir)
+		}
+		if waiting != nil {
+			// muster #749: the hook runs the binary and writes its directory.
+			sandboxed.Sandbox = withStatusLineGrant(sandboxed.Sandbox, d.nextTurnExe, waiting.dir)
 		}
 		if agentPlugin != nil {
 			// The plugin directory, and the knowledge home, are readable inside it.
@@ -6407,6 +6438,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// name. They stay, and the sweeps remove them once no listed session
 			// carries it.
 			sandboxOK, agentSpecKept, statusRelayKept = true, true, true
+			// muster #749: and the hooks' directory, which it points at.
+			nextTurnKept = true
 			// The staged environment is the session's variables, read by its
 			// shell: it stays until the key is settled. Outside the state
 			// directory nothing would ever find it again, so it goes as usual.
@@ -6474,6 +6507,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	sandboxOK = true
 	agentSpecKept = true
 	statusRelayKept = true
+	nextTurnKept = true
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()
