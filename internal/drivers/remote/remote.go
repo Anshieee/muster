@@ -1904,6 +1904,7 @@ func (d *Driver) transportFailure(ctx context.Context, req fleet.Request, method
 
 // setExtension puts v on a request as an extension header, which the signer
 // signs when this driver authenticates by key.
+//
 // The JSON is written without HTML escaping: an extension value is bounded, and
 // the escaped form of an accepted id can be six times its length, which a signer
 // refuses and the create with it.
