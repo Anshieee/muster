@@ -908,8 +908,8 @@ A session of the terminal runtime runs on one account for as long as it lives. A
 second configuration folder, and the service keeps such folders under `<FLEET_STATE_DIR>/accounts/`,
 one directory per account. Without a state directory there are none.
 
-To start a session on one, set `CLAUDE_CONFIG_DIR` to that directory in the create's `env` (or in
-this machine's `sessionEnv`):
+To start a session on one, set `CLAUDE_CONFIG_DIR` to that directory in the create's `env` (or with a
+`sessionEnv` entry on this machine, which reads the path from a file):
 
 ```json
 {"cwd": "/path/to/work", "name": "example", "env": {"CLAUDE_CONFIG_DIR": "/path/to/state/accounts/second"}}

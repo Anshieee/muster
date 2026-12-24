@@ -118,6 +118,28 @@ func TestProcessRecordWrittenThroughAnAccountFolderIsRead(t *testing.T) {
 	}
 }
 
+// The machine's sessionEnv reaches the same path as the create's own env: it is
+// merged before the folder is looked for.
+func TestCreateOnAnAccountFolderNamedBySessionEnvPreparesIt(t *testing.T) {
+	e, work := newAccountEnv(t)
+	named := filepath.Join(t.TempDir(), "config-dir")
+	if err := os.WriteFile(named, []byte(work), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	WithSessionEnv([]SessionEnvEntry{{Name: configDirVar, FromFile: named, Required: true}})(e.d)
+	if _, err := e.create("k1", "gamma", &fleet.SandboxSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Readlink(filepath.Join(work, "projects")); err != nil {
+		t.Errorf("the folder was not prepared: %v", err)
+	}
+	for _, p := range e.d.sandboxStateFor("gamma").ReadPaths {
+		if string(p) == filepath.Join(e.cfg, ".credentials.json") {
+			t.Error("a session on an account folder may read the default sign-in")
+		}
+	}
+}
+
 func TestCreateRefusesAnUnusableAccountFolderBeforeStarting(t *testing.T) {
 	e, work := newAccountEnv(t)
 	for key, dir := range map[string]string{"k1": filepath.Join(work, "deeper"), "k2": filepath.Dir(work)} {
