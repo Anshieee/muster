@@ -565,6 +565,18 @@ order of this page and the order of its output are the same.
      }
      ```
 
+   **Say what a principal is**, so a session it opens says what opened it:
+
+   ```json
+   { "name": "bot", "token": "…", "grants": ["read", "create"], "kind": "service" }
+   ```
+
+   `kind` is `service` or `channel`; a person and a session are never declared
+   here, they are proven per request. Left out, the sessions it opens read
+   `openedBy.kind: "unknown"` unless the request names a person or a session
+   (`api.md`, *Who opened a session*). It is applied within seconds, and across
+   a peer the entering machine's configuration is the one that counts.
+
    **A client that should see only this machine** — a second UI beside the main
    one, say — gets a principal with `"scope": "local"`:
 

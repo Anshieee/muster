@@ -1414,8 +1414,9 @@ A service keeps **one record per local session that ended**, for a configured
 retention period, across restarts (muster #179). It is deliberately not a
 persisted event window: the record carries only the metadata the live record
 already carried as last seen (`machine`, `id`, `name`, `runtime`, `cwd`,
-`startedAt`, `agent` when a sighting reported one, `labels` as of the last
-sighting, and `conversation` when it
+`startedAt`, `agent` when a sighting reported one, `model`, `effort`,
+`modelObserved`, `openedBy` and `parent` when known (session-abstraction.md
+§2.12a), `labels` as of the last sighting, and `conversation` when it
 was known), never content, plus
 `lastSeenAt`, `closedAt`, `closedBy`, `evidence`, `usage` when the runtime reported
 any (#485, below), and — only for `closedBy: "exit"` — `exit` (#235, below).
@@ -1429,6 +1430,8 @@ any (#485, below), and — only for `closedBy: "exit"` — `exit` (#235, below).
   its runtime, or its id now names a session with a different `startedAt`
   (§5.4). `closedAt` is when the absence was observed; the end lies after
   `lastSeenAt`. A filtered or partial read never ends anything (§5.7).
+  Withdrawn like a `close` if the same session is found running again, which
+  then has what it was asked and who opened it, as before.
 - `exit` — a driver capable of it (an `ExitReporter`) captured the session's
   own process exit — status and last screen — before removing the session,
   and reported it in the same pass (#235). `closedAt` is exact, like `close`:
@@ -1850,11 +1853,12 @@ send than a briefing should write it somewhere the agent can read
 deliberately and pass only a short pointer here — the same workaround #112
 already adopted ad hoc.
 
-**The driver that served the create builds this response, not the service
-layer relaying the caller's own request back at it** (muster #84, #85,
-#86) — `agent`/`model` on it are what the runtime is actually using, when the
-driver can tell, never an echo of what was requested; the requested values
-live in `pins` alongside whether they were honoured. The three paragraphs
+**The driver that served the create builds this response** (muster #84, #85,
+#86) — `agent` on it is what the runtime is actually using, when the driver can
+tell, never an echo of what was requested. The service adds its own record to
+it: `model` and `effort` as asked, `modelObserved` when the runtime has named
+one, `openedBy` and `parent` (muster #611, #612; session-abstraction.md
+§2.12a). Whether a request was honoured is in `pins`. The three paragraphs
 below are one recurring shape, not three unrelated notes: a 201 is a receipt
 for the CREATE call succeeding, never proof that everything the create asked
 for was applied.
@@ -3190,8 +3194,9 @@ The reply is the receipt `input` answers: `outcome` is what the driver saw
 `reason`), `unknown` when the runtime answered with a prompt (which is left for a
 person, never answered here), and `refused` with a reason when the session was
 busy or a prompt was already open — nothing was typed.
-Once the runtime's own record confirms the command, the session reports the applied value as `model` / `effort` (§2.1);
-a service restart forgets it, which reads as "not known", not as "none".
+Once the runtime's own record confirms the command, the session reports the value as `model` / `effort`
+(session-abstraction.md §2.12a). The service keeps it for the life of the session, across its own
+restarts and renames, and on the closed record. A switch that was not confirmed changes neither.
 
 ```
 POST /v1/machines/{machine}/sessions/{id}/revive?runtime=
@@ -4946,15 +4951,32 @@ the only one, which is why the list has no `since=`.
   sender is the principal named by `machine`, with that principal's grants; a
   request is judged exactly as one authenticated by token. It does not encrypt
   and does not authenticate responses.
-- **A header that signs itself** (muster #638: `Fleet-Reply-Request`) is **not**
+- **Who is opening a session crosses a relay** (muster #612). A relayed create
+  carries the acting person as above, plus two headers that sign themselves
+  (next bullet), each `v=<base64url of a JSON object>`:
+  `Fleet-Acting-Session` (`{"machine", "id", "startedAt"?}`) and `Fleet-Sender`
+  (`{"kind", "name"?, "machine"}`, what the entering machine verified its caller
+  to be). A caller sends `Fleet-Acting-Session` to say which session it acts
+  from; it is honoured from a principal holding `acting-person`, with a machine
+  of at most 128 bytes and an id of at most 512, both without control
+  characters, and across a relay only under the acting-person rule. Otherwise it
+  is dropped and the drop is logged. `Fleet-Sender` is read only on a relayed
+  call, from a principal named after a configured peer, when its `machine` is
+  that peer and its `kind` is `service` or `channel`; from anyone else it is
+  ignored. A call is relayed when it carries `Fleet-On-Behalf-Of` **or** its
+  principal is named after a configured peer. A peer built before these headers
+  ignores them and accepts the create.
+- **A header that signs itself** (muster #638: `Fleet-Reply-Request`, and the
+  two above) is **not**
   in that signed text, so that a peer built before it still verifies the request
-  and delivers the message. Its value reads `v=<base64url>; sig=<base64url>`,
+  and serves it. Its value reads `v=<base64url>; sig=<base64url>`,
   the signature being over `muster-ext-v1`, then one per line: the header's name,
   the encoded value, the receiving machine's id, the sender's id, and the
   request's ts and nonce. A receiver MUST drop — not refuse the request over — a
   header whose signature is missing or does not verify with the key that
   verified the request, or that is repeated or malformed. A hop that removes it
-  is not detected; the cost is a message delivered without a number. From a
+  is not detected; the cost is a message delivered without a number, or a session
+  that reads no opener or parent. From a
   token peer the header is unsigned and trusted as far as the relay is.
 - **A route that must judge the caller before it reads the body** (muster #352,
   `PUT /v1/machine-list` only) verifies a signed request from its headers: the
