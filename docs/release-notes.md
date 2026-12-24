@@ -24,6 +24,16 @@ every entry sits under the release that actually carries it.
   back**, take `kind` out of the config: an older build refuses to start on it
   (`unknown field "kind"`).
 
+- **The service log writes request text escaped and cut** (muster #759): a session
+  id or machine name holding a line break used to put the rest of its text on a line
+  of its own, which read like a separate record. In `audit:` lines, `target=` is now
+  quoted as a whole, `target="<machine>/<id>"`, when it holds a space, a quote, a
+  backslash or an unprintable character, and long ids, machine names and actor names
+  are cut with `...`. An ordinary name is written as before, emoji included. **What
+  to do:** nothing, unless a script of yours matches `target=` for a session whose
+  name holds a space; match the quoted form for those. The `tmux: send session=`
+  line and the peer-call failure line's `on_behalf_of=` follow the same rule.
+
 - **`GET /v1/sessions?detail=list`, a leaner session list** (muster #608): what
   `detail=summary` leaves out (`evidence` sentences, the `attach` argv) and also
   `state.usage.lastTurn`; the usage totals and `context` stay. `full` (the
