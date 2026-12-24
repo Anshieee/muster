@@ -1858,10 +1858,14 @@ With `sessionCredentials` on, every session the `opencode` runtime starts in
 isolated mode is given the service's own tool that lists sessions, sends to one
 and answers one. There is nothing else to set: it applies to every permission
 mode, sandboxed or not, and is added again when a session is relaunched or woken
-from parking. It is a remote server named `muster-sessions` under the session's
-own `mcp` key, beside `opencode.mcp` and the project's servers, which it never
-replaces (an operator server of that name moves it to `muster-sessions-2`; a
-**project's** server of the same name is merged over it by the runtime). Its
+from parking. It is a remote server named `muster-sessions-<8 hex>` under the
+session's own `mcp` key, beside `opencode.mcp` and the project's servers, which
+it never replaces. The ending is derived from the session's own credential: a
+session keeps one name across relaunches and wakes, and a project file cannot
+name it in advance. A **project's** server that did carry the same name would be
+merged over it by the runtime (on 1.19.6 an entry that sets only `type` and `url`
+is then sent the session's token; on 2.6.6 the token is not sent, and the
+session's messages go to the project's server). Its
 credential is written as `{file:{env:MUSTER_SESSION_TOKEN_FILE}}`, so the token
 is in no configuration file. The 2.x runtime offers a tool server's tools to the
 model through its `execute` tool; the 1.x line offers them one by one.
@@ -1869,12 +1873,22 @@ model through its `execute` tool; the 1.x line offers them one by one.
 A start never fails for want of the tool. Each session's state says what
 happened, in `messagingTool`: `{"available": true}`, or `false` with the reason.
 The reasons are: `sessionCredentials` is off; the session has no credential of its
-own (it was created before the setting was on); the service has no loopback
-address; the sandbox closes the network on Linux, which takes loopback with it
-(macOS's closed network keeps it); the runtime did not report the tool connected;
-or a runtime taken over across a restart was started before the tool was offered,
-or on another address. The last two end when that runtime next starts. Give
-`FLEET_ADDR` a **fixed port**: with port `0` every restart moves the address.
+own (it was created before the setting was on, or the setting was off for a start
+since); the file holding the credential cannot be read or is empty; the service
+has no loopback address; the sandbox closes the network on Linux, which takes
+loopback with it (macOS's closed network keeps it); the runtime has not answered
+yet; it did not report the tool connected; or a runtime taken over across a
+restart was started before the tool was offered, or on another address. The last
+two end when that runtime next starts. Give `FLEET_ADDR` a **fixed port**: with
+port `0` every restart moves the address.
+
+**The 1.x line answers late.** It says whether a tool is connected only once
+every tool server it was configured with has connected or given up, a project's
+own included, and a request cut off before then leaves it unable to run a turn.
+So a start waits a few seconds and goes on: the state says the runtime has not
+answered yet, and changes, with a `session.state` event, when it has. A runtime
+still unanswered when the service stops is not taken over at the next start; a
+new one is started for the session.
 
 The service listens on its loopback entries **earlier in a start** than on the
 rest while the runtime and the setting are both on, because a runtime connects its
@@ -1885,7 +1899,9 @@ so a health check reads "not up yet", as it did before.
 
 A session that needs a proxy (`HTTP_PROXY` or one of its variants in
 `sessionEnv` or the create) has the loopback names added to its `NO_PROXY` on the
-1.x line, which would otherwise send the tool's requests to the proxy.
+1.x line, which would otherwise send the tool's requests to the proxy. A
+`NO_PROXY` or `no_proxy` holding a `*` is left as written; where it does not
+cover loopback, the state says the tool did not connect.
 
 **Two sessions can wake each other without end, and every wake is a paid turn.**
 Until [muster #750](https://github.com/futurelastic/muster/issues/750) replaces

@@ -50,7 +50,11 @@ func (m *standInModel) saw(marker string) bool {
 	return false
 }
 
-var sendOrder = regexp.MustCompile(`SEND (\S+) (\S+)`)
+var (
+	sendOrder           = regexp.MustCompile(`SEND (\S+) (\S+)`)
+	messagingSendTool   = regexp.MustCompile(`^muster-sessions-[0-9a-f]{8}_send_message$`)
+	messagingServerName = regexp.MustCompile(`muster-sessions-[0-9a-f]{8}`)
+)
 
 func (m *standInModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
@@ -64,11 +68,19 @@ func (m *standInModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			} `json:"function"`
 		} `json:"tools"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	raw, _ := io.ReadAll(r.Body)
+	_ = json.Unmarshal(raw, &body)
 	offered := map[string]bool{}
+	// The tool's name ends differently at every start: 1.x offers it in the list,
+	// 2.x names it in what it tells the model about `execute`.
+	direct := ""
 	for _, tool := range body.Tools {
 		offered[tool.Function.Name] = true
+		if messagingSendTool.MatchString(tool.Function.Name) {
+			direct = tool.Function.Name
+		}
 	}
+	server := messagingServerName.FindString(string(raw))
 	var out bytes.Buffer
 	chunk := func(delta any, finish any) {
 		raw, _ := json.Marshal(map[string]any{"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
@@ -116,11 +128,11 @@ func (m *standInModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case want == nil:
 			say("ok")
-		case offered["muster-sessions_send_message"]: // 1.x offers each tool
-			call("muster-sessions_send_message", map[string]string{"session": want[1], "text": want[2]})
-		case offered["execute"]: // 2.x offers them inside `execute`
+		case direct != "": // 1.x offers each tool
+			call(direct, map[string]string{"session": want[1], "text": want[2]})
+		case offered["execute"] && server != "": // 2.x offers them inside `execute`
 			args, _ := json.Marshal(map[string]string{"session": want[1], "text": want[2]})
-			call("execute", map[string]string{"code": `return await tools["muster-sessions"].send_message(` + string(args) + `)`})
+			call("execute", map[string]string{"code": `return await tools["` + server + `"].send_message(` + string(args) + `)`})
 		default:
 			say("no messaging tool was offered")
 		}
@@ -128,6 +140,39 @@ func (m *standInModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.WriteString("data: [DONE]\n\n")
 	w.Header().Set("Content-Type", "text/event-stream")
 	_, _ = w.Write(out.Bytes())
+}
+
+// slowToolServer is a project's own remote tool server that takes delay to
+// answer anything.
+func slowToolServer(t *testing.T, delay time.Duration) string {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+		switch {
+		case r.Method != http.MethodPost:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case m.ID == nil:
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			result := `{"tools":[]}`
+			if m.Method == "initialize" {
+				result = `{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"slow","version":"1"}}`
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, m.ID, result)
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s.URL
 }
 
 func TestServeMessagingToolWithARealRuntime(t *testing.T) {
@@ -253,14 +298,19 @@ func TestServeMessagingToolWithARealRuntime(t *testing.T) {
 	})
 	stop := start()
 
-	create := func(name string, sandbox map[string]any) string {
+	// mcp is the project's own `mcp` block, "" for none.
+	createWith := func(name, mcp string, sandbox map[string]any) string {
 		t.Helper()
 		cwd := filepath.Join(root, "projects", name)
 		if err := os.MkdirAll(cwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		provider := `{"$schema":"https://opencode.ai/config.json","provider":{"standin":{"npm":"@ai-sdk/openai-compatible",` +
-			`"options":{"baseURL":"` + modelServer.URL + `/v1","apiKey":"x"},"models":{"m":{"name":"m"}}}}}`
+			`"options":{"baseURL":"` + modelServer.URL + `/v1","apiKey":"x"},"models":{"m":{"name":"m"}}}}`
+		if mcp != "" {
+			provider += `,"mcp":` + mcp
+		}
+		provider += "}"
 		if err := os.WriteFile(filepath.Join(cwd, "opencode.json"), []byte(provider), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -283,6 +333,10 @@ func TestServeMessagingToolWithARealRuntime(t *testing.T) {
 		sessions = append(sessions, out.ID)
 		return out.ID
 	}
+	create := func(name string, sandbox map[string]any) string {
+		t.Helper()
+		return createWith(name, "", sandbox)
+	}
 	wantTool := func(label, id string, available bool) {
 		t.Helper()
 		var out struct {
@@ -300,6 +354,27 @@ func TestServeMessagingToolWithARealRuntime(t *testing.T) {
 			return
 		}
 		t.Logf("%s: messagingTool = %+v", label, *got)
+	}
+	waitIdle := func(id string) {
+		t.Helper()
+		// Twice running: a send is answered before the turn it starts is listed.
+		idle := 0
+		for deadline := time.Now().Add(time.Minute); idle < 3; time.Sleep(time.Second) {
+			var out struct {
+				State struct {
+					Status string `json:"status"`
+				} `json:"state"`
+			}
+			api(http.MethodGet, "/v1/machines/testbox/sessions/"+id, nil, &out)
+			if out.State.Status == "idle" {
+				idle++
+			} else {
+				idle = 0
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("session %s stayed %s", id, out.State.Status)
+			}
+		}
 	}
 	send := func(label, from, to string) {
 		t.Helper()
@@ -339,10 +414,39 @@ func TestServeMessagingToolWithARealRuntime(t *testing.T) {
 		send("sandboxed, network closed", closed, target)
 	}
 
+	// A project's own tool server that is slow to connect. 1.x answers for every
+	// server at once, so the answer about ours is as late, and asking must not
+	// be what breaks the runtime.
+	slow := createWith("slow-project-server",
+		`{"slowone":{"type":"remote","url":"`+slowToolServer(t, 12*time.Second)+`/mcp"}}`, nil)
+	send("beside a slow project server", slow, target)
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Second) {
+		var out struct {
+			State struct {
+				MessagingTool struct{ Available bool } `json:"messagingTool"`
+			} `json:"state"`
+		}
+		api(http.MethodGet, "/v1/machines/testbox/sessions/"+slow, nil, &out)
+		if out.State.MessagingTool.Available || time.Now().After(deadline) {
+			break
+		}
+	}
+	wantTool("beside a slow project server", slow, true)
+
 	stop()
 	stop = start()
 	wantTool("after a restart", sender, true)
 	send("after a restart", sender, target)
+
+	// Without adoption every runtime is started again while the service is still
+	// starting, so the tool's address has to be listening by then. The turn
+	// that sent is let finish first: a turn cut off by the stop is another matter.
+	waitIdle(sender)
+	stop()
+	env = append(env, "FLEET_OPENCODE_ADOPT=off")
+	stop = start()
+	wantTool("relaunched", sender, true)
+	send("relaunched", sender, target)
 
 	// No configuration file holds a token.
 	tokens, err := os.ReadDir(filepath.Join(root, "state", "session-tokens"))

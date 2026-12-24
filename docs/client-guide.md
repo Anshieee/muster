@@ -686,7 +686,9 @@ carries the service's number, and anything further down that looks like one is
 the sender's own text.
 
 **Whether a session can message others is in its state:** `messagingTool`
-(`opencode` sessions, muster #639), with the reason when it cannot. And a session
+(`opencode` sessions, muster #639), with the reason when it cannot. On the 1.x
+line the reason can be that the runtime has not answered yet, and a later
+`session.state` event replaces it. And a session
 takes at most 30 messages an hour from other sessions: a send over that bound is
 `refused`, with the reason, and is not kept.
 

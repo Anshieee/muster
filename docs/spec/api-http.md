@@ -4531,8 +4531,10 @@ ordinary tool result; an error answer is a tool result with `isError`, carrying
 **Interim bound (muster #639, replaced by #750).** The machine that owns the
 receiving session accepts at most 30 submitted sends and replies an hour into it
 from senders that are sessions, local or relayed. One over the bound is a receipt
-of outcome `refused` with the reason; it is not held and does not clear by itself.
-A send that was not accepted is not counted. The count is kept in memory.
+of outcome `refused` with the reason; it is not held, so it is not delivered
+later. The hour slides, so a send made after older ones have aged out of it is
+accepted again. A send that was not accepted is not counted. The count is kept in
+memory.
 
 ### 3.5 The paced relaunch (muster #714)
 

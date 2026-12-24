@@ -2539,7 +2539,8 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// when the send is taken, so a held send is counted once and its release
 	// not again.
 	release, limited := func() {}, false
-	if caller.Kind == fleet.OpenerSession && submit && !humanRelay && !proof.Valid && via != resolvedPeer {
+	// A proven person is a human relay too (above), so one flag exempts both.
+	if caller.Kind == fleet.OpenerSession && submit && !humanRelay && via != resolvedPeer {
 		var ok bool
 		release, ok = svc.sessionRate.reserve(svc.sessionRateKey(resolvedRuntime, id))
 		limited = !ok

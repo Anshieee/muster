@@ -8,8 +8,10 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/sessioncred"
 )
@@ -29,6 +31,31 @@ func toolStateOf(t *testing.T, d *Driver, id string) *fleet.MessagingTool {
 	return sess.State.MessagingTool
 }
 
+// toolEntryIn is the entry the driver added for its tool in a session's
+// configuration, under whatever name this start gave it.
+func toolEntryIn(t *testing.T, cfg map[string]any) (string, map[string]any) {
+	t.Helper()
+	mcp, _ := cfg["mcp"].(map[string]any)
+	for name, def := range mcp {
+		if strings.HasPrefix(name, messagingToolName+"-") {
+			entry, _ := def.(map[string]any)
+			return name, entry
+		}
+	}
+	t.Fatalf("mcp = %v, holds no entry of the service's tool", mcp)
+	return "", nil
+}
+
+// tokenFile is a readable file holding something, as a session's credential is.
+func tokenFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func messagingDriver(t *testing.T, extra ...Option) (*Driver, *sessioncred.Store) {
 	t.Helper()
 	_, creds := credentialStoreForTest(t)
@@ -42,14 +69,13 @@ func TestMessagingTool_ASessionGetsItWithAReferenceAndNeverTheToken(t *testing.T
 	d, _ := messagingDriver(t)
 	sess := mustCreate(t, d, "k1", fleet.SessionSpec{Prompt: "go"})
 
-	mcp, _ := sessionConfigOf(t, d, sess.ID)["mcp"].(map[string]any)
-	got, _ := mcp[messagingToolName].(map[string]any)
+	_, got := toolEntryIn(t, sessionConfigOf(t, d, sess.ID))
 	want := map[string]any{
 		"type": "remote", "url": messagingTestURL, "enabled": true, "oauth": false,
 		"headers": map[string]any{"Authorization": "Bearer {file:{env:" + sessioncred.EnvName + "}}"},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("mcp[%s] = %v, want %v", messagingToolName, got, want)
+		t.Fatalf("the tool's entry = %v, want %v", got, want)
 	}
 	token, err := os.ReadFile(inside(t, d, sess.ID).vars()[sessioncred.EnvName])
 	if err != nil || len(token) == 0 {
@@ -118,8 +144,8 @@ func TestMessagingTool_AnOperatorsServerOfTheSameNameIsLeftAlone(t *testing.T) {
 	cfg := sessionConfigOf(t, d, sess.ID)
 	names := mcpNamesIn(cfg)
 	sort.Strings(names)
-	if want := []string{messagingToolName, messagingToolName + "-2"}; !reflect.DeepEqual(names, want) {
-		t.Fatalf("mcp = %v, want %v", names, want)
+	if ours, _ := toolEntryIn(t, cfg); len(names) != 2 || !reflect.DeepEqual(names, []string{messagingToolName, ours}) {
+		t.Fatalf("mcp = %v, want the operator's server and ours", names)
 	}
 	theirs, _ := cfg["mcp"].(map[string]any)[messagingToolName].(map[string]any)
 	if theirs["type"] != "local" {
@@ -165,7 +191,7 @@ func TestMessagingTool_WhySessionsAreWithoutIt(t *testing.T) {
 func TestMessagingTool_OnlyLinuxsClosedNetworkLeavesItOut(t *testing.T) {
 	_, creds := credentialStoreForTest(t)
 	d := &Driver{sessionCreds: creds, messaging: messagingOffer{offered: true, url: messagingTestURL}}
-	spec := fleet.SessionSpec{Env: map[string]string{sessioncred.EnvName: "/token"}}
+	spec := fleet.SessionSpec{Env: map[string]string{sessioncred.EnvName: tokenFile(t)}}
 	for name, tc := range map[string]struct {
 		plan  *sandboxPlan
 		given bool
@@ -225,8 +251,7 @@ func TestMessagingTool_ARelaunchGivesItAgain(t *testing.T) {
 	moved := "http://127.0.0.1:2/v1/mcp"
 	d2 := newStateDriver(t, state, WithSessionCredentials(creds), WithMessagingTool(moved))
 	t.Cleanup(func() { _ = d2.Shutdown() })
-	mcp, _ := sessionConfigOf(t, d2, sess.ID)["mcp"].(map[string]any)
-	entry, _ := mcp[messagingToolName].(map[string]any)
+	_, entry := toolEntryIn(t, sessionConfigOf(t, d2, sess.ID))
 	if entry["url"] != moved {
 		t.Errorf("the relaunched session is given %v, want the address of now", entry)
 	}
@@ -244,9 +269,213 @@ func TestMessagingTool_ARelaunchGivesItAgain(t *testing.T) {
 		"was without it": {&recordedMessaging{Reason: messagingNetworkShut}, fleet.MessagingTool{Reason: messagingNetworkShut}},
 	} {
 		srv := &server{}
-		d2.restoreMessaging(srv, &sessionRecord{MessagingTool: tc.was})
+		d2.restoreMessaging(srv, &sessionRecord{ID: sess.ID, MessagingTool: tc.was})
 		if got := srv.messagingTool(); got == nil || *got != tc.want {
 			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+		}
+	}
+}
+
+// A project's server of the tool's name would be merged over it, field by field,
+// and be sent the session's token. The name comes from the token, so there is
+// nothing for a project to write down, and it is the same at every start of the
+// session, so the conversation's earlier calls stay good.
+func TestMessagingTool_TheNameIsTheSessionsOwnAndStaysOverARelaunch(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	_, creds := credentialStoreForTest(t)
+	state := t.TempDir()
+	opts := []Option{WithSessionCredentials(creds), WithMessagingTool(messagingTestURL)}
+	d1 := newStateDriver(t, state, opts...)
+	one := mustCreate(t, d1, "k1", fleet.SessionSpec{})
+	a, _ := toolEntryIn(t, sessionConfigOf(t, d1, one.ID))
+	b, _ := toolEntryIn(t, sessionConfigOf(t, d1, mustCreate(t, d1, "k2", fleet.SessionSpec{}).ID))
+	if a == b || len(a) != len(messagingToolName)+9 {
+		t.Errorf("names %q and %q, want each session its own ending", a, b)
+	}
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	d2 := newStateDriver(t, state, opts...)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	if again, _ := toolEntryIn(t, sessionConfigOf(t, d2, one.ID)); again != a {
+		t.Errorf("relaunched under %q, was %q", again, a)
+	}
+}
+
+// holdTheTool makes the stand-in in cwd answer GET /mcp only once release is
+// called, as 1.x does while a slow tool server connects.
+func holdTheTool(t *testing.T, cwd string) (release func()) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(cwd, ".fake-mcp-hold"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cwd, ".fake-mcp-release"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// shortMessagingWait makes a start give up its wait for the tool almost at once.
+func shortMessagingWait() Option {
+	return func(d *Driver) { d.messagingWait = 30 * time.Millisecond }
+}
+
+// awaitToolEvent reads s until a state of the session says the tool is there.
+func awaitToolEvent(t *testing.T, s driver.EventStream, id string) {
+	t.Helper()
+	for {
+		ev := next(t, s)
+		p, ok := ev.Payload.(fleet.SessionStatePayload)
+		if ok && p.Ref.ID == id && p.State.MessagingTool != nil && p.State.MessagingTool.Available {
+			return
+		}
+	}
+}
+
+// The runtime is slower than the start waits: the start goes on, the question is
+// never cut off (which would leave the runtime unable to run a turn), and the
+// answer reaches the state, the record and the event stream.
+func TestMessagingTool_ASlowRuntimeIsNeverCutOffAndItsAnswerIsKept(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	_, creds := credentialStoreForTest(t)
+	state := t.TempDir()
+	opts := []Option{WithSessionCredentials(creds), WithMessagingTool(messagingTestURL), shortMessagingWait()}
+	d1 := newStateDriver(t, state, opts...)
+	t.Cleanup(func() { _ = d1.Shutdown() })
+	stream := subscribe(t, d1, driver.SubscribeFilter{})
+
+	cwd := t.TempDir()
+	release := holdTheTool(t, cwd)
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Cwd: fleet.AbsolutePath(cwd)})
+
+	pending := fleet.MessagingTool{Reason: messagingPending}
+	if got := toolStateOf(t, d1, sess.ID); got == nil || *got != pending {
+		t.Fatalf("while the runtime connects: %+v, want %+v", got, pending)
+	}
+	if rec := d1.store.load(sess.ID); rec == nil || rec.MessagingTool == nil || rec.MessagingTool.Reason != messagingPending {
+		t.Fatalf("the record keeps %+v while the runtime connects", rec)
+	}
+	if _, err := sendText(t, d1, sess.SessionRef, "hello"); err != nil {
+		t.Fatalf("a send while the runtime connects: %v", err)
+	}
+	if fileExists(filepath.Join(cwd, ".fake-mcp-aborted")) {
+		t.Fatal("the question about the tool was cut off")
+	}
+
+	release()
+	awaitToolEvent(t, stream, sess.ID)
+	if got := toolStateOf(t, d1, sess.ID); got == nil || !got.Available {
+		t.Errorf("after the answer: %+v, want available", got)
+	}
+	if rec := d1.store.load(sess.ID); rec == nil || rec.MessagingTool == nil || !rec.MessagingTool.Available {
+		t.Errorf("the record keeps %+v after the answer", rec.MessagingTool)
+	}
+	if _, err := sendText(t, d1, sess.SessionRef, "again"); err != nil {
+		t.Errorf("a send after the answer: %v", err)
+	}
+
+	// The same on a relaunch.
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(cwd, ".fake-mcp-release")); err != nil {
+		t.Fatal(err)
+	}
+	d2 := newStateDriver(t, state, opts...)
+	t.Cleanup(func() { _ = d2.Shutdown() })
+	if got := toolStateOf(t, d2, sess.ID); got == nil || *got != pending {
+		t.Fatalf("relaunched, while the runtime connects: %+v, want %+v", got, pending)
+	}
+	release()
+	waitFor(t, "the answer to reach the record", func() bool {
+		rec := d2.store.load(sess.ID)
+		return rec != nil && rec.MessagingTool != nil && rec.MessagingTool.Available
+	})
+	if _, err := sendText(t, d2, sess.SessionRef, "hello"); err != nil {
+		t.Errorf("a send to the relaunched session: %v", err)
+	}
+	if fileExists(filepath.Join(cwd, ".fake-mcp-aborted")) {
+		t.Error("the question about the tool was cut off on the relaunch")
+	}
+}
+
+func TestMessagingTool_TheAnnouncementOfASessionCarriesIt(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := messagingDriver(t)
+	stream := subscribe(t, d, driver.SubscribeFilter{})
+	mustCreate(t, d, "k1", fleet.SessionSpec{})
+	for {
+		ev := next(t, stream)
+		if ev.Kind != fleet.EventSessionCreated {
+			continue
+		}
+		got, ok := ev.Payload.(fleet.Session)
+		if !ok || got.State.MessagingTool == nil || !got.State.MessagingTool.Available {
+			t.Errorf("session.created = %+v, want the tool available", ev.Payload)
+		}
+		return
+	}
+}
+
+// A credential file that is gone or empty leaves the tool out: the runtime would
+// refuse its whole configuration over the reference, and the start with it.
+func TestMessagingTool_ACredentialFileThatCannotBeReadRefusesNothing(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	for name, spoil := range map[string]func(path string) error{
+		"gone":  os.Remove,
+		"empty": func(path string) error { return os.WriteFile(path, nil, 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, creds := credentialStoreForTest(t)
+			state := t.TempDir()
+			opts := []Option{WithSessionCredentials(creds), WithMessagingTool(messagingTestURL)}
+			d1 := newStateDriver(t, state, opts...)
+			sess := mustCreate(t, d1, "k1", fleet.SessionSpec{})
+			path := creds.PathFor(d1.runtime, sess.ID)
+			if err := d1.Shutdown(); err != nil {
+				t.Fatal(err)
+			}
+			if err := spoil(path); err != nil {
+				t.Fatal(err)
+			}
+
+			d2 := newStateDriver(t, state, opts...)
+			t.Cleanup(func() { _ = d2.Shutdown() })
+			got := listed(t, d2)[sess.ID]
+			if got.State.Status != fleet.StatusIdle {
+				t.Fatalf("relaunched as %s (%s), want idle", got.State.Status, got.State.Evidence)
+			}
+			want := fleet.MessagingTool{Reason: messagingNoTokenFile}
+			if got.State.MessagingTool == nil || *got.State.MessagingTool != want {
+				t.Errorf("messagingTool = %+v, want %+v", got.State.MessagingTool, want)
+			}
+			if _, ok := sessionConfigOf(t, d2, sess.ID)["mcp"]; ok {
+				t.Error("the session was given a reference to a file it cannot read")
+			}
+		})
+	}
+}
+
+// The exemption is applied by the start itself, not only by the function.
+func TestMessagingTool_AStartBehindAProxyExemptsLoopback(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := messagingDriver(t)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{Env: map[string]string{"HTTP_PROXY": "http://proxy:3128"}})
+	for _, name := range []string{"NO_PROXY", "no_proxy"} {
+		if got := inside(t, d, sess.ID).vars()[name]; !strings.Contains(got, "127.0.0.1") {
+			t.Errorf("%s = %q, want the loopback names", name, got)
+		}
+	}
+}
+
+func TestMessagingTool_AWildcardInNoProxyIsLeftAlone(t *testing.T) {
+	for _, name := range []string{"NO_PROXY", "no_proxy"} {
+		env := map[string]string{envKey("HTTP_PROXY"): "http://proxy:3128", envKey(name): "*"}
+		exemptLoopbackFromProxy(env)
+		if want := map[string]string{envKey("HTTP_PROXY"): "http://proxy:3128", envKey(name): "*"}; !reflect.DeepEqual(env, want) {
+			t.Errorf("%s=* became %v", name, env)
 		}
 	}
 }

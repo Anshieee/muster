@@ -236,8 +236,12 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	// muster #637: a confined session must be able to read the token file its
 	// environment points at. The path is added to a COPY of the sandbox, so the
 	// record — which keeps the caller's own spec.Sandbox — never gains it.
+	//
+	// muster #639: only a file that is there. Linux refuses a grant of a path
+	// that is not, and a start must not fail for a credential file that is gone:
+	// the session starts, and its state says it is without the messaging tool.
 	if spec.Sandbox != nil {
-		if path := spec.Env[sessioncred.EnvName]; path != "" {
+		if path := spec.Env[sessioncred.EnvName]; path != "" && fileThere(path) {
 			held := *spec.Sandbox
 			held.ReadPaths = append([]fleet.AbsolutePath(nil), spec.Sandbox.ReadPaths...)
 			found := false
