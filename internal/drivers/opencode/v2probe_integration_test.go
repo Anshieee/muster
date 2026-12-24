@@ -116,8 +116,8 @@ func v2Sum(t *testing.T, bin string) string {
 // answers is chosen by a marker in the last user message:
 //
 //	TOOL:<name> <arg>   a tool call (the shell tool takes a command; question and
-//	                    the runtime's own `subagent` tool — muster #697 — take JSON,
-//	                    as does 1.x's `task`)
+//	                    the runtime's own `subagent` tool — muster #697 — and `execute`,
+//	                    Code Mode, take JSON, as does 1.x's `task`)
 //	SLOW                one word every 500 ms for half a minute, so a turn can be aborted
 //	FAILTURN            a 400 the runtime does not retry
 //	anything else       the text "done ok"
@@ -258,7 +258,7 @@ func (s *v2Stub) handle(w http.ResponseWriter, r *http.Request) {
 		spec := strings.TrimSpace(last[strings.Index(last, "TOOL:")+len("TOOL:"):])
 		name, arg, _ := strings.Cut(spec, " ")
 		var args any = map[string]any{"command": arg, "description": "probe"}
-		if name == "question" || name == "subagent" || name == "task" || name == "write" || name == "read" {
+		if name == "question" || name == "subagent" || name == "task" || name == "write" || name == "read" || name == "execute" {
 			// These call a tool whose arguments are JSON (a question's options, a
 			// subagent's agent/description/prompt, the file-writing tool's
 			// path/content, the file-reading tool's path/offset/limit), so the
@@ -288,6 +288,7 @@ type v2Opts struct {
 	config map[string]any    // merged over the stub provider's configuration
 	work   string            // working directory; a fresh empty one when empty
 	home   string            // a directory that holds HOME and the XDG directories; a fresh one when empty
+	wrap   launchFunc        // a command prefix the server is started under, given its port; none when nil
 }
 
 type v2Runtime struct {
@@ -373,7 +374,15 @@ func startV2(t *testing.T, stub *v2Stub, o v2Opts) *v2Runtime {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(o.bin, args...)
+	name := o.bin
+	if o.wrap != nil {
+		prefix, err := o.wrap(port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name, args = prefix[0], append(append(append([]string{}, prefix[1:]...), o.bin), args...)
+	}
+	cmd := exec.Command(name, args...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = work, env, lf, lf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	r := &v2Runtime{t: t, opts: o, cmd: cmd, port: port, base: "http://127.0.0.1:" + strconv.Itoa(port),

@@ -83,6 +83,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/sessioncred"
 	"github.com/futurelastic/muster/internal/sessionslice"
 	"github.com/futurelastic/muster/internal/state"
@@ -6157,7 +6158,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// any, is already counted inside it. This session simply meets its
 	// Consents path below, exactly as it would have without this.
 	if err := d.trustSeed.SeedPath(string(spec.Cwd)); err != nil {
-		log.Printf("tmux: trust-seed: %v", err)
+		// The error names the cwd as the caller sent it (muster #759).
+		log.Printf("tmux: trust-seed: %s", logtext.Text(err.Error(), logErrorMax))
 	}
 
 	args := append([]string{
@@ -6239,7 +6241,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// create that already succeeded; the session simply falls back to
 	// today's behaviour (vanishes with its process) if it never applies.
 	if _, err := d.run(ctx, d.bin, "set-option", "-t", name, "remain-on-exit", "on"); err != nil {
-		log.Printf("tmux: create %q: could not enable remain-on-exit, its own exit will not be captured: %v", name, err)
+		log.Printf("tmux: create %q: could not enable remain-on-exit, its own exit will not be captured: %s", name, logtext.Text(err.Error(), logErrorMax))
 	}
 	// muster #236: mark this session as one this driver started, in a
 	// SEPARATE invocation for the same reason remain-on-exit above is
@@ -6256,7 +6258,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// succeeded, and the session simply falls back to today's un-owned
 	// behaviour (its dead pane, if any, is never reaped by this driver).
 	if _, err := d.run(ctx, d.bin, "set-option", "-t", name, managedSessionOption, "1"); err != nil {
-		log.Printf("tmux: create %q: could not mark it as managed, its dead pane will never be reaped: %v", name, err)
+		log.Printf("tmux: create %q: could not mark it as managed, its dead pane will never be reaped: %s", name, logtext.Text(err.Error(), logErrorMax))
 	}
 	// muster #269: record whether the remote-control flag really went on the
 	// command line — not what the caller asked for, which a missing name can
@@ -6271,7 +6273,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 	}
 	if _, err := d.run(ctx, d.bin, "set-option", "-t", name, launchRemoteControlOption, launchRC); err != nil {
-		log.Printf("tmux: create %q: could not record its remote-control launch, `off` will not be claimed for it: %v", name, err)
+		log.Printf("tmux: create %q: could not record its remote-control launch, `off` will not be claimed for it: %s", name, logtext.Text(err.Error(), logErrorMax))
 	}
 	// muster #490: name the credential the session was started with, where the
 	// session is (credentialOption). Only a session handed a credential of its
@@ -6281,7 +6283,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// credential's, which is what every session's was before this existed.
 	if credential := credentialIdentity(spec.Env); credential != credentialDefault {
 		if _, err := d.run(ctx, d.bin, "set-option", "-t", name, credentialOption, credential); err != nil {
-			log.Printf("tmux: create %q: could not record which credential it runs on, its quota will be tracked with the ambient one: %v", name, err)
+			log.Printf("tmux: create %q: could not record which credential it runs on, its quota will be tracked with the ambient one: %s", name, logtext.Text(err.Error(), logErrorMax))
 		}
 	}
 	// #185: the process exists now, so the module can be asked to attach —
@@ -7162,7 +7164,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		// could be read as a second delivery.
 		d.counters.incr(counterInitialPromptLaneUnconfirmed)
 		log.Printf("tmux: initial prompt written to delivery module %q's lane and not confirmed session=%s machine=%s",
-			module, ref.ID, d.machine)
+			module, logSessionID(ref.ID), d.machine)
 		d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown, receipt.Reason)
 		return true, readinessCheck{}
 	}
@@ -7194,7 +7196,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	// unannounced, which this closes.
 	d.counters.incr(counterInitialPromptStranded)
 	log.Printf("tmux: initial prompt still unsent after one retry session=%s machine=%s",
-		ref.ID, d.machine)
+		logSessionID(ref.ID), d.machine)
 	// #86: resolved as unknown — the text reached the composer and could
 	// not be confirmed submitted after one retry; it is sitting there
 	// unsent, exactly as the log line above and d.stranded already record,

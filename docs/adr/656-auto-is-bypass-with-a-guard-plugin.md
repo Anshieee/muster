@@ -15,8 +15,12 @@ plugins; a named plugin is there or the session is not).
 2. **No guard, no auto, and never a fallback to bypass.** Refused `unsupported`
    where no definition names a plugin, where the machine has none configured, where
    no named plugin registers a `tool.execute.before` hook, on the
-   2.x line (not measured: #754) and in shared mode. The refusal names no other mode
-   and carries no `reason`, so no client retries it into a session without the guard.
+   2.x line and in shared mode. The refusal names no other mode and carries no
+   `reason`, so no client retries it into a session without the guard. 2.x has
+   been measured since (ADR 575, *Plugins on 2.x*) and `auto` stays refused there
+   by its need 5: a guard that stands alone must also deal with `execute` and
+   `automation_create`, because a hook on `shell` sees neither a script's `fetch`
+   nor a scheduled command. Plugins on 2.x are #781.
 3. **The guard is judged again at every start.** A session can write its own
    directory, so a relaunch of an `auto` record whose stored definition names no
    plugin is refused rather than run with every tool approved. A revive, and the

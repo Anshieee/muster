@@ -112,7 +112,9 @@ session's live delivery lane is its only input path for `/input`.
   lane wrote and could not confirm (resolved `unknown`, not retried).
 - **The per-send line (#368).** Every send writes one line to the service log:
   `tmux: send session=<id> machine=<m> requested=<route> route=<terminal|module/<name>|none|error> outcome=<o> fallback=<bool> reason="…"`,
-  with `detail="…"` added when the send was refused or unknown. The counters say
+  with `detail="…"` added when the send was refused or unknown. `<id>` is quoted,
+  `session="<id>"`, when it holds a space, a quote, a backslash or a character that
+  is not printable, and an id over 512 bytes is cut with `...` (#759). The counters say
   how many `auto` sends fell back to the terminal; `grep 'fallback=true'` says
   which sessions, and the `reason` is the module's own decline text. The message
   text and the sender are never in it.

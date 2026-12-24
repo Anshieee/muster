@@ -35,6 +35,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/logtext"
 )
 
 // unconfirmedPerSession bounds the ledger: a session that is sent many
@@ -361,6 +362,20 @@ func (n *routeNote) fellBack(reason string) {
 // only enough to find the cause.
 const sendLogReasonMax = 200
 
+// logSessionID is a session id as a driver's log line writes it. The id comes
+// from the request and is not checked against what exists before it is logged,
+// so it is escaped and cut the way the service's audit lines do it (muster #759).
+func logSessionID(id string) string {
+	return logtext.Field(logtext.Clip(id, sendLogIDMax))
+}
+
+// logErrorMax holds an error's text in a create's diagnostic line, a path it
+// names among it.
+const logErrorMax = 1024
+
+// sendLogIDMax is the longest session id the service accepts on a send.
+const sendLogIDMax = 512
+
 // logSend writes one line for a finished Send: which session, which path it
 // asked for, which path it took, what came of it, and why (#368). It is the
 // per-send half of what observeRoute counts in total — the counters say how
@@ -406,7 +421,7 @@ func (d *Driver) logSend(ref fleet.SessionRef, requested fleet.Route, r fleet.De
 		}
 	}
 	line := fmt.Sprintf("tmux: send session=%s machine=%s requested=%s route=%s outcome=%s fallback=%t reason=%q",
-		ref.ID, d.machine, requested, taken, outcome, note.fallback, sanitizeModuleText(reason, sendLogReasonMax))
+		logSessionID(ref.ID), d.machine, requested, taken, outcome, note.fallback, sanitizeModuleText(reason, sendLogReasonMax))
 	if detail != "" {
 		line += fmt.Sprintf(" detail=%q", sanitizeModuleText(detail, sendLogReasonMax))
 	}

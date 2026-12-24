@@ -1416,6 +1416,12 @@ so `grep 'audit: content-read'` selects exactly the record reads. A relayed read
 writes a line on each machine. A refused caller leaves a `DENIED` line. The response
 carries `Cache-Control: no-store`.
 
+In every `audit:` line, `target=` is bare for an ordinary name. It is quoted as a
+whole, `target="<machine>/<id>"`, when the machine name or the session id holds a
+space, a quote, a backslash or a character that is not printable, and an over-long
+value is cut with `...`, so one request is always one line (muster #759; the spec
+has the caps).
+
 ⚠️ **What a record holds is whatever the session did and was told**: file bodies
 and command output in tool results, credentials an agent printed, messages people
 sent in, images. Grant `record` the way you grant `keys`: to a principal meant to see

@@ -21,6 +21,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/drivers/remote"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/machinelist"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/service"
@@ -213,7 +214,8 @@ func (b *peerBuilder) announce(p *remote.Driver, m fleet.MachineId) {
 		if err := p.RefreshCapabilities(ctx, fleet.Request{
 			Caller: fleet.Caller{Principal: "system:self", Credential: b.token},
 		}); err != nil {
-			log.Printf("muster: peer %s capabilities unknown for now: %v", m, err)
+			// The error can carry the peer's own message (muster #759).
+			log.Printf("muster: peer %s capabilities unknown for now: %s", m, logtext.Text(err.Error(), logPeerTextMax))
 			return
 		}
 		log.Printf("muster: peer %s deadline learned: %dms", m, p.Capabilities().DeadlineMs)
@@ -224,7 +226,7 @@ func (b *peerBuilder) announce(p *remote.Driver, m fleet.MachineId) {
 		if why := b.selfBuild.DifferenceFrom(p.Build()); why != "" {
 			log.Printf("muster: NOTE peer %s build %s vs ours %s — %s; "+
 				"a disagreement between these two may be skew rather than a bug",
-				m, p.Build().Short(), b.selfBuild.Short(), why)
+				m, logtext.Field(p.Build().Short()), b.selfBuild.Short(), why)
 		}
 	}()
 }

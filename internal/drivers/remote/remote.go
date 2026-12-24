@@ -93,6 +93,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/peerkey"
 )
 
@@ -1897,8 +1898,11 @@ func (d *Driver) transportFailure(ctx context.Context, req fleet.Request, method
 	if behalf == "" {
 		behalf = "-"
 	}
-	log.Printf("remote: peer call failed machine=%s op=%q after=%s budget=%s bound=%s on_behalf_of=%s kind=%s err=%v",
-		d.machine, method+" "+route, after, budget, d.effectiveDeadline(), behalf, kind, cause)
+	// The route and the name it was asked for carry the caller's own text, so
+	// both are cut, and the name is quoted when it is not a plain word (#759).
+	log.Printf("remote: peer call failed machine=%s op=%q after=%s budget=%s bound=%s on_behalf_of=%s kind=%s err=%s",
+		d.machine, logtext.Clip(method+" "+route, missLogRouteMax), after, budget, d.effectiveDeadline(),
+		logtext.Field(logtext.ClipMiddle(behalf, missLogNameMax)), kind, logtext.Text(fmt.Sprint(cause), missLogNameMax))
 	return ferr
 }
 
@@ -1921,6 +1925,13 @@ func setExtension(req *http.Request, name string, v any) error {
 	req.Header.Set(name, peerkey.EncodeExtension(bytes.TrimRight(raw.Bytes(), "\n")))
 	return nil
 }
+
+// What the missed-call line keeps of the caller's text, in bytes before any
+// quoting: a route naming a machine and a session, and a name or an error.
+const (
+	missLogRouteMax = 1024
+	missLogNameMax  = 512
+)
 
 // doWithKey is do() plus the Idempotency-Key header.
 func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path string, body any, key string, out any) error {

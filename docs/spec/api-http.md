@@ -5113,6 +5113,21 @@ the only one, which is why the list has no `since=`.
   too. The fields
   are appended after `status=`, so a reader that stops there still reads the line;
   a refusal that ran nothing (`outcome=DENIED`) carries neither.
+- **One request is one line of a bounded length** (muster #759). A value the request
+  supplied — the machine and session id of `target=`, the actor, the relayed
+  name — is never written as it arrived. `target=<machine>/<id>` stands bare when
+  every character is printable and none is a space, a quote or a backslash, and is
+  otherwise quoted as a whole, `target="<machine>/<id>"`, with a line break or an
+  escape character written escaped. A session id longer than 512 bytes (the longest
+  a send accepts), a machine name longer than 256, or an actor longer than 512 is
+  cut, and a cut value holds `...`: at the end, except the actor's, which keeps both
+  ends so the peer that vouched for the caller stays on the line. The caps count the
+  value's own bytes; escaping can print up to four times as many. The exception is
+  a `verb=credentials` line's runtime and provider names: they are cut to 40 bytes,
+  and every character outside letters, digits, `-`, `_` and `.` is dropped, with no
+  mark. The terminal
+  driver's `send` line and the peer-call failure line write a session id and a
+  relayed name the same way.
 - **A request answered with an error says why** (muster #416). The line ends with
   ` kind=<kind> reason="<message>"`: the error kind, and the message the caller was
   shown, quoted and cut at 200 bytes (a cut one ends `...`). They come after

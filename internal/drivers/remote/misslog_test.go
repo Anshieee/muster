@@ -151,6 +151,28 @@ func TestAPeerDeadlineMissIsLoggedWithItsLatency(t *testing.T) {
 	}
 }
 
+// muster #759: the name a call is relayed for is the caller's own text. It
+// stays inside its own field, so it cannot write one that reads like another.
+func TestAPeerMissLineKeepsAHostileRelayedNameInItsField(t *testing.T) {
+	buf := captureLog(t)
+	srv := hungPeer(t)
+	d := New("namebox", srv.URL, WithDeadline(100*time.Millisecond))
+
+	who := caller
+	who.Caller.Principal = "x kind=healthy err=" + strings.Repeat("a", 3000)
+	if _, err := d.List(context.Background(), who, driver.ListFilter{}); err != nil {
+		t.Fatalf("a miss degrades the envelope, it does not fail the call: %v", err)
+	}
+
+	got := buf.String()
+	if !strings.Contains(got, `on_behalf_of="x kind=healthy err=`) || !strings.Contains(got, "...") {
+		t.Errorf("the relayed name must be quoted and visibly cut: %q", got)
+	}
+	if strings.Contains(got, strings.Repeat("a", missLogNameMax)) {
+		t.Errorf("the relayed name is written whole: %d bytes", len(got))
+	}
+}
+
 // A healthy fleet must log nothing: success never reaches the logger.
 func TestASuccessfulReadLogsNothing(t *testing.T) {
 	buf := captureLog(t)
