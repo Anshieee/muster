@@ -273,10 +273,11 @@ type SendOptions struct {
 	// header, and the owning machine judges it.
 	Sender *SenderFacts
 
-	// PersonID (muster #738) is the id a valid human proof established, set
-	// whether or not the text gets a person line. A driver that recognises a
-	// repeat by its text compares it, so two people's identical words are two
-	// messages.
+	// PersonID (muster #738) is the person a repeat of this send is recognised
+	// by, set whether or not the text gets a person line. A driver that
+	// recognises a repeat by its text compares it, so two people's identical
+	// words are two messages. It is for that only: a retried request's proof is
+	// spent, and its person is still set here although the send is not theirs.
 	PersonID string
 }
 

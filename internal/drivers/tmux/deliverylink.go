@@ -421,7 +421,7 @@ func (ls *recLinks) judge(e *recEnvelope, ts time.Time, entries []recEntry) {
 			break
 		}
 	}
-	if msg == nil {
+	if msg == nil || (len(ls.links) == 0 && ls.probe == nil) {
 		return
 	}
 	// The text is judged whole, before the entry's own cut.
