@@ -344,3 +344,11 @@ func TestCreateWaitingOnAKeyWhoseOutcomeWasLostFindsTheSession(t *testing.T) {
 		t.Errorf("waiting create = %q replayed=%v, %v after %d starts; want the session already there", second.ID, second.Replayed, err, starts)
 	}
 }
+
+// keyAwaited is whether a call is waiting on a held key.
+func (d *Driver) keyAwaited(key string) bool {
+	d.keyMu.Lock()
+	defer d.keyMu.Unlock()
+	h := d.heldKeys[key]
+	return h != nil && h.waiting > 0
+}

@@ -444,11 +444,3 @@ func (d *Driver) holdKey(ctx context.Context, key string) (release func(), err e
 		}
 	}
 }
-
-// keyAwaited is whether a call is waiting on a held key.
-func (d *Driver) keyAwaited(key string) bool {
-	d.keyMu.Lock()
-	defer d.keyMu.Unlock()
-	h := d.heldKeys[key]
-	return h != nil && h.waiting > 0
-}
