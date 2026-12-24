@@ -105,6 +105,40 @@ func TestRecordFollow_AHoldEndsAtItsBound(t *testing.T) {
 	r.send("d1", "go on")
 }
 
+// The bound is counted from the first read that meets the entry, not from the
+// write: a message can wait longer than the bound for its turn, with no line to
+// hold until then.
+func TestRecordFollow_TheBoundStartsWhenTheEntryAppears(t *testing.T) {
+	r := newReleaseRig(t)
+	r.d.SetDeliveryLinks(newMemLinks())
+	f := &follower{t: t, d: r.d, ref: fleet.SessionRef{Machine: "testbox", ID: r.id}}
+	f.next()
+
+	sent := r.sends()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		waitFor(t, "the module to be handed the text", func() bool { return r.sends() > sent })
+		r.advance(linkHoldLimit + 2*time.Second) // the wait for a turn
+		if got := f.next(); got != "" {
+			t.Errorf("read while it waits = %q, want nothing", got)
+		}
+		r.append(map[string]any{"type": "user", "uuid": "u-late", "sessionId": r.convID,
+			"timestamp": stamp(r.d.now()),
+			"message":   map[string]any{"role": "user", "content": "go on"}})
+		if got := f.next(); got != "" {
+			t.Errorf("first read of the entry = %q, want it held", got)
+		}
+	}()
+	ctx, cancel := short(t)
+	defer cancel()
+	r.sendCtx(ctx, r.id, "go on", driver.SendOptions{HumanRelay: true, DeliveryID: "d1"})
+	<-done
+	if got := f.next(); got != "d1" {
+		t.Errorf("read after the send = %q, want d1", got)
+	}
+}
+
 // The event a follower waits on: the record does not grow when the send
 // finishes, and a session.record still says to read again.
 func TestRecordFollow_TheEndOfAHoldIsAnnounced(t *testing.T) {
@@ -184,6 +218,23 @@ func TestDeliveryLink_IsStoredBeforeTheComposerIsRead(t *testing.T) {
 		if links := r.store.all(); len(links) != 0 {
 			t.Errorf("%s: a send that wrote nothing kept links %+v", name, links)
 		}
+	}
+}
+
+// A send refused for a composer in use stores no link: it is held and tried
+// again every few seconds, and a stored link is a synced write.
+func TestDeliveryLink_ARefusedSendStoresNothing(t *testing.T) {
+	r := newLinkRig(t)
+	pane := r.d.laneLocate(context.Background(), r.ref).target.paneID
+	r.mux.setCapture(pane, strings.Replace(idleFixtureFor("alpha"), "\n❯\n", "\n❯ half a thought\n", 1))
+	puts := 0
+	r.d.SetDeliveryLinks(slowLinks{memLinks: r.store, during: func() { puts++ }})
+	got := r.send("d1", "go on")
+	if got.Outcome != fleet.OutcomeRefused && got.Outcome != fleet.OutcomeDeferred {
+		t.Fatalf("receipt = %+v, want the busy composer refusal", got)
+	}
+	if puts != 0 {
+		t.Errorf("a refused send stored %d links", puts)
 	}
 }
 

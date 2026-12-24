@@ -1340,10 +1340,10 @@ message's text or from `from`'s names: a typed `[from: …]` line changes nothin
   message that no longer holds exactly what was delivered read `unknown` or nothing.
 - **A new entry can be a few seconds late on the terminal runtime.** The runtime can
   record a message before the send that wrote it has checked which line it became. Until
-  that send finishes, a page of the record ends before the entry, for at most ten seconds,
-  and a `session.record` follows when it does. It holds for every reader, so a cursor never
-  passes an entry that would read differently a moment later. Past the ten seconds the
-  entry is served as the record then stands.
+  that send finishes, a page of the record ends before the entry, for at most ten seconds
+  from the first read that meets it, and a `session.record` follows when it does. It holds
+  for every reader, so a cursor never passes an entry that would read differently a moment
+  later. Past the ten seconds the entry is served as the record then stands.
 - **It expires.** `sender` and `labelLine` live in the input audit
   (`inputAuditRetentionDays`, default 14); after that an entry has neither.
 - **Sending your own credential is what gets a session named.** A session that sends

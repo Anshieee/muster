@@ -33,12 +33,16 @@ grant) and on the input audit.
 9. **An entry whose send is still running is not served yet** (terminal runtime).
    The transcript line can be written before the send has checked it, and a client
    that follows by cursor never reads an entry again. So every page ends before it,
-   for at most ten seconds, and the event feed says when the send finished. Only
-   the send's own check names a sender.
+   for at most ten seconds, and the event feed says when the send finished. The
+   ten seconds start at the first read that meets the entry, not at the write: a
+   message can wait longer than that for its turn. Only the send's own check names
+   a sender.
 10. **A spent or expired proof still says whose retry it is.** A proof works once,
     so a retried request cannot prove its person again. When spent or expired is
     all that is wrong with it, its person id matches the retry to the first send,
-    and is used for nothing else.
+    and is used for nothing else. The match goes one way: a send with a good proof
+    is a repeat only of one whose proof was good too. A send with a lapsed proof
+    reached the session as nobody's, and must not swallow the person's own.
 
 ## Rejected
 

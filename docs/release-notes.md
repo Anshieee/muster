@@ -17,9 +17,9 @@ every entry sits under the release that actually carries it.
   machines of a fleet: a peer on an older build serves and relays entries without
   the two fields, and its relayed sends read `unknown`. On the terminal runtime
   a page of the record can end just before a new entry while the send that wrote
-  it is still checking which line it became, for at most ten seconds; a
-  `session.record` follows, so a client that reads by cursor gets the entry with
-  its sender.
+  it is still checking which line it became, for at most ten seconds from the
+  first read that meets the entry; a `session.record` follows, so a client that
+  reads by cursor gets the entry with its sender.
 
 - **Two people's identical text is two messages** (muster #738): sends carrying
   different human proofs are no longer folded into one held, unconfirmed or
@@ -27,8 +27,10 @@ every entry sits under the release that actually carries it.
   same person is answered as before, including a retry of the same request: a
   proof refused only because it was already used or has expired still says whose
   retry it is, and nothing else (the send is not that person's and names no
-  one). A proof refused for any other reason matches no one. **What to do:**
-  nothing.
+  one). The person's own later send with a good proof is a message of its own:
+  it is never answered from the lapsed one. A proof refused for any other reason
+  matches no one, so on a machine that prints no person line a retry with such a
+  proof is a second message. **What to do:** nothing.
 
 - **Plan usage: a refused request's figure is now saved, and a status line relay that finishes late
   no longer makes an old figure look new** (muster #777): the engine's API time counter does not grow

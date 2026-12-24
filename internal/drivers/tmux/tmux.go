@@ -3349,8 +3349,16 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// write of this same text that could not be confirmed may already be in the
 	// receiver's hands: nothing is written on EITHER path, whatever the flags —
 	// a resumeIfStranded retry is a terminal operation and would paste it again.
-	if receipt, held := d.answerFromLedger(ctx, req, ref, deliveryKey(text, opts.From, person, opts.ReplyTo, opts.PersonID)); held {
+	key := deliveryKey(text, opts.From, person, opts.ReplyTo, opts.PersonID)
+	if receipt, held := d.answerFromLedger(ctx, req, ref, key); held {
 		return receipt, nil
+	}
+	if opts.PersonLapsed {
+		// The retry of a send may repeat one whose proof was still good, or one
+		// whose proof had already lapsed.
+		if receipt, held := d.answerFromLedger(ctx, req, ref, lapsedKey(key)); held {
+			return receipt, nil
+		}
 	}
 
 	// muster #158: on the terminal path the text carries the sender label
@@ -3541,21 +3549,12 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		return receipt, nil
 	}
 
-	// Re-read the screen AFTER the readiness gate. The enumeration above was
-	// taken before the wait, and acting on it here would decide "is somebody
-	// typing" from a screen that is now stale by as long as the wait took.
-	//
-	// Through captureForClassify, which owns the escape-carrying shape this
-	// decision depends on. The first version of this re-read dropped the
-	// escapes and so read the composer's dim placeholder as text a human had
-	// typed — refusing delivery to any idle session showing a hint, and
-	// blaming an operator who did not exist.
 	// muster #738: the write's link is made before the write, and before the
-	// screen read below. Finding its conversation costs a pane listing and a
-	// process lookup and storing it a synced write; between the read that says
-	// the composer is empty and the paste, that would be time for a person to
-	// start typing into. A resume that only submits what the composer holds
-	// writes nothing, and discards it.
+	// screen read the gate below acts on. Finding its conversation costs a pane
+	// listing and a process lookup and storing it a synced write; between the
+	// read that says the composer is empty and the paste, that would be time for
+	// a person to start typing into. A resume that only submits what the
+	// composer holds writes nothing, and discards it.
 	var link linkWrite
 	pasted := false
 	defer func() {
@@ -3574,11 +3573,28 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			}
 		}
 	}
-	link = d.newLink(ctx, ref, target, text, delivery, paneLabelAdded(text, opts))
 
+	// Re-read the screen AFTER the readiness gate. The enumeration above was
+	// taken before the wait, and acting on it here would decide "is somebody
+	// typing" from a screen that is now stale by as long as the wait took.
+	//
+	// Through captureForClassify, which owns the escape-carrying shape this
+	// decision depends on. The first version of this re-read dropped the
+	// escapes and so read the composer's dim placeholder as text a human had
+	// typed — refusing delivery to any idle session showing a hint, and
+	// blaming an operator who did not exist.
 	screenNow := captures[target.paneID].screen()
-	if sc, ok := d.captureForClassify(ctx, target.paneID); ok {
-		screenNow = sc
+	reread := func() {
+		if sc, ok := d.captureForClassify(ctx, target.paneID); ok {
+			screenNow = sc
+		}
+	}
+	reread()
+	// A screen the gate will refuse anyway gets no link (muster #738): a held
+	// send is tried again every few seconds, and each link is a synced write.
+	if composerMayTake(screenNow, opts) {
+		link = d.newLink(ctx, ref, target, text, delivery, paneLabelAdded(text, opts))
+		reread() // the read the gate acts on
 	}
 
 	// A blocking menu is its own refusal, named honestly. Pasting text into a

@@ -514,3 +514,18 @@ func labelLineOf(text string) string {
 	line, _, _ := strings.Cut(text, "\n")
 	return strings.TrimRight(line, "\r")
 }
+
+// composerMayTake reports whether a send with opts could still write into this
+// screen. False only where the composer gate refuses whatever else it knows: a
+// menu, a composer that cannot be read whole, or one holding text on a send that
+// may neither finish nor replace it.
+func composerMayTake(sc screen, opts driver.SendOptions) bool {
+	if awaitingSelection(sc) {
+		return false
+	}
+	pending, state := composerText(sc)
+	if state == composerClipped {
+		return false
+	}
+	return state != composerFound || pending == "" || opts.ResumeIfStranded || opts.ReplaceIfStranded
+}

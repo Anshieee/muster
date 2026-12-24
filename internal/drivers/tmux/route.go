@@ -118,7 +118,8 @@ type unconfirmedEntry struct {
 // muster #738 folds the proven person's id in last, behind its own marker and
 // only when a proof verified, whether or not a person line prints: two proven
 // people's identical words are two messages, and a key without a proof is byte
-// for byte what it was.
+// for byte what it was. A send whose proof lapsed is stored apart (lapsedKey):
+// a valid proof never finds it, and a lapsed one looks under both.
 func deliveryKey(text string, from *fleet.MessageFrom, person, request, personID string) string {
 	h := sha256.New()
 	h.Write([]byte(text))
@@ -151,6 +152,10 @@ func deliveryKey(text string, from *fleet.MessageFrom, person, request, personID
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// lapsedKey is the key a send with a lapsed proof is stored under, so that the
+// person's own later send with a valid proof is not answered from it.
+func lapsedKey(key string) string { return key + "-lapsed" }
 
 // withoutMachine returns from with the machine the request entered through
 // removed, leaving what the caller said about itself. A copy: the caller's

@@ -883,6 +883,46 @@ func TestModuleSend_ARetryWithNoPersonLineIsNotWrittenAgain(t *testing.T) {
 	}
 }
 
+// muster #738: a send whose proof had lapsed went out as nobody's. The person's
+// own send of the same words, with a valid proof, is not answered from it: like
+// any other text it waits out the unresolved lane write, then goes. A further
+// lapsed retry is answered from the ledger, whichever send it follows.
+func TestModuleSend_ALapsedSendDoesNotStandForThePersons(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	// One client, relaying a person's words both times, so nothing but the
+	// proof's state differs between the two.
+	lapsed := driver.SendOptions{HumanRelay: true, PersonID: "boss", PersonLapsed: true}
+	valid := driver.SendOptions{HumanRelay: true, PersonID: "boss"}
+	sameText := func(got fleet.DeliveryReceipt) bool { return strings.Contains(got.Reason, "this same text") }
+	ctx, cancel := short(t)
+	defer cancel()
+	if got := r.sendCtx(ctx, id, "deploy it", lapsed); got.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("lapsed = %+v", got)
+	}
+	if got := r.send(id, "deploy it", lapsed); !sameText(got) {
+		t.Errorf("a lapsed retry = %+v, want it answered as the same text", got)
+	}
+	if got := r.send(id, "deploy it", valid); sameText(got) || !got.ClearsByItself {
+		t.Errorf("the person's send = %+v, want only the wait any other text gets", got)
+	}
+
+	later := time.Now().Add(laneUnresolvedHold + time.Second)
+	r.d.now = func() time.Time { return later }
+	written := r.sends() + r.pastes()
+	if got := r.send(id, "deploy it", valid); got.Outcome == fleet.OutcomeRefused || sameText(got) {
+		t.Errorf("the person's send after the wait = %+v, want it delivered", got)
+	}
+	if n := r.sends() + r.pastes(); n != written+1 {
+		t.Errorf("the person's send was written %d times, want once", n-written)
+	}
+	if got := r.send(id, "deploy it", lapsed); !sameText(got) || r.sends()+r.pastes() != written+1 {
+		t.Errorf("a lapsed retry after both = %+v, want it answered and nothing written", got)
+	}
+}
+
 // muster #738: a lane write is linked like a pasted one, and a write the runtime
 // rejected keeps no link.
 func TestDeliveryLink_ModuleLane(t *testing.T) {

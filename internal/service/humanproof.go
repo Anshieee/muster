@@ -149,6 +149,11 @@ func (p proofDecision) repeatPerson() string {
 	return p.LapsedPerson
 }
 
+// repeatLapsed reports that repeatPerson comes from a proof that lapsed.
+func (p proofDecision) repeatLapsed() bool {
+	return !p.Valid && p.LapsedPerson != ""
+}
+
 // humanProofOf judges the proof on an /input call for session id on machine, with
 // text. It never fails the call: a proof that does not verify only means the input
 // is delivered as it would be without one.

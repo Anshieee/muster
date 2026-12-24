@@ -279,6 +279,11 @@ type SendOptions struct {
 	// words are two messages. It is for that only: a retried request's proof is
 	// spent, and its person is still set here although the send is not theirs.
 	PersonID string
+	// PersonLapsed (muster #738) says PersonID comes from a proof that lapsed.
+	// Such a send may be a repeat of any send matched by that person. One with a
+	// valid proof is a repeat only of one whose proof was valid too: a lapsed
+	// one reached the session as nobody's, and must not stand for the person's.
+	PersonLapsed bool
 }
 
 // SenderLabel renders from as "agent · session · machine", skipping empty

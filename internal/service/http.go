@@ -2417,7 +2417,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		// A repeat while its hold is open is the same send: it gets that hold's
 		// receipt and nothing is queued twice.
 		current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
-		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson, replyTo, current); ok {
+		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson, proof.repeatLapsed(), replyTo, current); ok {
 			clearDone()
 			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
 			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
@@ -2489,7 +2489,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		// behind it even if the session could take it now.
 		receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
 	} else {
-		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
 		switch {
 		case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
 			receipt = hold(receipt.Reason)

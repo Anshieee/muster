@@ -2511,8 +2511,8 @@ read from the input audit of the machine that owns the session, so they end with
 and a relaying machine passes on what the owner answered. A peer built before them, as owner or as
 relay, leaves both out. While a send on the terminal runtime has not yet checked which line its
 message became, every page ends before that entry — forwards, backwards and the newest page — and
-`next` stays before it; the hold lasts at most ten seconds from the write, and a `session.record`
-says when it ends (§2.16).
+`next` stays before it; the hold lasts at most ten seconds from the first read that meets the
+entry, and never past the send itself; a `session.record` says when it ends (§2.16).
 
 **What a runtime emits is the allow-list of its own reader**, held where the record
 is read and nowhere downstream. The terminal runtime emits (muster #442, ADR 442):

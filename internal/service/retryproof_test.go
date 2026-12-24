@@ -81,6 +81,53 @@ func TestHolds_ARetryWithALapsedProofIsOneSend(t *testing.T) {
 	}
 }
 
+// The other order. A call whose proof had lapsed goes out as nobody's, so the
+// person's own later send with a valid one is a second message, sent as theirs;
+// the lapsed call repeated afterwards is still a repeat.
+func TestHolds_ALapsedSendDoesNotStandForThePersons(t *testing.T) {
+	const text = "please continue"
+	long := time.Now().Add(-time.Minute)
+	for _, onePerson := range []bool{true, false} {
+		iss := newProofIssuer(t)
+		keys := filepath.Join(t.TempDir(), "keys.json")
+		iss.keyList(t, keys)
+		st, err := state.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		people := filepath.Join(t.TempDir(), "absent.json")
+		if !onePerson {
+			people = writePeopleFile(t, 2, []humanproof.Person{{ID: "boss", Name: "Ada Lovelace"}})
+		}
+		session := &holdSession{Driver: stub.Driver{DeadlineMs: 500}, unsent: true}
+		_, srv := provenHoldRigOn(t, st, session, keys, people)
+		send := func(p proofFor) fleet.DeliveryReceipt {
+			p.aud, p.target, p.text = "owner", "s1", text
+			return receiptOf(t, postInput(t, srv, "viewer-token", proofHeader(iss.mint(t, p)),
+				map[string]any{"text": text, "submit": true}))
+		}
+		expired := proofFor{id: "old", iat: long, exp: long.Add(30 * time.Second)}
+		first, own, again := send(expired), send(proofFor{id: "new"}), send(expired)
+		if first.HoldID == own.HoldID || again.HoldID != first.HoldID {
+			t.Errorf("onePerson=%v: holds %s, %s, %s; want the valid one apart and the repeat on the first",
+				onePerson, first.HoldID, own.HoldID, again.HoldID)
+		}
+		session.setUnsent(false)
+		holdWait(t, "the turns", func() bool { return len(session.got()) >= 2 })
+		time.Sleep(200 * time.Millisecond)
+		sent := session.gotOpts()
+		if len(sent) != 2 {
+			t.Fatalf("onePerson=%v: turns delivered = %d, want 2", onePerson, len(sent))
+		}
+		if sent[0].HumanRelay || sent[0].Person != "" || !sent[0].PersonLapsed {
+			t.Errorf("onePerson=%v: the lapsed send went out as %+v", onePerson, sent[0])
+		}
+		if !sent[1].HumanRelay && sent[1].Person == "" || sent[1].PersonLapsed {
+			t.Errorf("onePerson=%v: the valid send went out as nobody's: %+v", onePerson, sent[1])
+		}
+	}
+}
+
 // A lapsed proof recognises a repeat and does nothing else: the send is not the
 // person's, its entry does not name them and its text gets no person line.
 func TestLapsedProof_MakesNothingThePersons(t *testing.T) {

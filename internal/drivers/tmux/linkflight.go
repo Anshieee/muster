@@ -18,19 +18,22 @@ import (
 // finished. Only the send's own check attaches a sender: a second check at read
 // time could name an entry that the first then refuses.
 
-// linkHoldLimit bounds how long pages end before such an entry. A send that has
-// not finished by then is not going to prove anything soon: the entry is served
-// as the record stands.
+// linkHoldLimit bounds how long pages end before such an entry, from the first
+// read that meets it: a message can wait far longer than this for its turn, with
+// no line to hold yet. A send still not finished then is not going to prove
+// anything soon, and the entry is served as the record stands. The send's own
+// deadline bounds the flight itself.
 const linkHoldLimit = 10 * time.Second
 
 // linkFlight is one write whose send has not finished.
 type linkFlight struct {
 	id, conv, sha string
 	// offset is where the conversation file ended when the link was made.
-	offset         int64
-	written, until time.Time
-	// timer ends the hold at its bound. It is armed by the first read that held
-	// an entry for this write, so it also says that somebody is owed an event.
+	offset  int64
+	written time.Time
+	// until and timer are the hold's bound. The first read that meets the entry
+	// sets them, so a timer also says that somebody is owed an event.
+	until time.Time
 	timer *time.Timer
 }
 
@@ -55,7 +58,7 @@ func (d *Driver) trackLink(w linkWrite) {
 	}
 	d.flights.open[w.link.ID] = &linkFlight{
 		id: w.link.ID, conv: w.link.Conversation, sha: w.link.TextSHA256,
-		offset: w.src.offset, written: w.link.Written, until: d.now().Add(linkHoldLimit),
+		offset: w.src.offset, written: w.link.Written,
 	}
 }
 
@@ -87,14 +90,15 @@ func (d *Driver) holdsEnded(conv string) uint64 {
 	return d.flights.served[conv]
 }
 
-// inFlight is the writes still running into a conversation, within their bound.
+// inFlight is the writes still running into a conversation whose hold, if one
+// has started, is within its bound.
 func (d *Driver) inFlight(conv string) []linkFlight {
 	d.flights.mu.Lock()
 	defer d.flights.mu.Unlock()
 	now := d.now()
 	var out []linkFlight
 	for _, f := range d.flights.open {
-		if f.conv == conv && now.Before(f.until) {
+		if f.conv == conv && (f.timer == nil || now.Before(f.until)) {
 			out = append(out, *f)
 		}
 	}
@@ -111,7 +115,8 @@ func (d *Driver) armHold(id string) bool {
 		return false
 	}
 	if f.timer == nil {
-		f.timer = time.AfterFunc(max(f.until.Sub(d.now()), 0), func() { d.settleLink(id) })
+		f.until = d.now().Add(linkHoldLimit)
+		f.timer = time.AfterFunc(linkHoldLimit, func() { d.settleLink(id) })
 	}
 	return true
 }

@@ -812,7 +812,10 @@ is open (same sender, session and text, or the same `Idempotency-Key`; a reply i
 a repeat only of a reply to the same request) is answered with the same hold, so
 a client that resends anyway queues nothing twice. That includes retrying a
 request that carried a human proof: the proof is spent or expired by then, and the
-retry is still recognised as the same person's (#738). The service releases held
+retry is still recognised as the same person's (#738). It does not work the other
+way round: if the first call's proof had already lapsed, it went out as nobody's,
+and your user's own send with a good proof is queued as well, as theirs. A proof
+refused for any other reason matches no one. The service releases held
 sends one at a time, in the order they came, each when the session can take it,
 and a session you sent to after an open hold goes behind it even if it looks
 idle. Show `deferred` to your user as "waiting"; the answer arrives on the

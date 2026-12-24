@@ -1,6 +1,7 @@
 package opencode
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -15,9 +16,41 @@ import (
 	"testing"
 	"time"
 
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/service"
 )
+
+// muster #738: a send whose proof had lapsed went out as nobody's. While it is
+// still unanswered, the person's own send with a valid proof is handed over
+// too; a further lapsed retry is not.
+func TestSendLedger_ALapsedSendDoesNotStandForThePersons(t *testing.T) {
+	lapsed := driver.SendOptions{Submit: true, PersonID: "boss", PersonLapsed: true}
+	valid := driver.SendOptions{Submit: true, PersonID: "boss", HumanRelay: true}
+	for name, c := range map[string]struct {
+		sends  []driver.SendOptions
+		posted int
+	}{
+		"lapsed, then valid":         {[]driver.SendOptions{lapsed, valid}, 2},
+		"lapsed, then lapsed":        {[]driver.SendOptions{lapsed, lapsed}, 1},
+		"valid, then lapsed":         {[]driver.SendOptions{valid, lapsed}, 1},
+		"lapsed, valid, then lapsed": {[]driver.SendOptions{lapsed, valid, lapsed}, 2},
+	} {
+		f := newFakeServer(t)
+		d := newTestDriver(t, f)
+		ref := createOne(t, d, "/work/x", "k1")
+		f.mu.Lock()
+		f.promptDrop = true
+		f.mu.Unlock()
+		for _, opts := range c.sends {
+			_, _ = d.Send(context.Background(), fleet.RequestFrom(fleet.Caller{}), ref, "please continue", opts)
+		}
+		if n := len(f.promptsSnapshot()); n != c.posted {
+			t.Errorf("%s: the runtime was handed the message %d times, want %d", name, n, c.posted)
+		}
+	}
+}
 
 // muster #738: a client that holds the human-relay grant and also forwards a
 // proof repeats one request after a lost answer. Its proof is spent by then; the

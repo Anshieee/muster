@@ -207,7 +207,8 @@ func (d *Driver) nothingSentError(ctx context.Context, id string, cause error) *
 //
 // muster #738: the proven person's id comes last, behind its own marker and only
 // when a proof verified, so two people's identical words are two messages and a
-// key without a proof is what it was.
+// key without a proof is what it was. A send whose proof lapsed is stored apart
+// (lapsedKey): a valid proof never finds it, and a lapsed one looks under both.
 func sendKey(id string, caller fleet.Caller, from *fleet.MessageFrom, text, replyTo, provenPerson string) string {
 	agent, session, machine := "", "", ""
 	if from != nil {
@@ -227,6 +228,10 @@ func sendKey(id string, caller fleet.Caller, from *fleet.MessageFrom, text, repl
 	}
 	return strings.Join(parts, "\x00")
 }
+
+// lapsedKey is the key a send with a lapsed proof is stored under, so that the
+// person's own later send with a valid proof is not answered from it.
+func lapsedKey(key string) string { return key + "\x00lapsed" }
 
 // openingSendKey is the identity of a create's opening prompt, which has no
 // sender label of its own (SessionSpec carries none). An ordinary Send looks its
@@ -265,13 +270,20 @@ func (l *sendLedger) send(ctx context.Context, req fleet.Request, id, text strin
 		posted = line + "\n" + text
 	}
 	link := postLink{delivery: opts.DeliveryID, labelled: posted != text}
-	return l.submit(ctx, id, posted, sendKey(id, req.Caller, opts.From, text, opts.ReplyTo, opts.PersonID), openKey, link)
+	key := sendKey(id, req.Caller, opts.From, text, opts.ReplyTo, opts.PersonID)
+	join := []string{openKey}
+	if opts.PersonLapsed {
+		// The retry of a send may repeat one whose proof was still good, or one
+		// whose proof had already lapsed.
+		join, key = []string{key, openKey}, lapsedKey(key)
+	}
+	return l.submit(ctx, id, posted, key, link, join...)
 }
 
 // opening is Create's opening prompt: an opening entry keyed by the session, the
 // creating principal and the text.
 func (l *sendLedger) opening(ctx context.Context, caller fleet.Caller, id, text string) (fleet.DeliveryReceipt, error) {
-	return l.submit(ctx, id, text, openingSendKey(id, caller, text), "", postLink{})
+	return l.submit(ctx, id, text, openingSendKey(id, caller, text), postLink{})
 }
 
 // postLink is what a post's delivery link is made from (muster #738); the zero
@@ -282,7 +294,9 @@ type postLink struct {
 	labelled bool
 }
 
-func (l *sendLedger) submit(ctx context.Context, id, text, key, openKey string, link postLink) (fleet.DeliveryReceipt, error) {
+// submit joins the entry stored under key, or else the first under join ("" is
+// none), and posts under key when there is no such entry.
+func (l *sendLedger) submit(ctx context.Context, id, text, key string, link postLink, join ...string) (fleet.DeliveryReceipt, error) {
 	l.mu.Lock()
 	// Shutdown empties the ledger and cancels every post; a send that arrives
 	// after that must not open a new post the sweep has already passed. Refuse
@@ -299,8 +313,10 @@ func (l *sendLedger) submit(ctx context.Context, id, text, key, openKey string, 
 	}
 	l.expireLocked(l.d.now())
 	e := l.ents[key]
-	if e == nil && openKey != "" {
-		e = l.ents[openKey]
+	for _, other := range join {
+		if e == nil && other != "" {
+			e = l.ents[other]
+		}
 	}
 	if e != nil {
 		switch e.state {

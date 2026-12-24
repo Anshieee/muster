@@ -207,16 +207,24 @@ func TestHolds_DuplicateKeepsTwoPeopleApart(t *testing.T) {
 		{"the same person's repeat", "id-ada", true},
 		{"another person's text", "id-grace", false},
 	} {
-		if _, ok := hs.duplicate("s1", "p", "abc", "", tc.personID, "", ""); ok != tc.want {
+		if _, ok := hs.duplicate("s1", "p", "abc", "", tc.personID, false, "", ""); ok != tc.want {
 			t.Errorf("%s: matched = %v, want %v", tc.name, ok, tc.want)
 		}
 	}
+	// A hold made by a lapsed proof goes out as nobody's: only another lapsed
+	// call joins it, never the person's own valid one (muster #738).
+	hs.add(holdRecord{Session: "s1", Principal: "p", SHA256: "ghi", RepeatPerson: "id-ada"}, time.Time{})
+	for lapsed, want := range map[bool]bool{false: false, true: true} {
+		if _, ok := hs.duplicate("s1", "p", "ghi", "", "id-ada", lapsed, "", ""); ok != want {
+			t.Errorf("a lapsed hold, lapsed call %v: matched = %v, want %v", lapsed, ok, want)
+		}
+	}
 	// The idempotency-key branch is the caller's own contract and is unchanged.
-	if _, ok := hs.duplicate("s1", "p", "different", "k1", "", "", ""); ok {
+	if _, ok := hs.duplicate("s1", "p", "different", "k1", "", false, "", ""); ok {
 		t.Error("a key that was never used matched")
 	}
 	hs.add(holdRecord{Session: "s1", Principal: "p", SHA256: "def", Key: "k1"}, time.Time{})
-	if _, ok := hs.duplicate("s1", "p", "different", "k1", "", "", ""); !ok {
+	if _, ok := hs.duplicate("s1", "p", "different", "k1", "", false, "", ""); !ok {
 		t.Error("the same idempotency key from the same principal no longer matches")
 	}
 }
