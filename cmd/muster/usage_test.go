@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -85,5 +88,27 @@ func TestLegacyBare(t *testing.T) {
 	}
 	if legacyBare([]string{"colab-fleetd", "doctor"}) {
 		t.Error("legacy name with an argument must not be treated as bare")
+	}
+}
+
+// The top-level usage lists the `service` subcommands the dispatcher accepts,
+// all of them and no other (muster #785).
+func TestUsageTopNamesEveryServiceSubcommand(t *testing.T) {
+	m := regexp.MustCompile(`muster service (\S+)`).FindStringSubmatch(usageTop())
+	if m == nil {
+		t.Fatalf("usageTop() has no service line:\n%s", usageTop())
+	}
+	listed := strings.Split(m[1], "|")
+	if !slices.Equal(listed, svcSubcommands) {
+		t.Errorf("usageTop() lists service %q, the dispatcher accepts %q", listed, svcSubcommands)
+	}
+	f := newSvcFixture(t, "linux")
+	for _, sub := range listed {
+		var out, errb bytes.Buffer
+		f.env.Out, f.env.Err = &out, &errb
+		// -h stops at flag parsing, so nothing is installed or removed.
+		if code := runServiceWith(context.Background(), f.env, []string{sub, "-h"}); code != 0 {
+			t.Errorf("service %s -h: exit %d %q", sub, code, errb.String())
+		}
 	}
 }

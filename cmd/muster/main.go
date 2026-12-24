@@ -1673,7 +1673,7 @@ func usageTop() string {
 		"usage: muster serve                    start the service (configured by FLEET_* environment only)",
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
 		"       muster compat --claude|--opencode PATH   check a candidate runtime build (muster compat --help)",
-		"       muster service install|status|uninstall  set up this binary as a per-user service (muster service -h)",
+		"       muster service " + strings.Join(svcSubcommands, "|") + "  set up this binary as a per-user service (muster service -h)",
 		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal)",
 		"       muster human-proof trust|untrust|list    the key lists whose signed human proofs are believed (muster human-proof -h)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",
