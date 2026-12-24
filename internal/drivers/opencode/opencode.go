@@ -649,6 +649,9 @@ type knownSession struct {
 type idemEntry struct {
 	ref     fleet.SessionRef
 	created time.Time
+	// bodyDigest is the create's Request.BodyDigest; a repeat carrying another
+	// one is refused (muster #758).
+	bodyDigest string
 }
 
 // idempotencyRetention mirrors the tmux driver's window: long enough to
@@ -1361,20 +1364,20 @@ func matchesFilter(s fleet.Session, f driver.ListFilter) bool {
 
 // idemLookup returns a previously-created session for key, if the record
 // has not expired.
-func (d *Driver) idemLookup(key string) (fleet.SessionRef, bool) {
+func (d *Driver) idemLookup(key string) (idemEntry, bool) {
 	d.idemMu.Lock()
 	defer d.idemMu.Unlock()
 	e, ok := d.idem[key]
 	if !ok || d.now().Sub(e.created) > idempotencyRetention {
-		return fleet.SessionRef{}, false
+		return idemEntry{}, false
 	}
-	return e.ref, true
+	return e, true
 }
 
-func (d *Driver) idemStore(key string, ref fleet.SessionRef) {
+func (d *Driver) idemStore(key string, ref fleet.SessionRef, bodyDigest string) {
 	d.idemMu.Lock()
 	defer d.idemMu.Unlock()
-	d.idem[key] = idemEntry{ref: ref, created: d.now()}
+	d.idem[key] = idemEntry{ref: ref, created: d.now(), bodyDigest: bodyDigest}
 }
 
 // markSeen records what this driver knows about id — see the package doc's
