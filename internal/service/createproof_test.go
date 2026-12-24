@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -269,8 +270,8 @@ func createProofServerDurable(t *testing.T, iss *proofIssuer, d *replayCreateDri
 }
 
 // loggedRecords reads the on-disk input-audit log, folding each id to its last
-// line (the final phase over the pending), so a test sees exactly what a restart
-// would adopt.
+// line (the final phase over the pending) and taking out what a drop line
+// removes, so a test sees exactly what a restart would adopt.
 func loggedRecords(t *testing.T, dir string) []InputRecord {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(dir, inputAuditFile))
@@ -289,6 +290,10 @@ func loggedRecords(t *testing.T, dir string) []InputRecord {
 		var l inputAuditLine
 		if err := json.Unmarshal(line, &l); err != nil {
 			t.Fatalf("audit line %q: %v", line, err)
+		}
+		if l.Drop != "" {
+			delete(last, l.Drop)
+			order = slices.DeleteFunc(order, func(id string) bool { return id == l.Drop })
 		}
 		if l.Rec == nil {
 			continue
@@ -1754,8 +1759,8 @@ func TestCreateAudit_ThePendingLineIsSynced(t *testing.T) {
 	}
 }
 
-// Dropping a replayed create's record takes its line out of the log, so a
-// restart does not read it back.
+// Dropping a replayed create's record takes it out of the log, so a restart does
+// not read it back.
 func TestCreateAudit_ADroppedRecordLeavesTheLog(t *testing.T) {
 	a, dir := durableAuditStore(t)
 	c := a.claimCreate("owner", "k", textSHA256("t"), "", time.Now(), InputRecord{Machine: "owner", SHA256: textSHA256("t")},

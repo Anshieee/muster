@@ -7,6 +7,15 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The input audit no longer rewrites its log for each record** (muster #752):
+  recording or dropping one record now appends a line, and the file is rewritten
+  in batches, so an input costs the same however large the log is. An expired
+  record leaves reads at once, as before, but stays in `input-audit.jsonl` a
+  little longer, usually up to an hour of use. A log written by an earlier build
+  loads unchanged. **What to do:** nothing to upgrade. **Before rolling back**,
+  note that an older build ignores the new removal lines and reads the records
+  they dropped (a replayed create's) back.
+
 - **`model` and `effort` on a session now mean what was asked** (muster #611):
   the create's values, then each confirmed switch, kept across a restart, a
   rename and on the closed record. What the runtime was seen to run is the new

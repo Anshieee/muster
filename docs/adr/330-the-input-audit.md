@@ -29,9 +29,42 @@ record of that finding.
 2. **Append-only JSON lines, not history.go's document.** `/input` is hot and a
    record is immutable once final, so rewriting a whole document per call would
    be the wrong shape. The log is `input-audit.jsonl` in the state directory,
-   owner-only, indexed in memory, compacted by atomic rewrite at most hourly and
-   whenever retention drops something. No state directory: in memory, and the
-   read says `durable: false`.
+   owner-only, indexed in memory and folded in order when read. No state
+   directory: in memory, and the read says `durable: false`.
+   **One record costs the same whatever the size of the log (#752).** Every
+   input waits on the store's lock, and a rewrite under it took a few hundred
+   milliseconds near the cap. So nothing done for one call rewrites the file:
+   - A later line with a record's id completes it; a `{"drop":id}` line removes
+     it (a replayed create, decision 7).
+   - Records that retention or the cap drop leave memory at once, so no read
+     returns them; their lines stay until a compaction.
+   - A compaction (an atomic rewrite) runs on the first begin or query an hour
+     after the last one, and sooner once the lines it would remove number at
+     least 1000 and at least as many as the records it keeps. So while
+     compactions succeed the file holds at most about twice the live records
+     plus that floor, and an expired record leaves the disk within about an hour
+     of use instead of at once.
+   - A failed compaction waits for the next batch or hour, so while they keep
+     failing the file has no such bound.
+   - A closed log is different, as nothing is being written to it: a write that
+     could not be cut off closes it, and so does a failed reopen after a
+     compaction. The next begin or query compacts at once, then at most once a
+     minute while the log stays closed. A compaction replaces the file, so it
+     cannot bury a fragment; if its rename fails, it opens the old file again
+     only if that was open when it began (#331).
+   - A log with replaced or removed lines at start is compacted by the first
+     begin or query. Records that have only expired do not count, as retention is
+     not yet known at load: in a log with no such lines they wait for that run's
+     next batch or hour.
+   - The cap is applied while the log is read, when the running store applied it,
+     so a restart reads the records that were read before it. A create's id comes
+     from its key and can be taken again once the first record has expired or
+     been capped away; on load a line with a held id and a different time
+     replaces that record as a new one, at the end.
+   - A compaction still holds the lock for a time that grows with the log. It is
+     paid once per batch or hour, not per call.
+   - The format only gained the drop line, so an older log loads unchanged. A
+     version that predates it ignores the line and reads the dropped record back.
 3. **Two phases.** A `pending` line is synced before the driver is asked to
    deliver; a final line follows. A proof that nobody sent a text must not have a
    hole exactly at the delivery, which a record written only afterwards would
@@ -65,7 +98,12 @@ record of that finding.
    `Idempotency-Key`, before the driver answers, so a valid proof sent with what
    turns out to be a replay is spent. On the
    owning machine a replay never completes or changes a record: it only drops its
-   own (the entry machine of a relayed create differs, below). So a create
+   own (the entry machine of a relayed create differs, below). The drop line is
+   not synced, like every other line that settles a call: if the machine (not
+   just the service) dies before the next synced append, the dropped record is
+   read back as `unknown` with no session, which is how a create that died in the
+   driver reads. If the line cannot be written at all, the file is rewritten
+   without the record. So a create
    that failed or timed out after possible delivery keeps its record, with its
    text hash and its own judged proof, outcome `error` or `unknown`, and no
    session id, also when a retry later replays the session. That is all the

@@ -176,24 +176,21 @@ func (a *inputAuditStore) nextIDLocked() string {
 }
 
 // forgetLocked removes a create's record when nothing was handed over under it.
-// When the log is on disk it is rewritten without the line, so a restart does
-// not adopt it again.
+// A log on disk gets a drop line, so a restart does not adopt the record again.
+// The line is not synced, as no line that settles a call is: a machine that dies
+// before the next synced append reads the record back as unknown, with no
+// session, which is how a create that died in the driver reads.
 func (a *inputAuditStore) forgetLocked(id string) {
-	delete(a.openCreate, id)
-	if _, ok := a.byID[id]; !ok {
+	if !a.removeLocked(id) || a.dir == "" {
 		return
 	}
-	delete(a.byID, id)
-	for i, r := range a.recs {
-		if r.ID == id {
-			a.recs = append(a.recs[:i], a.recs[i+1:]...)
-			break
-		}
-	}
-	if a.dir == "" {
+	err := a.writeLocked(inputAuditLine{Drop: id}, false)
+	if err == nil {
 		return
 	}
-	if err := a.rewriteLocked(); err != nil {
-		log.Printf("input audit: could not drop a replayed create record %s: %v", id, err)
+	// The record must not come back: with no drop line, rewrite the file
+	// without it.
+	if rerr := a.rewriteLocked(); rerr != nil {
+		log.Printf("input audit: could not drop a replayed create record %s: %v; %v", id, err, rerr)
 	}
 }
