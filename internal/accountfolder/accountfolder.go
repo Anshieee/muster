@@ -753,12 +753,22 @@ func object(raw []byte) (map[string]json.RawMessage, error) {
 
 // List are the account folders that exist.
 func (f *Folders) List() []string {
+	out, _ := f.Existing()
+	return out
+}
+
+// Existing is List for a caller that has to tell no folders from a root it could
+// not read.
+func (f *Folders) Existing() ([]string, error) {
 	if f == nil {
-		return nil
+		return nil, nil
 	}
 	entries, err := os.ReadDir(f.o.Root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []string
 	for _, e := range entries {
@@ -766,8 +776,31 @@ func (f *Folders) List() []string {
 			out = append(out, filepath.Join(f.o.Root, e.Name()))
 		}
 	}
-	return out
+	return out, nil
 }
+
+// ConfigDir is the default configuration folder, or "".
+func (f *Folders) ConfigDir() string {
+	if f == nil {
+		return ""
+	}
+	return f.o.ConfigDir
+}
+
+// ReadStateFile reads a state file as Sync does: only a plain file, never
+// waiting on a pipe. follow says whether a link at path may be followed, which
+// is so for the default account's file and never for an account folder's.
+func ReadStateFile(path string, follow bool) ([]byte, error) {
+	raw, _, err := readPlain(path, follow)
+	return raw, err
+}
+
+// StateFileIn is where the account folder at dir keeps its state file.
+func StateFileIn(dir string) string { return filepath.Join(dir, stateFileName) }
+
+// SignInFileIn is where a configuration folder keeps its sign-in, where the
+// runtime keeps it in a file at all.
+func SignInFileIn(dir string) string { return filepath.Join(dir, credentialsName) }
 
 // SyncResult is what one Sync did.
 type SyncResult struct {
