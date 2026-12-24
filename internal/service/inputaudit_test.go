@@ -740,6 +740,172 @@ func TestInputAudit_ALogFromThePreviousVersionLoads(t *testing.T) {
 	}
 }
 
+// A create's id comes from its key, so a key used again after its record left
+// memory puts two records with one id in the file.
+func TestInputAudit_AReusedCreateIDLoadsInItsNewPlace(t *testing.T) {
+	for name, maxRecords := range map[string]int{"below the cap": maxInputAuditRecords, "at the cap": 3} {
+		t.Run(name, func(t *testing.T) {
+			a, dir := durableAuditStore(t)
+			a.maxRecords = maxRecords
+			a.setRetention(10 * time.Minute)
+			t0 := time.Now()
+			a.now = func() time.Time { return t0 }
+			create := func(text string) {
+				c := a.claimCreate("owner", "k", textSHA256(text), "", time.Time{}, InputRecord{Session: "s", SHA256: textSHA256(text)},
+					func() proofDecision { return proofDecision{} })
+				a.settleCreate(c, "s", "submitted", false)
+			}
+			input := func(text string) {
+				a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256(text)}), "submitted")
+			}
+			create("first create")
+			input("old-1")
+			input("old-2")
+			// Past retention but inside the hour, so the lines stay in the file.
+			later := t0.Add(20 * time.Minute)
+			a.now = func() time.Time { return later }
+			a.query(inputAuditQuery{Session: "s"})
+			create("new create")
+			input("new-1")
+			before := a.query(inputAuditQuery{Session: "s"})
+			if len(before.Records) != 2 {
+				t.Fatalf("records = %+v, want the new create and new-1", before.Records)
+			}
+			if n := logLines(t, dir); n != 11 {
+				t.Fatalf("log has %d lines, want both records under the one id still in it", n)
+			}
+			a.close()
+			b := reloaded(t, dir, maxRecords)
+			b.setRetention(10 * time.Minute)
+			b.now = a.now
+			after := b.query(inputAuditQuery{Session: "s"})
+			if !slices.Equal(after.Records, before.Records) || !after.CoveredFrom.Equal(before.CoveredFrom) {
+				t.Errorf("after a restart %+v from %v\nwant %+v from %v", after.Records, after.CoveredFrom, before.Records, before.CoveredFrom)
+			}
+		})
+	}
+}
+
+// A compaction whose reopen fails leaves nothing to write to: the next call has
+// to compact again, not wait for a batch or the hour.
+func TestInputAudit_AFailedReopenIsRetriedOnTheNextCall(t *testing.T) {
+	for name, fail := range map[string]func(a *inputAuditStore){
+		"after a batch": func(a *inputAuditStore) {
+			id := a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")})
+			for i := 0; i < inputAuditCompactBatch; i++ {
+				a.finish(id, "submitted")
+			}
+			a.query(inputAuditQuery{Session: "s"})
+		},
+		// The other rewrite: a create's drop line that could not be written.
+		"after a failed drop line": func(a *inputAuditStore) {
+			a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")}), "submitted")
+			c := a.claimCreate("owner", "k", textSHA256("t"), "", time.Time{}, InputRecord{Session: "s", SHA256: textSHA256("t")},
+				func() proofDecision { return proofDecision{} })
+			a.f = &shortWriter{File: a.f.(*os.File), failNext: true}
+			a.settleCreate(c, "s", inputOutcomePending, true)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, dir := durableAuditStore(t)
+			failures := 1
+			a.openFile = func(path string) (auditLogFile, error) {
+				if failures > 0 {
+					failures--
+					return nil, errors.New("too many open files")
+				}
+				return openAuditLog(path)
+			}
+			fail(a)
+			if a.f != nil || failures != 0 {
+				t.Fatal("the reopen did not fail, so the test proves nothing")
+			}
+			a.begin(InputRecord{Session: "s", SHA256: textSHA256("next")})
+			if a.f == nil {
+				t.Fatal("the log is still closed after the next call")
+			}
+			got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s"})
+			if len(got.Records) != 2 {
+				t.Errorf("after a restart %+v, want the first input and the next one", got.Records)
+			}
+		})
+	}
+}
+
+func TestInputAudit_ALogWithDeadLinesIsCompactedSoonAfterLoad(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	a.finish(a.begin(InputRecord{Session: "s"}), "submitted")
+	a.close()
+	if n := logLines(t, dir); n != 3 {
+		t.Fatalf("log has %d lines, want the marker, the pending line and the final one", n)
+	}
+	reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 2 {
+		t.Errorf("log has %d lines after the first query, want it compacted", n)
+	}
+}
+
+func TestInputAudit_AFailedCompactionWaitsForTheNextBatch(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	id := a.begin(InputRecord{Session: "s"})
+	batch := func() {
+		for i := 0; i < inputAuditCompactBatch; i++ {
+			a.finish(id, "submitted")
+		}
+	}
+	batch()
+	// No temporary file can be made there; the open log still takes appends.
+	a.dir = filepath.Join(dir, "gone")
+	a.query(inputAuditQuery{Session: "s"})
+	a.dir = dir
+	full := logLines(t, dir)
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != full {
+		t.Errorf("log has %d lines, want %d: the next call must not retry", n, full)
+	}
+	batch()
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 2 {
+		t.Errorf("log has %d lines after another batch, want it compacted", n)
+	}
+	// The same for a compaction the hour called for.
+	later := time.Now().Add(inputAuditCompactEvery + time.Second)
+	a.now = func() time.Time { return later }
+	a.finish(id, "submitted")
+	a.dir = filepath.Join(dir, "gone")
+	a.query(inputAuditQuery{Session: "s"})
+	a.dir = dir
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 3 {
+		t.Errorf("log has %d lines, want 3: the next call must not retry", n)
+	}
+}
+
+func TestInputAudit_ABatchIsAtLeastAsManyLinesAsTheLiveRecords(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	live := inputAuditCompactBatch + inputAuditCompactBatch/2
+	for i := 0; i < live; i++ {
+		a.adoptLocked(InputRecord{ID: strconv.Itoa(i), At: time.Now().UTC(), Session: "s"})
+	}
+	if err := a.rewriteLocked(); err != nil {
+		t.Fatal(err)
+	}
+	dead := func(n int) {
+		for i := 0; i < n; i++ {
+			a.finish("0", "submitted")
+		}
+		a.query(inputAuditQuery{Session: "s"})
+	}
+	dead(inputAuditCompactBatch)
+	if n := logLines(t, dir); n != 1+live+inputAuditCompactBatch {
+		t.Fatalf("log has %d lines, want a floor's worth of dead lines left while the live records number more", n)
+	}
+	dead(live - inputAuditCompactBatch)
+	if n := logLines(t, dir); n != 1+live {
+		t.Errorf("log has %d lines once the dead number the live, want it compacted", n)
+	}
+}
+
 // The benchmarks for #752: audit time under the lock at a log of n records.
 // TMPDIR picks the disk. On a memory filesystem the syncs cost nothing, so the
 // figures there are the store's own work, not what an input waits.

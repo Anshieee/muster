@@ -40,13 +40,23 @@ record of that finding.
      returns them; their lines stay until a compaction.
    - A compaction (an atomic rewrite) runs on the first begin or query an hour
      after the last one, and sooner once the lines it would remove number at
-     least 1000 and at least as many as the records it keeps. So the file holds
-     at most about twice the live records plus that floor, and an expired record
-     leaves the disk within about an hour of use instead of at once. A log that
-     has such lines at start is compacted by the first begin or query. A failed
-     compaction waits for the next batch or hour.
+     least 1000 and at least as many as the records it keeps. So while
+     compactions succeed the file holds at most about twice the live records
+     plus that floor, and an expired record leaves the disk within about an hour
+     of use instead of at once.
+   - A failed compaction waits for the next batch or hour, so while they keep
+     failing the file has no such bound. One exception: if the log could not be
+     opened again afterwards, nothing is being written, and the next begin or
+     query compacts again.
+   - A log with replaced or removed lines at start is compacted by the first
+     begin or query. Records that have only expired do not count, as retention is
+     not yet known at load: they wait for that run's next batch or hour, so a
+     service that is always restarted within the hour sheds them only by a batch.
    - The cap is applied while the log is read, when the running store applied it,
-     so a restart reads the records that were read before it.
+     so a restart reads the records that were read before it. A create's id comes
+     from its key and can be taken again once the first record has expired or
+     been capped away; on load a line with a held id and a different time
+     replaces that record as a new one, at the end.
    - A compaction still holds the lock for a time that grows with the log. It is
      paid once per batch or hour, not per call.
    - The format only gained the drop line, so an older log loads unchanged. A

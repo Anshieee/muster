@@ -242,11 +242,13 @@ type InputAuditPage struct {
 }
 
 type inputAuditStore struct {
-	mu   sync.Mutex
-	dir  string // empty: in memory only
-	f    auditLogFile
-	recs []*InputRecord // oldest first
-	byID map[string]*InputRecord
+	mu  sync.Mutex
+	dir string // empty: in memory only
+	f   auditLogFile
+	// openFile is openAuditLog; a test makes it fail.
+	openFile func(path string) (auditLogFile, error)
+	recs     []*InputRecord // oldest first
+	byID     map[string]*InputRecord
 	// openCreate maps a create key's record id to what is remembered of its
 	// first create (muster #743); createaudit.go says when an entry exists. In memory only. A record that leaves the log takes its entry.
 	openCreate  map[string]*openCreate
@@ -272,6 +274,7 @@ func newInputAuditStore() *inputAuditStore {
 		coveredFrom: now,
 		lastCompact: now,
 		maxRecords:  maxInputAuditRecords,
+		openFile:    openAuditLog,
 		epoch:       strconv.FormatInt(now.UnixNano(), 36),
 		now:         time.Now,
 	}
@@ -296,7 +299,8 @@ func (a *inputAuditStore) load(st *state.Store) error {
 	if found {
 		// A log with lines to shed is compacted by the first begin or query, not
 		// an hour from now: a service restarted more often than that would
-		// otherwise keep expired records on disk.
+		// otherwise never shed them. Records that are only expired do not count
+		// here; retention is not known yet.
 		if a.lines > len(a.recs) {
 			a.lastCompact = time.Time{}
 		}
@@ -394,6 +398,7 @@ func (a *inputAuditStore) readLogLocked(path string) (torn int64, unterminated, 
 				a.coveredFrom = *ln.Begin
 			}
 			if ln.Rec != nil {
+				a.dropReusedIDLocked(*ln.Rec)
 				a.adoptLocked(*ln.Rec)
 				a.lines++
 				for len(a.recs) > a.maxRecords {
@@ -425,6 +430,24 @@ func (a *inputAuditStore) adoptLocked(r InputRecord) {
 	rec := r
 	a.recs = append(a.recs, &rec)
 	a.byID[rec.ID] = &rec
+}
+
+// dropReusedIDLocked is for load: it takes out the held record that r's id
+// belonged to before r. A create's id comes from its key, so once the first
+// record has expired or been capped away, a new create takes the id again while
+// the old line is still in the file. Without this the new record would take the
+// old one's place at the front, where pruning stops early or drops it. A line
+// that completes a record has that record's At, so it is not caught.
+func (a *inputAuditStore) dropReusedIDLocked(r InputRecord) {
+	prev, ok := a.byID[r.ID]
+	if !ok || prev.At.Equal(r.At) {
+		return
+	}
+	// The running store had dropped it, and said so through coveredFrom.
+	if prev.At.After(a.coveredFrom) {
+		a.coveredFrom = prev.At
+	}
+	a.removeLocked(r.ID)
 }
 
 // removeLocked takes a record, and what is remembered of its create, out of
@@ -460,12 +483,21 @@ func (a *inputAuditStore) dropOldestLocked() {
 }
 
 func (a *inputAuditStore) openLocked() error {
-	f, err := os.OpenFile(filepath.Join(a.dir, inputAuditFile), os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	f, err := a.openFile(filepath.Join(a.dir, inputAuditFile))
 	if err != nil {
 		return fmt.Errorf("input audit: %w", err)
 	}
 	a.f = f
 	return nil
+}
+
+// openAuditLog opens the log at path for appending.
+func openAuditLog(path string) (auditLogFile, error) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err // not f: a nil *os.File is not a nil auditLogFile
+	}
+	return f, nil
 }
 
 // close releases the log's open file, so the process holds no handle to it
@@ -667,6 +699,9 @@ func (a *inputAuditStore) compactLocked(now time.Time) {
 	}
 	if err := a.rewriteLocked(); err != nil {
 		log.Printf("input audit: compaction failed: %v", err)
+		if a.f == nil {
+			return // no log to write to: no back-off, see reopenLocked
+		}
 		// Wait for the next batch or hour: retrying on the next call would make
 		// every input pay for a rewrite that is failing.
 		a.lines = len(a.recs)
@@ -709,11 +744,24 @@ func (a *inputAuditStore) rewriteLocked() error {
 		a.f = nil
 	}
 	if err := os.Rename(tmpName, filepath.Join(a.dir, inputAuditFile)); err != nil {
-		_ = a.openLocked()
+		_ = a.reopenLocked()
 		return fmt.Errorf("input audit: %w", err)
 	}
 	a.lines = len(a.recs)
-	return a.openLocked()
+	return a.reopenLocked()
+}
+
+// reopenLocked opens the log again after a rewrite closed it. When that fails
+// nothing is being written, so the next begin or query compacts again instead
+// of waiting for a batch or the hour. The next write does not simply reopen it:
+// after a fragment that could not be cut off, that would bury the fragment in
+// the middle of the file (#331), and a rewrite cannot.
+func (a *inputAuditStore) reopenLocked() error {
+	err := a.openLocked()
+	if err != nil {
+		a.lastCompact = time.Time{}
+	}
+	return err
 }
 
 // inputAuditQuery selects records. Zero fields match everything.
