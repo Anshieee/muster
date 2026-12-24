@@ -70,6 +70,7 @@ import (
 	"fmt"
 	"github.com/futurelastic/muster/internal/telemetry"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -5874,6 +5875,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	account, err := d.accountFolder(spec.Env)
 	if err != nil {
 		return fleet.Session{}, err
+	}
+	// One account has one path: the runtime, and the identity its usage limits
+	// are kept under, get the same spelling however the create wrote it. A copy,
+	// since spec.Env may be the caller's own map.
+	if account != "" {
+		env := maps.Clone(spec.Env)
+		env[configDirVar] = account
+		spec.Env = env
 	}
 	// muster #329: every mode the runtime's CLI understands is accepted; the
 	// set is the one Capabilities advertises, so a caller that read it never

@@ -65,7 +65,9 @@ import (
 //     conversation, so it has to be where the service looks.
 //   - A session on an account folder (muster #790) is granted that folder's
 //     entries in place of the default one's — its own sign-in, never the
-//     default's — and no other account folder, whatever the caller names.
+//     default's — and no other account folder, whatever the caller names or
+//     the driver's own defaults would take in. No session is granted an account
+//     folder to write, its own included.
 //   - The agent's other writes (its process registry, caches, update locks,
 //     session environment files, browser integration manifests) are denied; the
 //     agent degrades and the session works. They are listed in docs/gotchas.d.
@@ -452,11 +454,22 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 	}
 	linux := mechanism == sandbox.MechanismLinux
 	home := d.sandboxHome()
+	// The session's own account folder; "" for any other configuration folder.
+	// The default folder is nobody's "own": a state directory inside it would
+	// otherwise make every account folder part of the default session's.
+	own, _, err := d.accounts.Folder(configDir)
+	if err != nil {
+		return nil, invalid("%s", err.Error())
+	}
 	// A grant that would include the service user's home puts back exactly what
 	// the profile exists to remove.
-	check := func(field string, p fleet.AbsolutePath) (string, error) {
+	check := func(field string, p fleet.AbsolutePath, writable bool) (string, error) {
 		r := sandbox.ResolvePath(string(p))
-		if why := d.accounts.Forbidden(r, configDir); why != "" {
+		why := d.accounts.Forbidden(r, own)
+		if writable {
+			why = d.accounts.ForbiddenWrite(r)
+		}
+		if why != "" {
 			return "", invalid("%s: %q cannot be granted, %s", field, string(p), why)
 		}
 		if home != "" && sandbox.CoversHome(r, home) {
@@ -477,7 +490,7 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 	if home != "" && sandbox.CoversHome(cwd, home) {
 		return nil, invalid("cwd %q is, or contains, the service user's home directory, which a sandboxed session would then write to", string(spec.Cwd))
 	}
-	if why := d.accounts.Forbidden(cwd, configDir); why != "" {
+	if why := d.accounts.ForbiddenWrite(cwd); why != "" {
 		return nil, invalid("cwd %q cannot be written by a sandboxed session, %s", string(spec.Cwd), why)
 	}
 
@@ -490,24 +503,32 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 	read = append(read, sandbox.InstallRoots(prog, home)...)
 	cfg := sandbox.ResolvePath(configDir)
 	for _, n := range agentConfigReads {
+		if !d.accounts.MayRead(own, n) {
+			continue
+		}
 		read = append(read, sandbox.ResolvePath(filepath.Join(cfg, n)))
 	}
 	// An account folder reaches the shared entries through links (muster #790).
 	// The macOS profile is told the links themselves too, so following one is
 	// never what is refused; a Linux grant is made on what a path opens to.
-	if !linux {
-		read = append(read, d.accounts.Links(cfg)...)
+	links := d.accounts.Links(cfg)
+	// The agent's own state file. An account folder's is inside it, and is not
+	// followed out of it.
+	if own == "" || d.accounts.MayRead(own, filepath.Base(stateFileFor(cfg))) {
+		read = append(read, sandbox.ResolvePath(stateFileFor(cfg)))
 	}
-	// The agent's own state file.
-	read = append(read, sandbox.ResolvePath(stateFileFor(cfg)))
 
 	write := []string{cwd, sandbox.ResolvePath(layout.work)}
 	// The session's own transcripts, under both spellings of its directory (the
 	// agent records the real path; the service may know it by a link).
 	// The directory is resolved first: in an account folder it is a link, and a
 	// grant has to name what it leads to before the session's own directory
-	// exists.
+	// exists. For an account folder that is the record root itself, not
+	// whatever the folder's entry says now.
 	projects := sandbox.ResolvePath(filepath.Join(cfg, agentProjectsDir))
+	if own != "" {
+		projects = sandbox.ResolvePath(d.conversations.root)
+	}
 	var transcripts []string
 	for _, wd := range []string{cwd, string(spec.Cwd)} {
 		transcripts = append(transcripts, filepath.Join(projects, recordDirFor(wd)))
@@ -523,15 +544,38 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 	}
 	write = append(write, transcripts...)
 
+	// What the driver grants of its own accord can take the account folders in,
+	// an installation directory above the state directory for one. Those are
+	// narrowed around them, so the session still starts.
+	var narrowed []string
+	for _, p := range read {
+		kept, through, err := d.accounts.Narrow(p, own)
+		if err != nil {
+			return nil, invalid("a sandboxed session cannot be kept out of the account folders: %s", err.Error())
+		}
+		narrowed = append(narrowed, kept...)
+		links = append(links, through...)
+	}
+	read = narrowed
+	// Only the link itself is added, and one that reaches an account is left
+	// out: it is never widened into what it leads to.
+	if !linux {
+		for _, l := range links {
+			if d.accounts.Forbidden(l, own) == "" {
+				read = append(read, l)
+			}
+		}
+	}
+
 	for _, p := range sb.ReadPaths {
-		r, err := check("sandbox.readPaths", p)
+		r, err := check("sandbox.readPaths", p, false)
 		if err != nil {
 			return nil, err
 		}
 		read = append(read, r)
 	}
 	for _, p := range sb.WritePaths {
-		r, err := check("sandbox.writePaths", p)
+		r, err := check("sandbox.writePaths", p, true)
 		if err != nil {
 			return nil, err
 		}
@@ -546,6 +590,18 @@ func (d *Driver) planSandbox(spec fleet.SessionSpec, prog, configDir string, lay
 	}
 	plan.Write = sandbox.Dedupe(write)
 	plan.Read = sandbox.Dedupe(append(read, write...))
+	// The finished plan is what is enforced, so it is what is checked last,
+	// whoever added a path to it.
+	for _, p := range plan.Write {
+		if why := d.accounts.ForbiddenWrite(p); why != "" {
+			return nil, invalid("%q cannot be granted to write, %s", p, why)
+		}
+	}
+	for _, p := range plan.Read {
+		if why := d.accounts.Forbidden(p, own); why != "" {
+			return nil, invalid("%q cannot be granted, %s", p, why)
+		}
+	}
 	return plan, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -374,5 +375,212 @@ func TestSyncWithNoAccountFolderTouchesNothing(t *testing.T) {
 	res, err := e.f.Sync()
 	if err != nil || res != (SyncResult{}) {
 		t.Fatalf("Sync = %+v, %v", res, err)
+	}
+}
+
+func TestForbiddenIgnoresLetterCaseWhereTheVolumeDoes(t *testing.T) {
+	e := newEnv(t)
+	a, other := e.prepare("a"), e.prepare("other")
+	upper := filepath.Join(filepath.Dir(e.root), "ACCOUNTS", "other")
+	if _, err := os.Stat(upper); err != nil {
+		t.Skip("this volume tells letter cases apart")
+	}
+	if e.f.Forbidden(upper, a) == "" || e.f.ForbiddenWrite(upper) == "" {
+		t.Errorf("%s, which is %s, was allowed", upper, other)
+	}
+	got, ok, err := e.f.Folder(filepath.Join(filepath.Dir(e.root), "ACCOUNTS", "OTHER"))
+	if err != nil || !ok || got != other {
+		t.Errorf("Folder in another case = %q, %v, %v; want %q", got, ok, err, other)
+	}
+}
+
+// A state directory reached through a link, before the first account exists.
+func TestForbiddenFollowsALinkedStateDirectoryBeforeAnyAccount(t *testing.T) {
+	e := newEnv(t)
+	real, via := filepath.Join(e.base, "real"), filepath.Join(e.base, "via")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, via); err != nil {
+		t.Fatal(err)
+	}
+	f := New(Options{Root: filepath.Join(via, "accounts"), ConfigDir: e.cfg, StateFile: e.state,
+		ProjectsDir: filepath.Join(e.cfg, "projects")})
+	for _, grant := range []string{real, filepath.Join(real, "accounts", "x")} {
+		if f.Forbidden(grant, "") == "" {
+			t.Errorf("a grant of %s was allowed", grant)
+		}
+	}
+	got, ok, err := f.Folder(filepath.Join(real, "accounts", "work"))
+	if err != nil || !ok || got != filepath.Join(via, "accounts", "work") {
+		t.Errorf("Folder by the real spelling = %q, %v, %v", got, ok, err)
+	}
+}
+
+// Tool servers, secrets and all, travel only out of the default file, also when
+// that one cannot be read.
+func TestSyncTakesToolServersFromTheDefaultFileOnly(t *testing.T) {
+	for name, breakDefault := range map[string]func(e *env){
+		"present": func(*env) {},
+		"missing": func(e *env) {
+			if err := os.Remove(e.state); err != nil {
+				e.t.Fatal(err)
+			}
+		},
+		"damaged": func(e *env) { e.write(e.state, `{not json`) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			a, b := e.prepare("a"), e.prepare("b")
+			e.write(filepath.Join(a, ".claude.json"),
+				`{"hasSeenTasksHint":true,"mcpServers":{"own":{"env":{"KEY":"made-up-secret"}}}}`)
+			breakDefault(e)
+			// A damaged file is reported; the pass still serves the others.
+			_, _ = e.f.Sync()
+			bState := e.read(filepath.Join(b, ".claude.json"))
+			if strings.Contains(bState, "made-up-secret") {
+				t.Errorf("one account's tool server reached another: %s", bState)
+			}
+			if !strings.Contains(bState, "hasSeenTasksHint") {
+				t.Errorf("the answers stopped travelling: %s", bState)
+			}
+			if name == "present" && strings.Contains(e.read(e.state), "made-up-secret") {
+				t.Error("an account's tool server reached the default file")
+			}
+		})
+	}
+}
+
+func TestSyncCarriesNeitherOfTwoContraryAnswers(t *testing.T) {
+	e := newEnv(t)
+	a, b, c := e.prepare("a"), e.prepare("b"), e.prepare("c")
+	e.write(e.state, `{}`)
+	e.write(filepath.Join(a, ".claude.json"), `{"customApiKeyResponses":{"approved":["k1"]},"projects":{
+		"/w/list":{"enabledMcpjsonServers":["db"]},"/w/all":{"enableAllProjectMcpServers":true},
+		"/w/imports":{"hasClaudeMdExternalIncludesWarningShown":true,"hasClaudeMdExternalIncludesApproved":true}}}`)
+	e.write(filepath.Join(b, ".claude.json"), `{"customApiKeyResponses":{"rejected":["k1"]},"projects":{
+		"/w/list":{"disabledMcpjsonServers":["db"]},"/w/all":{"disabledMcpjsonServers":["db"]},
+		"/w/imports":{"hasClaudeMdExternalIncludesWarningShown":true,"hasClaudeMdExternalIncludesApproved":false}}}`)
+	e.write(filepath.Join(c, ".claude.json"), `{}`)
+	if _, err := e.f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	m := e.stateOf(filepath.Join(c, ".claude.json"))
+	if keys, _ := m["customApiKeyResponses"].(map[string]any); keys["approved"] != nil || keys["rejected"] != nil {
+		t.Errorf("a disputed key was answered: %v", keys)
+	}
+	list := project(m, "/w/list")
+	if list["enabledMcpjsonServers"] != nil || list["disabledMcpjsonServers"] != nil {
+		t.Errorf("a disputed server was answered: %v", list)
+	}
+	if project(m, "/w/all")["enableAllProjectMcpServers"] != nil {
+		t.Errorf("every server was enabled where one was refused: %v", project(m, "/w/all"))
+	}
+	if imports := project(m, "/w/imports"); imports["hasClaudeMdExternalIncludesApproved"] != nil || imports["hasClaudeMdExternalIncludesWarningShown"] != nil {
+		t.Errorf("disputed imports were answered: %v", imports)
+	}
+}
+
+func TestPrepareKeepsALinkOfThePersonsOwn(t *testing.T) {
+	e := newEnv(t)
+	own := filepath.Join(e.base, "own-agents")
+	if err := os.MkdirAll(own, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(e.root, "work")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(own, filepath.Join(dir, "agents")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := e.f.Prepare(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.Readlink(filepath.Join(dir, "agents")); got != own {
+		t.Errorf("the person's link was replaced: %s", got)
+	}
+	if strings.Join(rep.Unshared, ",") != "agents" {
+		t.Errorf("unshared = %v, want the kept link to be reported", rep.Unshared)
+	}
+	// Where the entry must be shared, a link elsewhere is refused.
+	split := filepath.Join(e.root, "split")
+	if err := os.MkdirAll(split, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(own, filepath.Join(split, "projects")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.f.Prepare(split); err == nil || !strings.Contains(err.Error(), "projects") {
+		t.Errorf("a transcript link elsewhere: err = %v", err)
+	}
+}
+
+func TestALinkedStateFileIsRefusedAndNeverRead(t *testing.T) {
+	e := newEnv(t)
+	a := e.prepare("a")
+	outside := filepath.Join(e.base, "outside.json")
+	e.write(outside, `{"bypassPermissionsModeAccepted":true}`)
+	state := filepath.Join(a, ".claude.json")
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.f.Prepare(a); err == nil || !strings.Contains(err.Error(), "state file") {
+		t.Errorf("a linked state file: err = %v", err)
+	}
+	res, _ := e.f.Sync()
+	if res.Unreadable != 1 || strings.Contains(e.read(e.state), "bypassPermissionsModeAccepted") {
+		t.Errorf("a linked state file was read: %+v", res)
+	}
+}
+
+func TestStateFilesStayPrivate(t *testing.T) {
+	e := newEnv(t)
+	a := e.prepare("a")
+	state := filepath.Join(a, ".claude.json")
+	mode := func(path string) os.FileMode {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Mode().Perm()
+	}
+	if got := mode(state); got != 0o600 {
+		t.Errorf("the copied state file is %o, want 600", got)
+	}
+	e.write(state, `{"hasSeenTasksHint":true}`)
+	res, err := e.f.Sync()
+	if err != nil || res.Files == 0 {
+		t.Fatalf("Sync = %+v, %v", res, err)
+	}
+	for _, p := range []string{state, e.state} {
+		if got := mode(p); got != 0o600 {
+			t.Errorf("%s is %o after a sync, want 600", p, got)
+		}
+	}
+	if info, err := os.Stat(e.root); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("the account folders are not private: %v %v", info.Mode(), err)
+	}
+}
+
+// The record directories are shared wherever the service reads them from.
+func TestARecordDirectoryOutsideTheDefaultFolderIsStillRead(t *testing.T) {
+	e := newEnv(t)
+	records := filepath.Join(e.base, "records")
+	f := New(Options{Root: e.root, ConfigDir: e.cfg, StateFile: e.state,
+		ProjectsDir: records, SessionsDir: filepath.Join(e.base, "live")})
+	a := filepath.Join(e.root, "a")
+	if _, err := f.Prepare(a); err != nil {
+		t.Fatal(err)
+	}
+	links := f.Links(a)
+	for _, name := range []string{"projects", "sessions"} {
+		if !f.MayRead(a, name) || !slices.Contains(links, filepath.Join(a, name)) {
+			t.Errorf("the %s link is not readable: %v", name, links)
+		}
 	}
 }

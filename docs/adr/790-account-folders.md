@@ -20,9 +20,15 @@ a session starts on it.
 - **Copied once:** the state file, without identity and account-scoped caches. It is never
   overwritten, because the runtime writes it.
 - **Answers are carried afterwards, adding only,** in both directions, at each create and on an
-  interval. Only values a person gives once are carried; identity, caches and counters stay put.
-- **A sandbox is granted the session's folder only,** and refuses a grant that reaches another
-  account's.
+  interval. Only values a person gives once are carried; identity, caches and counters stay put. Two
+  folders that answered one question differently pass on neither answer.
+- **Tool servers come from the default state file only.**
+- **A confined session is kept out.** What a folder holds decides what the next session on it may do,
+  and through the answers what every account may. So a sandbox may read its own folder and the shared
+  entries, never writes any account folder, does not follow a link out of one, and its own default
+  grants are narrowed around the account root. A state file is read only when it is a plain file.
+- **One lock with the trust seeder** for the default state file, and a last check just before the
+  rename.
 
 A `CLAUDE_CONFIG_DIR` outside the account root keeps its old behaviour.
 
@@ -33,10 +39,14 @@ A `CLAUDE_CONFIG_DIR` outside the account root keeps its old behaviour.
   outside the service would still read the default folder only.
 - **Prepare any `CLAUDE_CONFIG_DIR`.** The service would write links into folders it does not own.
 - **Copy the configuration instead of linking it.** It drifts the first time a person edits either.
+- **Refuse a session whose default grants take the account root in.** An agent installed above the
+  state directory would then never start confined.
 
 ## Limits
 
 - Removing an answer or a tool server under one account does not remove it under the others.
 - A sandboxed session cannot renew its token, as on the default account.
+- The runtime takes no lock: a write it makes between the service's last check and its rename is lost.
+- A session without a sandbox has the service user's full access, account folders included.
 - Verified on Linux. On macOS, where the sign-in is stored and whether the profile is enough have
   not been measured here.

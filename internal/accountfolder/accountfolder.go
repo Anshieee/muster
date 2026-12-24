@@ -26,8 +26,18 @@
 // external import, a question it asked once) in its state file, which is per
 // folder. Sync copies the answers between the default state file and every
 // account's. It only ever adds: an answer is never removed, a "no" the person
-// gave is never turned into "yes", and a write is abandoned when the file has
-// changed since it was read, because running sessions rewrite it whole.
+// gave is never turned into "yes", and where two folders answered the same
+// question differently neither answer is carried. A write is abandoned when the
+// file has changed since it was read, because running sessions rewrite it whole.
+// The runtime takes no lock of ours, so a small gap remains between that last
+// check and the rename in which its write can still be lost.
+//
+// # Who may write a folder
+//
+// What an account folder holds decides what the next session on it, and through
+// the answers every account, is allowed to do. So a confined session is never
+// granted a folder to write, and a state file is read only when it is a plain
+// file.
 package accountfolder
 
 import (
@@ -35,6 +45,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -42,6 +53,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/futurelastic/muster/internal/sandbox"
 	"github.com/futurelastic/muster/internal/trustseed"
 )
 
@@ -171,8 +183,8 @@ func (f *Folders) Folder(dir string) (path string, ok bool, err error) {
 	parent := filepath.Dir(dir)
 	root := resolve(f.o.Root)
 	switch {
-	case parent == f.o.Root || resolve(parent) == root:
-	case dir == f.o.Root || within(dir, f.o.Root) || within(resolve(dir), root):
+	case parent == f.o.Root || same(resolve(parent), root):
+	case dir == f.o.Root || covers(f.o.Root, dir) || covers(root, resolve(dir)):
 		return "", false, fmt.Errorf("%q is inside the account folders but is not one of them; an account folder is a direct child of %q", dir, f.o.Root)
 	default:
 		return "", false, nil
@@ -181,7 +193,31 @@ func (f *Folders) Folder(dir string) (path string, ok bool, err error) {
 	if !validName(name) {
 		return "", false, fmt.Errorf("%q is not a usable account folder name (letters, digits, dot, dash and underscore, starting with a letter or digit, at most 64)", name)
 	}
-	return filepath.Join(f.o.Root, name), true, nil
+	return filepath.Join(f.o.Root, f.spelled(name)), true, nil
+}
+
+// spelled is the name the folder is listed under when name reaches an existing
+// one by another letter case, so one account has one path.
+func (f *Folders) spelled(name string) string {
+	info, err := os.Lstat(filepath.Join(f.o.Root, name))
+	if err != nil {
+		return name
+	}
+	entries, err := os.ReadDir(f.o.Root)
+	if err != nil {
+		return name
+	}
+	for _, e := range entries {
+		if e.Name() == name {
+			return name
+		}
+	}
+	for _, e := range entries {
+		if other, err := e.Info(); err == nil && os.SameFile(info, other) {
+			return e.Name()
+		}
+	}
+	return name
 }
 
 func validName(s string) bool {
@@ -199,30 +235,128 @@ func validName(s string) bool {
 	return true
 }
 
-// Forbidden says why a session on own (an account folder, or "" for the default
-// one) may not be granted path: a grant that takes in the account folders, or
-// one inside another account's, would give it a sign-in that is not its own.
+// Forbidden says why a session on own (an account folder, or "" for any other
+// configuration folder) may not be granted path to read: a grant that takes in
+// the account folders, or one inside another account's, would give it a sign-in
+// that is not its own. Directories are compared as directories, not as
+// spellings, so neither a link nor another letter case gets past.
 func (f *Folders) Forbidden(path, own string) string {
 	if f == nil {
 		return ""
 	}
 	p, root := resolve(path), resolve(f.o.Root)
-	if p == root || within(root, p) {
+	if covers(p, root) {
 		return "it takes in the account folders"
 	}
-	if !within(p, root) {
+	if !covers(root, p) {
 		return ""
 	}
-	if own != "" {
-		if o := resolve(own); p == o || within(p, o) {
-			return ""
-		}
+	if own != "" && covers(resolve(own), p) {
+		return ""
 	}
 	return "it is inside another account's folder"
 }
 
-// Links are the paths of the links in the folder at path, for a sandbox that
-// has to let the program follow them.
+// ForbiddenWrite says why no session may be granted path to write: it takes in
+// the account folders, or lies in one of them, the session's own included.
+func (f *Folders) ForbiddenWrite(path string) string {
+	if f == nil {
+		return ""
+	}
+	p, root := resolve(path), resolve(f.o.Root)
+	if covers(p, root) {
+		return "it takes in the account folders"
+	}
+	if covers(root, p) {
+		return "it is inside an account folder, which a sandboxed session may not write"
+	}
+	return ""
+}
+
+// Narrow stands in for a grant of path that the driver itself wants to make,
+// leaving out the account folders other than own: path alone when it reaches
+// none, otherwise what lies below it and reaches none, level by level. A path
+// that is itself inside the account folders cannot be narrowed.
+//
+// links are the links met on the way. None is followed into a grant, since what
+// a link leads to was never part of path; the ones that reach no account are
+// returned for a sandbox that has to be told a link to let a program follow it.
+func (f *Folders) Narrow(path, own string) (grants, links []string, err error) {
+	if f == nil || f.Forbidden(path, own) == "" {
+		return []string{path}, nil, nil
+	}
+	root := resolve(f.o.Root)
+	if covers(root, resolve(path)) {
+		return nil, nil, fmt.Errorf("%q lies in the account folders", path)
+	}
+	var walk func(dir string) error
+	walk = func(dir string) error {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // nothing there to grant
+		}
+		if err != nil {
+			return fmt.Errorf("leaving the account folders out of %q: %w", path, err)
+		}
+		for _, e := range entries {
+			child := filepath.Join(dir, e.Name())
+			allowed := f.Forbidden(child, own) == ""
+			switch {
+			case e.Type()&fs.ModeSymlink != 0:
+				if allowed {
+					links = append(links, child)
+				}
+			case allowed:
+				grants = append(grants, child)
+			case e.IsDir() && covers(child, root):
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(resolve(path)); err != nil {
+		return nil, nil, err
+	}
+	return grants, links, nil
+}
+
+// MayRead reports whether the driver may grant a session on own the entry name
+// of that folder: it leads to somewhere in the folder itself, or, for an entry
+// that is shared, to what the default folder holds under the same name. A link
+// that leads anywhere else is not followed into a grant.
+func (f *Folders) MayRead(own, name string) bool {
+	if f == nil || own == "" {
+		return true
+	}
+	target := resolve(filepath.Join(own, name))
+	if covers(resolve(own), target) {
+		return true
+	}
+	shared := isShared(name)
+	if !shared {
+		for _, imported := range f.imports() {
+			shared = shared || imported == name
+		}
+	}
+	if !shared {
+		return false
+	}
+	want := filepath.Join(f.o.ConfigDir, name)
+	// The record directories are linked to where the service reads them, which
+	// need not be inside the default folder.
+	switch {
+	case name == "projects" && f.o.ProjectsDir != "":
+		want = f.o.ProjectsDir
+	case name == "sessions" && f.o.SessionsDir != "":
+		want = f.o.SessionsDir
+	}
+	return same(target, resolve(want))
+}
+
+// Links are the paths of the links in the folder at path that a sandbox may let
+// the program follow.
 func (f *Folders) Links(path string) []string {
 	if f == nil {
 		return nil
@@ -233,7 +367,7 @@ func (f *Folders) Links(path string) []string {
 	}
 	var out []string
 	for _, e := range entries {
-		if e.Type()&fs.ModeSymlink != 0 {
+		if e.Type()&fs.ModeSymlink != 0 && f.MayRead(path, e.Name()) {
 			out = append(out, filepath.Join(path, e.Name()))
 		}
 	}
@@ -273,9 +407,22 @@ func (f *Folders) Prepare(path string) (Report, error) {
 		return rep, fmt.Errorf("%q is a link or a file, not an account folder", path)
 	}
 	// A linked sign-in would let a sign-in for this account overwrite the one it
-	// points at.
-	if info, err := os.Lstat(filepath.Join(path, credentialsName)); err == nil && info.Mode()&fs.ModeSymlink != 0 {
-		return rep, fmt.Errorf("the sign-in in %q is a link; an account folder holds its own sign-in, so remove the link", path)
+	// points at; a linked state file would let answers given here be written
+	// into another file; anything else that is not a file can block a read.
+	for _, own := range []struct{ name, what string }{
+		{credentialsName, "sign-in"},
+		{stateFileName, "state file"},
+	} {
+		info, err := os.Lstat(filepath.Join(path, own.name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return rep, fmt.Errorf("account folder: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return rep, fmt.Errorf("the %s in %q is a link or not a plain file; an account folder holds its own, so remove it", own.what, path)
+		}
 	}
 
 	for _, name := range sharedRequired {
@@ -294,7 +441,7 @@ func (f *Folders) Prepare(path string) (Report, error) {
 			return rep, fmt.Errorf("linking %s: %w", name, err)
 		}
 		if !shared {
-			return rep, fmt.Errorf("%q holds its own %s, so sessions on it would not be found; move its contents into the default folder's and remove it", path, name)
+			return rep, fmt.Errorf("%q holds its own %s (a directory with content, or a link elsewhere), so sessions on it would not be found; move its contents into the default folder's and remove it", path, name)
 		}
 	}
 	// The shared directories are made in the default folder when it has none, so
@@ -328,9 +475,10 @@ func (f *Folders) Prepare(path string) (Report, error) {
 	return rep, nil
 }
 
-// link makes at a link to target. shared is false when a real entry that holds
-// something is already there, which is left as it is. An empty directory, or a
-// link that points somewhere else, is replaced.
+// link makes at a link to target. shared is false when an entry of the person's
+// own is already there, which is left as it is: a directory that holds
+// something, a file, or a link that leads elsewhere. An empty directory is
+// replaced.
 func link(at, target string) (shared bool, err error) {
 	info, err := os.Lstat(at)
 	switch {
@@ -338,12 +486,7 @@ func link(at, target string) (shared bool, err error) {
 	case err != nil:
 		return false, err
 	case info.Mode()&fs.ModeSymlink != 0:
-		if have, err := os.Readlink(at); err == nil && have == target {
-			return true, nil
-		}
-		if err := os.Remove(at); err != nil {
-			return false, err
-		}
+		return leadsTo(at, target), nil
 	case info.IsDir():
 		// Remove fails on a directory that holds anything.
 		if err := os.Remove(at); err != nil {
@@ -353,14 +496,22 @@ func link(at, target string) (shared bool, err error) {
 		return false, nil
 	}
 	if err := os.Symlink(target, at); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			if have, rerr := os.Readlink(at); rerr == nil && have == target {
-				return true, nil
-			}
+		if errors.Is(err, fs.ErrExist) && leadsTo(at, target) {
+			return true, nil
 		}
 		return false, err
 	}
 	return true, nil
+}
+
+// leadsTo reports whether the link at reaches target, in any spelling.
+func leadsTo(at, target string) bool {
+	if have, err := os.Readlink(at); err == nil && have == target {
+		return true
+	}
+	a, aerr := os.Stat(at)
+	b, berr := os.Stat(target)
+	return aerr == nil && berr == nil && os.SameFile(a, b)
 }
 
 // imports are the top-level entries of the default folder that its instruction
@@ -500,7 +651,7 @@ func (f *Folders) copyState(dst string) (bool, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
-	raw, err := os.ReadFile(f.o.StateFile)
+	raw, _, err := readPlain(f.o.StateFile, followLinks)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
@@ -628,6 +779,9 @@ func (f *Folders) Sync() (SyncResult, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The trust seeder writes the default file too; neither may read it while
+	// the other is between its read and its write.
+	defer trustseed.LockStateFile(f.o.StateFile)()
 
 	paths := []string{f.o.StateFile}
 	for _, dir := range folders {
@@ -641,7 +795,9 @@ func (f *Folders) Sync() (SyncResult, error) {
 	var docs []*stateDoc
 	var readErr error
 	for _, p := range paths {
-		d, err := readState(p)
+		// The default file may be the person's own link to elsewhere; an
+		// account folder's may not.
+		d, err := readState(p, p == f.o.StateFile)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -659,7 +815,7 @@ func (f *Folders) Sync() (SyncResult, error) {
 		return res, readErr
 	}
 
-	answers := collect(docs)
+	answers := collect(docs, f.o.StateFile)
 	for _, d := range docs {
 		out, changed, err := answers.apply(d, d.path == f.o.StateFile)
 		if err != nil {
@@ -669,12 +825,12 @@ func (f *Folders) Sync() (SyncResult, error) {
 		if !changed {
 			continue
 		}
-		now, err := os.Stat(d.path)
-		if err != nil || !now.ModTime().Equal(d.info.ModTime()) || now.Size() != d.info.Size() {
+		err = trustseed.WriteFileIfUnchanged(d.path, out, d.info)
+		if errors.Is(err, trustseed.ErrChanged) {
 			res.LostRace++
 			continue
 		}
-		if err := trustseed.WriteFileAtomic(d.path, out, d.info.Mode()); err != nil {
+		if err != nil {
 			readErr = errors.Join(readErr, fmt.Errorf("writing %s: %w", d.path, err))
 			continue
 		}
@@ -704,12 +860,39 @@ func stamp(paths []string) string {
 	return b.String()
 }
 
-func readState(path string) (*stateDoc, error) {
-	info, err := os.Stat(path)
+// followLinks has a read follow a link in the last part of its path.
+const followLinks = true
+
+// maxStateBytes bounds a state file read; a real one is a few megabytes at most.
+const maxStateBytes = 64 << 20
+
+// readPlain reads a state file. Only a plain file is read, opened so that a
+// pipe put in its place cannot block the read, or the lock held around it.
+func readPlain(path string, follow bool) ([]byte, os.FileInfo, error) {
+	file, err := openNonBlocking(path, follow)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	raw, err := os.ReadFile(path)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a plain file", path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxStateBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(raw) > maxStateBytes {
+		return nil, nil, fmt.Errorf("%s is larger than %d bytes", path, maxStateBytes)
+	}
+	return raw, info, nil
+}
+
+func readState(path string, follow bool) (*stateDoc, error) {
+	raw, info, err := readPlain(path, follow)
 	if err != nil {
 		return nil, err
 	}
@@ -814,10 +997,15 @@ type answerSet struct {
 	useKey, notKey map[string]bool
 }
 
-func collect(docs []*stateDoc) *answerSet {
+// collect is every answer the files hold, less the ones they disagree about.
+// Only the file at defaultPath supplies tool servers.
+func collect(docs []*stateDoc, defaultPath string) *answerSet {
 	a := &answerSet{flags: map[string]bool{}, fill: map[string]json.RawMessage{}, projects: map[string]*projectAnswers{},
 		useKey: map[string]bool{}, notKey: map[string]bool{}}
-	for i, d := range docs {
+	// The projects in which some file approved the external imports, and those
+	// in which some file declined them.
+	approvedImports, declinedImports := map[string]bool{}, map[string]bool{}
+	for _, d := range docs {
 		for key, val := range d.top {
 			if answerKey(key) && isTrue(val) {
 				a.flags[key] = true
@@ -836,7 +1024,7 @@ func collect(docs []*stateDoc) *answerSet {
 				a.notKey[n] = true
 			}
 		}
-		if i == 0 {
+		if d.path == defaultPath {
 			if m, err := object(d.top["mcpServers"]); err == nil {
 				a.servers = m
 			}
@@ -849,6 +1037,12 @@ func collect(docs []*stateDoc) *answerSet {
 			p := a.projects[dir]
 			if p == nil {
 				p = &projectAnswers{flags: map[string]bool{}, enabled: map[string]bool{}, disabled: map[string]bool{}}
+			}
+			switch {
+			case isTrue(entry[importsApprovedKey]):
+				approvedImports[dir] = true
+			case isTrue(entry[importsShownKey]):
+				declinedImports[dir] = true
 			}
 			found := false
 			for _, key := range projectFlags {
@@ -867,7 +1061,34 @@ func collect(docs []*stateDoc) *answerSet {
 			}
 		}
 	}
+	a.dropConflicts(approvedImports, declinedImports)
 	return a
+}
+
+// dropConflicts removes every answer that one file gave and another refused, so
+// a third is given neither and asks its person.
+func (a *answerSet) dropConflicts(approvedImports, declinedImports map[string]bool) {
+	dropBoth(a.useKey, a.notKey)
+	for dir, p := range a.projects {
+		// Enabling every server approves the ones another folder refused.
+		if len(p.disabled) > 0 {
+			delete(p.flags, allServersKey)
+		}
+		dropBoth(p.enabled, p.disabled)
+		if approvedImports[dir] && declinedImports[dir] {
+			delete(p.flags, importsShownKey)
+			delete(p.flags, importsApprovedKey)
+		}
+	}
+}
+
+func dropBoth(yes, no map[string]bool) {
+	for name := range yes {
+		if no[name] {
+			delete(yes, name)
+			delete(no, name)
+		}
+	}
 }
 
 // apply adds to d every answer it lacks and returns the file to write.
@@ -999,15 +1220,27 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
+// resolve is p with the links of its nearest existing part followed, so a
+// directory that does not exist yet is compared by where it will be.
 func resolve(p string) string {
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
+	p = filepath.Clean(p)
+	for dir, rest := p, ""; ; {
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(r, rest)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = parent
 	}
-	return filepath.Clean(p)
 }
 
-// within reports whether p is strictly below root.
-func within(p, root string) bool {
-	rel, err := filepath.Rel(root, p)
-	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
+// covers reports whether granting a would include b: the same directory or one
+// above it, asked of the directories and not of their spellings. It is the
+// question the sandbox asks of the home directory (muster #488).
+func covers(a, b string) bool { return sandbox.CoversHome(a, b) }
+
+// same reports whether a and b name one entry.
+func same(a, b string) bool { return covers(a, b) && covers(b, a) }

@@ -924,20 +924,25 @@ What the folder holds:
 
 | Entry | How |
 |---|---|
-| `projects`, `sessions` (transcripts and per-process records) | links to the default folder, required: a folder that already has its own, non-empty, is refused |
+| `projects`, `sessions` (transcripts and per-process records) | links to the default folder, required: a folder that already has its own (a non-empty directory, or a link elsewhere) is refused |
 | `settings.json`, `settings.local.json`, `CLAUDE.md` and the files it imports by relative path, `agents`, `commands`, `skills`, `rules`, `plugins`, `hooks` | links to the default folder; an entry the account folder already has is kept, and logged |
-| `.claude.json` (state file) | copied once from the default one without its identity and caches, then the runtime's own |
+| `.claude.json` (state file) | copied once from the default one without its identity and caches, then the runtime's own; a link there is refused |
 | `.credentials.json` (sign-in) | the account's own; never linked or copied |
 
 Answers a person gave once travel between the folders at each create and on the same interval as the
 trust seed (`FLEET_TRUST_SEED_INTERVAL`): folder trust, external imports, one-time notices,
-tool-server and API-key approvals. Answers are only ever added. A tool server you add to the default
-account reaches the others; removing it there does not remove it from them.
-`muster`'s health counters report it under `account_folder.*`.
+tool-server and API-key approvals. Answers are only ever added. Where one folder approved and another
+refused the same thing, neither answer is carried, and the next folder asks. A tool server you add to
+the default account reaches the others; one added under another account stays there, and removing one
+from the default does not remove it from them. `muster`'s health counters report it under
+`account_folder.*`.
 
-A session with `sandbox` may read its own folder and the shared entries, not another account's folder,
-and like a sandboxed session on the default account it cannot write its sign-in, so a folder used only
-by sandboxed sessions cannot renew its token.
+A session with `sandbox` may read its own folder and the shared entries, never another account's. No
+session may write an account folder, its own included, so a `sandbox` write grant or working
+directory inside one is refused; a sandboxed session therefore cannot renew its sign-in, and a folder
+used only by sandboxed sessions needs signing in again when the token expires. A link of your own in
+the folder that leads somewhere else is not readable under `sandbox` unless you name its target in
+`readPaths`.
 
 **Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
 inside the configuration folder.

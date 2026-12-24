@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/sandbox"
 )
 
 // muster #790: a session on an account folder is prepared, confined to that
@@ -18,6 +19,14 @@ import (
 // are fakes; the folders and state files are real.
 
 func newAccountEnv(t *testing.T) (*sandboxEnv, string) {
+	t.Helper()
+	return newAccountEnvAt(t, func(string) string { return "" })
+}
+
+// newAccountEnvAt is newAccountEnv with the account folders where rootFor puts
+// them, given the default configuration folder; "" keeps them under the state
+// directory.
+func newAccountEnvAt(t *testing.T, rootFor func(cfg string) string) (*sandboxEnv, string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs a privilege on Windows")
@@ -27,7 +36,7 @@ func newAccountEnv(t *testing.T) (*sandboxEnv, string) {
 		// The sandbox env sets the record root just before the extras.
 		cfg = filepath.Dir(d.conversations.root)
 		WithProcessSessionsRoot(filepath.Join(cfg, "sessions"))(d)
-		WithAccountFolders(AccountFolderOptions{})(d)
+		WithAccountFolders(AccountFolderOptions{Root: rootFor(cfg)})(d)
 	})
 	for path, body := range map[string]string{
 		filepath.Join(cfg, ".credentials.json"):   `{}`,
@@ -42,7 +51,11 @@ func newAccountEnv(t *testing.T) (*sandboxEnv, string) {
 			t.Fatal(err)
 		}
 	}
-	return e, filepath.Join(filepath.Dir(e.root), "accounts", "work")
+	root := rootFor(cfg)
+	if root == "" {
+		root = filepath.Join(filepath.Dir(e.root), "accounts")
+	}
+	return e, filepath.Join(root, "work")
 }
 
 func createOn(e *sandboxEnv, key, name, dir string, sb *fleet.SandboxSpec) (fleet.Session, error) {
@@ -207,5 +220,210 @@ func TestAConfigurationFolderOutsideTheAccountFoldersIsLeftAlone(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(own); len(entries) != 0 {
 		t.Errorf("a caller's own folder was written to: %v", entries)
+	}
+}
+
+func refused(t *testing.T, what string, err error) {
+	t.Helper()
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorInvalid || !strings.Contains(fe.Message, "account") {
+		t.Errorf("%s: err = %v, want a refusal that names the account folders", what, err)
+	}
+}
+
+func mkdirs(t *testing.T, dirs ...string) {
+	t.Helper()
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A state directory inside the configuration folder: the default account does
+// not own the account folders for that.
+func TestSandboxDefaultAccountOwnsNoAccountFolderInsideItsConfigFolder(t *testing.T) {
+	e, work := newAccountEnvAt(t, func(cfg string) string { return filepath.Join(cfg, "state", "accounts") })
+	other := filepath.Join(filepath.Dir(work), "other")
+	mkdirs(t, other)
+	_, err := e.create("k1", "gamma", &fleet.SandboxSpec{ReadPaths: []fleet.AbsolutePath{fleet.AbsolutePath(other)}})
+	refused(t, "a default session granted an account folder", err)
+}
+
+// The installation directory of the agent program can hold the state directory.
+// The session still starts, and what it is granted reaches no account.
+func TestSandboxNarrowsItsOwnGrantAroundTheAccountFolders(t *testing.T) {
+	var prefix string
+	e, work := newAccountEnvAt(t, func(cfg string) string {
+		prefix = filepath.Join(filepath.Dir(filepath.Dir(cfg)), "prefix")
+		return filepath.Join(prefix, "state", "muster", "accounts")
+	})
+	root := filepath.Dir(work)
+	prog := filepath.Join(prefix, "bin", "agent")
+	mkdirs(t, filepath.Dir(prog), filepath.Join(prefix, "lib"), filepath.Join(root, "other"),
+		filepath.Join(prefix, "state", "muster", "kept"))
+	if err := os.WriteFile(prog, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spec := fleet.SessionSpec{Cwd: fleet.AbsolutePath(e.cwd), Sandbox: &fleet.SandboxSpec{}}
+	layout := newSandboxLayout(t.TempDir(), "gamma")
+	plan, err := e.d.planSandbox(spec, prog, e.cfg, layout, sandbox.MechanismLinux, false)
+	if err != nil {
+		t.Fatalf("the session did not start: %v", err)
+	}
+	real, err := filepath.EvalSymlinks(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := filepath.Join(real, "state", "muster", "accounts")
+	for _, p := range plan.Read {
+		if sandbox.CoversOrIs(p, accounts) || sandbox.CoversOrIs(accounts, p) {
+			t.Errorf("granted %s, which reaches the account folders", p)
+		}
+	}
+	for _, want := range []string{"bin", "lib", filepath.Join("state", "muster", "kept")} {
+		if !slices.Contains(plan.Read, filepath.Join(real, want)) {
+			t.Errorf("narrowing lost %s: %v", want, plan.Read)
+		}
+	}
+	// A link below a narrowed directory is not turned into a grant of what it
+	// leads to; macOS is told the link and no more.
+	outside := filepath.Join(filepath.Dir(prefix), "outside")
+	mkdirs(t, outside)
+	for name, target := range map[string]string{"away": outside, "back": prefix} {
+		if err := os.Symlink(target, filepath.Join(prefix, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mechanism := range []string{sandbox.MechanismLinux, sandbox.Mechanism} {
+		plan, err := e.d.planSandbox(spec, prog, e.cfg, layout, mechanism, false)
+		if err != nil {
+			t.Fatalf("%s: %v", mechanism, err)
+		}
+		if slices.Contains(plan.Read, realOutside) || slices.Contains(plan.Read, real) {
+			t.Errorf("%s: a link was followed into a grant: %v", mechanism, plan.Read)
+		}
+		if got, want := slices.Contains(plan.Read, filepath.Join(real, "away")), mechanism != sandbox.MechanismLinux; got != want {
+			t.Errorf("%s: the link itself listed = %v, want %v", mechanism, got, want)
+		}
+		if slices.Contains(plan.Read, filepath.Join(real, "back")) {
+			t.Errorf("%s: a link that leads to the account folders was listed", mechanism)
+		}
+	}
+	// A program installed inside the account folders cannot be narrowed around.
+	inside := filepath.Join(root, "other", "agent")
+	if err := os.WriteFile(inside, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.d.planSandbox(spec, inside, e.cfg, layout, sandbox.MechanismLinux, false)
+	refused(t, "a program inside an account folder", err)
+}
+
+// What a confined session writes into its folder decides what the next one may
+// do, so it writes into none: not by a grant, and not by starting there.
+func TestSandboxGrantsNoAccountFolderToWrite(t *testing.T) {
+	e, work := newAccountEnv(t)
+	mkdirs(t, filepath.Join(work, "sub"))
+	for i, c := range []struct {
+		what, cwd string
+		write     string
+		account   string // the session's folder, "" for the default
+	}{
+		{"its own folder to write", e.cwd, work, work},
+		{"a directory inside its own folder to write", e.cwd, filepath.Join(work, "sub"), work},
+		{"a working directory inside its own folder", filepath.Join(work, "sub"), "", work},
+		{"a working directory that is its own folder", work, "", work},
+		{"a working directory holding the account folders", filepath.Dir(filepath.Dir(work)), "", ""},
+	} {
+		sb := &fleet.SandboxSpec{}
+		if c.write != "" {
+			sb.WritePaths = []fleet.AbsolutePath{fleet.AbsolutePath(c.write)}
+		}
+		spec := fleet.SessionSpec{Machine: "testbox", Cwd: fleet.AbsolutePath(c.cwd), Name: "s" + intToStr(i), Sandbox: sb}
+		if c.account != "" {
+			spec.Env = map[string]string{configDirVar: c.account}
+		}
+		_, err := e.d.Create(context.Background(), testCaller, "k"+intToStr(i), spec)
+		refused(t, c.what, err)
+		// The working directory is turned away as itself, before a plan is made.
+		if c.write == "" && (err == nil || !strings.Contains(err.Error(), "cwd")) {
+			t.Errorf("%s: the refusal does not name cwd: %v", c.what, err)
+		}
+	}
+	// Reading its own folder is its own business.
+	if _, err := createOn(e, "ok", "gamma", work, &fleet.SandboxSpec{ReadPaths: []fleet.AbsolutePath{fleet.AbsolutePath(work)}}); err != nil {
+		t.Errorf("a session may not read its own folder: %v", err)
+	}
+}
+
+// A link planted in an account folder does not become a grant.
+func TestSandboxDoesNotFollowALinkOutOfAnAccountFolder(t *testing.T) {
+	e, work := newAccountEnv(t)
+	other := filepath.Join(filepath.Dir(work), "other")
+	elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+	mkdirs(t, work, other, elsewhere)
+	for name, target := range map[string]string{"agents": other, "plugins": elsewhere, "cache": filepath.Join(e.cfg, ".credentials.json")} {
+		if err := os.Symlink(target, filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := createOn(e, "k1", "gamma", work, &fleet.SandboxSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	realElsewhere, err := filepath.EvalSymlinks(elsewhere)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range e.d.sandboxStateFor("gamma").ReadPaths {
+		s := string(p)
+		if strings.HasSuffix(s, "accounts/other") || s == realElsewhere || strings.HasSuffix(s, ".claude/.credentials.json") {
+			t.Errorf("a planted link was followed into a grant: %s", s)
+		}
+	}
+}
+
+func TestCreateGivesOneAccountOnePath(t *testing.T) {
+	e, work := newAccountEnv(t)
+	env := map[string]string{configDirVar: work + "/"}
+	if _, err := e.d.Create(context.Background(), testCaller, "k1", fleet.SessionSpec{
+		Machine: "testbox", Cwd: fleet.AbsolutePath(e.cwd), Name: "gamma", Env: env,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if env[configDirVar] != work+"/" {
+		t.Errorf("the caller's own map was changed: %v", env)
+	}
+	want := credentialIdentity(map[string]string{configDirVar: work})
+	for _, call := range e.f.callsSnapshot() {
+		if len(call) == 5 && call[0] == "set-option" && call[3] == credentialOption {
+			if call[4] != want {
+				t.Errorf("credential = %s, want %s: the same account under another spelling", call[4], want)
+			}
+			return
+		}
+	}
+	t.Error("no credential was recorded for the session")
+}
+
+// The answers reach the folder before the session starts, not an interval later.
+func TestCreateCarriesTheAnswersGivenSinceTheFolderWasMade(t *testing.T) {
+	e, work := newAccountEnv(t)
+	if _, err := createOn(e, "k1", "gamma", work, nil); err != nil {
+		t.Fatal(err)
+	}
+	later := filepath.Join(e.home, ".claude.json")
+	if err := os.WriteFile(later, []byte(`{"hasSeenTasksHint":true,"projects":{"/work/later":{"hasTrustDialogAccepted":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createOn(e, "k2", "delta", work, nil); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(work, ".claude.json"))
+	if err != nil || !strings.Contains(string(b), "/work/later") {
+		t.Errorf("state file = %s, %v; want the trust given meanwhile", b, err)
 	}
 }
