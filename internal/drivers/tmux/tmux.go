@@ -6198,11 +6198,20 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// directory and the CLI is told to load it; the directory goes again if the
 	// session never starts (agentSpecKept is set once it has).
 	var agentPlugin *agentSpecPrep
-	// muster #757: under a key with an earlier attempt still open, what is kept
-	// under this name may be that attempt's session's too, since it can arrive
-	// late. So none of it is removed when this attempt fails, and the sweeps
-	// take it once no listed session carries the name.
-	agentSpecKept := prior != nil
+	// muster #757: an earlier attempt still open under this very name may yet
+	// start, and would read what is kept under it. So none of that is removed
+	// when this attempt fails, and the sweeps take it once no listed session
+	// carries the name. The sandbox report is kept only for an attempt that was
+	// confined: it is a statement about whatever session holds the name.
+	openHere, openConfined := false, false
+	if prior != nil {
+		for _, a := range prior.Attempts {
+			if a.Name == name {
+				openHere, openConfined = true, openConfined || a.Confined
+			}
+		}
+	}
+	agentSpecKept := openHere
 	if spec.AgentSpec != nil {
 		prep, err := d.prepareAgentSpec(spec, name, &built)
 		if err != nil {
@@ -6218,7 +6227,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #577: with the opt-in on, the create's launch settings and the relay
 	// are one settings file, and that file is the session's only --settings.
 	var statusRelay *statusLinePrep
-	statusRelayKept := prior != nil
+	statusRelayKept := openHere
 	{
 		prep, err := d.prepareStatusLine(spec, name, &built)
 		if err != nil {
@@ -6243,7 +6252,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #345: confine the agent. Wrapped BEFORE the login shell, so the
 	// shell (which only reads the startup files, enters the directory and execs)
 	// stays outside and everything the agent starts is inside.
-	sandboxOK := prior != nil
+	sandboxOK := openConfined
 	if spec.Sandbox != nil {
 		sandboxed := spec
 		if statusRelay != nil {
@@ -6356,6 +6365,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Marker: sanitizeName(spec.Marker), MarkerApplied: markerApplied,
 		PermissionMode: spec.PermissionMode, TrustCwd: spec.TrustCwd, Consents: spec.Consents,
 		LaunchRemoteControl: launchRC, Credential: credentialIdentity(spec.Env),
+		Confined: spec.Sandbox != nil,
 	}
 	if account != "" {
 		attempt.Account = filepath.Base(account)
@@ -6418,15 +6428,25 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				defer cancelLook()
 				hit, err := d.lookForStarted(look, *prior)
 				if err != nil {
+					// Who holds the name is not known, so nothing may go on saying
+					// it is confined. Its directory may be in use, and stays.
+					d.dropSandboxReport(name)
 					d.idem.drop(key, mark)
 					return fleet.Session{}, d.createOutcomeUnknown(
 						"the recorded session name is taken and the sessions could not be read", 0, false)
 				}
 				if hit != nil {
 					d.idem.drop(key, mark)
+					// Ours under another name: somebody else holds this one.
+					if hit.name != name {
+						d.dropSandboxReport(name)
+					}
 					return d.adoptStarted(look, req, key, *prior, hit, spec)
 				}
 			}
+			// Somebody else holds the name: what this attempt wrote under it would
+			// describe their session.
+			sandboxOK, agentSpecKept, statusRelayKept = false, false, false
 			if d.idem.drop(key, mark) > 0 {
 				return fleet.Session{}, d.createOutcomeUnknown(
 					"the recorded session name is taken by a session this key did not start", 0, false)

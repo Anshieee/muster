@@ -363,6 +363,11 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 	// Only a mark proves the session is this create's, so only then is anything
 	// written on it or about it.
 	if marked {
+		// A later attempt under the same name may have left its sandbox report,
+		// which this session does not run under.
+		if !a.Confined {
+			d.dropSandbox(name)
+		}
 		d.finishStarted(ctx, name, a)
 		if hit.latest {
 			d.mods.launched(name)

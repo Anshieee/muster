@@ -212,3 +212,27 @@ func TestAnEarlyRepeatDoesNotSpendThePersonsDecision(t *testing.T) {
 		t.Errorf("delivery recorded as %+v, want the person's own turn", r)
 	}
 }
+
+// Two sends of one signed create overlap, the second reaches the driver first and
+// its answer is lost, and the first only waits. The first holds the key's record
+// and its decision: both stay, for the call that does deliver.
+func TestAFirstCallThatWasOvertakenKeepsTheDecision(t *testing.T) {
+	st := newInputAuditStore()
+	hash := textSHA256("signed once")
+	claim := func(judge func() proofDecision) createClaim {
+		return st.claimCreate("owner", "k", hash, "header", time.Now(),
+			InputRecord{Machine: "owner", SHA256: hash}, judge)
+	}
+	spent := func() proofDecision { return proofDecision{Refused: humanproof.CodeReplayed} }
+	first := claim(func() proofDecision { return proofDecision{Valid: true} })
+	second := claim(spent)
+	st.dropClaim(first)
+	st.settleCreate(second, "", inputOutcomeError, false)
+	third := claim(spent)
+	st.settleCreate(third, "s1", inputOutcomePending, false)
+
+	r := st.byID[third.id]
+	if r == nil || !r.HumanRelay || r.Via != inputViaProof || r.ProofRefused != "" {
+		t.Errorf("delivery recorded as %+v, want the person's own turn", r)
+	}
+}

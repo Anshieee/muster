@@ -131,6 +131,9 @@ type idemAttempt struct {
 	LaunchRemoteControl string `json:"launchRemoteControl,omitempty"`
 	Credential          string `json:"credential,omitempty"`
 	Account             string `json:"account,omitempty"`
+	// Confined is whether this attempt asked for a sandbox, and so wrote its
+	// report under Name.
+	Confined bool `json:"confined,omitempty"`
 }
 
 // unknownSince is when the last outcome of a pending record became unknown.

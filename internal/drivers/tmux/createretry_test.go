@@ -1210,3 +1210,148 @@ func TestAGroupedViewIsNotAdoptedInTheSessionsPlace(t *testing.T) {
 		t.Errorf("adopted %q, %v; want gamma", got.ID, err)
 	}
 }
+
+// ---- what is kept under a name must describe the session that holds it ------
+
+// stranger puts a session this driver did not start under name.
+func (r *retryEnv) stranger(name string) {
+	r.fmu.Lock()
+	delete(r.cmds, name)
+	r.fmu.Unlock()
+	r.f.addSession(fakeSession{name: name, paneID: "%" + name, cwd: r.cwd, pid: 1, created: 1785760000, title: "2_1_220"}, idleFixtureFor(name))
+}
+
+// notConfined asserts name is not reported as running under a sandbox.
+func (r *retryEnv) notConfined(t *testing.T, name string) {
+	t.Helper()
+	if st := r.d.sandboxStateFor(name); st != nil {
+		t.Errorf("%s runs unconfined and is reported as %s", name, st.Mechanism)
+	}
+}
+
+func TestKeptFilesNeverSayAnUnconfinedSessionIsConfined(t *testing.T) {
+	lost := func(t *testing.T, plans []startPlan, spec func(*retryEnv) fleet.SessionSpec) *retryEnv {
+		t.Helper()
+		r := newRetryEnv(t)
+		r.plans = plans
+		_, err := r.create("k", spec(r))
+		unknownOutcome(t, err)
+		r.advance(pastQuiet)
+		return r
+	}
+	plain := func(r *retryEnv) fleet.SessionSpec { return plainSpec(r, "gamma") }
+	confined := func(r *retryEnv) fleet.SessionSpec { return r.spec("gamma") }
+	// atSecondStart runs do just ahead of the second new-session.
+	atSecondStart := func(r *retryEnv, do func()) {
+		r.before = func(n int, _ []string) {
+			if n == 2 {
+				do()
+			}
+		}
+	}
+
+	t.Run("a confined attempt is refused and the unconfined one arrives late", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever, startRefused}, plain)
+		if _, err := r.create("k", confined(r)); err == nil {
+			t.Fatal("setup: the second start was to be refused")
+		}
+		r.addStarted(r.startArgs(0))
+		// Before any repeat adopts it, a listing already reads this.
+		r.notConfined(t, "gamma")
+		if got, err := r.create("k", plain(r)); err != nil || got.ID != "gamma" {
+			t.Fatalf("adoption = %+v, %v", got, err)
+		}
+		r.notConfined(t, "gamma")
+	})
+	t.Run("a stranger takes the name before the second new-session", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever}, confined)
+		atSecondStart(r, func() { r.stranger("gamma") })
+		_, err := r.create("k", confined(r))
+		unknownOutcome(t, err)
+		r.notConfined(t, "gamma")
+		if _, err := r.create("k", confined(r)); err != nil {
+			t.Fatal(err)
+		}
+		r.notConfined(t, "gamma")
+	})
+	t.Run("a numbered attempt is refused and a stranger uses that name", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever, startRefused}, confined)
+		r.stranger("gamma")
+		if _, err := r.create("k", confined(r)); err == nil {
+			t.Fatal("setup: the second start was to be refused")
+		}
+		if r.d.hasNameLeftovers("gamma-2") {
+			t.Error("the refused attempt left files under a name no open attempt has")
+		}
+		r.stranger("gamma-2")
+		r.notConfined(t, "gamma-2")
+	})
+	t.Run("the unconfined one lands just before the confined second", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever}, plain)
+		atSecondStart(r, func() { r.addStarted(r.startArgs(0)) })
+		if got, err := r.create("k", confined(r)); err != nil || got.ID != "gamma" {
+			t.Fatalf("adoption = %+v, %v", got, err)
+		}
+		r.notConfined(t, "gamma")
+	})
+	t.Run("two unanswered attempts, and the unconfined one is adopted", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever, startNever}, plain)
+		_, err := r.create("k", confined(r))
+		unknownOutcome(t, err)
+		r.addStarted(r.startArgs(0))
+		if got, err := r.create("k", plain(r)); err != nil || got.ID != "gamma" {
+			t.Fatalf("adoption = %+v, %v", got, err)
+		}
+		r.notConfined(t, "gamma")
+	})
+	t.Run("the session was renamed and a stranger has its old name", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever}, confined)
+		atSecondStart(r, func() {
+			r.addStarted(r.startArgs(0))
+			r.rename("gamma", "delta")
+			r.stranger("gamma")
+		})
+		if got, err := r.create("k", confined(r)); err != nil || got.ID != "delta" {
+			t.Fatalf("adoption = %+v, %v", got, err)
+		}
+		r.notConfined(t, "gamma")
+	})
+	t.Run("the name is taken and who holds it cannot be read", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever}, confined)
+		atSecondStart(r, func() {
+			r.stranger("gamma")
+			r.lookErr = errors.New("server exited unexpectedly")
+		})
+		_, err := r.create("k", confined(r))
+		unknownOutcome(t, err)
+		r.notConfined(t, "gamma")
+	})
+}
+
+// The other direction: a confined session that is adopted keeps its report.
+func TestAnAdoptedConfinedSessionIsStillReportedConfined(t *testing.T) {
+	for name, before := range map[string]bool{"found by a look": false, "found at a duplicate name": true} {
+		t.Run(name, func(t *testing.T) {
+			r := newRetryEnv(t)
+			r.plans = []startPlan{startNever}
+			_, err := r.create("k", r.spec("gamma"))
+			unknownOutcome(t, err)
+			if before {
+				r.advance(pastQuiet)
+				r.before = func(n int, _ []string) {
+					if n == 2 {
+						r.addStarted(r.startArgs(0))
+					}
+				}
+			} else {
+				r.addStarted(r.startArgs(0))
+			}
+			if got, err := r.create("k", r.spec("gamma")); err != nil || got.ID != "gamma" {
+				t.Fatalf("adoption = %+v, %v", got, err)
+			}
+			if r.d.sandboxStateFor("gamma") == nil {
+				t.Error("the confined session is reported as not confined")
+			}
+		})
+	}
+}
