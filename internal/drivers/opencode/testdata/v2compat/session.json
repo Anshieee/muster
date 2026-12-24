@@ -1,0 +1,25 @@
+{
+ "data": {
+  "id": "ses_sample",
+  "projectID": "sample",
+  "agent": "probe",
+  "cost": 0,
+  "tokens": {
+   "input": 0,
+   "output": 0,
+   "reasoning": 0,
+   "cache": {
+    "read": 0,
+    "write": 0
+   }
+  },
+  "time": {
+   "created": 1798141027015,
+   "updated": 1798141027015
+  },
+  "title": "muster compat check",
+  "location": {
+   "directory": "<dir>"
+  }
+ }
+}

@@ -1,0 +1,59 @@
+{
+ "location": {
+  "directory": "<dir>"
+ },
+ "data": [
+  {
+   "id": "probe",
+   "modelID": "probe",
+   "providerID": "muster-compat",
+   "name": "probe",
+   "package": "@opencode/ai/providers/openai-compatible",
+   "settings": {
+    "apiKey": "none",
+    "baseURL": "http://127.0.0.1:1/v1",
+    "provider": "muster-compat"
+   },
+   "capabilities": {
+    "tools": true,
+    "input": [
+     "text",
+     "image"
+    ],
+    "output": [
+     "text"
+    ]
+   },
+   "variants": [
+    {
+     "id": "low",
+     "settings": {
+      "reasoningEffort": "low"
+     }
+    },
+    {
+     "id": "medium",
+     "settings": {
+      "reasoningEffort": "medium"
+     }
+    },
+    {
+     "id": "high",
+     "settings": {
+      "reasoningEffort": "high"
+     }
+    }
+   ],
+   "time": {
+    "released": 0
+   },
+   "cost": [],
+   "status": "active",
+   "enabled": true,
+   "limit": {
+    "context": 100000,
+    "output": 4000
+   }
+  }
+ ]
+}

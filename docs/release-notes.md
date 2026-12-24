@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`muster compat --opencode` judges a 2.x build** (muster #797): it spoke only
+  the 1.x routes, so 2.6.6 could not be certified. A 2.x candidate is now checked
+  over its own wire, with one turn against a model the check serves on loopback:
+  no account, no spend. **What to do:** run it before a machine takes a build of
+  either line.
+
+- **On 2.x an agent's pinned model is judged at create** (muster #797): the 2.x
+  agent list spells the pin differently and it read as "none", so a create naming
+  an agent whose model the provider policy does not allow was accepted. **What to
+  do:** nothing, unless a definition pins such a model; its create is now refused.
+
 - **A state document that cannot be saved now says so** (muster #776): a failed
   save of the session labels or the session history was discarded, and the next
   restart lost what had not been written. The service now logs it, once when the
