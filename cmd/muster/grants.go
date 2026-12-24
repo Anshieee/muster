@@ -115,14 +115,9 @@ func applyGrantEdit(e grantEdit, out io.Writer) error {
 		return fmt.Errorf("reading %s: %w", e.cfgPath, err)
 	}
 	line := reloadAppliedLine(os.Getenv("FLEET_STATE_DIR"), raw)
-	// UseNumber: this rewrites the whole file, and a number that round-trips
-	// through float64 can change (1e+06, lost precision) in a setting the
-	// operator never asked to touch.
-	var doc map[string]any
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&doc); err != nil {
-		return fmt.Errorf("%s is not valid JSON, refusing to rewrite it: %w", e.cfgPath, err)
+	doc, err := decodeConfigDoc(e.cfgPath, raw)
+	if err != nil {
+		return err
 	}
 
 	list, _ := doc["principals"].([]any)
@@ -222,45 +217,9 @@ func applyGrantEdit(e grantEdit, out io.Writer) error {
 	}
 	target["grants"] = anySlice(next)
 
-	// Validate the result the way the service will read it, on a temp file
-	// beside the config, before the original is replaced.
-	encoded, err := json.MarshalIndent(doc, "", "  ")
+	backup, err := replaceConfig(e.cfgPath, raw, doc, e.now)
 	if err != nil {
 		return err
-	}
-	encoded = append(encoded, '\n')
-	tmp, err := privfs.CreateTemp(filepath.Dir(e.cfgPath), ".config.*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(encoded); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	cfg, err := loadConfig(tmp.Name())
-	if err == nil {
-		_, err = cfg.principals()
-	}
-	if err != nil {
-		return fmt.Errorf("the edited table would not load, nothing written: %w", err)
-	}
-
-	// Backup first, with the original bytes and the original's tightness: the
-	// config holds every token, so a backup must be no more readable than it.
-	backup, err := writeBackup(e.cfgPath, e.now, raw)
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(tmp.Name(), e.cfgPath); err != nil {
-		return fmt.Errorf("writing %s: %w", e.cfgPath, err)
 	}
 
 	verb := "granted"
@@ -285,6 +244,66 @@ func applyGrantEdit(e grantEdit, out io.Writer) error {
 	printGrantSet(out, e.name, next)
 	fmt.Fprint(out, line)
 	return nil
+}
+
+// decodeConfigDoc reads a config as an untyped document, for a command that
+// rewrites part of it. UseNumber: the whole file is written back, and a number
+// that round-trips through float64 can change (1e+06, lost precision) in a
+// setting the operator never asked to touch.
+func decodeConfigDoc(path string, raw []byte) (map[string]any, error) {
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("%s is not valid JSON, refusing to rewrite it: %w", path, err)
+	}
+	return doc, nil
+}
+
+// replaceConfig writes doc over the config at path: the result is first loaded
+// the way the service loads it, from a temp file beside the config, then raw
+// (the bytes doc was decoded from) is backed up and the temp file renamed over
+// the original. Nothing is written when the result would not load.
+func replaceConfig(path string, raw []byte, doc map[string]any, now time.Time) (backup string, err error) {
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	encoded = append(encoded, '\n')
+	tmp, err := privfs.CreateTemp(filepath.Dir(path), ".config.*.tmp")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(encoded); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	cfg, err := loadConfig(tmp.Name())
+	if err == nil {
+		_, err = cfg.principals()
+	}
+	if err != nil {
+		return "", fmt.Errorf("the edited config would not load, nothing written: %w", err)
+	}
+
+	// Backup first, with the original bytes and the original's tightness: the
+	// config holds every token, so a backup must be no more readable than it.
+	backup, err = writeBackup(path, now, raw)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return "", fmt.Errorf("writing %s: %w", path, err)
+	}
+	return backup, nil
 }
 
 // printGrantSet prints the resulting set as whoami's JSON keys principal and
