@@ -969,7 +969,9 @@ approved — but it does not keep a project's own plugins out: a file dropped un
 `TestIntegration_PureDoesNotKeepAProjectsOwnPluginsOut` pins it). The 2.x line has
 no `--pure` and instead starts a pre-approved session with the project's own
 configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG=1`), which does keep a
-project's plugins out (docs/adr/575).
+project's plugins out (docs/adr/575). The same switch keeps the project's
+`AGENTS.md` from the model, so the service hands the session
+[copies of those](#what-a-pre-approved-session-reads-of-its-project).
 
 So on the 1.x line neither pre-approval nor its absence keeps a project's plugin
 out: an ordinary session runs it too, before any permission ask. The way to avoid
@@ -1130,7 +1132,9 @@ expects), at most 1 MiB.
 - **The project's own `instructions` still apply.** The runtime adds the operator's
   files to whatever the project's `AGENTS.md` and `opencode.json` list; neither
   replaces the other. The gated integration test (`FLEET_OPENCODE_INTEGRATION=1`)
-  pins that against opencode 1.18.
+  pins that against opencode 1.18. A pre-approved session on the 2.x line reads no
+  project `opencode.json`, so it has the project's `AGENTS.md` and no list from that
+  file (below).
 - **It is instruction files only.** This setting adds no tool server, permission
   or provider; tool servers are [a setting of their own](#tool-servers-the-operator-gives-opencode-sessions).
   The text is visible to the session, like any instruction file, and is not a
@@ -1139,6 +1143,41 @@ expects), at most 1 MiB.
 - Claude sessions are unchanged, and the setting has no effect on a shared-mode
   driver (a test seam that talks to a server it did not start), which has no
   configuration of its own to write the files into.
+
+### What a pre-approved session reads of its project
+
+A session reads its project's `AGENTS.md`, pre-approved (bypass) or not. How it
+gets there, and what else of the project comes with it, differs by line:
+
+| Session | The project's `AGENTS.md` | The project's `opencode.json`, plugins and agents |
+|---|---|---|
+| 1.x, pre-approved or not | read by the runtime | loaded (`--pure` keeps out the **user's** plugins only) |
+| 2.x, not pre-approved | read by the runtime | loaded |
+| 2.x, pre-approved | copied into the session by the service (muster #778) | not loaded |
+
+The service copies the files an ordinary 2.x session would read, as measured on
+2.6.6: the `AGENTS.md` of the working directory and of each folder above it up to
+the root of the git worktree, nearest first; outside git, the working directory's
+alone. A subfolder's `AGENTS.md` is not copied: the runtime attaches it itself
+when the session reads a file there, in a pre-approved session too.
+
+Three things differ from the runtime's own reading:
+
+- **A link may not lead out of the project.** An `AGENTS.md` that resolves to a
+  file outside the worktree (outside the working directory, when there is no git)
+  is not given. A link to another file inside the project is followed.
+- **A confined session is given only what its sandbox opens.** A session started
+  in a subfolder, with a sandbox that does not open the root, does not get the
+  root's file.
+- **The text is what the files held when the session started.** It is read again
+  at every relaunch.
+
+A file that cannot be given does not refuse the create, unlike
+[an operator's](#instruction-files-every-opencode-session-on-this-machine-receives):
+the session starts without it and the service log says which file and why (it
+links out of the project or nowhere, the sandbox does not open it, it cannot be
+read, it is not a regular file, it is over 1 MiB, or it is not UTF-8 text). An
+empty one is left out without a line.
 
 ### Tool servers the operator gives opencode sessions
 

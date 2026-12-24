@@ -15,6 +15,15 @@ every entry sits under the release that actually carries it.
   encoding, so a session already stored that way comes back too.
   **What to do:** nothing.
 
+- **A pre-approved opencode 2.x session now reads the project's `AGENTS.md`**
+  (muster #778): such a session is started with the project's configuration
+  disabled, which also kept its `AGENTS.md` from the model. The service now copies
+  the files an ordinary session reads (the working directory's and those up to the
+  git root) into the session. The project's plugins, agents and `opencode.json`
+  stay out. A link leading out of the project is not followed, and a confined
+  session gets only what its sandbox opens. **What to do:** nothing; a running
+  session gets the files at its next relaunch.
+
 - **A panic while a session's messages are read no longer ends the service**
   (muster #808): on the opencode runtime, the event feed's `session.record` read
   and the shared read of a session's message list run where nothing recovered
