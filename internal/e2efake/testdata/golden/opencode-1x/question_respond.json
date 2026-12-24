@@ -1,0 +1,18 @@
+{
+  "record": {
+    "messages": [
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "user",
+        "text": "choose"
+      }
+    ],
+    "next": "<cursor1>",
+    "format": 1
+  },
+  "turns": {
+    "turns": [],
+    "next": "<cursor2>"
+  }
+}
