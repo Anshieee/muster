@@ -279,12 +279,15 @@ type inputAuditStore struct {
 	openCreate map[string]*openCreate
 	// links are the delivery links by id (muster #738); linksOf lists those of
 	// each record, and unowned those of none, oldest first.
-	links       map[string]*driver.DeliveryLink
-	linksOf     map[string][]string
-	unowned     []string
-	retention   time.Duration
-	coveredFrom time.Time
-	lastCompact time.Time
+	links map[string]*driver.DeliveryLink
+	// byConv and byRun index links by the two things a record read asks by, so
+	// that a read costs what its own session has and not what the log holds.
+	byConv, byRun map[string]linkSet
+	linksOf       map[string][]string
+	unowned       []string
+	retention     time.Duration
+	coveredFrom   time.Time
+	lastCompact   time.Time
 	// maxRecords is maxInputAuditRecords; a test lowers it.
 	maxRecords int
 	// lines counts the record, drop and link lines in the file. Those beyond the
@@ -301,6 +304,8 @@ func newInputAuditStore() *inputAuditStore {
 		byID:        map[string]*InputRecord{},
 		openCreate:  map[string]*openCreate{},
 		links:       map[string]*driver.DeliveryLink{},
+		byConv:      map[string]linkSet{},
+		byRun:       map[string]linkSet{},
 		linksOf:     map[string][]string{},
 		retention:   DefaultInputAuditRetention,
 		coveredFrom: now,

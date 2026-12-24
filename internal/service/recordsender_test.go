@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,6 +344,64 @@ func TestDeliveryLinks_SurviveARestartAndArePrunedWithTheAudit(t *testing.T) {
 	}
 	if b.senderOf(id) != nil {
 		t.Error("past retention: the sender is still there")
+	}
+}
+
+// A record read asks by conversation and by session run, and the store answers
+// from an index of the two. It stays what a scan of every link would answer
+// through a moved link, a removed one, a dropped record and retention.
+func TestDeliveryLinks_TheIndexMatchesTheLinks(t *testing.T) {
+	a := newInputAuditStore()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	check := func(when string) {
+		t.Helper()
+		a.mu.Lock()
+		all := make([]driver.DeliveryLink, 0, len(a.links))
+		for _, l := range a.links {
+			all = append(all, *l)
+		}
+		a.mu.Unlock()
+		for _, q := range [][2]string{{"c1", ""}, {"c2", ""}, {"", "r1"}, {"c1", "r1"}, {"c2", "r1"}, {"c1", "r2"}, {"", ""}} {
+			var want, got []string
+			for _, l := range all {
+				if (q[0] != "" && l.Conversation == q[0]) || (q[1] != "" && l.Run == q[1]) {
+					want = append(want, l.ID)
+				}
+			}
+			for _, l := range a.Links(q[0], q[1]) {
+				got = append(got, l.ID)
+			}
+			slices.Sort(want)
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Errorf("%s: Links(%q, %q) = %v, want %v", when, q[0], q[1], got, want)
+			}
+		}
+	}
+	one, two := a.begin(InputRecord{}), a.begin(InputRecord{})
+	moved := driver.DeliveryLink{Delivery: one, Conversation: "c1", Run: "r1", Written: now}
+	moved.ID = a.PutLink(moved)
+	removed := a.PutLink(driver.DeliveryLink{Delivery: one, Conversation: "c1", Run: "r2", Written: now})
+	a.PutLink(driver.DeliveryLink{Delivery: two, Conversation: "c2", Run: "r1", Written: now})
+	a.PutLink(driver.DeliveryLink{Conversation: "c1", Run: "r2", Written: now}) // no record
+	a.PutLink(driver.DeliveryLink{Run: "r1", Written: now})                     // no conversation yet
+	check("stored")
+	moved.Conversation = "c2"
+	a.PutLink(moved)
+	check("moved")
+	a.RemoveLink(removed)
+	check("removed")
+	a.mu.Lock()
+	a.removeLocked(two)
+	a.mu.Unlock()
+	check("record dropped")
+	a.mu.Lock()
+	a.pruneLocked(now.Add(365 * 24 * time.Hour))
+	left, indexed := len(a.links), len(a.byConv)+len(a.byRun)
+	a.mu.Unlock()
+	if left != 0 || indexed != 0 {
+		t.Errorf("past retention: %d links, %d index keys, want none", left, indexed)
 	}
 }
 

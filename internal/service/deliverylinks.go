@@ -63,9 +63,16 @@ func (a *inputAuditStore) Links(conversation, run string) []driver.DeliveryLink 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var out []driver.DeliveryLink
-	for _, l := range a.links {
-		if (conversation != "" && l.Conversation == conversation) || (run != "" && l.Run == run) {
+	if conversation != "" {
+		for _, l := range a.byConv[conversation] {
 			out = append(out, *l)
+		}
+	}
+	if run != "" {
+		for _, l := range a.byRun[run] {
+			if conversation == "" || l.Conversation != conversation {
+				out = append(out, *l)
+			}
 		}
 	}
 	slices.SortFunc(out, func(x, y driver.DeliveryLink) int {
@@ -113,8 +120,44 @@ func (a *inputAuditStore) adoptLinkLocked(l driver.DeliveryLink) bool {
 			a.unowned = append(a.unowned, l.ID)
 		}
 	}
+	a.unindexLinkLocked(l.ID) // a resume can move a link to another conversation
 	a.links[l.ID] = &l
+	index(a.byConv, l.Conversation, &l)
+	index(a.byRun, l.Run, &l)
 	return true
+}
+
+// linkSet is the links that share a conversation or a session run, by id.
+type linkSet = map[string]*driver.DeliveryLink
+
+func index(by map[string]linkSet, key string, l *driver.DeliveryLink) {
+	if key == "" {
+		return
+	}
+	if by[key] == nil {
+		by[key] = linkSet{}
+	}
+	by[key][l.ID] = l
+}
+
+func unindex(by map[string]linkSet, key, id string) {
+	delete(by[key], id)
+	if len(by[key]) == 0 {
+		delete(by, key)
+	}
+}
+
+func (a *inputAuditStore) unindexLinkLocked(id string) {
+	if l, ok := a.links[id]; ok {
+		unindex(a.byConv, l.Conversation, id)
+		unindex(a.byRun, l.Run, id)
+	}
+}
+
+// forgetLinkLocked takes one link out of the map and its indexes.
+func (a *inputAuditStore) forgetLinkLocked(id string) {
+	a.unindexLinkLocked(id)
+	delete(a.links, id)
 }
 
 func (a *inputAuditStore) removeLinkLocked(id string) bool {
@@ -122,7 +165,7 @@ func (a *inputAuditStore) removeLinkLocked(id string) bool {
 	if !ok {
 		return false
 	}
-	delete(a.links, id)
+	a.forgetLinkLocked(id)
 	is := func(s string) bool { return s == id }
 	if l.Delivery == "" {
 		a.unowned = slices.DeleteFunc(a.unowned, is)
@@ -137,7 +180,7 @@ func (a *inputAuditStore) removeLinkLocked(id string) bool {
 // dropLinksLocked ends every link of a record that no longer counts.
 func (a *inputAuditStore) dropLinksLocked(delivery string) {
 	for _, id := range a.linksOf[delivery] {
-		delete(a.links, id)
+		a.forgetLinkLocked(id)
 	}
 	delete(a.linksOf, delivery)
 }
@@ -150,7 +193,7 @@ func (a *inputAuditStore) pruneLinksLocked(cut time.Time) {
 		if l != nil && !l.Written.Before(cut) && len(a.unowned) <= a.maxRecords {
 			return
 		}
-		delete(a.links, a.unowned[0])
+		a.forgetLinkLocked(a.unowned[0])
 		a.unowned = a.unowned[1:]
 	}
 }
