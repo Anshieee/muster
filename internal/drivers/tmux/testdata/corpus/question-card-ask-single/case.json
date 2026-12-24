@@ -1,0 +1,35 @@
+{
+  "name": "question-card-ask-single",
+  "for": "The second question-card design: an 'Ask · name' header under the rule, no chat row, and a free-text row worded 'Type something else'. The driver knew only 'Type something', so this card offered no free text. The header is not part of the question.",
+  "source": "#822",
+  "redactedFrom": "real capture, redacted by corpus-redact (builds 2.1.352-2.1.358 draw it alike; taken on 2.1.358 against a stub model, 2026-12-25)",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": true,
+      "wantMultiSelect": false,
+      "wantOptions": [
+        "[redacted]",
+        "[redacted]",
+        "Type something else"
+      ],
+      "wantQuestion": "[redacted]"
+    },
+    {
+      "afterSeconds": 30,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": true,
+      "wantMultiSelect": false,
+      "wantOptions": [
+        "[redacted]",
+        "[redacted]",
+        "Type something else"
+      ],
+      "wantQuestion": "[redacted]"
+    }
+  ]
+}

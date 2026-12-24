@@ -425,6 +425,11 @@ type menuShape struct {
 	preview bool
 	// tab is where the current question sits in a tabbed dialog.
 	tab tabPosition
+	// closed: the question's boxes are ended by the dialog's own Submit/Next
+	// row rather than by a chat row (muster#822), so its last row is the
+	// free-text row whatever it reads. onClosing: the highlight is on that row,
+	// where Enter hands the question in.
+	closed, onClosing bool
 	// headerAt is the 1-based screen row of the dialog's header (its tab bar or
 	// chip), or 0 when none was found. It is what pendingAgentText measures
 	// from: the header sits directly under the dialog's opening rule, so the

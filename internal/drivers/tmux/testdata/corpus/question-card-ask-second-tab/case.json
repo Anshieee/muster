@@ -1,0 +1,33 @@
+{
+  "name": "question-card-ask-second-tab",
+  "for": "The second question of a tabbed dialog on the second design. The answered tab carries a tick, not a ballot box, and the current tab is told by its paint alone, which is what tab position and the nonce read.",
+  "source": "#822",
+  "redactedFrom": "real capture, redacted by corpus-redact (builds 2.1.352-2.1.358 draw it alike; taken on 2.1.358 against a stub model, 2026-12-25)",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": true,
+      "wantMultiSelect": false,
+      "wantTab": {
+        "at": 2,
+        "of": 2
+      },
+      "wantQuestion": "[redacted]"
+    },
+    {
+      "afterSeconds": 30,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": true,
+      "wantMultiSelect": false,
+      "wantTab": {
+        "at": 2,
+        "of": 2
+      },
+      "wantQuestion": "[redacted]"
+    }
+  ]
+}

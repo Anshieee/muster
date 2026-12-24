@@ -92,7 +92,7 @@ func TestMultiSelectIsRecognisedOnTheMeasuredScreens(t *testing.T) {
 			if !p.MultiSelect {
 				t.Fatalf("MultiSelect = false; options = %q", p.Options)
 			}
-			if got := multiSelectBoxes(p); got != c.boxes {
+			if got := multiSelectBoxes(p, false); got != c.boxes {
 				t.Errorf("boxes = %d, want %d", got, c.boxes)
 			}
 			if got := fmt.Sprint(promptTicks(p, c.boxes)); got != c.ticks {

@@ -1,0 +1,33 @@
+{
+  "name": "question-card-ask-filled-text-row",
+  "for": "A multi-select question whose free-text row already holds a person's text. On the second design that row then looks like one more box and no chat row follows, so the card lost multiSelect and a single choice would have flipped a box and reported submitted. The Submit row still closes the boxes, and the row is no longer offered as free text.",
+  "source": "#822",
+  "redactedFrom": "real capture, redacted by corpus-redact (builds 2.1.352-2.1.358 draw it alike; taken on 2.1.358 against a stub model, 2026-12-25)",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": false,
+      "wantMultiSelect": true,
+      "wantOptions": [
+        "[ ] [redacted]",
+        "[ ] [redacted]",
+        "[✔] [redacted]"
+      ]
+    },
+    {
+      "afterSeconds": 30,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": false,
+      "wantMultiSelect": true,
+      "wantOptions": [
+        "[ ] [redacted]",
+        "[ ] [redacted]",
+        "[✔] [redacted]"
+      ]
+    }
+  ]
+}

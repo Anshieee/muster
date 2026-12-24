@@ -1,0 +1,24 @@
+
+ [redacted]
+[redacted]
+ [redacted]
+
+
+❯ <input>
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · [redacted]
+
+  [redacted]
+  ❯ 1. [ ] [redacted]
+           [redacted]
+    2. [ ] [redacted]
+           [redacted]
+    3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel

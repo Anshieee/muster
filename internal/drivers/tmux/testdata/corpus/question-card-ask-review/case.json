@@ -1,0 +1,31 @@
+{
+  "name": "question-card-ask-review",
+  "for": "The review screen of a tabbed dialog on the second design. It draws no 'Ready to submit your answers?' line, so the painted Submit tab is what names it: without that, the respond paths reported the review screen as a next question.",
+  "source": "#822",
+  "redactedFrom": "real capture, redacted by corpus-redact (builds 2.1.352-2.1.358 draw it alike; taken on 2.1.358 against a stub model, 2026-12-25)",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": false,
+      "wantMultiSelect": false,
+      "wantOptions": [
+        "Submit answers",
+        "Cancel"
+      ]
+    },
+    {
+      "afterSeconds": 30,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": false,
+      "wantMultiSelect": false,
+      "wantOptions": [
+        "Submit answers",
+        "Cancel"
+      ]
+    }
+  ]
+}

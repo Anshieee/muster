@@ -1581,7 +1581,8 @@ rule the runtime draws down the left edge of a question too long for one row is 
 part of it.
 
 **`freeText` says a question can be answered in the caller's own words**
-(muster issue #206). The runtime appends a free-text row (`Type something`)
+(muster issue #206). The runtime appends a free-text row (`Type something`, or
+`Type something else` on its second card design, muster issue #822)
 to every question an agent asks; the row stays in `options` at its own index, so
 no numbering moves, but it is not one of the agent's choices, and a caller
 drawing the options as a list should draw it as an input. Like `multiSelect` it
@@ -1765,7 +1766,10 @@ reads the state again and sends the same set with the new nonce.
 dialog's review screen — and stops. It never confirms that review screen:
 handing the answers over is its own prompt with its own nonce, answered with
 `choice`, so the step that commits is never taken on the strength of an
-earlier read. `choices` cannot be combined with `choice` or `cancel`, and
+earlier read. The exception is a card with no review screen to stop at (muster
+issue #822): a lone question on the runtime's second card design, whose one step
+on is its own `Submit` row. There `choices` hands the question in, and the
+receipt says so. `choices` cannot be combined with `choice` or `cancel`, and
 cannot be empty — an empty set, marshalled onward with `omitempty`, would
 reach the next hop as an empty body, which means "accept the highlighted
 option". Those are faults in the request, rejected before any driver sees it.
