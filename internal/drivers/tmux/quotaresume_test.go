@@ -213,6 +213,51 @@ func TestResumeClaimFollowsTheConversation(t *testing.T) {
 	}
 }
 
+// An old claim is dropped only once nothing remembered matches it: a limit that
+// comes back every day keeps a session in reach long after its refusal.
+func TestAnOldClaimStaysWhileItsCutOffIsRemembered(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newResetRig(t, weeklyWords, WithState(store))
+	r.list(t)
+	first := onlyCutOff(t, r.d, "alpha💬")
+	if err := r.d.ClaimResume(first.ID, first.StartedAt, first.Refusal); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ten days on, another session's claim is taken.
+	claimBeta := func(refusal time.Time) {
+		t.Helper()
+		r.at(refusal.Add(time.Minute))
+		c := &quotaCutOff{
+			credential: credentialDefault, created: sessionStart, refusal: refusal,
+			observed: true, conversation: "conv-beta",
+		}
+		r.d.setCutOff("beta", c)
+		if err := r.d.ClaimResume("beta", c.created, c.refusal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimBeta(first.Refusal.Add(10 * 24 * time.Hour))
+	if !onlyCutOff(t, r.d, "alpha💬").Claimed {
+		t.Error("the claim expired under a cut-off still remembered")
+	}
+	if err := r.d.ClaimResume(first.ID, first.StartedAt, first.Refusal); err == nil {
+		t.Error("the same refusal was claimed twice")
+	}
+
+	// With the cut-off forgotten, the old claim goes at the next one.
+	r.d.setCutOff("alpha💬", nil)
+	claimBeta(first.Refusal.Add(11 * 24 * time.Hour))
+	for _, x := range r.d.resumeClaims {
+		if x.Refusal.Equal(first.Refusal) {
+			t.Error("a claim nothing matches is kept for ever")
+		}
+	}
+}
+
 // The verdict is read from the session's own record, after the send.
 func TestResumeVerdictReadsTheRecordAfterTheSend(t *testing.T) {
 	ctx := context.Background()

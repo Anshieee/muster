@@ -63,14 +63,33 @@ type resumeClaim struct {
 	Refusal      time.Time `json:"refusal"`
 }
 
-// resumeClaimMemory is how long a claim is kept after its refusal: longer than
-// any resume reaches back.
+// resumeClaimMemory is how long after its refusal a claim is kept once no
+// cut-off it matches is remembered: longer than a person's call reaches back.
 const resumeClaimMemory = 9 * 24 * time.Hour
 
 // claimIndexLocked is where c's refusal is claimed, or -1. Caller holds d.mu.
 func (d *Driver) claimIndexLocked(c *quotaCutOff) int {
 	return slices.IndexFunc(d.resumeClaims, func(x resumeClaim) bool {
 		return x.Conversation == c.conversation && x.Refusal.Equal(c.refusal)
+	})
+}
+
+// keptClaimsLocked is a copy of the claims still worth keeping: the recent
+// ones, and any that a remembered cut-off matches, however old. A limit that
+// comes back every day keeps a session in the automatic trigger's reach long
+// after its refusal. Caller holds d.mu.
+func (d *Driver) keptClaimsLocked() []resumeClaim {
+	horizon := d.now().Add(-resumeClaimMemory)
+	return slices.DeleteFunc(slices.Clone(d.resumeClaims), func(x resumeClaim) bool {
+		if !x.Refusal.Before(horizon) {
+			return false
+		}
+		for _, c := range d.cutOffs {
+			if c.conversation == x.Conversation && c.refusal.Equal(x.Refusal) {
+				return false
+			}
+		}
+		return true
 	})
 }
 
@@ -89,9 +108,7 @@ func (d *Driver) ClaimResume(id string, startedAt, refusal time.Time) error {
 		return errClaimNoStore
 	}
 	before := d.resumeClaims
-	horizon := d.now().Add(-resumeClaimMemory)
-	kept := slices.DeleteFunc(slices.Clone(before), func(x resumeClaim) bool { return x.Refusal.Before(horizon) })
-	d.resumeClaims = append(kept, resumeClaim{Conversation: c.conversation, Refusal: c.refusal})
+	d.resumeClaims = append(d.keptClaimsLocked(), resumeClaim{Conversation: c.conversation, Refusal: c.refusal})
 	if err := d.saveQuotaLocked(); err != nil {
 		d.resumeClaims = before
 		return err

@@ -1031,6 +1031,67 @@ func TestACallTakesOverAnAutomaticRun(t *testing.T) {
 	}
 }
 
+// With a pass in progress, only a call that takes an automatic run over waits
+// for it, and a caller gone by then changes nothing.
+func TestOnlyATakeOverWaitsForThePass(t *testing.T) {
+	clock := &resumeClock{t: resumeT0}
+	d := newResumeDriver(clock)
+	resetPassed(d, 3)
+	svc := resumeRig(t, resumeStore(t), d, fleet.QuotaResumeOn)
+	svc.step() // "c" has an automatic run
+	d.cutOff("other", "d", time.Hour, time.Time{})
+	d.block("d", time.Hour, time.Time{})
+
+	type answer struct {
+		got  fleet.QuotaResumeStarted
+		ferr *fleet.Error
+	}
+	call := func(ctx context.Context, credential string) <-chan answer {
+		ch := make(chan answer, 1)
+		go func() {
+			got, _, ferr := svc.startQuotaResume(ctx, "stub", "person", credential)
+			ch <- answer{got, ferr}
+		}()
+		return ch
+	}
+
+	svc.quotaResume.stepMu.Lock() // the pass in progress
+	held := true
+	release := func() {
+		if held {
+			held = false
+			svc.quotaResume.stepMu.Unlock()
+		}
+	}
+	defer release()
+
+	select {
+	case a := <-call(context.Background(), "d"):
+		if a.ferr != nil || len(a.got.Runs) != 1 || a.got.Runs[0].Joined {
+			t.Fatalf("a run of its own = %+v %v", a.got, a.ferr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a call with nothing to take over waited for the pass")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waiting := call(ctx, "c")
+	select {
+	case a := <-waiting:
+		t.Fatalf("a take-over did not wait for the pass: %+v %v", a.got, a.ferr)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	release()
+	if a := <-waiting; a.ferr == nil || a.ferr.Kind != fleet.ErrorUnreachable || !a.ferr.Retryable {
+		t.Fatalf("a caller that had gone = %+v %v", a.got, a.ferr)
+	}
+	if r := latestRun(t, svc, "c"); r.Trigger != fleet.QuotaResumeAuto {
+		t.Fatalf("run = %+v, want it left alone", r)
+	}
+}
+
 // A session that may not be sent to costs one read of itself, never a round of
 // verdict reads.
 func TestSkippedSessionsCostNoVerdictReads(t *testing.T) {

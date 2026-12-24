@@ -4615,7 +4615,8 @@ way to stop an automatic one is to set `resumeAfterReset` to `off` and restart:
 the service ends every unfinished automatic run before it sends anything, with
 `reason: "setting_off"`. A run a person asked for, or took over, goes on. A call
 whose run cannot be saved is refused (`unreachable`, retryable) and changes
-nothing.
+nothing. A call that takes a run over waits for the sends already being made;
+if the caller has gone by then, it changes nothing either.
 
 **One claim per conversation and refusal.** The claim is not tied to the process:
 a session closed and resumed into the same conversation reads the same refusal

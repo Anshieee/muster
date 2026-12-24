@@ -155,8 +155,9 @@ func (r *resumeRun) send(id string) *resumeSend {
 
 // quotaResumer holds the runs and the loop that walks them.
 type quotaResumer struct {
-	// stepMu keeps one pass of the loop at a time. A call that changes a run
-	// already going takes it too, so a pass never sees a run change under it.
+	// stepMu keeps one pass of the loop at a time. A call that takes an
+	// automatic run over takes it too, so a pass never sees a run change under
+	// it. No other call waits for a pass.
 	stepMu sync.Mutex
 
 	// mu guards everything below. It is never held across a driver call.
@@ -1066,11 +1067,15 @@ func (s *Service) startQuotaResume(ctx context.Context, rt fleet.RuntimeId, prin
 		planned[cred] = next
 	}
 
-	started, err := s.applyQuotaResume(rt, credentials, planned, &out)
+	started, err := s.applyQuotaResume(ctx, rt, credentials, planned, &out)
 	if err != nil {
+		why := "the run could not be saved"
+		if ctx.Err() != nil {
+			why = "the call ended before the run was put in place"
+		}
 		return fleet.QuotaResumeStarted{Runs: []fleet.QuotaResumeRun{}}, false,
 			&fleet.Error{Kind: fleet.ErrorUnreachable, Machine: machine, Retryable: true,
-				Message: "the run could not be saved, so it was not started: " + err.Error()}
+				Message: why + ", so it was not started: " + err.Error()}
 	}
 	s.kickQuotaResume()
 	return out, started, nil
@@ -1080,12 +1085,23 @@ func (s *Service) startQuotaResume(ctx context.Context, rt fleet.RuntimeId, prin
 // they cannot be saved, every entry is put back, so no run the caller was told
 // about as not started stays in memory to send later. It reports whether any
 // run is going.
-func (s *Service) applyQuotaResume(rt fleet.RuntimeId, credentials []string, planned map[string]*resumeRun, out *fleet.QuotaResumeStarted) (bool, error) {
+//
+// Only taking an automatic run over waits for the pass in progress, which reads
+// that run. A caller that has gone by the time it could be done changes nothing.
+func (s *Service) applyQuotaResume(ctx context.Context, rt fleet.RuntimeId, credentials []string, planned map[string]*resumeRun, out *fleet.QuotaResumeStarted) (bool, error) {
 	qr := s.quotaResume
-	qr.stepMu.Lock()
-	defer qr.stepMu.Unlock()
 	qr.mu.Lock()
+	if qr.autoRunLocked(rt, credentials) {
+		// stepMu comes before mu. What is there is looked at again below.
+		qr.mu.Unlock()
+		qr.stepMu.Lock()
+		defer qr.stepMu.Unlock()
+		qr.mu.Lock()
+	}
 	defer qr.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	var undo []func()
 	started := false
@@ -1123,6 +1139,15 @@ func (s *Service) applyQuotaResume(rt fleet.RuntimeId, credentials []string, pla
 		return false, err
 	}
 	return started, nil
+}
+
+// autoRunLocked reports an unfinished automatic run on any of rt's credentials.
+// Caller holds qr.mu.
+func (qr *quotaResumer) autoRunLocked(rt fleet.RuntimeId, credentials []string) bool {
+	return slices.ContainsFunc(qr.entries, func(e *resumeEntry) bool {
+		return e.Runtime == rt && slices.Contains(credentials, e.Credential) &&
+			e.Run.active() && e.Run.Trigger == fleet.QuotaResumeAuto
+	})
 }
 
 // takeOverLocked makes the automatic run r a person's. asked is the new run
