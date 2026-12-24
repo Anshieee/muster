@@ -7,6 +7,18 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A reused `Idempotency-Key` with a different body is now refused** (muster
+  #758): such a create answered with the first session, as if it were a repeat,
+  so the caller believed its own request had run. It now answers `409`
+  `conflict`, `reason: "idempotency-key-reused"`, and starts and delivers
+  nothing. This holds on both runtimes. An exact repeat is still answered with
+  the first session; key order and white space do not count. The machine that
+  owns the session compares, so the change takes effect when that machine is
+  upgraded, and a key recorded before the upgrade is answered as before.
+  **What to do:** a client whose retry rebuilds the body (a new time stamp or a
+  changed `prompt`, for example) must send the same body again, or mint a fresh
+  key.
+
 - **A state document that cannot be saved now says so** (muster #776): a failed
   save of the session labels or the session history was discarded, and the next
   restart lost what had not been written. The service now logs it, once when the
