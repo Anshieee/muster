@@ -162,7 +162,13 @@ func TestRecordSender_KindPerCaller(t *testing.T) {
 
 // The same callers entering at another machine, over a signing peer.
 func TestRecordSender_KindPerCallerAcrossAPeer(t *testing.T) {
+	iss := newProofIssuer(t)
+	keys := filepath.Join(t.TempDir(), "keys.json")
+	iss.keyList(t, keys)
 	ownerSvc := New("owner")
+	// Only the owner judges a proof: the entering machine passes it on.
+	ownerSvc.SetHumanProof(humanproof.NewVerifier([]string{keys}))
+	ownerSvc.SetPeople(humanproof.NewPeople(writePeopleFile(t, 2, []humanproof.Person{{ID: "boss", Name: "Ada Lovelace"}})))
 	if err := ownerSvc.RegisterLocalDriver("fake", &linkingDriver{Driver: stub.Driver{DeadlineMs: 500}}); err != nil {
 		t.Fatal(err)
 	}
@@ -192,13 +198,27 @@ func TestRecordSender_KindPerCallerAcrossAPeer(t *testing.T) {
 	t.Cleanup(entry.Close)
 	session := mintBare(t, store, "s-sender")
 
-	for _, c := range []struct{ name, token, text, want string }{
-		{"a session", session, "far session", "session name=s-sender session=s-sender machine=entry person="},
-		{"a service", "bot-token", "far service", "service name=bot session= machine=entry person="},
-		{"a channel", "chat-token", "far channel", "channel name=chat session= machine=entry person="},
-		{"an unconfigured token", "plain-token", "far token", "unknown name= session= machine=entry person="},
+	proof := func(text, id string) map[string]string {
+		return proofHeader(iss.mint(t, proofFor{aud: "owner", target: "s1", text: text, id: id}))
+	}
+	for _, c := range []struct {
+		name, token, text string
+		headers           map[string]string
+		want              string
+	}{
+		{"a session", session, "far session", nil, "session name=s-sender session=s-sender machine=entry person="},
+		{"a service", "bot-token", "far service", nil, "service name=bot session= machine=entry person="},
+		{"a channel", "chat-token", "far channel", nil, "channel name=chat session= machine=entry person="},
+		{"an unconfigured token", "plain-token", "far token", nil, "unknown name= session= machine=entry person="},
+		{"a proven person", "plain-token", "far person", proof("far person", "p-1"),
+			"person name=Ada Lovelace session= machine=entry person=boss"},
+		{"a person through a channel", "chat-token", "far via a channel", proof("far via a channel", "p-2"),
+			"channel name=chat session= machine=entry person=boss"},
+		// A proof for other words: the peer's say-so does not make it a person.
+		{"a proof the owner refuses", "plain-token", "far refused", proof("other words", "p-3"),
+			"unknown name= session= machine=entry person="},
 	} {
-		mustOK(t, postInputTo(t, entry, "owner", c.token, nil, map[string]any{"text": c.text}))
+		mustOK(t, postInputTo(t, entry, "owner", c.token, c.headers, map[string]any{"text": c.text}))
 		if got := senderOfText(t, owner, "owner", c.text); got != c.want {
 			t.Errorf("%s: sender %q, want %q", c.name, got, c.want)
 		}
