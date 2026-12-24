@@ -9255,7 +9255,9 @@ func (d *Driver) recordObservationLocked(id string, o observation, captured bool
 // failed last turn is not an answer the account served, so neither is recorded;
 // a non-idle end, clean or not, still ends the turn in progress.
 func turnTracking(prior observation, had bool, o observation) (turnStart, cleanTurnStart time.Time) {
-	if !had {
+	// A sighting that read no screen (noteSighting) is not a settled state a
+	// turn could have started from.
+	if !had || prior.status == "" {
 		return time.Time{}, time.Time{}
 	}
 	turnStart = prior.turnStart

@@ -1625,9 +1625,10 @@ const (
 //
 //   - machine == self, runtimeHint empty, more than one local driver
 //     registered: EXISTENCE FIRST, DEFAULT AS TIEBREAK (muster #60).
-//     A nonempty id is probed against every registered local driver's own
-//     State() — ErrNoSuchSession is a driver's affirmative "I have never
-//     had this id" (errors.go) — and:
+//     A nonempty id is probed against every registered local driver
+//     (probeHolders: the driver's cheap driver.SessionProber answer where it
+//     has one, else its State()) — ErrNoSuchSession is a driver's
+//     affirmative "I have never had this id" (errors.go) — and:
 //
 //     exactly one driver affirms it     -> that driver, full stop,
 //     REGARDLESS of the configured
@@ -1779,7 +1780,8 @@ func (s *Service) resolveSessionDriver(ctx context.Context, req fleet.Request, m
 // substrate.
 //
 // Returns two disjoint sets. holders affirmatively HAVE the id — their
-// State() succeeded. inconclusive could not be asked at all: State() failed
+// State() succeeded, or a driver.SessionProber said so without a state read
+// (muster #728). inconclusive could not be asked at all: State() failed
 // for a reason OTHER than "never had it" AND other than "can never have it"
 // (unreachable, past its deadline, or any other transient failure).
 // resolveSessionDriver treats those very differently — see its own doc
@@ -1841,7 +1843,13 @@ func (s *Service) probeHolders(ctx context.Context, req fleet.Request, local map
 		}
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, callerDeadline)
 		callCtx, cancel := context.WithTimeout(ctx, deadline)
-		_, err := d.State(callCtx, req, ref)
+		// muster #728: a driver that can say "held" cheaply is asked that first.
+		// Without that yes, State answers as before, on the same deadline, so a
+		// silent runtime costs one deadline and not two.
+		var err error
+		if p, ok := d.(driver.SessionProber); !ok || !p.ProbeSession(callCtx, req, ref) {
+			_, err = d.State(callCtx, req, ref)
+		}
 		cancel()
 		switch {
 		case err == nil:
