@@ -432,6 +432,33 @@ jobs:
           chmod +x "$RUNNER_TEMP/candidate"
           "$RUNNER_TEMP/muster" compat --claude "$RUNNER_TEMP/candidate" --only M-SEND-RO
 
+  # The shared runtime contract (docs/spec/checks.md) over the terminal runtime:
+  # the real driver on a real multiplexer, with a scripted stand-in as the agent
+  # program. The `go` job runs the same package and skips the terminal cases, so a
+  # skip here is a failure and the two lines read out of the log are the proof
+  # that all the cases ran.
+  runtime-contract:
+    name: Runtime contract (terminal stand-in)
+    needs: dedupe
+    if: ${{ !cancelled() && needs.dedupe.outputs.tested != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: every contract case, over the terminal driver
+        env:
+          FLEET_TMUX_INTEGRATION: "1"
+          MUSTER_E2EFAKE_REQUIRE: "1"
+        run: |
+          set -o pipefail
+          go test -race ./internal/e2efake -run 'TestRuntimeContract/terminal' -count=1 -v -timeout 8m | tee "$RUNNER_TEMP/contract.log"
+          grep -F -- '--- PASS: TestRuntimeContract/terminal (' "$RUNNER_TEMP/contract.log"
+          grep -F -- 'contract: terminal ran 12 of 12 cases' "$RUNNER_TEMP/contract.log"
+
   # The macOS half lives in ci-macos.yml (#568): a hosted macOS runner that never
   # comes ends a job `cancelled`, and that alone turned this whole run red and refused
   # a ship. This job is the run's answer about it: it finds that workflow's run at this

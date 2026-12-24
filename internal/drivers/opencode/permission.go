@@ -202,13 +202,22 @@ func bypassSessionArgs(wire wireProtocol) []string {
 	return nil
 }
 
+// projectConfigDisabled reports whether a start reads none of the project's own
+// configuration: a pre-approved (bypass) session on the 2.x line. What the runtime
+// then no longer reads and the session still needs, the service hands it
+// (projectinstructions.go).
+func projectConfigDisabled(bypass bool, wire wireProtocol) bool {
+	return bypass && wire == wire2
+}
+
 // bypassSessionEnv is the environment a pre-approved session's server is started
 // with beyond every session's (muster #283): the 2.x line disables the project's
 // own configuration in place of 1.x's --pure, so a plugin the project names — or
-// an agent or instruction it names — cannot load into a session whose tools are
-// already approved. The 1.x line sets nothing here: it has --pure, which keeps
-// the USER's plugins out but, unlike the 2.x exclusion, does not keep the
-// project's own plugins out (muster #692).
+// an agent or instruction its opencode.json names — cannot load into a session
+// whose tools are already approved. Its AGENTS.md is kept out with them, so the
+// service gives the runtime copies (muster #778). The 1.x line sets nothing
+// here: it has --pure, which keeps the USER's plugins out but, unlike the 2.x
+// exclusion, does not keep the project's own plugins out (muster #692).
 func bypassSessionEnv(wire wireProtocol) map[string]string {
 	if wire == wire2 {
 		return map[string]string{envKey(disableProjectConfigEnv): "1"}

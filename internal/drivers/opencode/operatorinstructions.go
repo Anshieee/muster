@@ -73,9 +73,10 @@ const operatorInstructionsMaxBytes = 1 << 20
 // operatorInstructionsDir is where a session's copies live, under its own directory.
 const operatorInstructionsDir = "instructions"
 
-// operatorInstruction is one file as it was read for one session start.
+// operatorInstruction is one instruction file as it was read for one session
+// start: the operator's, or a project's (projectinstructions.go).
 type operatorInstruction struct {
-	source string // the operator's path, for a message
+	source string // the file's own path: names the copy, and a message
 	text   []byte
 }
 
