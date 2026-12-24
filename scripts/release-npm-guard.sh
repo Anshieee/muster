@@ -72,6 +72,10 @@ pause() { # pause <attempt> — nothing after the last attempt
 	return 0
 }
 
+# A classifier reads its text from a here-string, never `printf … | grep -q`
+# (#823): grep -q exits at its first match, printf can then fail writing the rest
+# into the closed pipe, and pipefail turns that match into "no match".
+
 # The HTTP status `gh` prints on a failed call ("gh: ... (HTTP 503)"), or empty.
 http_status() { printf '%s\n' "$1" | grep -oE 'HTTP [0-9]{3}' | head -1 | cut -d' ' -f2; }
 
@@ -120,13 +124,13 @@ visibility() {
 # result from transparency log"), so the code and the status are two separate
 # matches (#550). A 4xx there is an answer, not a blip.
 npm_provenance_outage() {
-	printf '%s\n' "$1" | grep -qiE 'tlog|transparency log|sigstore|fulcio|rekor' &&
-		printf '%s\n' "$1" | grep -qE '\((5[0-9][0-9]|429)\)|HTTP (5[0-9][0-9]|429)'
+	grep -qiE 'tlog|transparency log|sigstore|fulcio|rekor' <<<"$1" &&
+		grep -qE '\((5[0-9][0-9]|429)\)|HTTP (5[0-9][0-9]|429)' <<<"$1"
 }
 
 # Network-shaped npm failures worth another try.
 npm_transient() {
-	printf '%s\n' "$1" | grep -qE 'E(5[0-9][0-9]|429|TIMEDOUT|CONNRESET|CONNREFUSED|AI_AGAIN|NOTFOUND|SOCKETTIMEDOUT)|socket hang up|network (error|request)' && return 0
+	grep -qE 'E(5[0-9][0-9]|429|TIMEDOUT|CONNRESET|CONNREFUSED|AI_AGAIN|NOTFOUND|SOCKETTIMEDOUT)|socket hang up|network (error|request)' <<<"$1" && return 0
 	npm_provenance_outage "$1"
 }
 
@@ -136,7 +140,7 @@ npm_transient() {
 # case-sensitive and contains "cannot publish over", so a staged refusal worded in
 # lower case would otherwise be reported as a published version.
 npm_staged() {
-	printf '%s\n' "$1" | grep -qiE 'previously staged'
+	grep -qiE 'previously staged' <<<"$1"
 }
 
 # on_registry <spec>: 0 it is there · 1 it is not (E404) · 2 could not tell.
@@ -146,7 +150,7 @@ on_registry() {
 		out="$(npm view "$1" version 2>&1)"
 		rc=$?
 		[ "$rc" -eq 0 ] && return 0
-		printf '%s\n' "$out" | grep -q 'E404' && return 1
+		grep -q 'E404' <<<"$out" && return 1
 		echo "transient: npm view $1 failed (attempt $attempt of $RETRY_MAX)" >&2
 		pause "$attempt"
 	done
@@ -189,7 +193,7 @@ publish() {
 		fi
 		# A publish that lost a race with an earlier attempt or run: the version is
 		# there, which is the goal. (npm reports EPUBLISHCONFLICT / E403 for it.)
-		if printf '%s\n' "$out" | grep -qE 'EPUBLISHCONFLICT|previously published|cannot publish over'; then
+		if grep -qE 'EPUBLISHCONFLICT|previously published|cannot publish over' <<<"$out"; then
 			echo "$spec is already on npm — nothing to do"
 			return 0
 		fi
@@ -229,7 +233,7 @@ tag_commit() {
 
 check_tag() {
 	local tag="$1" commit
-	if ! printf '%s\n' "$tag" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
+	if ! grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$' <<<"$tag"; then
 		echo "::error::'$tag' is not a release tag — want vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N."
 		return 1
 	fi

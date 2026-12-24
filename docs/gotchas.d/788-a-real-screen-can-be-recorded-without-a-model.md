@@ -14,6 +14,14 @@ answers.
   retries, or the failure takes minutes to appear.
 - Start it on a private multiplexer server, as `AGENTS.md` describes, and capture
   with the escape sequences kept: paint is half of what the classifier reads.
+- For a usage-limit refusal, sign the scratch runtime in with a made-up
+  subscription token instead of an API key, and have the stub answer `429` with
+  `anthropic-ratelimit-unified-status: rejected`, a reset time in
+  `anthropic-ratelimit-unified-reset` and a representative claim
+  (`five_hour`). The runtime draws its own notice from those headers. Answer one
+  turn first to get the notice with earlier output above it (muster#826).
+- A pseudo-terminal read through a terminal-emulator library is enough when only
+  the text of the screen matters; it needs no multiplexer.
 - On 2.1.358 the default permission mode asks nothing for a harmless command.
   Start with `--permission-mode default`, or no dialog appears. A settings rule
   that says to ask gives the two-option form.
