@@ -15,34 +15,41 @@ instruction, answer the permission dialog one is stuck on. Peer instances
 federate, so a session on the machine in the other room is one call away and
 looks exactly like a local one.
 
-```mermaid
-flowchart TB
-    C["supervisors & clients<br/>dashboard · CLI · your program"]
-
-    subgraph MA["machine-a"]
-        S["muster<br/>HTTP API"]
-        DT["tmux driver"]
-        DO["opencode driver"]
-        DR["remote driver"]
-        CLI["agent CLI<br/>in tmux"]
-        SUB["agent subprocess"]
-    end
-
-    subgraph MB["machine-b"]
-        P["peer muster"]
-    end
-
-    C -- "HTTP + bearer token" --> S
-    S --> DT --> CLI
-    S --> DO --> SUB
-    S --> DR -- "HTTP · LAN / VPN" --> P
-
-    classDef hop stroke-width:2px,stroke-dasharray:6 4
-    class DR,P hop
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/muster-architecture-dark.svg">
+  <img src="docs/img/muster-architecture-light.svg" alt="How the parts of muster fit together, and how one message travels through them and comes back as an event" width="100%">
+</picture>
 
 *A session driver is an interface. The remote peer is just another driver —
 which is why federation cost nothing to add.*
+
+---
+
+## How the parts fit together
+
+One `muster` process runs per machine. Reading the figure from the top:
+
+| Part | What it does | Where |
+|---|---|---|
+| **Callers** | A client with a bearer token or a signing key, a session acting as itself through the messaging tool, or a peer `muster` with a signed request | — |
+| **Front door** | The `/v1` HTTP API. Every route is authenticated; a principal holds grants per verb; the text of every input is recorded before the driver is called | `internal/service` |
+| **Service core** | Session create policy, labels and closed-session records · input, with a queue that holds text a session cannot take yet · the event hub · paced relaunch and automatic close · the registry of drivers by runtime and by machine | `internal/service` |
+| **Drivers** | One interface, eleven methods. A terminal driver, a subprocess driver, and a remote driver that turns a peer into one more runtime | `internal/driver`, `internal/drivers/*` |
+| **What a driver runs** | Its own `tmux` server with one pane per session · one agent server process per session · a peer's public API | outside the process |
+| **Kept on the machine** | A state directory with one atomic file per concern, the configuration, and one provider sign-in that only the service renews | `internal/state`, `internal/grant` |
+
+**The path of one message.** A client posts text to a session. The service
+authenticates the caller and checks the grant, stamps who is asking, and writes
+the audit row as `pending`. The driver takes the session's composer lock and
+picks a path: the terminal (paste, confirm it landed, submit, confirm from the
+transcript), an optional delivery module, or a call to the agent's own server.
+The receipt says what happened, never just "sent". If the session cannot take
+the text yet, the service holds it and writes it itself later, in order. When
+the agent's turn changes the session's state, the driver observes it, the event
+hub stamps a cursor on it, and every subscriber of `GET /v1/events` hears it.
+
+The same walk, with the start-up order, the files in the state directory and the
+background loops, is [`docs/architecture.md`](docs/architecture.md).
 
 ---
 
@@ -97,9 +104,10 @@ and merges branches, say — is that the dependency runs one way:
   assumed: `GET /v1/runtimes` says which runtimes are wired, and `build` on
   `GET /v1/machines` says which version answers. A consumer that finds a
   capability missing does less, rather than failing.
-- **This service never calls a consumer back.** It opens connections only to its
-  own runtimes and its peers. A consumer that wants to hear about change
-  subscribes to `GET /v1/events`; nothing here holds a consumer's address.
+- **This service never calls a consumer back.** It opens connections to its own
+  runtimes and its peers, and, where the operator has linked a provider
+  sign-in, to that provider to renew it. A consumer that wants to hear about
+  change subscribes to `GET /v1/events`; nothing here holds a consumer's address.
 
 ---
 
@@ -113,22 +121,60 @@ survey behind "rare" is [`docs/positioning.md`](docs/positioning.md).
 
 - **A session has a state, not a pulse.** Finished, out of quota, died on an
   error and holding unsent text all look like a quiet terminal; here they are
-  different states, each saying whether it was `observed` or `inferred`.
-- **Sending a prompt is not fire-and-forget.** `submitted`, `queued`, `unknown`,
-  `refused` and `stalled` are distinct outcomes; `unknown` means the text is
-  stranded, not sent, and a retry never resubmits a human's text; `stalled` means
-  the session stopped drawing and nothing was written.
+  different states (`starting`, `working`, `waiting_input`, `idle`,
+  `quota_blocked`, `dead`, `unknown`), each saying whether it was `observed` or
+  `inferred`.
+- **Sending a prompt is not fire-and-forget.** A send returns a receipt with an
+  outcome. `submitted`, `queued` and `delivered` mean the text was accepted;
+  `deferred` means it was accepted and the service holds it, then writes it
+  itself, in order, when the session can take it; `refused`, `stalled` and
+  `ended` mean nothing was written and say why; `unknown` means the outcome
+  could not be verified, and a retry never resubmits a human's text. The full
+  list is in [`docs/api.md`](docs/api.md).
 - **A session blocked on a dialog can be answered remotely** — by option index,
   carrying a nonce so the answer cannot land on a question that changed.
 - **Every route is authenticated.** No unauthenticated mode, loopback bind by
-  default, named principals with per-verb grants, every mutation audited.
+  default, named principals with per-verb grants. With a principal table every
+  mutation is logged with who made it and what happened; the text of every
+  input is recorded either way.
+- **A session can act as itself.** Where the operator turns it on, each session
+  gets its own credential, limited to listing sessions and sending a message,
+  and a messaging tool on loopback. A message from another session arrives
+  marked with who sent it, and a reply finds its way back.
+
+---
+
+## What is in it today
+
+| Area | What you get |
+|---|---|
+| Sessions | Create (idempotent), list across machines, read state, rename, label, close; a record of every closed session, kept 14 days by default |
+| Input | Send with a receipt, a hold queue per session, discard and interrupt, raw keys for a screen nothing classifies |
+| Dialogs | The question, its options and a nonce in the session's state; answer by index |
+| Events | Server-sent events with a cursor, an epoch, retention and an announced resync; a long-poll watch for the list |
+| Records | A session's turns and its full record, read through the API |
+| Runtimes | Which are wired and what each can do; change a session's model or effort; a paced relaunch of every session on a runtime |
+| Credentials | Link an API key or a provider sign-in for the subprocess runtime, through the API; a machine-declared session environment |
+| Safety | A sandbox around the agent (macOS and Linux), a create policy the operator sets, folder-trust answers limited to configured roots |
+| Federation | Peers by address or by an owner-signed machine list; requests between machines signed with a per-machine key |
+| Operations | `GET /v1/metrics` (JSON or Prometheus text), `muster doctor`, `muster compat`, a per-user service unit |
+
+## Platforms
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| Terminal driver | yes | yes | no — see [`docs/install.md`](docs/install.md#windows) |
+| Subprocess driver | yes | yes | yes |
+| Remote driver | yes | yes | yes |
+| Sandbox | yes | kernel 6.12 or newer | no |
+| Memory limits and a session slice | no | yes | no |
 
 ---
 
 ## Install
 
-Published to npm; one install surface. Needs Node 18 or newer to *launch* the
-service — the service itself is a static Go binary and needs nothing else.
+Published to npm. Needs Node 18 or newer to *launch* the service — the service
+itself is a static Go binary and needs nothing else.
 
 ```sh
 npx @futurelastic/muster serve        # run it once, nothing installed
@@ -141,14 +187,16 @@ package beside it and runs that binary. Nothing is downloaded at install time,
 and every release carries npm provenance. Release candidates publish under the
 `next` dist-tag; `latest` only moves to a final release. Windows (x64 and arm64)
 installs the same way, and every release is run on Windows before and after it
-is published; it has no interactive-terminal driver — see
-[`docs/install.md`](docs/install.md#windows).
-Every final is also published to the company release host, which installs and
-updates a machine's apps: [`docs/install.md`](docs/install.md#from-the-release-host).
+is published.
 
-Configure it with the `FLEET_*` environment the [Quickstart](#quickstart) shows
-and start it with `muster serve`. A service that survives a reboot is
-[`docs/install.md`](docs/install.md). Build from source only to hack on it.
+A release host is the second way in: where one is configured, every final's
+macOS and Linux builds are also published there with an installer script —
+[`docs/install.md`](docs/install.md#from-the-release-host).
+
+On one macOS or Linux machine, `muster service install` sets up a service that
+survives a reboot for the current user, on `127.0.0.1:9470`, and checks it with
+`muster doctor`. The long form is [`docs/install.md`](docs/install.md). Build
+from source only to hack on it.
 
 ## Quickstart
 
@@ -164,6 +212,7 @@ go build ./... && go test ./...
 export FLEET_MACHINE=machine-a
 export FLEET_TOKEN="$(openssl rand -hex 32)"
 export FLEET_ADDR=127.0.0.1:9000
+export FLEET_ALLOW_MUTATIONS=1        # without it this demo can only read
 go run ./cmd/muster serve
 ```
 
@@ -171,9 +220,11 @@ go run ./cmd/muster serve
 curl -s -H "Authorization: Bearer $FLEET_TOKEN" http://127.0.0.1:9000/v1/health
 ```
 
-There is no default port — pick one and keep it. The default bind is loopback on
-an ephemeral port, so a service you have not deliberately configured is
-reachable only from its own machine.
+`serve` has no default port — pick one and keep it. The default bind is loopback
+on an ephemeral port, so a service you have not deliberately configured is
+reachable only from its own machine. A single shared token can read; it can
+create, send and close only with `FLEET_ALLOW_MUTATIONS=1`. A real installation
+uses a principal table instead, where every grant is named.
 
 ### Two machines
 
@@ -186,8 +237,20 @@ across the hop) is [`docs/driving-a-machine.md`](docs/driving-a-machine.md).
 > **This is a demo, not an install.** Every process above ends with its shell.
 > A service that survives a reboot — a principal table, a state directory, a
 > service unit, and a `muster doctor` run that checks all of it — is
-> [`docs/install.md`](docs/install.md); on one macOS or Linux machine,
-> `muster service install` does it for the current user in one command.
+> [`docs/install.md`](docs/install.md).
+
+## The command
+
+| Command | What it does |
+|---|---|
+| `muster serve` | Starts the service. Configured by the `FLEET_*` environment and an optional config file |
+| `muster service install \| status \| restore \| uninstall` | A per-user service unit: launchd on macOS, `systemd --user` on Linux |
+| `muster doctor` | A read-only check of an installation; exits 1 on any failing row |
+| `muster principal add \| list \| grant \| revoke` | Enrol a client and change its grants; a running service picks the change up |
+| `muster key init \| show \| rotate` | This machine's key for signed requests to peers |
+| `muster machine-list …` | The owner-signed list of machines, peers and grants |
+| `muster grant login \| import \| status \| logout` | One provider sign-in per machine, for the subprocess runtime |
+| `muster compat --claude PATH \| --opencode PATH` | Checks a candidate runtime build in isolation and prints a versioned report |
 
 ## Who it serves
 
@@ -208,9 +271,14 @@ Which of these you are building decides where to start in
 
 | Path | What lives there |
 |---|---|
-| `cmd/muster/` | The `muster` binary: `serve`, `doctor`, `compat`, `principal` |
-| `internal/` | The service: HTTP API, state store, session drivers, delivery, peer federation |
-| `clients/` | Reference shell clients — [`clients/README.md`](clients/README.md) |
+| `.` (package `fleet`) | The wire and domain types, and nothing else. A client written in Go can import it without pulling in a driver |
+| `cmd/muster/` | The `muster` binary — the commands above |
+| `internal/service/` | The HTTP API, authentication, the hold queue, the event hub, relaunch, federation routing |
+| `internal/driver/` | The driver interface and what a driver may declare about itself |
+| `internal/drivers/` | `tmux` (terminal), `opencode` (subprocess), `remote` (a peer), `stub` (tests) |
+| `internal/…` | What the drivers and the service share: state store, sandbox, session environment and credentials, provider sign-in, peer keys, the machine list, delivery modules, compat checks |
+| `e2e/live/` | An end-to-end suite run by hand against a real fleet |
+| `clients/` | A reference shell client — [`clients/README.md`](clients/README.md) |
 | `scripts/` | Gate, smoke, build and release scripts |
 | `npm/` | The launcher and platform packages published to npm |
 | `docs/` | API reference, specs, install and deploy procedures, ADRs — see [Documentation](#documentation) |
@@ -221,6 +289,7 @@ Which of these you are building decides where to start in
 
 | If you want to | Read |
 |---|---|
+| See how the parts fit | [`docs/architecture.md`](docs/architecture.md) — the parts, the path of a message, start-up, what is kept on disk |
 | Call the API | [`docs/api.md`](docs/api.md) — every endpoint at a glance |
 | Write a client | [`docs/client-guide.md`](docs/client-guide.md) — a walkthrough, every example taken from a running service |
 | Understand the design | [`docs/spec/session-abstraction.md`](docs/spec/session-abstraction.md) — the domain model. If you read one section, read §5.7 |
@@ -229,9 +298,11 @@ Which of these you are building decides where to start in
 | Work on the service | [`docs/internals.md`](docs/internals.md) — measurements, decided questions, known gaps |
 | Check a runtime build before the fleet takes it | [`docs/compat.md`](docs/compat.md) — `muster compat`: a versioned report of whether a candidate build still behaves as this service assumes |
 | Set up two machines | [`docs/multi-machine.md`](docs/multi-machine.md) — credentials, bind address, peer list, verify; then [`docs/driving-a-machine.md`](docs/driving-a-machine.md) for what a caller can do across the hop |
+| Run many machines from one signed list | [`docs/machine-list.md`](docs/machine-list.md) — the owner-signed list of machines, peers and grants |
 | Install it on a new machine | [`docs/install.md`](docs/install.md) — from nothing to a running service, ending with `muster doctor` |
 | Deploy it | [`docs/deploy.md`](docs/deploy.md) — from a merged commit to a service that already runs |
 | Release it | [`docs/release-host.md`](docs/release-host.md) — how a final reaches the release host as well as npm, and the one-time setup |
+| Measure it | [`docs/metrics.md`](docs/metrics.md) — what `GET /v1/metrics` reports, per route, stream and loop |
 | Run the live end-to-end suite | [`docs/live-suite.md`](docs/live-suite.md) — prerequisites, tiers, environment, reading the report |
 | Read what changed between releases | [`docs/release-notes.md`](docs/release-notes.md) — deprecations and behaviour changes, by version |
 | Declare a machine-wide session identity | [`docs/session-identity.md`](docs/session-identity.md) — `sessionEnv`, precedence against a caller, verification |
@@ -271,18 +342,37 @@ implemented it:
   instead of to the terminal multiplexer. The plan that got there, including the
   precondition that could not be discharged from inside this repository, is
   [`docs/adoption.md`](docs/adoption.md).
-- ✅ **A release path** — one npm install surface, release candidates and
-  finals, and Windows packages that are run on Windows before they are published
+- ✅ **A release path** — npm with release candidates and finals, a release
+  host, and Windows packages that are run on Windows before they are published
   and installed from the registry on Windows after.
+- ✅ **Text that waits its turn** — a hold queue per session: text a session
+  cannot take yet is kept, written in order, and never sent twice.
+- ✅ **Signed peers and one list of machines** — a key per machine, signed
+  requests between peers, and an owner-signed machine list that a running
+  service picks up.
+- ✅ **A sandbox around the agent** — on macOS and Linux, offered only after the
+  host passes a self-test.
+- ✅ **A provider sign-in the service keeps** — one per machine for the
+  subprocess runtime, renewed only by the service, with plan usage reported.
+- ✅ **Metrics** — per route, stream and loop, as JSON or Prometheus text.
+- ✅ **Grants changed by a command** — `muster principal grant` and `revoke`,
+  applied to a running service.
 
 Next:
 
-- ⬜ **Credential lifecycle.** Grants are per principal and per verb, and
-  enrolment is a command. Nothing expires, a compromised token is revoked by
-  editing a file, and changing a principal's grants means removing and
-  re-adding it.
-- ⬜ **Metrics.** Subprocess spawn cost is known to degrade with host load —
-  8× on a machine under heavy load — and nothing measures it in production.
+- ⬜ **Every session can message as itself** — the messaging tool and the
+  per-session credential exist; giving them to every session on every runtime
+  and sandbox mode, with a limit on how often sessions can wake each other, is
+  in progress (#636).
+- ⬜ **The subprocess runtime at parity with the terminal one** — postures,
+  effort, compat checks, and the runtime's 2.x line as the supported one
+  (#654, #666).
+- ⬜ **A usage limit and the sessions it cut off as two facts** — and cut-off
+  sessions that resume after the reset (#620).
+- ⬜ **Credential lifecycle.** Principal tokens do not expire, and removing a
+  principal is still a file edit. Peer signing keys can be rotated.
+- ⬜ **Spawn cost.** Subprocess spawn cost is known to degrade with host load —
+  8× on a machine under heavy load — and the metrics do not cover it yet.
 - ⬜ **An interactive-terminal driver on Windows.** Windows installs from npm and
   runs the subprocess runtime; the multiplexer driver is not available there.
 
