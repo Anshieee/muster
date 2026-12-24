@@ -2014,6 +2014,17 @@ its own service credential. The key is remembered for 30 minutes from the last
 unanswered call. A start the multiplexer clearly refused frees the key at once,
 as before, unless an earlier call under it is still unanswered.
 
+**What the listing says about confinement after an unanswered create (muster
+#834).** The `sandbox` a session is listed with is kept under its name, so it is
+withheld wherever it could describe an unconfined session. While an unanswered
+call under a name asked for no sandbox, a later confined call's report is not
+kept unless that call is answered; adopting the confined session puts it back.
+A repeat that finds the name held by a session its key did not start forgets the
+report its own call wrote, and leaves another create's. So a confined session can
+read as unconfined until a repeat adopts it. One case remains until a repeat: a
+session made by hand under the name of an unanswered confined create is listed
+with that create's `sandbox`.
+
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
 checks in the same order — with two values of the create's own. `verb` is
@@ -2043,7 +2054,9 @@ call's text reached it, and a missing session id is a smaller error than a
 session recorded as proven when a create without a proof delivered it. A repeat
 that asked the runtime for nothing (`create-outcome-unknown` before any new
 start, or one that gave up waiting for the first call) leaves no record and does
-not use up the first create's decision. Every
+not use up the first create's decision, unless the record it holds is the key's
+first (a first call that was overtaken and only waited): that record stays, with
+outcome `error`. Every
 proof is judged before the driver answers, so a valid one is spent even when the
 call turns out to be a replay. One case takes an earlier decision instead of
 "the proof's id is spent": an **exact retry** of the key's first create (same

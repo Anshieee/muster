@@ -1110,6 +1110,9 @@ recorded as proven. A query by `session` does not find such a record; query by
 the text's `sha256`. A repeat that asked the runtime for nothing (it answered
 `create-outcome-unknown` before any new start, or gave up waiting for the first
 call) leaves no record either, and does not use up the first create's decision.
+One case keeps a record: a call that asked for nothing but holds the key's first
+record (a first call that was overtaken and only waited). That record stays,
+with outcome `error`.
 
 A proof is judged before the driver answers, so a valid one is spent even when
 the call turns out to be a replay. The exception to "a spent proof is refused" is
@@ -1747,7 +1750,10 @@ A create whose start got no answer (terminal runtime, muster #757) is `504`
 its key. Repeat the same call: it adopts the session the first one started
 (never typing its `prompt`, so `promptDelivery` is `refused`), answers the same
 `504` with `Retry-After` while it is too early to say, or starts again once a
-look has found nothing. See [`spec/api-http.md`](spec/api-http.md) §3.3.
+look has found nothing. While an unconfined call is unanswered, a listing does
+not report a later confined call's `sandbox` under the same name (#834), so that
+confined session can read as unconfined until a repeat adopts it. See
+[`spec/api-http.md`](spec/api-http.md) §3.3.
 
 A repeat of an `Idempotency-Key` with a **different** body is `409` (`reason:
 "idempotency-key-reused"`), with nothing started or delivered — muster #758. An
