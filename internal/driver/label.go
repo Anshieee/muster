@@ -17,6 +17,9 @@ const (
 	sessionFloor = 16
 )
 
+// unidentifiedSender stands for the agent of a sender that has none that prints.
+const unidentifiedSender = "unidentified"
+
 // senderSeparator joins the parts of a sender (SenderLabel).
 const senderSeparator = " · "
 
@@ -82,4 +85,28 @@ func PrintedSender(from *fleet.MessageFrom) string {
 		}
 	}
 	return LabelName(strings.Join(parts, senderSeparator))
+}
+
+// Labelable returns from, changed only as far as its `[from: …]` line needs to
+// print (muster #787). The service passes it every sender that is not a human
+// relay, so that none is delivered unlabelled, whatever from holds.
+//
+// A from that already prints is returned unchanged. Otherwise a session that
+// does not print on its own is dropped, and an agent that does not print is
+// replaced with "unidentified": a part that does print stays as it was. If the
+// line still does not print, the machine is the cause and it is dropped too.
+func Labelable(from fleet.MessageFrom) fleet.MessageFrom {
+	if PrintedSender(&from) != "" {
+		return from
+	}
+	if LabelName(from.Session) == "" {
+		from.Session = ""
+	}
+	if LabelName(from.Agent) == "" {
+		from.Agent = unidentifiedSender
+	}
+	if PrintedSender(&from) == "" {
+		from.Machine = ""
+	}
+	return from
 }

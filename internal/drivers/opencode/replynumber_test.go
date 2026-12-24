@@ -119,3 +119,32 @@ func TestSend_ALongNameKeepsItsOriginInTheLabel(t *testing.T) {
 		t.Errorf("prompts = %+v, want one: %q", got, want)
 	}
 }
+
+// muster #787: a sender whose session or agent does not print still opens with a
+// label line on this runtime.
+func TestSend_AnUnprintableSenderIsStillLabelled(t *testing.T) {
+	f := newFakeServer(t)
+	d := newTestDriver(t, f)
+	ref := createOne(t, d, "/work/x", "k-787-1")
+	for _, tc := range []struct {
+		text string
+		from fleet.MessageFrom
+	}{
+		{"one", fleet.MessageFrom{Session: "x\u0378", Machine: "m"}},
+		{"two", fleet.MessageFrom{Agent: "x\u0378", Session: "x\u0378", Machine: "m"}},
+		{"three", fleet.MessageFrom{Agent: "worker", Session: "x\u0378", Machine: "m"}},
+	} {
+		labelled := driver.Labelable(tc.from)
+		sendOne(t, d, ref, tc.text, driver.SendOptions{From: &labelled})
+	}
+	got := f.promptsFor(ref.ID)
+	want := []string{"[from: unidentified · m]\none", "[from: unidentified · m]\ntwo", "[from: worker · m]\nthree"}
+	if len(got) != len(want) {
+		t.Fatalf("prompts = %+v", got)
+	}
+	for i, w := range want {
+		if got[i].text != w {
+			t.Errorf("prompt %d = %q, want %q", i, got[i].text, w)
+		}
+	}
+}
