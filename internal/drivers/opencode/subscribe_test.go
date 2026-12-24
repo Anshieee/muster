@@ -58,7 +58,13 @@ func silent(t *testing.T, s driver.EventStream, why string) {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(wait)
+	waitWithin(t, what, wait, cond)
+}
+
+// waitWithin is waitFor with its own bound, for what can rightly take longer than wait.
+func waitWithin(t *testing.T, what string, within time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(within)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)

@@ -61,19 +61,52 @@ func failRead(t *testing.T, d *Driver, ref fleet.SessionRef) {
 	}
 }
 
+// replaceWait bounds a wait for the driver to act on a wedged server (muster #779).
+// Acting can mean starting a process, which the driver itself gives up to its request
+// deadline, so the bound is above that deadline and is not `wait`: a loaded machine is
+// not a failure. A test spends it only when the driver neither replaces the server nor
+// gives the session up.
+const replaceWait = 2 * DefaultDeadlineMs * time.Millisecond
+
+// awaitReplacement waits up to within for the session to be on a server other than old.
+// Its error says why not, and comes at once when the driver has left the session with
+// no server at all.
+func awaitReplacement(d *Driver, id string, old *server, within time.Duration) (*server, error) {
+	deadline := time.Now().Add(within)
+	for {
+		k, ok := d.wasSeen(id)
+		switch {
+		case ok && k.srv != nil && k.srv != old:
+			return k.srv, nil
+		case ok && k.srv == nil:
+			return nil, fmt.Errorf("the wedged server was not replaced: %s", k.unknown)
+		case time.Now().After(deadline):
+			return nil, fmt.Errorf("timed out after %s waiting for the wedged server to be replaced", within)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // replacedBy waits for the session to be on a server other than old, and returns it.
 func replacedBy(t *testing.T, d *Driver, id string, old *server) *server {
 	t.Helper()
-	var got *server
-	waitFor(t, "the wedged server to be replaced", func() bool {
-		k, ok := d.wasSeen(id)
-		if ok && k.srv != nil && k.srv != old {
-			got = k.srv
-			return true
-		}
-		return false
-	})
+	got, err := awaitReplacement(d, id, old, replaceWait)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return got
+}
+
+// failTwiceOnLog takes srv, wedged with "sqlite", over the threshold: a failed read, a
+// wait until the runtime's log line about it is counted, and a second failed read. The
+// line travels the process's stderr pipe and nothing orders it before the answer. A
+// second read made before it is counted is a run of two with no evidence, and no
+// replacement ever follows (muster #779).
+func failTwiceOnLog(t *testing.T, d *Driver, ref fleet.SessionRef, srv *server) {
+	t.Helper()
+	failRead(t, d, ref)
+	waitFor(t, "the log line to be read", func() bool { return srv.logs.ioerrCount() > 0 })
+	failRead(t, d, ref)
 }
 
 func neverReplaced(t *testing.T, d *Driver, id string, old *server) {
@@ -161,6 +194,50 @@ func TestWedge_RepeatedFailuresOverTheSpanReplaceTheServer(t *testing.T) {
 	}
 }
 
+// muster #779: a replacement is a process start, and on a loaded machine one can take
+// longer than the other waits here allow. The wait for it outlasts that.
+func TestWedge_AReplacementSlowerThanTheOtherWaitsIsStillSeen(t *testing.T) {
+	d, _, _, _ := newWedgeDriver(t)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+	slow := wait + time.Second
+	// Read by a stand-in as it starts, so only the replacement is slow.
+	if err := os.WriteFile(filepath.Join(string(known.cwd), ".fake-slow-ready"), []byte(slow.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wedgeServer(t, known.cwd, known.srv, "sqlite")
+	started := time.Now()
+	failTwiceOnLog(t, d, sess.SessionRef, known.srv)
+	replacedBy(t, d, sess.ID, known.srv)
+	if took := time.Since(started); took < slow {
+		t.Fatalf("the replacement answered in %s: the stand-in was not slow", took)
+	}
+}
+
+// The longer wait still fails for a server that is not replaced: at its bound for one
+// nothing happens to, and at once, with the driver's reason, for one whose replacement
+// does not start.
+func TestWedge_TheWaitForAReplacementFailsWhenThereIsNone(t *testing.T) {
+	d, _, _, _ := newWedgeDriver(t)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	known, _ := d.wasSeen(sess.ID)
+
+	_, err := awaitReplacement(d, sess.ID, known.srv, 300*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("a server nothing happened to: %v, want a timeout", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(string(known.cwd), ".fake-fail-ready"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wedgeServer(t, known.cwd, known.srv, "sqlite")
+	failTwiceOnLog(t, d, sess.SessionRef, known.srv)
+	_, err = awaitReplacement(d, sess.ID, known.srv, replaceWait)
+	if err == nil || !strings.Contains(err.Error(), "replacing its runtime process failed") {
+		t.Fatalf("a replacement that does not start: %v, want the driver's reason", err)
+	}
+}
+
 func TestWedge_TheRuntimesLogLowersTheThreshold(t *testing.T) {
 	d, _, sink, _ := newWedgeDriver(t)
 	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
@@ -193,8 +270,7 @@ func TestWedge_ASubscriberSeesNoCloseAcrossAReplacement(t *testing.T) {
 		return ok
 	})
 	wedgeServer(t, known.cwd, old, "sqlite")
-	failRead(t, d, sess.SessionRef)
-	failRead(t, d, sess.SessionRef)
+	failTwiceOnLog(t, d, sess.SessionRef, old)
 	nsrv := replacedBy(t, d, sess.ID, old)
 
 	// The stream is told what happened and never that the session closed.
@@ -314,8 +390,7 @@ func TestWedge_ASubTaskOfAReplacedRuntimeDoesNotHoldTheIdle(t *testing.T) {
 	// The runtime is wedged and replaced: the sub-task dies with the old process
 	// and never sends its own end.
 	wedgeServer(t, known.cwd, old, "sqlite")
-	failRead(t, d, sess.SessionRef)
-	failRead(t, d, sess.SessionRef)
+	failTwiceOnLog(t, d, sess.SessionRef, old)
 	nsrv := replacedBy(t, d, sess.ID, old)
 
 	// The replacement reports the session's own state once by itself; read past it
@@ -352,8 +427,7 @@ func TestWedge_AHeldIdleIsNotReleasedByAReplacedRuntimesSubTask(t *testing.T) {
 	silent(t, s, "the parent's idle is held while its sub-task runs")
 
 	wedgeServer(t, known.cwd, old, "sqlite")
-	failRead(t, d, sess.SessionRef)
-	failRead(t, d, sess.SessionRef)
+	failTwiceOnLog(t, d, sess.SessionRef, old)
 	nsrv := replacedBy(t, d, sess.ID, old)
 	drainUntilQuiet(t, s, busExitWait+500*time.Millisecond)
 
@@ -380,8 +454,7 @@ func TestWedge_ATurnTheRuntimeHadNotFinishedIsReportedInterrupted(t *testing.T) 
 		t.Fatal(err)
 	}
 	wedgeServer(t, known.cwd, old, "sqlite")
-	failRead(t, d, sess.SessionRef)
-	failRead(t, d, sess.SessionRef)
+	failTwiceOnLog(t, d, sess.SessionRef, old)
 	replacedBy(t, d, sess.ID, old)
 
 	st := parkState(t, d, sess.SessionRef)
@@ -399,10 +472,8 @@ func wedgeAndWait(t *testing.T, d *Driver, ref fleet.SessionRef) {
 	k, _ := d.wasSeen(ref.ID)
 	old := k.srv
 	wedgeServer(t, k.cwd, old, "sqlite")
-	failRead(t, d, ref)
-	waitFor(t, "the log line to be read", func() bool { return old.logs.ioerrCount() > 0 })
-	failRead(t, d, ref)
-	waitFor(t, "the driver to act on the wedged server", func() bool {
+	failTwiceOnLog(t, d, ref, old)
+	waitWithin(t, "the driver to act on the wedged server", replaceWait, func() bool {
 		cur, _ := d.wasSeen(ref.ID)
 		return cur.srv != old
 	})
