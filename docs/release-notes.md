@@ -15,6 +15,16 @@ every entry sits under the release that actually carries it.
   upgrade the machines that run sessions on Linux. Their `status` for those
   screens changes to `idle`.
 
+- **The accounts of a machine can be listed** (muster #792):
+  `GET /v1/runtimes/{runtime}/accounts` (`read`) gives each account's address
+  and plan, its state (`ok`, `limited`, `sign-in-required`, `unknown`), how many
+  sessions run on it and which is the default;
+  `PUT …/accounts/default` (`credentials`) names another. **A create does not
+  use the default yet** (muster #795). The `credentials` rows of
+  `GET /v1/runtimes` are unchanged. A refused sign-in of an account folder now
+  clears on a new sign-in in that folder, not on a change to the machine's own
+  state file. **What to do:** nothing.
+
 - **A session change made with the single shared token is now in the service
   log** (muster #784): with no principal table, a create, send, close,
   interrupt, rename, respond or any other change wrote no `audit:` line, allowed

@@ -1492,9 +1492,11 @@ when the credential it was started with is refused. It is not a question for a
 person: while any session on a credential stands on it, that credential is listed
 in the machine's quotas with `cause: "credential-refused"` and `machine.quota`
 is sent. The block ends on exactly two conditions: a session that stood on the
-screen is now working (its retry left the screen into a turn), or the credential
-store's generation changed since the block began **and** a session on the
-credential was served. Neither a session seen working nor a clean turn ends it
+screen is now working (its retry left the screen into a turn), or the generation
+of the store that credential signs in from changed since the block began **and**
+a session on the credential was served. For a credential that names an account
+folder that store is the folder's own (muster #792): its sign-in file where the
+runtime keeps one, else its state file. Neither a session seen working nor a clean turn ends it
 alone — unlike a usage limit, which a clean turn ends and a session merely seen
 working no longer does (#621). A screen a session has not left does not raise
 the block again once it has ended.

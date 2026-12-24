@@ -3,6 +3,7 @@ package tmux
 import (
 	"log"
 	"path/filepath"
+	"runtime"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/accountfolder"
@@ -81,6 +82,10 @@ func (d *Driver) installAccountFolders() {
 	if o.StateFile == "" {
 		o.StateFile = stateFileFor(o.ConfigDir)
 	}
+	// On Linux the runtime keeps its sign-in in a file in the configuration
+	// folder, so a missing file means signed out (muster #792). Elsewhere it may
+	// be in the system's own store, and a missing file says nothing.
+	d.signInInFile = runtime.GOOS == "linux"
 	d.accounts = accountfolder.New(accountfolder.Options{
 		Root:        o.Root,
 		ConfigDir:   o.ConfigDir,

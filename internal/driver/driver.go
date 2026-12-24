@@ -1382,6 +1382,24 @@ type CredentialLoginReader interface {
 	CurrentLogin(provider string) (fleet.CredentialLogin, error)
 }
 
+// AccountManager is another OPTIONAL capability: a driver that can hold more
+// than one account of a runtime says which it holds and keeps the default one
+// (muster #792). A driver without it has one sign-in, which the service lists
+// from the driver's CredentialReporter rows.
+//
+// Neither method may log an account's address. Errors are *fleet.Error:
+// not_found (no such account), unsupported (nowhere to keep a default, or a
+// driver that cannot say).
+type AccountManager interface {
+	// Accounts lists the accounts held, the machine's own sign-in first. An error
+	// means the list could not be read, never that there are none.
+	Accounts(ctx context.Context) ([]fleet.RuntimeAccount, error)
+	// SetDefaultAccount records the default account for new sessions and touches
+	// no running session. It returns the account's opaque credential digest, for
+	// the audit line.
+	SetDefaultAccount(ctx context.Context, id string) (digest string, err error)
+}
+
 // CapabilityRefresher is a driver that can re-probe its peer on demand —
 // what GET /v1/machines?verify=1 asks for, instead of the cached cycle.
 type CapabilityRefresher interface {
