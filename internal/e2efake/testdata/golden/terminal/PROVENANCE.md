@@ -10,6 +10,8 @@ come from, so a shape nobody measured is not read as one.
 | `user` row `{origin:{kind:human}, promptSource:typed, message:{role, content}}`, without the submit's trailing space | the rows hand-written after real rows in the driver's tests |
 | `assistant` row with `text` and `tool_use` blocks; `user` row with a `tool_result` block | the same |
 | refused turn: `assistant` row with `isApiErrorMessage`, `error`, model `<synthetic>` | the driver's reader, `classifyRefusal`; the category value and the words are `synthetic` |
+| usage-limit refusal: the notice row and its `/usage-credits` continuation; `assistant` row with `error` `rate_limit`, model `<synthetic>`, the notice as its text | the driver's screen tests and `resettime.go`; the reset time and its zone are `synthetic` |
+| composer of several lines: the mark on the first row, further rows indented, long lines broken at a space | `synthetic`: the layout the driver reads back; not captured from the runtime |
 | cut turn: `user` row `[Request interrupted by user]` | the driver's markup list, `recordclassify.go` |
 | question: `AskUserQuestion` call, then its result | `synthetic`: the tool's name and input keys as the runtime writes a question; the result's words are made up |
 | idle screen, composer between two rules, footer row, status lines `…` and `for` | the screen corpus and the classifier |
