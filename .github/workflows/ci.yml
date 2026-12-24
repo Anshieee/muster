@@ -252,10 +252,6 @@ jobs:
       # reached trunk gofmt-dirty while build/vet/test all passed.
       - name: gate (scripts/gate.sh)
         run: ./scripts/gate.sh
-      - name: TEMPORARY contract at -count=10, reverted right after
-        run: |
-          set -o pipefail
-          go test -race ./internal/e2efake -count=10 -timeout 45m 2>&1 | grep -v ' audit: '
 
   # The platform layer on Windows (#303, #306). The Linux job above already
   # cross-compiles and cross-vets for Windows on every push; this one RUNS the
