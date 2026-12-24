@@ -1540,6 +1540,76 @@ func TestLimitNoticeFollowedByAgentOutputIsHistory(t *testing.T) {
 	}
 }
 
+// muster#826: output from BEFORE the refusal does not make the notice history.
+// The layouts are those the runtime paints: the refusal under its result
+// gutter, then the row saying it will carry on by itself, then the composer.
+func TestLimitNoticeUnderEarlierOutputIsLive(t *testing.T) {
+	const rule = "────────────────────"
+	const foot = "\n\n∷ Usage limit reached · set to continue automatically at 2:09am\n" +
+		rule + "\n❯ \n" + rule + "\n"
+	const notice = "  ⎿  You've hit your 5-hour limit · resets 2:09am (Asia/Tokyo)"
+	for _, tc := range []struct{ name, above, notice, hint string }{
+		{"an earlier answer that talks of limits, then the next prompt",
+			"⏺ The parser is fixed. I added a check so a job waits when the\n" +
+				"  usage limit is reached, and resumes afterwards.\n\n" +
+				"✻ Worked for 4s\n\n❯ carry on\n", notice, "2:09am (asia/tokyo)"},
+		{"a tool call of the same turn",
+			"⏺ Bash(echo ok)\n  ⎿  ok\n\n", notice, "2:09am (asia/tokyo)"},
+		{"the continuation line and a finished status",
+			"⏺ Done.\n\n❯ carry on\n",
+			notice + "\n     /upgrade to increase your usage limit.\n✻ Brewed for 2m 0s", "2:09am (asia/tokyo)"},
+		{"a typographic apostrophe",
+			"⏺ Done.\n\n", "  ⎿  You’ve reached your weekly limit · resets Aug 10", "aug 10"},
+		// A row above the refusal is not part of it and lends it no reset time.
+		{"reset words only in the earlier output",
+			"⏺ The usage limit note says to try again tomorrow.\n  It reached the limit.\n\n",
+			"  ⎿  You've hit your weekly limit", ""},
+	} {
+		st := classifyAged(tc.above+tc.notice+foot, true, false)
+		if st.Status != fleet.StatusQuotaBlocked {
+			t.Errorf("%s: status = %s (%s), want quota_blocked", tc.name, st.Status, st.Evidence)
+			continue
+		}
+		if st.Quota == nil || st.Quota.ResetHint != tc.hint {
+			t.Errorf("%s: quota = %+v, want reset hint %q", tc.name, st.Quota, tc.hint)
+		}
+	}
+}
+
+// The other side of muster#826: past a bullet, the words "usage limit" are the
+// agent's or a tool's unless the runtime's own refusal row is there. This
+// service is itself about usage limits, so agents working on it print them.
+func TestAgentOutputAboutLimitsIsNotABlock(t *testing.T) {
+	const rule = "────────────────────"
+	const composer = "\n" + rule + "\n❯ \n" + rule + "\n"
+	for name, screen := range map[string]string{
+		"wrapped prose": "⏺ I added a check so a job waits when the\n" +
+			"  usage limit is reached, and resumes afterwards.\n✻ Worked for 4s",
+		"prose quoting the notice": "⏺ The pane then says:\n  You've hit your weekly limit · resets 3pm\n✻ Worked for 4s",
+		"tool output":              "⏺ Bash(grep -c limit log)\n  ⎿  the usage limit was reached twice",
+		"tool output quoting the notice, turn still running": "⏺ Bash(cat notice.txt)\n" +
+			"  ⎿  You've hit your weekly limit · resets 3pm\n\n✻ Brewing… (3s · ↓ 1.2k tokens)",
+	} {
+		st := classifyAged(screen+composer, true, false)
+		if st.Status == fleet.StatusQuotaBlocked || st.Quota != nil {
+			t.Errorf("%s: status = %s, quota %+v; nothing refused this session", name, st.Status, st.Quota)
+		}
+	}
+}
+
+// A redacted capture must replay as the screen it came from: the redactor keeps
+// the gutter on the runtime's refusal and adds it to nothing else.
+func TestRedactionKeepsTheRefusalRow(t *testing.T) {
+	const notice = "  ⎿  You've hit your 5-hour limit · resets 2:09am (Asia/Tokyo)"
+	const want = "  ⎿  You've hit your weekly limit · resets <redacted>"
+	if got := redactLine(notice); got != want || redactLine(got) != want {
+		t.Errorf("redacted notice = %q, then %q; want %q", got, redactLine(got), want)
+	}
+	if got := redactLine("  ⎿  the usage limit was reached twice"); strings.Contains(got, toolResultMarker) {
+		t.Errorf("tool output redacted to %q, which replays as a refusal", got)
+	}
+}
+
 // --- what a client is handed to RENDER -------------------------------------
 
 // The published question must be text, not terminal bytes.
