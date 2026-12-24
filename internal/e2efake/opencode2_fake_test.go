@@ -87,13 +87,6 @@ func (oc2x) routes(e *ocEngine) (*http.ServeMux, []string) {
 	})
 	handle("GET /api/credential", func(w http.ResponseWriter, _ *http.Request) { data(w, []any{}) })
 
-	handle("GET /api/session", func(w http.ResponseWriter, _ *http.Request) {
-		out := []any{}
-		for _, s := range e.Sessions() {
-			out = append(out, oc2xSession(s, e.Messages(s.ID)))
-		}
-		reply(w, map[string]any{"data": out, "cursor": map[string]any{}})
-	})
 	handle("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
 		extra := map[string]json.RawMessage{}
 		if err := json.NewDecoder(r.Body).Decode(&extra); err != nil {
@@ -475,7 +468,6 @@ var (
 		"GET /api/agent",
 		"GET /api/credential",
 		"GET /api/info",
-		"GET /api/session",
 		"PATCH /api/session/{id}",
 	}
 	// oc2xNotServed are the recorded requests the driver never makes, so the

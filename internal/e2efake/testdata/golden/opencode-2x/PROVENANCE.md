@@ -19,7 +19,7 @@ those recordings against the fake and compares fields and types, not values.
 | `--version`; `serve --port --hostname`; basic auth as `opencode` | the driver's own calls, measured on 2.6.6 (`docs/adr/575`) |
 | `GET /api/info` `{version, pid}` | `synthetic`: not recorded; field names from `docs/adr/575` |
 | `GET /api/agent` and its rules, read from the session's own `opencode.json` | `synthetic`: not recorded; written from what the driver reads |
-| `GET /api/credential` (an empty list), `GET /api/session` (the list) | `synthetic`: not recorded; written from what the driver reads |
+| `GET /api/credential` (an empty list) | `synthetic`: not recorded; written from what the driver reads |
 | `PATCH /api/session/{id}` with its 204 | `synthetic`: not recorded; the status is measured, `docs/adr/575` |
 | `DELETE /api/session/{id}` (204) and of an instruction entry (404) | `synthetic`: not recorded; written from what the driver reads and its comments |
 | the value of every `location` and `cursor` | `synthetic`: the recordings do not keep them |
