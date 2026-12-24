@@ -84,6 +84,7 @@ func (d *Driver) turnStarted(id string) {
 	now := d.now()
 	d.refreshSeen(id, func(k *knownSession) {
 		k.interrupted = nil
+		k.since.turnRan() // muster #733
 		t := &k.turn
 		t.open, t.openAt, t.seenWorking, t.triedAt = true, now, false, time.Time{}
 		t.gen++
@@ -141,6 +142,9 @@ func (d *Driver) noteTurn(id string, gen uint64, r turnRead, ended bool) {
 		}
 		t.lastGen = gen
 		t.open, t.seenWorking = false, false
+		// muster #733: a turn that finished after the idle stretch was thought to
+		// begin was not seen running.
+		k.since.turnEnded(r.completed, now)
 	})
 }
 
