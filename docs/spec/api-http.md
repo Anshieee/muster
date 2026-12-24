@@ -2814,6 +2814,11 @@ the receiving session as follows:
   other than round ones (muster #638); a name that normalises to nothing adds no
   line at all. A message that records a request reads `[from #<number>: …]`
   (§3.4). A lane and the `opencode` runtime carry the same first line.
+- **The name on that line is at most 64 code points (muster #760).** A longer
+  `agent · session · machine` is not cut from the end. `agent` is cut first,
+  then `session`, each to no less than 16 code points, and `machine` only when
+  those two are not enough. A cut part ends in `…`; a label that fits is not
+  changed.
 - **A proven turn may name its person (muster #604).** When the input is a
   valid `Fleet-Human-Proof` (§3.3), it is delivered with no `[from: …]` line; on
   a machine whose host has said more than one person holds sessions there
@@ -2837,6 +2842,10 @@ be read otherwise:
   authority**: it must not change what the receiver is allowed to do, and no
   grant, policy or routing decision in this service reads it. Making it
   verifiable would need a credential only a human holds — out of scope here.
+
+**`from.agent` is at most 256 bytes and `from.session` at most 512 (muster
+#760).** A longer one is `invalid` (400) on `…/input` and on a reply (§3.4),
+checked before anything is stored: nothing is delivered, held or recorded.
 
 **`machine` is stamped by the service; a caller-supplied value is ignored.**
 It is the machine where the request entered the fleet. On a relayed hop the

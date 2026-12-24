@@ -44,13 +44,9 @@ func SenderName(raw string) string {
 	if name == "" {
 		return ""
 	}
-	if r := []rune(name); len(r) > nameCap {
-		// Normalising alone would cut to nameCap and add an ellipsis, giving
-		// nameCap+1. Cut one shorter so the ellipsis lands inside the cap; a
-		// name ending in the ellipsis has no trailing space for the
-		// trim to remove, so it stays put.
-		name = strings.TrimRightFunc(string(r[:nameCap-1]), isNameSpace) + nameEllipsis
-	}
+	// Normalising alone would cut to nameCap and add an ellipsis, giving
+	// nameCap+1. Cut here so the ellipsis lands inside the cap.
+	name = cutName(name, nameCap)
 	for _, r := range name {
 		if !assigned(r) {
 			return ""
@@ -76,13 +72,28 @@ func SenderName(raw string) string {
 //
 // A name that is already a fixed point of this function is returned unchanged.
 func LabelName(raw string) string {
-	filtered := strings.Map(func(r rune) rune {
+	return SenderName(dropBrackets(raw))
+}
+
+// dropBrackets is the step LabelName puts in front of SenderName.
+func dropBrackets(raw string) string {
+	return strings.Map(func(r rune) rune {
 		if !isRoundBracket(r) && unicode.In(r, unicode.Ps, unicode.Pe) {
 			return -1
 		}
 		return r
 	}, raw)
-	return SenderName(filtered)
+}
+
+// cutName returns name in at most limit code points, the last being the
+// ellipsis when anything was cut. A name ending in the ellipsis has no trailing
+// space for a later trim to remove, so it stays put.
+func cutName(name string, limit int) string {
+	r := []rune(name)
+	if len(r) <= limit {
+		return name
+	}
+	return strings.TrimRightFunc(string(r[:limit-1]), isNameSpace) + nameEllipsis
 }
 
 // PersonName returns raw as one short printable line for the terminal path's
@@ -100,11 +111,20 @@ func isRoundBracket(r rune) bool {
 	return false
 }
 
-// normaliseName applies the steps SenderName documents: drop quote and
-// angle-bracket characters, drop invisible runes, trim, and truncate past
-// nameCap with an ellipsis. It is idempotent, which is what makes the result of
-// SenderName a fixed point.
+// normaliseName applies the steps SenderName documents: cleanName, then
+// truncate past nameCap with an ellipsis. It is idempotent, which is what makes
+// the result of SenderName a fixed point.
 func normaliseName(raw string) string {
+	s := cleanName(raw)
+	if r := []rune(s); len(r) > nameCap {
+		s = string(r[:nameCap]) + nameEllipsis
+	}
+	return s
+}
+
+// cleanName is normaliseName without the cut: drop quote and angle-bracket
+// characters, drop invisible runes, and trim.
+func cleanName(raw string) string {
 	s := strings.Map(func(r rune) rune {
 		switch {
 		case r == '"' || r == '<' || r == '>':
@@ -114,11 +134,7 @@ func normaliseName(raw string) string {
 		}
 		return r
 	}, raw)
-	s = strings.TrimFunc(s, isNameSpace)
-	if r := []rune(s); len(r) > nameCap {
-		s = string(r[:nameCap]) + nameEllipsis
-	}
-	return s
+	return strings.TrimFunc(s, isNameSpace)
 }
 
 // isInvisible matches the strip class: Cf, Cc, Cs, Zl, Zp.
