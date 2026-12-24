@@ -168,8 +168,12 @@ func readAccountBody(svc *Service, w http.ResponseWriter, r *http.Request) (stri
 	if err == nil && len(raw) <= maxCredentialBody {
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.DisallowUnknownFields()
-		if dec.Decode(&body) == nil && body.ID != nil && *body.ID != "" && !dec.More() {
-			return *body.ID, true
+		if dec.Decode(&body) == nil && body.ID != nil && *body.ID != "" {
+			// Nothing but space may follow the object. More() says no to a
+			// stray "]" or "}", so ask for the next token instead.
+			if _, err := dec.Token(); err == io.EOF {
+				return *body.ID, true
+			}
 		}
 	}
 	writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Machine: svc.Self(),

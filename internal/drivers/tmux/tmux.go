@@ -7974,9 +7974,9 @@ type quotaAccount struct {
 	// runtime record that the login changed (#623). A block dated before it
 	// reports LoginChanged. Memory only: the line stays in the record.
 	loginChanged time.Time
-	// generation is the credential store's modification time when a refused
-	// block began (muster #614), zero when the store could not be read then or is
-	// not configured. A refused block needs a changed store AND a served turn to
+	// generation is refusalGeneration's answer when a refused block began
+	// (muster #614, #792), zero when the files could not be read then or none
+	// are configured. A refused block needs a changed store AND a served turn to
 	// end by that route, so this is what "changed" is measured against.
 	generation time.Time
 	// onScreen is the sessions seen on the sign-in-required screen at the last
@@ -8124,8 +8124,9 @@ func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint 
 //
 //   - a session that stood on the screen is now working: its retry left the
 //     screen into a turn; or
-//   - the credential store's generation changed since the block began AND a
-//     session on the credential was served.
+//   - the generation of the files the credential signs in from
+//     (refusalGeneration) changed since the block began AND a session on the
+//     credential was served.
 //
 // Neither "a session is working" nor "a clean turn" ends it alone, as they end
 // a usage limit: a session that was mid-turn when the credential was revoked is
@@ -8159,8 +8160,8 @@ func (d *Driver) noteRefusal(credential string, refused, working []string, serve
 				retried = true
 			}
 		}
-		gen := d.credentialGeneration()
-		changed := gen != nil && !a.generation.IsZero() && !gen.Equal(a.generation)
+		gen := d.refusalGeneration(credential)
+		changed := gen != nil && !a.generation.IsZero() && !gen.Equal(a.generation) && !gen.Equal(signedOut)
 		if retried || (changed && served) {
 			a.block = nil
 			a.sinceObserved = false
@@ -8193,7 +8194,7 @@ func (d *Driver) noteRefusal(credential string, refused, working []string, serve
 	a.sinceObserved = false
 	a.raisedBy = quotaRaiser{}
 	a.generation = time.Time{}
-	if g := d.credentialGeneration(); g != nil {
+	if g := d.refusalGeneration(credential); g != nil {
 		a.generation = *g
 	}
 	d.saveQuotaLocked()

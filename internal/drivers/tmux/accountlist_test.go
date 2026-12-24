@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // muster #792: the account list and the default. The multiplexer is a fake; the
@@ -253,4 +255,154 @@ func TestAccountsIsNotAnEmptyListWhenTheSessionsCannotBeListed(t *testing.T) {
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnreachable || list != nil {
 		t.Fatalf("Accounts = %v, %v; want unreachable", list, err)
 	}
+}
+
+// refusedFolder is the account folder "other" with one session standing on the
+// sign-in-required screen and one beside it.
+type refusedFolder struct {
+	e                 *sandboxEnv
+	inFile            bool
+	machine, own, far string // the machine's state file, the folder's sign-in, the folder's state file
+}
+
+var folderSignInLayouts = map[string]bool{"sign-in file": true, "state file": false}
+
+var folderSignedInAt = time.Unix(1785000000, 0)
+
+func newRefusedFolder(t *testing.T, inFile bool) *refusedFolder {
+	t.Helper()
+	e, _, other := accountListEnv(t)
+	e.d.signInInFile = inFile
+	r := &refusedFolder{e: e, inFile: inFile, machine: filepath.Join(e.home, ".claude.json"),
+		far: filepath.Join(other, ".claude.json")}
+	r.own = r.far
+	if inFile {
+		r.own = filepath.Join(other, ".credentials.json")
+		r.signInAgain(t, 0)
+	}
+	r.touch(t, r.own, 0)
+	r.touch(t, r.machine, 0)
+
+	env := map[string]string{configDirVar: other}
+	startOn(t, e, "on-screen", env)
+	startOn(t, e, "beside", env)
+	e.f.setCapture("%on-screen", fixtureSignInRequired)
+	if got := r.read(t, idleFixtureFor("beside")); got != fleet.AccountSignInRequired {
+		t.Fatalf("refused account reads %s", got)
+	}
+	return r
+}
+
+func (r *refusedFolder) touch(t *testing.T, path string, after time.Duration) {
+	t.Helper()
+	at := folderSignedInAt.Add(after)
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// signInAgain writes the folder's sign-in file, dated after.
+func (r *refusedFolder) signInAgain(t *testing.T, after time.Duration) {
+	t.Helper()
+	if r.inFile {
+		if err := os.WriteFile(r.own, []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.touch(t, r.own, after)
+}
+
+// read lists the sessions with beside showing that screen, then gives the
+// folder's state in the account list.
+func (r *refusedFolder) read(t *testing.T, beside string) fleet.AccountState {
+	t.Helper()
+	r.e.f.setCapture("%beside", beside)
+	if _, err := r.e.d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+		t.Fatal(err)
+	}
+	return listAccounts(t, r.e)["other"].State
+}
+
+// A refused account folder stays refused when files that are not its sign-in
+// change while a session on it is mid-turn.
+func TestARefusedAccountFolderStaysRefusedWhenOtherFilesChange(t *testing.T) {
+	for name, inFile := range folderSignInLayouts {
+		t.Run(name, func(t *testing.T) {
+			r := newRefusedFolder(t, inFile)
+			r.touch(t, r.machine, time.Hour)
+			if inFile {
+				r.touch(t, r.far, time.Hour)
+			}
+			if got := r.read(t, workingFixture); got != fleet.AccountSignInRequired {
+				t.Fatalf("still refused, but reads %s", got)
+			}
+			if !inFile {
+				return
+			}
+			// Signing out is not signing in again.
+			if err := os.Remove(r.own); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.read(t, workingFixture); got != fleet.AccountSignInRequired {
+				t.Fatalf("signed out, but reads %s", got)
+			}
+		})
+	}
+}
+
+// A new sign-in in the folder, and only there, ends the refusal once a session
+// on it is served.
+func TestARefusedAccountFolderClearsOnItsOwnSignIn(t *testing.T) {
+	for name, inFile := range folderSignInLayouts {
+		t.Run(name, func(t *testing.T) {
+			r := newRefusedFolder(t, inFile)
+			r.signInAgain(t, 2*time.Hour)
+			if got := r.read(t, idleFixtureFor("beside")); got != fleet.AccountSignInRequired {
+				t.Fatalf("a new sign-in with nothing served yet reads %s", got)
+			}
+			if got := r.read(t, workingFixture); got != fleet.AccountOK {
+				t.Fatalf("signed in again and served, but reads %s", got)
+			}
+		})
+	}
+}
+
+// A folder refused while it held no sign-in file clears when one appears.
+func TestAFolderRefusedWhileSignedOutClearsOnSigningIn(t *testing.T) {
+	e, _, other := accountListEnv(t)
+	e.d.signInInFile = true
+	r := &refusedFolder{e: e, inFile: true, own: filepath.Join(other, ".credentials.json")}
+	env := map[string]string{configDirVar: other}
+	startOn(t, e, "on-screen", env)
+	startOn(t, e, "beside", env)
+	e.f.setCapture("%on-screen", fixtureSignInRequired)
+	r.read(t, idleFixtureFor("beside"))
+	r.signInAgain(t, time.Hour)
+	if got := r.read(t, workingFixture); got != fleet.AccountOK {
+		t.Fatalf("signed in and served, but reads %s", got)
+	}
+}
+
+// With no account named, the machine's own sign-in is not known to be signed out.
+func TestTheMachinesOwnSignInWithNoAccountNamedIsUnknown(t *testing.T) {
+	e, _, _ := accountListEnv(t)
+	state := filepath.Join(e.home, ".claude.json")
+	want := func(what string, s fleet.AccountState) {
+		t.Helper()
+		if a := listAccounts(t, e)[primaryAccountID]; a.State != s || a.Account != nil || a.Reason == "" {
+			t.Errorf("%s = %+v, want %s with a reason and no address", what, a, s)
+		}
+	}
+	if err := os.WriteFile(state, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want("no identity", fleet.AccountUnknown)
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	want("no state file", fleet.AccountUnknown)
+	e.d.mu.Lock()
+	e.d.accountLocked(credentialDefault).block = &fleet.QuotaBlock{Since: e.now, Cause: fleet.QuotaCauseCredentialRefused}
+	e.d.mu.Unlock()
+	want("refused", fleet.AccountSignInRequired)
 }

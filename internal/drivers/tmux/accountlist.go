@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/accountfolder"
@@ -177,6 +178,12 @@ func (d *Driver) describeAccount(a heldAccount) fleet.RuntimeAccount {
 		stateFile, follow, configDir = accountfolder.StateFileIn(a.folder), false, a.folder
 	}
 	account, state, reason := d.storedSignIn(stateFile, follow, configDir)
+	// The machine's own sign-in with no account named is not known to be signed
+	// out: a session may be signed in by a token in its environment, and the
+	// credentials view reads usable.
+	if a.folder == "" && state == fleet.AccountSignInRequired && account.Email == "" {
+		state, reason = fleet.AccountUnknown, "no account is named here; a session may be signed in another way"
+	}
 	out := fleet.RuntimeAccount{ID: a.id, Provider: statusLineProvider,
 		Account: credentialAccount(account), State: state, Reason: reason}
 	if state == fleet.AccountSignInRequired {
@@ -228,6 +235,46 @@ func (d *Driver) storedSignIn(stateFile string, follow bool, configDir string) (
 		}
 	}
 	return account, fleet.AccountOK, ""
+}
+
+// signedOut is the generation of an account folder whose sign-in file is not
+// there. It is a time, so that signing in is a change from it, and it is never
+// itself a change: an account just signed out has not signed in again.
+var signedOut = time.Unix(0, 0)
+
+// refusalGeneration is what a refused block on credential measures a new sign-in
+// against: the modification time of the files that credential signs in from. For
+// an account folder that is its sign-in file where the runtime keeps one, else
+// its state file; for any other credential, the machine's own store
+// (credentialGeneration). nil when it cannot be told.
+func (d *Driver) refusalGeneration(credential string) *fleet.Timestamp {
+	if credential == credentialDefault {
+		return d.credentialGeneration()
+	}
+	held, err := d.heldAccounts()
+	if err != nil {
+		return nil
+	}
+	for _, a := range held {
+		if a.folder == "" || a.digest != credential {
+			continue
+		}
+		file := accountfolder.StateFileIn(a.folder)
+		if d.signInInFile {
+			file = accountfolder.SignInFileIn(a.folder)
+		}
+		info, err := os.Lstat(file)
+		switch {
+		case d.signInInFile && errors.Is(err, fs.ErrNotExist):
+			t := signedOut
+			return &t
+		case err != nil:
+			return nil
+		}
+		t := info.ModTime()
+		return &t
+	}
+	return d.credentialGeneration()
 }
 
 var _ driver.AccountManager = (*Driver)(nil)

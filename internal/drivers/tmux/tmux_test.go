@@ -594,7 +594,12 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			}
 			fields := []string{
 				s.name, s.paneID, s.cwd, itoa(s.pid), itoa64(s.created), dead,
-				itoa(s.deadStatus), s.title, managed, s.launchRC, s.credential, s.account,
+				itoa(s.deadStatus), s.title, managed, s.launchRC, s.credential,
+			}
+			// The account comes only when the listing asked for it (#792), so a
+			// format that stops asking is seen.
+			if strings.Contains(strings.Join(args, " "), "#{"+accountOption+"}") {
+				fields = append(fields, s.account)
 			}
 			// The fingerprint comes only when the listing asked for it, as the
 			// real multiplexer answers a format it was given (#449).

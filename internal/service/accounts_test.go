@@ -113,10 +113,17 @@ func TestAccounts_ListIsAReadAndTheDefaultNeedsTheCredentialsGrant(t *testing.T)
 	if code, _ := credDo(t, srv, "tok-cred", "PUT", "/v1/runtimes/rt/accounts/default", `{"id":"zz"}`); code != http.StatusNotFound {
 		t.Errorf("unknown account: %d", code)
 	}
-	for _, bad := range []string{``, `{}`, `{"id":""}`, `{"id":"a1","machine":"peer"}`, `{"id":"a1"} {}`} {
+	for _, bad := range []string{``, `{}`, `{"id":""}`, `{"id":"a1","machine":"peer"}`, `{"id":"a1"} {}`, `{"id":"a1"}]`, `{"id":"a1"}}`, `{"id":"a1"},`} {
 		if code, body := credDo(t, srv, "tok-cred", "PUT", "/v1/runtimes/rt/accounts/default", bad); code != http.StatusBadRequest {
 			t.Errorf("body %q: %d %s", bad, code, body)
 		}
+	}
+
+	if ad.def != "a2" {
+		t.Errorf("a refused body moved the default to %q", ad.def)
+	}
+	if code, body := credDo(t, srv, "tok-cred", "PUT", "/v1/runtimes/rt/accounts/default", "{\"id\":\"a2\"} \n"); code != http.StatusOK {
+		t.Errorf("trailing space: %d %s", code, body)
 	}
 
 	out := logged()

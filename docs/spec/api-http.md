@@ -1233,17 +1233,24 @@ AccountDefault {
 - **`state`.** `limited` is the credential's usage-limit block (`QuotaBlock`, §3.6 of the
   abstraction); a `resetsAt` in the past means the service has not yet seen the account serve
   again. `sign-in-required` is a sign-in the service finds missing, or one the provider was seen
-  to refuse. `unknown` is a sign-in the service could not read: it is not `ok` and not signed
-  out. A client treats a state it does not know as not usable. The list is read from what the
+  to refuse. `unknown` is a sign-in the service could not read or cannot judge: it is not `ok`
+  and not signed out. A client treats a state it does not know as not usable. The list is read from what the
   service already holds: it runs no program of the runtime and asks no provider, so a sign-in
   revoked elsewhere reads `ok` until a session is refused on it.
+- **A refused account stays `sign-in-required` after a new sign-in until a session on it is
+  served**: seen working, or answered in its record. The session that was refused leaving its
+  screen into a turn ends it too. For an account folder, a new sign-in is read from that folder:
+  from its sign-in file on Linux, and elsewhere from its state file, which the runtime also
+  writes for other reasons.
 - **`sessions`** counts the live sessions this service started on the account. A session handed
   a token and nothing else is bound to the token and counts on none. A session this service did
   not start is never guessed at. **Absent is not zero.** When the sessions cannot be listed the
   whole request fails (`unreachable`); it never answers with counts of zero.
-- **Exactly one account is the default** where the runtime keeps a list: the machine's own
-  sign-in until another is named, and again when the named one is no longer held. Naming the
-  default writes one record and touches no running session. **A create does not read it yet**:
+- **At most one account is the default.** A client does not assume that one is, or that the
+  machine's own sign-in (`_primary`) is listed: removing accounts (muster #796) may leave a
+  machine with neither. The terminal runtime today marks the machine's own sign-in until another
+  is named, and again when the named one is no longer held. Naming the default writes one record
+  and touches no running session. **A create does not read it yet**:
   starting a session on a named or default account, and keeping it there, is muster #795. Until
   then a create starts where it did before.
 - **A runtime with one sign-in** lists it, built from its `credentials` rows: the subscription
@@ -1251,9 +1258,14 @@ AccountDefault {
   Naming its default answers `501 unsupported`. A runtime that reports no `credentials` at all
   answers `501 unsupported` to the list too: saying nothing is not "none held".
 - **The terminal runtime** lists the machine's own sign-in first, then one account per account
-  folder. A folder nobody has signed in to is listed `sign-in-required`, without an address.
+  folder. A folder nobody has signed in to is listed `sign-in-required`, without an address. The
+  machine's own sign-in with no account named reads `unknown`, not signed out: a session may be
+  signed in by a token in its environment.
 - **Local only**, like the credentials routes. A request whose `machine` query names another
   machine is refused `501 unsupported`, and nothing is relayed to a peer.
+- **The `PUT` refuses** a body that is not one JSON object `{"id": "<id>"}` with a non-empty
+  id, no other field and nothing after it, or that is over 8 KiB, with `400 invalid`; an id this
+  machine holds no account under is `404 not_found`. Neither changes the default.
 - **The audit line** of the `PUT`:
   `audit: actor=… verb=credentials route=… target=<machine>/<runtime> account=<digest> action=default-account outcome=…`.
   `account` is the account's opaque credential digest (`-` when none was reached), never its

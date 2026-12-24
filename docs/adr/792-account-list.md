@@ -35,5 +35,17 @@ not inside it.
 ## Limits
 
 - A sign-in revoked elsewhere reads `ok` until a session is refused on it.
+- A refused account reads `sign-in-required` after a new sign-in until a session on it is served.
+- Outside Linux a new sign-in of an account folder is read from its state file, which the runtime
+  also writes for other reasons: a session mid-turn can end the block of an account still refused.
+  The machine's own sign-in is measured on its state file on every platform, as before.
+- The machine's own sign-in with no account named reads `unknown`. With an account named and, on
+  Linux, no sign-in file, it reads `sign-in-required` even if a token in the environment signs a
+  session in.
+- Two folders made by hand and signed in to one address are two accounts.
+- The id and digest name a folder, not a person: after a sign-in as somebody else they mean that
+  person.
+- The session count is no protection against a session that is not sandboxed: it can change its
+  own session option.
 - On macOS a sign-in may be in the Keychain, so a missing sign-in file is not read as signed out.
 - A session this service did not start is counted nowhere.
