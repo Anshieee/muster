@@ -555,7 +555,7 @@ var labelTestStart = time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
 func TestLabels_AGetWithAWrongStartedAtDoesNotForget(t *testing.T) {
 	ls := newLabelStore()
 	started := labelTestStart
-	ls.setIfAbsent("tmux", "s1", &started, map[string]string{"issue": "547"})
+	ls.setIfAbsent("tmux", "s1", &started, map[string]string{"issue": "547"}, time.Time{})
 
 	wrong := started.Add(time.Minute)
 	if got := ls.get("tmux", "s1", &wrong); len(got) != 0 {
@@ -572,7 +572,7 @@ func TestLabels_AGetWithAWrongStartedAtDoesNotForget(t *testing.T) {
 func TestLabels_RetainDropsARecycledIdAndBackfillsAStart(t *testing.T) {
 	ls := newLabelStore()
 	started := labelTestStart
-	ls.setIfAbsent("tmux", "s1", nil, map[string]string{"issue": "547"}) // no start known yet
+	ls.setIfAbsent("tmux", "s1", nil, map[string]string{"issue": "547"}, time.Time{}) // no start known yet
 
 	live := []fleet.Session{{SessionRef: fleet.SessionRef{ID: "s1"}, StartedAt: &started}}
 	ls.retain("tmux", live, time.Now().Add(time.Second))
@@ -595,7 +595,7 @@ func TestLabels_RetainDropsARecycledIdAndBackfillsAStart(t *testing.T) {
 func TestLabels_AnAmbiguousOrphanIsKeptNotGuessed(t *testing.T) {
 	ls := newLabelStore()
 	started := labelTestStart
-	ls.setIfAbsent("tmux", "old", &started, map[string]string{"issue": "547"})
+	ls.setIfAbsent("tmux", "old", &started, map[string]string{"issue": "547"}, time.Time{})
 
 	live := []fleet.Session{
 		{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &started},

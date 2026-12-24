@@ -31,6 +31,10 @@ import (
 //
 // # When records go away
 //
+// A record belongs to one run (muster #611): a close removes only a record that
+// was there before it, and a create drops one written before it began, so a new
+// session under an old id inherits nothing.
+//
 // On a successful close through this service, and on retain — which runs only
 // after an UNFILTERED listing a driver answered completely, and never while the
 // service is still reconciling at startup (muster #547: a listing taken in that
@@ -51,6 +55,9 @@ type labelRecord struct {
 	// against: a create that finished while that listing ran is not missing,
 	// it is merely later than the snapshot.
 	UpdatedAt time.Time `json:"updatedAt"`
+	// CreatedAt is the time read before the create that wrote this record
+	// (muster #611). Zero for a record a later write made.
+	CreatedAt time.Time `json:"createdAt,omitzero"`
 }
 
 type labelKey struct {
@@ -157,9 +164,19 @@ func (ls *labelStore) get(runtime fleet.RuntimeId, id string, startedAt *fleet.T
 // setIfAbsent stores a create's labels. "If absent" because a create retried
 // under the same idempotency key answers with the SAME session, and must not
 // overwrite labels written to it since.
-func (ls *labelStore) setIfAbsent(runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp, labels map[string]string) (map[string]string, bool) {
+//
+// createdAt is the time read before the driver was asked, zero for a repeat or a
+// caller that restores labels. A record under this id last written before then
+// is an earlier session's: it is dropped, whether or not this one has labels
+// (muster #611). The closed record of that session has its own copy.
+func (ls *labelStore) setIfAbsent(runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp, labels map[string]string, createdAt time.Time) (map[string]string, bool) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
+	k := labelKey{runtime, id}
+	if r, ok := ls.recs[k]; ok && !createdAt.IsZero() && r.UpdatedAt.Before(createdAt) {
+		delete(ls.recs, k)
+		ls.saveLocked()
+	}
 	if _, r := ls.findLocked(runtime, id, startedAt); r != nil {
 		return fleet.CopyLabels(r.Labels), false
 	}
@@ -168,7 +185,7 @@ func (ls *labelStore) setIfAbsent(runtime fleet.RuntimeId, id string, startedAt 
 	}
 	ls.recs[labelKey{runtime, id}] = &labelRecord{
 		Runtime: runtime, ID: id, StartedAt: startedAt, Labels: fleet.CopyLabels(labels),
-		UpdatedAt: time.Now(),
+		UpdatedAt: time.Now(), CreatedAt: createdAt,
 	}
 	ls.saveLocked()
 	return fleet.CopyLabels(labels), true
@@ -291,14 +308,25 @@ func (ls *labelStore) rekey(runtime fleet.RuntimeId, from, to string) {
 	ls.saveLocked()
 }
 
-// remove forgets a session closed through this service.
-func (ls *labelStore) remove(runtime fleet.RuntimeId, id string) {
+// remove forgets a session closed through this service. at is the time read
+// before the driver's close: a record of a session created or started after it
+// belongs to one that took the name, and is left (muster #611).
+func (ls *labelStore) remove(runtime fleet.RuntimeId, id string, at time.Time) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
-	if k, r := ls.findLocked(runtime, id, nil); r != nil {
-		delete(ls.recs, k)
-		ls.saveLocked()
+	k, r := ls.findLocked(runtime, id, nil)
+	if r == nil || r.CreatedAt.After(at) || (r.StartedAt != nil && r.StartedAt.After(at)) {
+		return
 	}
+	delete(ls.recs, k)
+	ls.saveLocked()
+}
+
+// restore puts a revived run's labels back (history.go), unless something has
+// been written for it since, and returns what the session now carries.
+func (ls *labelStore) restore(runtime fleet.RuntimeId, id string, startedAt *fleet.Timestamp, labels map[string]string) map[string]string {
+	stored, _ := ls.setIfAbsent(runtime, id, startedAt, labels, time.Time{})
+	return stored
 }
 
 // retain reconciles one runtime's records against a COMPLETE listing of its

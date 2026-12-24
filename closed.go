@@ -42,6 +42,14 @@ type ClosedSession struct {
 	// whose build predates the field simply omits it.
 	Agent AgentId `json:"agent,omitempty"`
 
+	// Model, Effort and ModelObserved are Session's own fields as they stood
+	// when the session ended (muster #611), so a resume can start a session
+	// with the model this one had. Absent for what was never known, and from a
+	// service that predates them.
+	Model         string `json:"model,omitempty"`
+	Effort        string `json:"effort,omitempty"`
+	ModelObserved string `json:"modelObserved,omitempty"`
+
 	// Labels are the caller-supplied facts the session carried at its last
 	// sighting (Session.Labels), copied so the record still answers "what was
 	// this session for" after it ended (muster #613). Same contract as the

@@ -190,7 +190,7 @@ func (d *rlDriver) Create(ctx context.Context, _ fleet.Request, key string, spec
 		Cwd:          spec.Cwd,
 		Agent:        spec.Agent,
 		StartedAt:    &started,
-		Conversation: &fleet.ConversationRef{Known: true, ID: conv},
+		Conversation: &fleet.ConversationRef{Known: true, ID: conv, Source: fleet.ConversationCaptured, Evidence: "rlDriver fixture"},
 	}
 	if spec.Resume != "" {
 		yes := true
@@ -917,7 +917,8 @@ func TestRelaunch_ARelaunchedSessionKeepsWhatItWasStartedWith(t *testing.T) {
 	}
 	before := r.d.sessions["work+"].s.Conversation.ID
 	r.d.reset()
-	r.d.sessions["work+"].s.Model = "m2" // a confirmed switch wins over the recipe
+	// A confirmed switch wins over the recipe (muster #611).
+	r.svc.history.switched(rlKind, "work+", r.d.sessions["work+"].s.StartedAt, switchModel, "m2", r.svc.history.now())
 
 	run := r.finish(r.start(`{}`).ID)
 	if row := rowOf(t, run, "work+"); row.State != fleet.RelaunchRowResumed || row.NewSession != "work+" {
@@ -939,6 +940,24 @@ func TestRelaunch_ARelaunchedSessionKeepsWhatItWasStartedWith(t *testing.T) {
 	}
 }
 
+// muster #611: a confirmed switch is on the service's record, so it survives a
+// restart between the switch and the relaunch.
+func TestRelaunch_KeepsASwitchOverARestart(t *testing.T) {
+	r := newRlRig(t, tokenCfg())
+	r.create("work", `"model":"m1","effort":"high"`)
+	r.d.reset()
+	r.svc.history.switched(rlKind, "work", r.d.sessions["work"].s.StartedAt, switchModel, "m2", r.svc.history.now())
+
+	r = bootRlRig(t, r.dir, r.d.clone(), r.clock, r.cwd, tokenCfg())
+	run := r.finish(r.start(`{}`).ID)
+	if row := rowOf(t, run, "work"); row.State != fleet.RelaunchRowResumed {
+		t.Fatalf("row = %+v", row)
+	}
+	if spec := r.d.createdSpecs()[0].spec; spec.Model != "m2" || spec.Effort != "high" {
+		t.Fatalf("spec = %+v, want the switched model and the create's effort", spec)
+	}
+}
+
 func TestRelaunch_ANameThatDroppedItsMarkerIsAskedForAsItIs(t *testing.T) {
 	r := newRlRig(t, tokenCfg())
 	r.create("work", `"marker":"+"`)
@@ -953,7 +972,7 @@ func TestRelaunch_ANameThatDroppedItsMarkerIsAskedForAsItIs(t *testing.T) {
 	s.s.ID, s.s.Name = "plain", "plain"
 	r.d.sessions["plain"] = s
 	r.d.mu.Unlock()
-	r.svc.history.renamed(rlKind, "work+", "plain")
+	r.svc.history.renamed(rlKind, "work+", "plain", r.svc.history.now())
 
 	run := r.finish(r.start(`{}`).ID)
 	if row := rowOf(t, run, "plain"); row.State != fleet.RelaunchRowResumed || row.NewSession != "plain" {
@@ -1451,12 +1470,11 @@ func TestRelaunch_ARecycledIdKeepsNoLaunchFacts(t *testing.T) {
 	svc := New("testbox")
 	t1 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	t2 := t1.Add(time.Hour)
-	svc.history.created(rlKind, fleet.Session{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &t1},
-		&launchFacts{Mode: fleet.PermissionModeBypass, Recipe: &launchRecipe{Agent: "old"}})
+	svc.history.created(rlKind, fleet.Session{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &t1}, createdFacts{launch: &launchFacts{Mode: fleet.PermissionModeBypass, Recipe: &launchRecipe{Agent: "old"}}})
 	if ans := svc.recipeFor(rlKind, "a", &t1); ans.Verdict != recipeExact {
 		t.Fatalf("before = %+v", ans)
 	}
-	svc.history.relabel(rlKind, fleet.Session{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &t2, Labels: map[string]string{"x": "y"}})
+	svc.history.relabel(rlKind, fleet.Session{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &t2, Labels: map[string]string{"x": "y"}}, time.Now())
 	if ans := svc.recipeFor(rlKind, "a", &t2); ans.Verdict != recipeUnrecorded || ans.Reason != recipeReasonNoRecipe {
 		t.Fatalf("after = %+v, want unrecorded/no-recipe", ans)
 	}

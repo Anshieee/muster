@@ -163,6 +163,13 @@ type DeliveryReceipt struct {
 	Outcome Outcome `json:"outcome"`
 	Reason  string  `json:"reason,omitempty"`
 
+	// SwitchedRun is set by a driver on a model or effort switch it CONFIRMED:
+	// the start time of the session the switch was confirmed on (muster #611).
+	// The service records the new value against that run and no other. Nil when
+	// nothing was confirmed. Never serialised: a relayed switch is recorded by
+	// the machine that holds the session.
+	SwitchedRun *Timestamp `json:"-"`
+
 	// Delivery names the path that made this receipt (#184). Nil means the
 	// receipt names no path — an early refusal that never reached one, a
 	// respond, a driver with a single path, or a peer built before the field

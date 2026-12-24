@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -26,11 +27,6 @@ import (
 // What the runtime does with an unknown or ambiguous value is the runtime's
 // business; the advertised set is the operator's (WithModels, WithEfforts) or,
 // for models, the CLI's documented aliases.
-
-// switchedSettings is what a session was last confirmed switched to.
-type switchedSettings struct {
-	model, effort string
-}
 
 // WithEfforts sets the effort levels this machine's operator lets a client
 // switch a running session to. Empty (the default) advertises no effort switch.
@@ -74,13 +70,29 @@ func (d *Driver) switchSupport() *fleet.SwitchSupport {
 	return &out
 }
 
-// switchedFor reports the model and effort a switch of this driver last
-// confirmed for a session; empty means none did.
-func (d *Driver) switchedFor(id string) (model, effort string) {
-	d.switchMu.Lock()
-	defer d.switchMu.Unlock()
-	s := d.switched[id]
-	return s.model, s.effort
+// startObserved is the start time of the session the last read of id saw, and
+// whether one did. State records it, so a switch reads it right after.
+func (d *Driver) startObserved(id string) (fleet.Timestamp, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	o, ok := d.observed[id]
+	return o.created, ok && !o.created.IsZero()
+}
+
+// observedModel is the model the runtime's record names for a request made by
+// THIS session (muster #611), or "". The record belongs to the conversation, so
+// after a resume or a relaunch it still names the earlier session's model: only
+// an entry dated after the second the session started in counts. The start time
+// is a whole second, so an entry inside that second could be the earlier one's.
+func observedModel(s fleet.Session) string {
+	if s.StartedAt == nil || s.State.Usage == nil || s.State.Usage.Context == nil {
+		return ""
+	}
+	c := s.State.Usage.Context
+	if c.At.Before(s.StartedAt.Truncate(time.Second).Add(time.Second)) {
+		return ""
+	}
+	return c.Model
 }
 
 // SwitchModel implements driver.Switcher.
@@ -125,6 +137,8 @@ func (d *Driver) switchSetting(ctx context.Context, req fleet.Request, ref fleet
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
+	// muster #611: the run the command is about to be typed into.
+	started, known := d.startObserved(ref.ID)
 	// The command is typed into the session, which only an idle one with no
 	// prompt open can take.
 	if st.Prompt != nil {
@@ -161,18 +175,12 @@ func (d *Driver) switchSetting(ctx context.Context, req fleet.Request, ref fleet
 		return receipt, nil
 	}
 
-	d.switchMu.Lock()
-	if d.switched == nil {
-		d.switched = map[string]switchedSettings{}
+	// muster #611: the service records the value, against the run it was typed
+	// into. A session that was replaced under the same name while the command
+	// ran confirms nothing.
+	if now, ok := d.startObserved(ref.ID); known && ok && now.Equal(started) {
+		receipt.SwitchedRun = &started
 	}
-	cur := d.switched[ref.ID]
-	if kind == "model" {
-		cur.model = value
-	} else {
-		cur.effort = value
-	}
-	d.switched[ref.ID] = cur
-	d.switchMu.Unlock()
 	return receipt, nil
 }
 

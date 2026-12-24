@@ -567,27 +567,32 @@ type Session struct {
 	Runtime RuntimeId    `json:"runtime"`
 	Cwd     AbsolutePath `json:"cwd"`
 
-	// Agent and Model are the APPLIED values — what the runtime is actually
-	// using — reported only when the driver observed them, never an echo of
-	// what SessionSpec requested (muster #84). Empty means the driver
-	// does not know, the same real-answer rule StartedAt and Attach already
-	// follow below; it is not a claim that no pin was requested. What was
-	// REQUESTED, and whether it was honoured, is Pins — the two must not be
-	// collapsed: a caller that read a request back here would be reading a
-	// fabricated success, exactly the failure #84 measured.
-	//
-	// A driver that can read it reports Agent for every live session it
-	// lists, not only one it created (muster #301); the tmux driver reads it
-	// from the runtime's own command line. DriverCapabilities.ReportsAgent
-	// makes an absent Agent answerable.
+	// Agent is an APPLIED value: what the runtime is actually running, reported
+	// only when the driver observed it, never an echo of what SessionSpec
+	// requested (muster #84). Empty means the driver does not know. A driver
+	// that can read it reports Agent for every live session it lists, not only
+	// one it created (muster #301); DriverCapabilities.ReportsAgent makes an
+	// absent Agent answerable.
 	Agent AgentId `json:"agent,omitempty"`
-	Model string  `json:"model,omitempty"`
-	// Effort is the effort level a driver CONFIRMED after a switch through
-	// POST …/effort (muster #526): set only once the runtime's own record shows
-	// the command ran, never from a request. Empty means this driver does not
-	// know, which is not a claim that no effort is set; a service restart forgets
-	// it.
+
+	// Model and Effort are the last values SET THROUGH THIS SERVICE (muster
+	// #611): the create's, or a confirmed switch's. They are kept for the
+	// session's life and in its closed record. They are NOT proof that the
+	// runtime uses them: a change made inside the runtime's own interface does
+	// not move them, and a runtime may refuse a pin without saying so. What the
+	// runtime was seen to run is ModelObserved, and the create's request with
+	// its verdict is Pins (#84). Empty means nothing was set through this
+	// service; it is never filled from ModelObserved, because a caller could
+	// not then tell the two apart.
+	Model  string `json:"model,omitempty"`
 	Effort string `json:"effort,omitempty"`
+
+	// ModelObserved is the model the runtime last named for a request of THIS
+	// session, in the runtime's own spelling (muster #611) — which may differ
+	// from Model's (an alias against a full id). Never filled from a request.
+	// Empty until the session's first answer: an answer a resumed conversation
+	// already held is an earlier session's, not this one's.
+	ModelObserved string `json:"modelObserved,omitempty"`
 
 	// Pins states what this session's create asked to pin — Agent, Model,
 	// Effort — and, once it can be told, what the runtime actually applied

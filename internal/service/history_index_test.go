@@ -83,7 +83,7 @@ func TestWithdrawStillRemovesTheMatchingTombstoneAndOnlyThat(t *testing.T) {
 	h.closedChangedLocked()
 	before := len(h.closed)
 
-	h.observe("tmux", live, false, now, nil)
+	h.observe("tmux", live, false, now.Add(time.Second), nil)
 
 	if len(h.closed) != before-1 {
 		t.Fatalf("%d tombstones after the pass, want %d: exactly the premature one goes", len(h.closed), before-1)
@@ -115,12 +115,13 @@ func TestWithdrawSeesATombstoneWrittenAfterTheIndexWasBuilt(t *testing.T) {
 	now := time.Now()
 	live := liveSessions(3, now)
 
-	h.observe("tmux", live, true, now, nil) // sights them and builds the index
-	h.closedByRequest("tmux", live[1].ID)   // the close that "did not take"
+	h.observe("tmux", live, true, now, nil)           // sights them and builds the index
+	h.closedByRequest("tmux", live[1].ID, time.Now()) // the close that "did not take"
 	if len(h.closed) != 1 {
 		t.Fatalf("want one tombstone, have %d", len(h.closed))
 	}
-	h.observe("tmux", live, false, now, nil)
+	// A listing that began after the close was recorded.
+	h.observe("tmux", live, false, time.Now().Add(time.Second), nil)
 	if len(h.closed) != 0 {
 		t.Fatalf("the premature tombstone survived a listing that shows the session running: %+v", h.closed)
 	}

@@ -194,8 +194,8 @@ func TestIntegration_AReadByIDReportsAPinnedModelOfARealSession(t *testing.T) {
 	if m.Evidence != pinModelUnresolvedEvidence {
 		t.Errorf("evidence = %q, want the standing no-turn reason: the real runtime answered the read, so it was not a failed or skipped one", m.Evidence)
 	}
-	if got.Model != "" {
-		t.Errorf("Model = %q, want empty before any turn", got.Model)
+	if got.ModelObserved != "" {
+		t.Errorf("ModelObserved = %q, want empty before any turn", got.ModelObserved)
 	}
 }
 

@@ -1145,9 +1145,12 @@ func (s *Service) drainStream(ctx context.Context, stream driver.EventStream, re
 		// never sees them (muster #153). Attach whatever this service
 		// already holds. A create's own labels may land a moment after this
 		// event; session.labels is what guarantees a subscriber sees them.
+		// The same goes for what the service keeps about the session (#611):
+		// a frame sent before the create was recorded lacks it.
 		if ev.Kind == fleet.EventSessionCreated && (ev.Machine == "" || ev.Machine == s.self) {
 			if sess, ok := ev.Payload.(fleet.Session); ok {
-				sess.Labels = s.labels.get("", sess.ID, sess.StartedAt)
+				sess.Labels = s.labels.get(sess.Runtime, sess.ID, sess.StartedAt)
+				s.history.describe(sess.Runtime, &sess)
 				ev.Payload = sess
 			}
 		}

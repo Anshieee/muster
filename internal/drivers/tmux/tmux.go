@@ -399,10 +399,6 @@ type Driver struct {
 	declaredEfforts []string
 	// switchLocks serialises model and effort switches per session (switch.go).
 	switchLocks rcLocks
-	// switched is what each session was last CONFIRMED switched to, by session id
-	// (switch.go); in memory only.
-	switchMu sync.Mutex
-	switched map[string]switchedSettings
 
 	// muster #345: the sandbox this driver can put an agent in. sandboxCfg is
 	// nil unless the composition root enabled it (WithSandbox); whether it is
@@ -2649,8 +2645,6 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		// Pins, labelled as a request.
 		observedAgent := agents[r.session]
 		s.Agent = fleet.AgentId(observedAgent)
-		// muster #526: the model and effort a switch of ours CONFIRMED.
-		s.Model, s.Effort = d.switchedFor(r.session)
 		// #84/#85/#86: this session's own create record, if one is still on
 		// file — see createrecord.go. Absent means either nothing was
 		// requested that this record would carry, or the record already
@@ -2787,6 +2781,11 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		// muster #285: unlike `turns`, not gated on a delivery mark — a session
 		// nothing was dispatched into still spends.
 		sessions[i].State.Usage = d.usageFor(string(sessions[i].Cwd), sessions[i].Conversation)
+	}
+	// muster #611: after the usage is in place, whether it was read now or
+	// reused.
+	for i := range sessions {
+		sessions[i].ModelObserved = observedModel(sessions[i])
 	}
 	driver.NotePhase(ctx, "list.turns_usage", phase)
 	phase = time.Now()
@@ -5554,7 +5553,8 @@ func (d *Driver) reapDeadRows(ctx context.Context, rows []paneRow, captures map[
 			kept = append(kept, r)
 			continue
 		}
-		d.notePendingExit(r.session, fleet.SessionExit{Status: r.deadStatus, At: at, ScreenPath: screenPath})
+		started := r.created
+		d.notePendingExit(r.session, &started, fleet.SessionExit{Status: r.deadStatus, At: at, ScreenPath: screenPath})
 	}
 	return kept
 }
@@ -5587,9 +5587,9 @@ func (d *Driver) saveExitScreen(session string, c paneCapture) string {
 // notePendingExit queues a captured exit for the next DrainExits (muster
 // #235). Its own mutex, not d.mu — see exitedMu's doc comment on the Driver
 // struct.
-func (d *Driver) notePendingExit(id string, e fleet.SessionExit) {
+func (d *Driver) notePendingExit(id string, started *fleet.Timestamp, e fleet.SessionExit) {
 	d.exitedMu.Lock()
-	d.exitedPending = append(d.exitedPending, driver.CapturedExit{ID: id, Exit: e})
+	d.exitedPending = append(d.exitedPending, driver.CapturedExit{ID: id, Exit: e, StartedAt: started})
 	d.rememberExitLocked(id, e)
 	d.exitedMu.Unlock()
 }
