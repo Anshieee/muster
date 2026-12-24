@@ -603,7 +603,17 @@ func TestAccountAddRefusesAServerOutsideBackground(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := ctxDriver(m, "darwin", c.service, WithState(st),
+			// The clock steps, so a guard that let this through would fail on an
+			// address that never comes instead of waiting for one.
+			var mu sync.Mutex
+			now := time.Unix(1785760000, 0)
+			clock := withClock(func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				now = now.Add(time.Second)
+				return now
+			})
+			d := ctxDriver(m, "darwin", c.service, clock, WithState(st),
 				WithRecordRoot(filepath.Join(base, ".claude", agentProjectsDir)),
 				WithAccountFolders(AccountFolderOptions{}), WithAllowDesktopServer(c.override))
 			_, err = d.StartAccountLogin(func(string) {})
