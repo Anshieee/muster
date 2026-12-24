@@ -346,6 +346,7 @@ func (f *termFake) submit() error {
 	// The runtime writes the message as it takes it, which is what confirms the
 	// send from the second turn on.
 	for len(f.rest) > 0 && f.rest[0].Kind == stepEcho {
+		time.Sleep(time.Duration(f.rest[0].AfterMs) * time.Millisecond)
 		if err := f.write(f.prompt); err != nil {
 			return err
 		}

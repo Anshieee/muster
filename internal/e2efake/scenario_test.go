@@ -40,6 +40,9 @@ type Step struct {
 	Ask     string   `json:"ask,omitempty"`
 	Options []string `json:"options,omitempty"`
 	Barrier string   `json:"barrier,omitempty"`
+	// AfterMs delays an echo the terminal stand-in writes as it takes a
+	// message.
+	AfterMs int `json:"afterMs,omitempty"`
 }
 
 // Scenario is the turns an engine plays; each prompt starts the next one.
