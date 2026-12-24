@@ -609,12 +609,19 @@ func (d *Driver) toolServerRefusal(name string, cause error) error {
 	}
 }
 
-// toolServerTimeout is the refusal for a server that was still on its way when
-// the wait for it ended. Unlike toolServerRefusal it does not say a retry cannot
-// help: a server that is only slow to start may make it the next time.
+// toolServerTimeout is the answer for a server that was still on its way when
+// the wait for it ended. Unlike toolServerRefusal it is not final: a server that
+// is only slow to start may make it the next time, so it is unreachable and
+// retryable, the kind any step that ran out of its own budget has (muster #764;
+// api-http.md §2). A server the runtime settled on as not connected (failed,
+// disabled, signed out) is toolServerRefusal's and stays unsupported.
+//
+// Retryable is for the caller. Nothing here tries again: a restart gives a
+// session one relaunch attempt whatever the kind (resumeOne).
 func (d *Driver) toolServerTimeout(name, word string, waited time.Duration) error {
 	return &fleet.Error{
-		Kind: fleet.ErrorUnsupported,
+		Kind:      fleet.ErrorUnreachable,
+		Retryable: true,
 		Message: fmt.Sprintf("create: this machine's opencode tool server %q was not connected to this session: "+
 			"the session's runtime still reports it %s after waiting %s for it (a local server's command must run inside "+
 			"the session's sandbox, a remote server's address must answer); a server that was only slow to start may "+
@@ -779,7 +786,8 @@ func (d *Driver) checkToolServers(ctx context.Context, srv *server, cwd fleet.Ab
 	//
 	// 1.x connects its tool servers before it answers, so a server it does not
 	// list is one it will not connect ("not listed" is refused at once), and
-	// `pending` is asked about toolServerSettleAttempts times.
+	// `pending` is asked about toolServerSettleAttempts times. One still pending
+	// then is a time-out like 2.x's (muster #764), not a settled failure.
 	//
 	// 2.x answers straight away (ADR 575): a folder's configuration is loaded on
 	// its first use, so a configured server may not be listed yet, and then reads
@@ -793,7 +801,8 @@ func (d *Driver) checkToolServers(ctx context.Context, srv *server, cwd fleet.Ab
 	onWire2 := srv.wire == wire2
 	now, pause := d.settleClock()
 	window := readyBudget(ctx)
-	giveUpAt := now().Add(window)
+	startedAt := now()
+	giveUpAt := startedAt.Add(window)
 	var status map[string]struct {
 		Status string `json:"status"`
 	}
@@ -849,7 +858,9 @@ func (d *Driver) checkToolServers(ctx context.Context, srv *server, cwd fleet.Ab
 			}
 			return d.toolServerTimeout(unlisted, "not listed", window)
 		case !onWire2 && attempt+1 >= toolServerSettleAttempts:
-			return d.toolServerRefusal(pending, errors.New("the session's runtime still reports it pending after waiting for it"))
+			// The time it took and not a nominal one: a 1.x runtime may hold
+			// each answer while it connects.
+			return d.toolServerTimeout(pending, "pending", now().Sub(startedAt))
 		}
 		select {
 		case <-pause(toolServerSettleWait):

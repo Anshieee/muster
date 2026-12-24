@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -325,8 +326,8 @@ func TestWire2Config_AToolServerNeverListedOn2xIsRefusedAfterTheWait(t *testing.
 	srv.toolServers = []string{"ctx7"}
 
 	err := d.checkToolServers(context.Background(), srv, "/work/x")
-	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), `"ctx7"`) || !strings.Contains(err.Error(), "not listed") {
-		t.Fatalf("checkToolServers = %v, want an unsupported refusal naming ctx7 as not listed after the wait", err)
+	if !isToolServerTimeout(err) || !strings.Contains(err.Error(), `"ctx7"`) || !strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("checkToolServers = %v, want a retryable time-out naming ctx7 as not listed after the wait", err)
 	}
 }
 
@@ -1026,8 +1027,8 @@ func TestWire2Config_AToolServerPendingForEverIsRefusedAtTheWindow(t *testing.T)
 			return "pending"
 		})
 		err := d.checkToolServers(context.Background(), srv, "/work/x")
-		if kindOfErr(err) != fleet.ErrorUnsupported {
-			t.Fatalf("unlisted for %d reads: checkToolServers = %v, want an unsupported refusal", unlistedReads, err)
+		if !isToolServerTimeout(err) {
+			t.Fatalf("unlisted for %d reads: checkToolServers = %v, want a retryable time-out", unlistedReads, err)
 		}
 		if got, want := waited(), readyBudget(context.Background()); got < want || got > want+toolServerSettleWait {
 			t.Errorf("unlisted for %d reads: waited %s, want the window %s", unlistedReads, got, want)
@@ -1043,7 +1044,9 @@ func TestWire2Config_AToolServerPendingForEverIsRefusedAtTheWindow(t *testing.T)
 }
 
 // The 1.x line connects its tool servers before it answers, so `pending` there
-// keeps the cap it had: ten reads, whatever the clock says.
+// keeps the cap it had: ten reads, whatever the clock says. A server still
+// pending at the cap is a wait that ran out too, so it is answered as one (muster
+// #764).
 func TestWire2Config_A1xServerPendingKeepsTheReadCap(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
 	d, _ := toolServerDriver(t, `{"cards":{"type":"local","command":[`+jsonString(executable(t))+`]}}`)
@@ -1061,8 +1064,8 @@ func TestWire2Config_A1xServerPendingKeepsTheReadCap(t *testing.T) {
 		return due
 	}
 	err := d.checkToolServers(context.Background(), known.srv, known.cwd)
-	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "still reports it pending after waiting for it") {
-		t.Fatalf("checkToolServers = %v, want the 1.x refusal as it was", err)
+	if !isToolServerTimeout(err) || !strings.Contains(err.Error(), "still reports it pending after waiting") {
+		t.Fatalf("checkToolServers = %v, want a retryable time-out naming the server as pending", err)
 	}
 	if pauses != toolServerSettleAttempts-1 {
 		t.Errorf("pauses = %d, want %d", pauses, toolServerSettleAttempts-1)
@@ -1100,10 +1103,82 @@ func TestWire2Config_AStartWhoseToolServerIsNeverListedIsRefused(t *testing.T) {
 	t.Cleanup(func() { wire2StartHook = old })
 
 	err := d.afterStart(context.Background(), srv, "", "")
-	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), `"ctx7"`) || !strings.Contains(err.Error(), "not listed") {
-		t.Fatalf("afterStart = %v, want an unsupported refusal naming ctx7 as not listed", err)
+	if !isToolServerTimeout(err) || !strings.Contains(err.Error(), `"ctx7"`) || !strings.Contains(err.Error(), "not listed") {
+		t.Fatalf("afterStart = %v, want a retryable time-out naming ctx7 as not listed", err)
 	}
 	if got, want := waited(), readyBudget(context.Background()); got < want || got > want+toolServerSettleWait {
 		t.Errorf("waited %s, want the window %s", got, want)
+	}
+}
+
+// isToolServerTimeout reports whether err is the answer for a wait on a tool
+// server that ran out (muster #764): unreachable and retryable, so a caller that
+// follows the kind asks again.
+func isToolServerTimeout(err error) bool {
+	var fe *fleet.Error
+	return errors.As(err, &fe) && fe.Kind == fleet.ErrorUnreachable && fe.Retryable
+}
+
+// Muster #764: a server the runtime has settled on is not a slow one. Failed,
+// disabled and signed out stay a refusal an operator has to act on, at once and
+// with no retry.
+func TestWire2Config_AToolServerThatSettledAsNotConnectedStaysFinal(t *testing.T) {
+	for _, word := range []string{"failed", "needs_auth", "disabled"} {
+		t.Run(word, func(t *testing.T) {
+			d, srv, reads, _ := toolServerScript(t, func(int) string { return word })
+			err := d.checkToolServers(context.Background(), srv, "/work/x")
+			var fe *fleet.Error
+			if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Retryable || !strings.Contains(err.Error(), word) {
+				t.Fatalf("checkToolServers = %v, want an unsupported, non-retryable refusal naming %q", err, word)
+			}
+			if reads() != 1 {
+				t.Errorf("reads = %d, want 1: a settled status is not waited on", reads())
+			}
+		})
+	}
+}
+
+// Muster #764: a retryable kind must not make a restart try for ever. A session
+// whose tool server never answers is given one relaunch attempt at each service
+// start, as before, and is listed unknown. The attempt is counted by the pauses
+// its wait makes: a second one would pause as often again.
+func TestWire2Config_ARestartGivesUpOnAToolServerThatNeverAnswersAfterOneAttempt(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	state := t.TempDir()
+	setting := mustParseToolServers(t, `{"cards":{"type":"local","command":[`+jsonString(executable(t))+`]}}`)
+	d1 := newStateDriver(t, state, WithOperatorToolServers(setting))
+	cwd := t.TempDir()
+	sess := mustCreate(t, d1, "k1", fleet.SessionSpec{Prompt: "go", Cwd: fleet.AbsolutePath(cwd)})
+	if err := d1.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, ".fake-mcp-status.json"), []byte(`{"cards":"pending"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for restart := 1; restart <= 2; restart++ {
+		var pauses atomic.Int32
+		d := newStateDriver(t, state, WithOperatorToolServers(setting), func(d *Driver) {
+			d.settlePause = func(time.Duration) <-chan time.Time {
+				pauses.Add(1)
+				due := make(chan time.Time, 1)
+				due <- time.Now()
+				return due
+			}
+		})
+		known, ok := d.wasSeen(sess.ID)
+		if !ok || known.srv != nil || known.recreate != recreateRelaunchFailed {
+			t.Fatalf("restart %d: the session is %+v (known %v), want it listed with no runtime, its relaunch failed", restart, known, ok)
+		}
+		if !strings.Contains(known.unknown, `"cards"`) || !strings.Contains(known.unknown, "pending") {
+			t.Errorf("restart %d: the reason is %q, want it to name the server and the word", restart, known.unknown)
+		}
+		listed(t, d) // a listing is not another attempt
+		if got := pauses.Load(); got != toolServerSettleAttempts-1 {
+			t.Errorf("restart %d: the check paused %d times, want %d: one attempt", restart, got, toolServerSettleAttempts-1)
+		}
+		if err := d.Shutdown(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

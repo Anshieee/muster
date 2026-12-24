@@ -1,0 +1,35 @@
+{
+  "name": "question-card-ask-multi-select",
+  "for": "A lone multi-select question on the second design. Its boxes are closed by an unnumbered Submit row instead of a chat row, and its hint 'space to toggle · esc to cancel' is none of the older menu footers: it read as unknown, then as a plain menu whose boxes nobody could tick. The free-text row is not one of the choices.",
+  "source": "#822",
+  "redactedFrom": "real capture, redacted by corpus-redact (builds 2.1.352-2.1.358 draw it alike; taken on 2.1.358 against a stub model, 2026-12-25)",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": true,
+      "wantMultiSelect": true,
+      "wantOptions": [
+        "[ ] [redacted]",
+        "[ ] [redacted]",
+        "[ ] Type something else"
+      ],
+      "wantQuestion": "[redacted]"
+    },
+    {
+      "afterSeconds": 30,
+      "young": false,
+      "want": "waiting_input",
+      "wantFreeText": true,
+      "wantMultiSelect": true,
+      "wantOptions": [
+        "[ ] [redacted]",
+        "[ ] [redacted]",
+        "[ ] Type something else"
+      ],
+      "wantQuestion": "[redacted]"
+    }
+  ]
+}

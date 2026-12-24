@@ -15,6 +15,27 @@ every entry sits under the release that actually carries it.
   `FLEET_ALLOW_MUTATIONS` or `FLEET_ALLOW_RELAY` is off writes `outcome=DENIED`.
   **What to do:** nothing; such an install writes more log lines than before.
 
+- **The runtime's second question card is read** (muster #822): a card opening
+  `Ask · <header>`, with a `Type something else` row and no chat row (measured on
+  runtime 2.1.352 to 2.1.358). Before this a single question offered no
+  `freeText`, and a multi-select one was held as `unknown` or read as a menu
+  whose boxes nobody could tick. Both now report `multiSelect` and `freeText`
+  and can be answered. The header is no longer part of `question`, so that card's
+  `question` and `nonce` change. Cards of the other design read as before.
+  **What to do:** nothing to configure. A client should not assume `choices` is
+  always followed by a review screen: a lone multi-select question on this design
+  has none, so that call **hands the answers in**, and its receipt says so. A
+  fleet needs both machines upgraded for both to read the card.
+
+- **A create that ran out of time waiting for a tool server is now retryable**
+  (muster #764): on the opencode runtimes, a create, a relaunch or a `revive`
+  whose operator tool server was still `pending`, or not listed, when the wait
+  ended answers `unreachable` (504, `retryable: true`) instead of `unsupported`
+  (501). A server that is `failed`, `disabled` or `needs_auth`, and one that
+  cannot be given to the session, stay `unsupported`. The wait itself is
+  unchanged, and can be about 25 seconds. **What to do:** a client that follows
+  the kind will now send such a create again; bound its own retries.
+
 - **A send is refused when the composer cannot be read just before the paste**
   (muster #806): on the terminal runtime, when the screen cannot be captured,
   shows no composer, or cuts the composer off so that none of its rows can be

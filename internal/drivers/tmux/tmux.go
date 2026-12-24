@@ -6850,7 +6850,7 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	}
 	boxes := 0
 	if before.MultiSelect && !unnumbered {
-		boxes = multiSelectBoxes(before)
+		boxes = multiSelectBoxes(before, shape.closed)
 	}
 	switch {
 	case len(resp.Choices) > 0 && boxes == 0:
@@ -6863,7 +6863,7 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 		// muster#206: on a multi-select question the free-text row is one
 		// of the rows the boxes' own walk passes, so text rides the same path
 		// — with or without boxes to tick alongside it.
-		return d.answerMultiSelect(ctx, target, before, boxes, resp)
+		return d.answerMultiSelect(ctx, target, before, boxes, shape.closed, resp)
 	case boxes > 0 && !resp.Cancel && resp.Choice <= boxes:
 		// Measured: on a checkbox row a digit flips that one box and C-m
 		// flips the highlighted one, and neither moves the dialog on. So a
@@ -9703,7 +9703,7 @@ func sameMultiSelectQuestionAround(a, b *fleet.SessionPrompt, skip int) bool {
 // stops the sequence there: nothing further is sent, and the receipt says
 // which boxes were already flipped. Resending the same set with the fresh
 // nonce is then safe, because the set names the end state, not the moves.
-func (d *Driver) answerMultiSelect(ctx context.Context, target *paneRow, before *fleet.SessionPrompt, boxes int, resp fleet.Response) (fleet.DeliveryReceipt, error) {
+func (d *Driver) answerMultiSelect(ctx context.Context, target *paneRow, before *fleet.SessionPrompt, boxes int, closed bool, resp fleet.Response) (fleet.DeliveryReceipt, error) {
 	paneID := target.paneID
 	for _, c := range resp.Choices {
 		if c > boxes {
@@ -9742,8 +9742,23 @@ func (d *Driver) answerMultiSelect(ctx context.Context, target *paneRow, before 
 		want[c-1] = true
 	}
 	have := promptTicks(before, boxes)
+	// textRow is the free-text row when it is counted among the boxes: it holds
+	// text already, on the design with no chat row (muster#822). The highlight
+	// never rests there, and a receipt never repeats what it holds.
+	textRow := 0
+	if closed && boxes == len(before.Options) {
+		textRow = boxes
+	}
+	// rest is the last row the highlight may sit on while keys are sent.
+	rest := boxes
+	if textRow > 0 {
+		rest--
+	}
 
 	label := func(i int) string {
+		if i == textRow {
+			return strconv.Itoa(i) + " (the free-text row)"
+		}
 		l, _, _ := checkboxLabel(before.Options[i-1])
 		return strconv.Itoa(i) + " (" + l + ")"
 	}
@@ -9782,8 +9797,8 @@ func (d *Driver) answerMultiSelect(ctx context.Context, target *paneRow, before 
 	// is read back; the bound is the rows below the boxes, plus the unnumbered
 	// Submit row. ok is false when the receipt is final.
 	moveOntoBox := func() (rcpt fleet.DeliveryReceipt, ok bool, err error) {
-		for press := 0; cur.Selected < 1 || cur.Selected > boxes; press++ {
-			if press > len(cur.Options)-boxes+1 {
+		for press := 0; cur.Selected < 1 || cur.Selected > rest; press++ {
+			if press > len(cur.Options)-rest+1 {
 				r, e := unknown("the highlight could not be moved onto a checkbox row, " +
 					"where the key that moves the dialog on is not swallowed")
 				return r, false, e
@@ -9903,11 +9918,39 @@ func (d *Driver) answerMultiSelect(ctx context.Context, target *paneRow, before 
 		switch {
 		case now == nil:
 			return promptPending // a repaint mid-frame, or the dialog closed: read on
+		case closed && same(prev, now) && now.Selected == 0:
+			return promptArrived // on the Submit row: see below
 		case same(prev, now):
 			return promptPending
 		}
 		return promptArrived
 	})
+	// muster#822, measured: a lone question on the design with no chat row has
+	// no next tab, so Right only puts the highlight on its Submit row, and Enter
+	// there hands it in. The row is read before the key, not assumed.
+	handedIn, onSubmit := false, closed && verdict == promptArrived && next != nil && same(prev, next)
+	if onSubmit {
+		sc, ok := d.captureForClassify(ctx, paneID)
+		var now *fleet.SessionPrompt
+		var shape menuShape
+		if ok {
+			now, shape = parsePromptShape(sc)
+		}
+		if !shape.onClosing || !same(prev, now) {
+			return unknown("the highlight left the checkboxes, but the Submit row did not read back " +
+				"as highlighted, so Enter was not pressed")
+		}
+		if _, err := d.run(ctx, d.bin, "send-keys", "-t", paneID, "C-m"); err != nil {
+			return fleet.DeliveryReceipt{}, fmt.Errorf("respond: %w", err)
+		}
+		verdict, next = d.awaitPrompt(ctx, paneID, func(now2 *fleet.SessionPrompt) promptVerdict {
+			if now2 != nil && same(prev, now2) {
+				return promptPending
+			}
+			return promptArrived
+		})
+		handedIn = verdict == promptArrived
+	}
 
 	var ticked []string
 	for i := 1; i <= boxes; i++ {
@@ -9932,6 +9975,13 @@ func (d *Driver) answerMultiSelect(ctx context.Context, target *paneRow, before 
 			"had not changed since it was read"
 	}
 	switch {
+	case handedIn:
+		// Whatever is on screen now is not this dialog's: it had one question.
+		return fleet.DeliveryReceipt{
+			Outcome: fleet.OutcomeSubmitted,
+			Reason: answered + ", and handed the question in: it has no review screen, and it " +
+				"left the screen",
+		}, nil
 	case verdict == promptArrived && reviewScreenPrompt(next):
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeSubmitted,

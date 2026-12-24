@@ -384,7 +384,7 @@ type SessionPrompt struct {
 	MultiSelect bool `json:"multiSelect,omitempty"`
 
 	// FreeText reports that this question offers the runtime's free-text row
-	// ("Type something") and that a driver can answer through it: send
+	// ("Type something", or "Type something else") and that a driver can answer through it: send
 	// Response.Text rather than picking a listed option. The row is still one
 	// of Options — at its own index, so the numbering a caller already relies
 	// on does not move — but it is not one of the agent's choices, and a

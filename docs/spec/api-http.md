@@ -49,7 +49,7 @@ served, and the federated ones have been exercised peer to peer.
 | `not_found` | 404 | The machine answered, and there is no such session |
 | `conflict` | 409 | Idempotency key reused with a different body; a replayed key whose session has since ended (`reason: "replay-of-ended-session"`, §3.3); a create on the terminal runtime that could not read the session names and found a session of the name it resolved already running; or a destructive request whose `startedAt` disagrees with the live session (§5.4) — the request is well formed, the caller's belief is stale |
 | `unsupported` | 501 | Driver lacks the capability (§4.3 of the model) — for a portable agent definition, `reason: "agent-spec-unsupported"`, and no reason when the definition names a plugin (§2.1 of the model); or a runtime this machine's operator enabled has no working driver and no retry under way (`reason: "runtime-unavailable"`, §3.1); or, on macOS, a create that would start the terminal runtime's session server from a context other than `Background` (`reason: "unsafe_server_context"`, `retryable: false`, §3.1); or a create whose `posture` the resolved runtime cannot enforce (`reason: "posture-unenforceable"`, `retryable: false`, §3.2); or a create on a machine whose operator REQUIRES a sandbox the resolved runtime cannot enforce (`reason: "sandbox-required"`, `retryable: false`, §3.2); or the record route on a machine whose operator refused it (`reason: "record-off"`, §3.2) — no grant would help; or a create whose runtime could not be started because its executable (or the sandbox launcher, or the directory it starts in) is missing or may not be run on this machine (`retryable: false`, §3.3) — nothing in the request was wrong, and it stays so until the machine is put right |
-| `unreachable` | 504 | **The machine did not answer.** Nothing is known. Also a call that would change one of this machine's own sessions, made while it is still reconciling what it found at start (`reason: "reconciling"`, `retryable: true`, with `Retry-After`; reads are answered); a runtime that is enabled and still being retried (`reason: "runtime-unavailable"`, `retryable: true`, §3.1); and a call that ran out of time — the request's deadline, a step's own budget (the message names it, §3.3), or a caller that hung up — with `retryable: true`, **never `invalid`**: running out of time refuses nothing the caller asked for. Likewise a runtime that **failed** on this machine without refusing anything: one that exited before it answered on every start attempt, that answered a request with a 5xx, or that could not be started at all for want of a process, memory, descriptor, port or sandbox prefix — `retryable: true`, never `invalid` (the machine could not do it now; a client that treats a 400 as final stops asking). The message names the status, the attempts or the step that failed, and never the runtime's own text, its path, a directory or an address |
+| `unreachable` | 504 | **The machine did not answer.** Nothing is known. Also a call that would change one of this machine's own sessions, made while it is still reconciling what it found at start (`reason: "reconciling"`, `retryable: true`, with `Retry-After`; reads are answered); a runtime that is enabled and still being retried (`reason: "runtime-unavailable"`, `retryable: true`, §3.1); and a call that ran out of time — the request's deadline, a step's own budget (the message names it, §3.3), a wait for an operator's tool server (§3.3), or a caller that hung up — with `retryable: true`, **never `invalid`**: running out of time refuses nothing the caller asked for. Likewise a runtime that **failed** on this machine without refusing anything: one that exited before it answered on every start attempt, that answered a request with a 5xx, or that could not be started at all for want of a process, memory, descriptor, port or sandbox prefix — `retryable: true`, never `invalid` (the machine could not do it now; a client that treats a 400 as final stops asking). The message names the status, the attempts or the step that failed, and never the runtime's own text, its path, a directory or an address |
 
 **An answer the service cannot encode is an `unreachable`, never a success with
 no body** (muster #774): the service logs the encoder's error and answers 504
@@ -1699,6 +1699,18 @@ deadline that ended a call during a named step says which (`no answer within
 answer is told so (`the request was cancelled ...`). All three are `unreachable`,
 504 and `retryable: true`: a client that treats a 400 as final must not meet one
 for a create that only needed more time.
+
+**A wait for a tool server that ran out is answered the same way** (muster #764).
+Where the machine's operator gives a runtime tool servers, a create is not answered
+until each of them is connected, which can hold it for about 25 seconds with the
+default deadline ([`install.md`](../install.md#tool-servers-the-operator-gives-opencode-sessions)).
+A server the runtime still reports as on its way, or does not list yet, when the
+wait ends is `unreachable`, 504 and `retryable: true`; the message names the server,
+the runtime's status word and the time waited. No session was created, so the same
+key may be sent again. A server the runtime has settled on as not connected
+(`failed`, `disabled`, `needs_auth`), and one that cannot be given to the session at
+all, stay `unsupported`, 501 and `retryable: false`: an operator has to act. The
+same two kinds answer a relaunch and a `revive`.
 
 Two failures that are not out of time are answered the same way (muster #477):
 a create whose runtime exited before it answered on all of its start attempts
@@ -3982,6 +3994,15 @@ prompt, with its own nonce, answered with `{"choice": 1, "nonce": "..."}` like
 any other. So a client answering a one-question multi-select dialog makes two
 calls, and the receipt of the first says which screen it reached.
 
+The runtime draws a question card in two designs, and a session can show either
+(muster issue #822). The second opens `Ask · <header>`, or `Ask  <tabs>  Submit`,
+has no chat row, and ends a multi-select question's boxes with its own
+`Submit`/`Next` row; every field above reads the same on it. It differs in one
+thing a caller sees: **a lone multi-select question there has no review screen**.
+Its one step on is the `Submit` row, so the first call hands the answers in, the
+card leaves the screen, and the receipt says so. A client that reads the state
+again after `submitted`, and does not assume a review screen, handles both.
+
 Send `choices` **only** to a prompt reporting `multiSelect: true`. That is not
 style: a peer built before `choices` existed never reports `multiSelect`,
 would ignore the field, and would read the remaining `{"nonce": ...}` as
@@ -3995,7 +4016,7 @@ the state again and send the same set with the new nonce. The set names the
 end state, so boxes already flipped are not flipped twice.
 
 `state.prompt.freeText` — when true — says the question offers the runtime's
-free-text row (`Type something`) and that a driver can answer through it
+free-text row (`Type something`, or `Type something else`) and that a driver can answer through it
 (muster issue #206). The row is still one of `options`, at its own index, so
 the numbering a caller already relies on does not move; it is not one of the
 agent's choices, and a client drawing the options as a list should draw it as an

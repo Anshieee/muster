@@ -68,10 +68,15 @@ type Response struct {
 	// its own prompt with its own nonce, answered with Choice like any other,
 	// so the step that actually hands the answers to the agent is never taken
 	// on the strength of an earlier read.
+	//
+	// One card has no review screen to stop at (muster#822): a lone question
+	// on the runtime's second card design, whose one step on is its own Submit
+	// row. There Choices hands the question in, and the receipt says so.
 	Choices []int `json:"choices,omitempty"`
 
 	// Text answers a question in the caller's own words, through the row the
-	// runtime appends to every question an agent asks — "Type something" —
+	// runtime appends to every question an agent asks — "Type something", or
+	// "Type something else" —
 	// instead of through one of the agent's options (SessionPrompt.FreeText).
 	// The driver puts the highlight on that row, types Text into it, reads the
 	// row back to prove the text arrived, and only then confirms; the receipt
