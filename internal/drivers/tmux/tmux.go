@@ -70,6 +70,7 @@ import (
 	"fmt"
 	"github.com/futurelastic/muster/internal/telemetry"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,6 +82,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/accountfolder"
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/logtext"
@@ -673,6 +675,11 @@ type Driver struct {
 	// file merely because it was constructed. See WithTrustSeed.
 	trustSeed *trustseed.Seeder
 
+	// accounts are the per-account configuration folders (muster #790). Nil
+	// means none, and every method is then a no-op. See accounts.go.
+	accountsCfg *AccountFolderOptions
+	accounts    *accountfolder.Folders
+
 	// sessionEnv is this machine's declared identity for its sessions —
 	// muster issue #94. Nil/empty means unconfigured, the same
 	// off-by-default contract as credentialPath and trustSeed: a driver
@@ -1131,6 +1138,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 	d.loadStatusLineOptIns()
 	d.loadCreateRecords()
 	d.recIndex = newRecIndexStore(d.store)
+	d.installAccountFolders()
 	d.initModules()
 	return d
 }
@@ -1409,6 +1417,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 func (d *Driver) Counters() map[string]int64 {
 	out := d.counters.Snapshot()
 	for k, v := range d.trustSeed.Counters() {
+		out[k] = v
+	}
+	for k, v := range d.accounts.Counters() {
 		out[k] = v
 	}
 	return out
@@ -5859,6 +5870,20 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			"create: this driver is configured without the login-shell wrap, so it has " +
 				"no out-of-band channel for env; refusing rather than starting a session without it")
 	}
+	// muster #790: whether this session runs on an account folder, decided before
+	// any side effect so an unusable one refuses the create outright.
+	account, err := d.accountFolder(spec.Env)
+	if err != nil {
+		return fleet.Session{}, err
+	}
+	// One account has one path: the runtime, and the identity its usage limits
+	// are kept under, get the same spelling however the create wrote it. A copy,
+	// since spec.Env may be the caller's own map.
+	if account != "" {
+		env := maps.Clone(spec.Env)
+		env[configDirVar] = account
+		spec.Env = env
+	}
 	// muster #329: every mode the runtime's CLI understands is accepted; the
 	// set is the one Capabilities advertises, so a caller that read it never
 	// meets a refusal here.
@@ -6032,6 +6057,15 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		defer p.Drop()
 	}
 
+	// muster #790: the folder is made ready before anything reads it — the
+	// sandbox below grants its links, and the runtime starts in it.
+	if account != "" {
+		if err := d.prepareAccountFolder(account); err != nil {
+			_ = d.idem.release(key)
+			return fleet.Session{}, err
+		}
+	}
+
 	// The builder sees the RESOLVED name, not the requested one — see above.
 	built := spec
 	built.Name = name
@@ -6164,6 +6198,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if err := d.trustSeed.SeedPath(string(spec.Cwd)); err != nil {
 		// The error names the cwd as the caller sent it (muster #759).
 		log.Printf("tmux: trust-seed: %s", logtext.Text(err.Error(), logErrorMax))
+	}
+	// muster #790: then the answers, the one just seeded included, reach the
+	// folder this session starts on. Best effort, like the seed.
+	if _, err := d.SyncAccountAnswers(); err != nil {
+		log.Printf("tmux: account answers: %s", logtext.Text(err.Error(), logErrorMax))
 	}
 
 	args := append([]string{

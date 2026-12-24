@@ -902,6 +902,57 @@ Three places say what is actually in force:
   changed. A folder the service declined to seed (outside every root, or one that
   resolves to home) is logged as a `trust-seed` refusal, as before.
 
+### Account folders: a second account for the terminal runtime
+
+A session of the terminal runtime runs on one account for as long as it lives. A second account is a
+second configuration folder, and the service keeps such folders under `<FLEET_STATE_DIR>/accounts/`,
+one directory per account. Without a state directory there are none.
+
+To start a session on one, set `CLAUDE_CONFIG_DIR` to that directory in the create's `env` (or with a
+`sessionEnv` entry on this machine, which reads the path from a file):
+
+```json
+{"cwd": "/path/to/work", "name": "example", "env": {"CLAUDE_CONFIG_DIR": "/path/to/state/accounts/second"}}
+```
+
+The service creates and prepares the folder, so it need not exist. **It does not sign in**: a folder
+nobody has signed in to starts a session that says so. Sign in once, on this machine, as the service's
+user, with the agent CLI run with `CLAUDE_CONFIG_DIR` set to the folder. Nothing about the default
+account changes, and its sign-in file is never read, written, linked or copied.
+
+What the folder holds:
+
+| Entry | How |
+|---|---|
+| `projects`, `sessions` (transcripts and per-process records) | links to the default folder, required: a folder that already has its own (a non-empty directory, or a link elsewhere) is refused |
+| `settings.json`, `settings.local.json`, `CLAUDE.md` and the files it imports by relative path, `agents`, `commands`, `skills`, `rules`, `plugins`, `hooks` | links to the default folder; an entry the account folder already has is kept, and logged |
+| `.claude.json` (state file) | copied once from the default one without its identity and caches, then the runtime's own; a link there is refused |
+| `.credentials.json` (sign-in) | the account's own; never linked or copied |
+
+Answers a person gave once travel between the folders at each create and on the same interval as the
+trust seed (`FLEET_TRUST_SEED_INTERVAL`): folder trust, external imports, one-time notices,
+tool-server and API-key approvals. Answers are only ever added. Where one folder approved and another
+refused the same thing, neither answer is carried, and the next folder asks. A tool server you add to
+the default account reaches the others; one added under another account stays there, and removing one
+from the default does not remove it from them. `muster`'s health counters report it under
+`account_folder.*`.
+
+A session with `sandbox` may read its own folder and the shared entries, never another account's. No
+session may write an account folder, its own included, so a `sandbox` write grant or working
+directory inside one is refused; a sandboxed session therefore cannot renew its sign-in, and a folder
+used only by sandboxed sessions needs signing in again when the token expires. A link of your own in
+the folder that leads somewhere else is not readable under `sandbox` unless you name its target in
+`readPaths`.
+
+Where the agent CLI is installed in a directory that also holds the state directory (the program
+under `~/.local/bin`, the state under `~/.local/state`), a `sandbox` session is granted the program
+and the directories beside the way to the state directory, never the state directory itself and not
+the loose files on the way. This applies with or without account folders. Name a file in `readPaths`
+if a session needs one of those.
+
+**Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
+inside the configuration folder.
+
 ### Which opencode runtime version to install
 
 The supported runtimes are **opencode 1.19.6** and **opencode 2.6.6**, one per
