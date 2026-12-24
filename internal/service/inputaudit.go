@@ -751,17 +751,12 @@ func (a *inputAuditStore) compactLocked(now time.Time) {
 	if a.dir == "" || a.closed {
 		return
 	}
-	wasClosed := a.f == nil
-	if wasClosed {
-		if now.Before(a.reopenAfter) {
-			return
-		}
-	} else if a.lines-a.liveLocked() < max(inputAuditCompactBatch, a.liveLocked()) && now.Sub(a.lastCompact) < inputAuditCompactEvery {
+	if a.f != nil && a.lines-a.liveLocked() < max(inputAuditCompactBatch, a.liveLocked()) && now.Sub(a.lastCompact) < inputAuditCompactEvery {
 		return
 	}
-	err := a.rewriteLocked()
-	if wasClosed && a.f == nil {
-		a.reopenAfter = now.Add(inputAuditReopenWait)
+	ran, err := a.rewriteUnlessHeldLocked(now)
+	if !ran {
+		return
 	}
 	if err != nil {
 		log.Printf("input audit: compaction failed: %v", err)
@@ -775,10 +770,28 @@ func (a *inputAuditStore) compactLocked(now time.Time) {
 	a.lastCompact = now
 }
 
+// rewriteUnlessHeldLocked is rewriteLocked for a caller that can wait: it does
+// nothing after close, or while a closed log is inside its wait, and reports
+// whether it ran. A rewrite that began with the log closed and left it closed
+// starts the next wait.
+func (a *inputAuditStore) rewriteUnlessHeldLocked(now time.Time) (ran bool, err error) {
+	wasClosed := a.f == nil
+	if a.closed || (wasClosed && now.Before(a.reopenAfter)) {
+		return false, nil
+	}
+	err = a.rewriteLocked()
+	if wasClosed && a.f == nil {
+		a.reopenAfter = now.Add(inputAuditReopenWait)
+	}
+	return true, err
+}
+
 // rewriteLocked replaces the log with a begin marker and the live records,
-// atomically, then reopens it for appending.
+// atomically, then reopens it for appending. It does nothing after close: the
+// next process may already have the log open, and it would go on writing to the
+// file that was replaced (#782).
 func (a *inputAuditStore) rewriteLocked() error {
-	if a.dir == "" {
+	if a.dir == "" || a.closed {
 		return nil
 	}
 	tmp, err := privfs.CreateTemp(a.dir, "."+inputAuditFile+".tmp*")

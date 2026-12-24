@@ -4,11 +4,13 @@
 // drivers (one per configured remote machine, §4.2), and NewMux wires the
 // HTTP surface of docs/spec/api-http.md over it.
 //
-// Nothing here is a "real driver" — see internal/drivers/stub, the only
-// driver wired up by cmd/muster today. This package is the routing,
-// deadline, idempotency, auth, and error-mapping skeleton the task asked
-// for: real request parsing and real envelope construction, over a
-// deliberately fake backend.
+// The package drives no runtime itself: it routes each call to a driver
+// (internal/driver.Driver) and owns the deadline, idempotency, auth and
+// error mapping around it, along with what the service keeps of its own, such
+// as held sends and the input audit. cmd/muster registers the drivers: by
+// default the terminal driver (FLEET_RUNTIME, which can also choose the stub or
+// none, the default on Windows), the subprocess driver beside it when
+// FLEET_RUNTIME_OPENCODE is 1, and one remote driver per configured peer.
 package service
 
 import (

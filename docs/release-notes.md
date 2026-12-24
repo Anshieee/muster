@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A replayed create no longer rewrites an input audit log it cannot open on
+  every call** (muster #782): that rewrite now happens at most once a minute, as
+  a compaction does, and nothing rewrites the log after the service has closed
+  it, so a create that settles late cannot replace a file the next process is
+  writing to. A dropped record that no rewrite reached before the process ended
+  is read back as `unknown` with no session. **What to do:** nothing.
+
 - **The accounts of a machine can be listed** (muster #792):
   `GET /v1/runtimes/{runtime}/accounts` (`read`) gives each account's address
   and plan, its state (`ok`, `limited`, `sign-in-required`, `unknown`), how many
