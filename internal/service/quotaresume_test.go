@@ -793,6 +793,32 @@ func TestLoginChangeAloneSendsNothing(t *testing.T) {
 	}
 }
 
+// The default configuration sends nothing, however long after the reset the
+// service goes on ticking; the same block with the setting on is asked.
+func TestResumeOffSendsNothingAfterTheReset(t *testing.T) {
+	for _, mode := range []fleet.QuotaResumeMode{fleet.QuotaResumeOff, fleet.QuotaResumeOn} {
+		clock := &resumeClock{t: resumeT0}
+		d := newResumeDriver(clock)
+		loggedInAgain(d, 3)
+		svc := resumeRig(t, resumeStore(t), d, mode)
+		// loggedInAgain's limit resets later than now: go well past it.
+		for range 30 {
+			clock.add(6 * time.Minute)
+			svc.step()
+		}
+		if b := d.QuotaBlocks(); len(b) != 1 || b[0].State != fleet.QuotaResetDue {
+			t.Fatalf("%s: setup: block = %+v, want it due", mode, b)
+		}
+		sent := len(d.gotSent())
+		if mode == fleet.QuotaResumeOff && sent != 0 {
+			t.Errorf("off: %d sends", sent)
+		}
+		if mode == fleet.QuotaResumeOn && sent == 0 {
+			t.Error("on: nothing sent, so this block proves nothing about off")
+		}
+	}
+}
+
 func TestManualResumeBeforeResetAfterLoginChange(t *testing.T) {
 	clock := &resumeClock{t: resumeT0}
 	d := newResumeDriver(clock)
