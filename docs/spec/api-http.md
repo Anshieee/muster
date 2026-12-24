@@ -4188,9 +4188,10 @@ question: its leading options are checkboxes, painted as `[ ] Label` /
 `[✔] Label` in `options` on the one runtime measured, and answering it means
 sending a SET (muster issue #176). A `choice` there would only flip one
 box, so a driver refuses `choice` on a checkbox row, and refuses accepting the
-highlighted row, rather than report a flipped box as an answer. The rows after
-the checkboxes (free text, chat) still take `choice` as before. Absent means
-not recognised as multi-select (§5.7), never "known single-select".
+highlighted row, rather than report a flipped box as an answer. The free-text
+row carries a box too and is refused the same way; `text` fills it. The chat row
+still takes `choice`. Absent means not recognised as multi-select (§5.7), never
+"known single-select".
 
 A multi-select question is recognised whatever its height (muster issue
 #219): a question that wraps over many rows, or options with long descriptions,
@@ -4274,8 +4275,24 @@ sequence was measured — a numbered menu without a preview pane, and on a
 multi-select question the row directly after the boxes — and never on a review
 screen. It is absent again once the row holds text, because the row is found by
 its placeholder: a person's text, or an earlier attempt's, is not typed over. A
-`text` sent to such a prompt is refused, and `choice` (`0` accepts what is in the
-row) or `cancel` answers it.
+`text` sent to such a prompt is refused. On a single-select question `choice` or
+`cancel` answers it: the row's own number hands in what it holds, as does `0` while the highlight is on
+it, and a listed option's number chooses that option. On the second card design
+the runtime passes what the row holds along with a listed choice, as notes.
+
+**The free-text row is a text field, and `choice` allows for the highlight being
+on it** (muster issue #829). A digit sent there is typed into the field, so a
+driver first moves the highlight up to a listed option, reading each step back,
+and only then sends the digit; the receipt says it did. The same holds from the
+rows below the field (the chat row, `Submit`), where a digit does nothing. If the
+highlight does not read back on a listed option, no digit is sent and the receipt
+is `unknown`. Accepting the highlighted row (no `choice`) while it is the filled
+field sends Enter alone, so nothing is added to the text; while it is the empty
+field the call is `refused`, as is `choice` naming that empty row from there.
+
+The receipt for a `choice`, or for accepting the highlighted row, is not
+`submitted` while the screen still shows the
+same question with only one row's words changed.
 
 `state.prompt.tabs` and `state.prompt.tab` report the tab bar of a tabbed dialog
 (muster issue #242). `tabs` is one `{header, state}` per question tab in the
