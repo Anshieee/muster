@@ -98,7 +98,8 @@ func TestV2Wire_ASessionWithASlowToolServerSurvivesTheMoveFrom1x(t *testing.T) {
 }
 
 // A server that never answers its handshake is refused, within the request's own
-// deadline. It reads its input and ends with it, so that the test leaves no
+// deadline, and retryable: the service cannot tell it from a slow one (muster
+// #764). It reads its input and ends with it, so that the test leaves no
 // process behind: 2.6.6 does not end a tool server that ignores its input.
 func TestV2Wire_AToolServerThatNeverAnswersIsRefused(t *testing.T) {
 	bin := requireV2Probe(t)
@@ -114,7 +115,7 @@ func TestV2Wire_AToolServerThatNeverAnswersIsRefused(t *testing.T) {
 	_, err = d.Create(context.Background(), testReq, "hung-tool-server", fleet.SessionSpec{Cwd: fleet.AbsolutePath(t.TempDir())})
 	took := time.Since(started)
 	t.Logf("refused after %s: %v", took, err)
-	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "hungsrv") ||
+	if !isToolServerTimeout(err) || !strings.Contains(err.Error(), "hungsrv") ||
 		!strings.Contains(err.Error(), "still reports it pending after waiting") {
 		t.Fatalf("Create = %v, want the time-out refusal naming hungsrv as pending", err)
 	}

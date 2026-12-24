@@ -19,6 +19,15 @@ every entry sits under the release that actually carries it.
   has none, so that call **hands the answers in**, and its receipt says so. A
   fleet needs both machines upgraded for both to read the card.
 
+- **A create that ran out of time waiting for a tool server is now retryable**
+  (muster #764): on the opencode runtimes, a create, a relaunch or a `revive`
+  whose operator tool server was still `pending`, or not listed, when the wait
+  ended answers `unreachable` (504, `retryable: true`) instead of `unsupported`
+  (501). A server that is `failed`, `disabled` or `needs_auth`, and one that
+  cannot be given to the session, stay `unsupported`. The wait itself is
+  unchanged, and can be about 25 seconds. **What to do:** a client that follows
+  the kind will now send such a create again; bound its own retries.
+
 - **A send is refused when the composer cannot be read just before the paste**
   (muster #806): on the terminal runtime, when the screen cannot be captured,
   shows no composer, or cuts the composer off so that none of its rows can be
