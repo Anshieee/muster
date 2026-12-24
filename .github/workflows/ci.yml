@@ -425,6 +425,14 @@ jobs:
           grep -F -- '--- PASS: TestCredentialLoginLiveAWrongOrIncompleteCodeNeverApproves' "$RUNNER_TEMP/signin.log"
           grep -F -- '--- PASS: TestCredentialLoginLiveATokenInTheServerEnvironmentIsNotASignIn' "$RUNNER_TEMP/signin.log"
           grep -F -- '--- PASS: TestCredentialLoginLiveAGoneSignInSessionFailsTheAttempt' "$RUNNER_TEMP/signin.log"
+      - name: TEMPORARY spike of the scripted terminal agent, reverted right after
+        env:
+          SPIKE: "1"
+        run: |
+          set -o pipefail
+          sudo apt-get install -y tmux
+          go test -race ./internal/e2efake -run TestSpikeTerminalSend -count=1 -v | grep -v '^20'
+          FLEET_TMUX_BIN=/usr/bin/tmux go test -race ./internal/e2efake -run TestSpikeTerminalSend -count=1 -v | grep -v '^20'
       - name: muster compat --only M-SEND-RO
         run: |
           go build -o "$RUNNER_TEMP/muster" ./cmd/muster
