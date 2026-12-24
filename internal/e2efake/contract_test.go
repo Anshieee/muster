@@ -28,11 +28,15 @@ type contractCase struct {
 }
 
 // wantEntries is the predicate over a record: who wrote each entry, a tool call
-// marked, and how many turns there are.
+// marked, and how many turns there are. A system entry is the runtime's own
+// notice (a refused turn), not a part of the exchange; the goldens pin it.
 func wantEntries(turnCount int, want ...string) func(fleet.RecordPage, fleet.TurnsPage) error {
 	return func(rec fleet.RecordPage, trn fleet.TurnsPage) error {
 		got := []string{}
 		for _, m := range rec.Messages {
+			if m.Kind == fleet.RecordKindSystem {
+				continue
+			}
 			who := string(m.Role)
 			if m.Tool != nil {
 				who += "/tool"

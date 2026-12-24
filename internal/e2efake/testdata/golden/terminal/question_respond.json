@@ -1,0 +1,61 @@
+{
+  "record": {
+    "messages": [
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "user",
+        "text": "choose"
+      },
+      {
+        "at": "present",
+        "kind": "tool",
+        "role": "assistant",
+        "tool": {
+          "id": "<id1>",
+          "name": "AskUserQuestion",
+          "input": {
+            "questions": [
+              {
+                "header": "Choice",
+                "multiSelect": false,
+                "options": [
+                  {
+                    "description": "the first",
+                    "label": "the first"
+                  },
+                  {
+                    "description": "the second",
+                    "label": "the second"
+                  }
+                ],
+                "question": "which one?"
+              }
+            ]
+          },
+          "result": "User has answered your questions: \"which one?\"=\"the first\"",
+          "status": "completed"
+        },
+        "model": "fake-model"
+      },
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "assistant",
+        "text": "thank you",
+        "model": "fake-model"
+      }
+    ],
+    "next": "<cursor1>",
+    "format": 1
+  },
+  "turns": {
+    "turns": [
+      {
+        "at": "present",
+        "text": "thank you"
+      }
+    ],
+    "next": "<cursor2>"
+  }
+}
