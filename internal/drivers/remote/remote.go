@@ -1902,6 +1902,17 @@ func (d *Driver) transportFailure(ctx context.Context, req fleet.Request, method
 	return ferr
 }
 
+// setExtension puts v on a request as an extension header, which the signer
+// signs when this driver authenticates by key.
+func setExtension(req *http.Request, name string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("remote: encoding %s: %w", name, err)
+	}
+	req.Header.Set(name, peerkey.EncodeExtension(raw))
+	return nil
+}
+
 // doWithKey is do() plus the Idempotency-Key header.
 func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path string, body any, key string, out any) error {
 	token, behalf, ok := d.bearerFor(req)
@@ -1925,6 +1936,27 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Idempotency-Key", key)
+	// muster #612: who is opening the session, as this machine verified it. The
+	// owner judges each claim again. doWithKey's only caller is Create.
+	if person := req.Caller.Person; person != nil {
+		httpReq.Header.Set("Fleet-Acting-Person", person.ID)
+		httpReq.Header.Set("Fleet-Acting-Issuer", person.Issuer)
+	}
+	if parent := req.ActingSession; parent != nil {
+		if err := setExtension(httpReq, peerkey.ActingSessionHeader, parent); err != nil {
+			return err
+		}
+	}
+	if from := req.Sender; from != nil {
+		said := struct {
+			Kind    fleet.OpenerKind `json:"kind"`
+			Name    string           `json:"name,omitempty"`
+			Machine fleet.MachineId  `json:"machine,omitempty"`
+		}{from.Kind, from.ID, from.Machine}
+		if err := setExtension(httpReq, peerkey.SenderHeader, said); err != nil {
+			return err
+		}
+	}
 	// muster #743: a proof for a create's initial prompt travels to the owning
 	// machine unchanged, exactly as an input's does in Send. This machine does
 	// not judge it: the owner checks it against its own key list and its own id
