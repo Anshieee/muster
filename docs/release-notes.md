@@ -15,6 +15,15 @@ every entry sits under the release that actually carries it.
   it. **What to do:** nothing beyond repeating the call, as for any
   `create-outcome-unknown`.
 
+- **`choice` no longer types into a question card's text field** (muster #829):
+  with the highlight on the free-text row, the option's digit was typed into it
+  and the receipt read `submitted` while the question stayed up. The driver now
+  moves the highlight off the field first. Also: accepting a filled row no longer
+  adds a space to its text; accepting, or naming, the empty row from there is
+  `refused`; and `choice` naming the empty free-text row of a multi-select
+  question is `refused` instead of only ticking it. **What to do:** nothing;
+  upgrade the machines.
+
 - **An account can be added through the service** (muster #794):
   `POST /v1/runtimes/{runtime}/accounts/login`, then the code with
   `PUT …/accounts/login/{id}` (`credentials` grant for all three, the read

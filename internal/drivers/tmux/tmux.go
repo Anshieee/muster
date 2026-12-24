@@ -6911,6 +6911,8 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	if before.MultiSelect && !unnumbered {
 		boxes = multiSelectBoxes(before, shape.closed)
 	}
+	// muster#829: the question card's text field, found by its position.
+	field := textFieldRow(before, shape)
 	switch {
 	case len(resp.Choices) > 0 && boxes == 0:
 		return fleet.DeliveryReceipt{
@@ -6923,7 +6925,7 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 		// of the rows the boxes' own walk passes, so text rides the same path
 		// — with or without boxes to tick alongside it.
 		return d.answerMultiSelect(ctx, target, before, boxes, shape.closed, resp)
-	case boxes > 0 && !resp.Cancel && resp.Choice <= boxes:
+	case boxes > 0 && !resp.Cancel && (resp.Choice <= boxes || resp.Choice == field):
 		// Measured: on a checkbox row a digit flips that one box and C-m
 		// flips the highlighted one, and neither moves the dialog on. So a
 		// single choice — or "accept the highlighted option" — answers
@@ -6934,7 +6936,7 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 			Reason: "this is a multi-select question (prompt.multiSelect): a single " +
 				"choice, or accepting the highlighted row, would only flip one checkbox " +
 				"and answer nothing. Send choices with every option that should end up " +
-				"ticked",
+				"ticked, and text for the free-text row",
 		}, nil
 	}
 
@@ -6951,6 +6953,36 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	// key on every layout and stays on the path below.
 	if shape.preview && !resp.Cancel {
 		return d.answerPreview(ctx, target.paneID, before, shape, resp)
+	}
+
+	// # A question card's text field takes the keys (muster#829)
+	//
+	// With the highlight on it a digit is typed into the field, so the
+	// highlight is first walked up to a listed option; Space is typed too, so
+	// accepting a filled row is Enter alone, and an empty one is refused —
+	// Enter there declines the whole dialog (#206).
+	onTextRow := field > 0 && before.Selected == field
+	offList := field > 0 && (before.Selected < 1 || before.Selected >= field)
+	movedOff := false
+	// Taken before the walk moves the highlight: what "accepted" refers to.
+	highlighted := before.Selected
+	switch {
+	case resp.Cancel || field == 0:
+	case emptyTextRow(before, field) && ((resp.Choice == 0 && onTextRow) || (resp.Choice == field && offList)):
+		return fleet.DeliveryReceipt{
+			Outcome: fleet.OutcomeRefused,
+			Reason: "the free-text row (option " + strconv.Itoa(field) + ") is empty, so there is " +
+				"nothing there to hand in; send text to fill it, or choose a listed option",
+		}, nil
+	case resp.Choice > 0 && offList:
+		now, rcpt, err := d.leaveTextField(ctx, target.paneID, before, field)
+		if err != nil {
+			return fleet.DeliveryReceipt{}, err
+		}
+		if rcpt != nil {
+			return *rcpt, nil
+		}
+		before, movedOff = now, true
 	}
 
 	// C-m rather than Enter — see confirmLanded for the measurement behind
@@ -7017,6 +7049,8 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 		}
 	case resp.Choice > 0:
 		keys = []string{strconv.Itoa(resp.Choice)}
+	case onTextRow:
+		keys = []string{"C-m"}
 	}
 	args := []string{"send-keys", "-t", target.paneID}
 	args = append(args, keys...)
@@ -7028,7 +7062,12 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	// leaves the session exactly as stuck as before, and reporting success
 	// there is how a supervisor concludes it has cleared something it has
 	// not.
-	cleared := d.promptCleared(ctx, target.paneID, before.Nonce)
+	// The one row whose words a stray key can change: see answeredPromptCleared.
+	typable := field
+	if typable == 0 {
+		typable = before.Selected
+	}
+	cleared := d.answeredPromptCleared(ctx, target.paneID, before, typable)
 
 	answered := "accepted the highlighted option"
 	switch {
@@ -7037,10 +7076,21 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	case resp.Choice > 0:
 		answered = "chose option " + strconv.Itoa(resp.Choice)
 	}
-	if resp.Choice > 0 && resp.Choice <= len(before.Options) {
-		answered += " (" + before.Options[resp.Choice-1] + ")"
-	} else if before.Selected > 0 && before.Selected <= len(before.Options) {
-		answered += " (" + before.Options[before.Selected-1] + ")"
+	named := highlighted
+	if resp.Choice > 0 {
+		named = resp.Choice
+	}
+	switch {
+	case field > 0 && named == field && !emptyTextRow(before, field):
+		// A person's own words: a receipt is not a place to copy them to.
+		if !resp.Cancel {
+			answered += " (the text already in the free-text row)"
+		}
+	case named > 0 && named <= len(before.Options):
+		answered += " (" + before.Options[named-1] + ")"
+	}
+	if movedOff {
+		answered += "; moved the highlight off the text field first"
 	}
 	if resp.Nonce == "" {
 		answered += "; answered without a nonce, so nothing verified the prompt " +
