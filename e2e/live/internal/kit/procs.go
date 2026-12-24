@@ -33,6 +33,10 @@ const startTolerance = 2 * time.Second
 // runtimeProcsScript prints one `ps` line per process whose working directory is
 // the directory $1 or below it. It exits non-zero when it cannot look, so an
 // empty answer always means "nothing is there".
+//
+// Every `case` pattern in it opens with `(`. macOS ships bash 3.2 as `sh`, which
+// otherwise reads a pattern's `)` as the end of the enclosing `$( … )` and
+// refuses the whole script.
 const runtimeProcsScript = `
 d=$(cd "$1" 2>/dev/null && pwd -P) || { echo "no such directory" >&2; exit 90; }
 command -v ps >/dev/null 2>&1 || { echo "no ps on this host" >&2; exit 91; }
@@ -42,10 +46,10 @@ if [ -e /proc/self/cwd ]; then
 	all=$(LC_ALL=C ls -l /proc/[0-9]*/cwd 2>/dev/null)
 	[ -n "$all" ] || { echo "no process directory could be read" >&2; exit 93; }
 	pids=$(printf '%s\n' "$all" | while IFS= read -r l; do
-		case "$l" in *" -> "*) ;; *) continue ;; esac
+		case "$l" in (*" -> "*) ;; (*) continue ;; esac
 		c=${l#* -> }
 		p=${l%%/cwd -> *}
-		case "$c/" in "$d"/*) printf '%s ' "${p##*/proc/}" ;; esac
+		case "$c/" in ("$d"/*) printf '%s ' "${p##*/proc/}" ;; esac
 	done)
 else
 	command -v lsof >/dev/null 2>&1 || { echo "no lsof on this host" >&2; exit 92; }
@@ -53,8 +57,8 @@ else
 	[ -n "$all" ] || { echo "lsof listed nothing" >&2; exit 93; }
 	pids=$(printf '%s\n' "$all" | while IFS= read -r l; do
 		case "$l" in
-		p*) p=${l#p} ;;
-		n*) case "${l#n}/" in "$d"/*) printf '%s ' "$p" ;; esac ;;
+		(p*) p=${l#p} ;;
+		(n*) case "${l#n}/" in ("$d"/*) printf '%s ' "$p" ;; esac ;;
 		esac
 	done)
 fi
