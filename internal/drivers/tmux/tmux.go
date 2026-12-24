@@ -1365,6 +1365,9 @@ func (d *Driver) Capabilities() fleet.DriverCapabilities {
 		// muster #441: the record route reads the same file as turns, so it is
 		// readable exactly when turns is. Declared, not derived.
 		ReadsRecord: fleet.Declared(d.conversations != nil),
+		// muster #714: a relaunch resumes a conversation this driver reads, so it
+		// needs the same record source.
+		Relaunches: fleet.Declared(d.conversations != nil),
 		// muster #444: the format the record route is served in, declared exactly
 		// when it can be read at all — the page's own fleet.RecordFormat, so the
 		// capability and the route cannot disagree.
@@ -9252,7 +9255,9 @@ func (d *Driver) recordObservationLocked(id string, o observation, captured bool
 // failed last turn is not an answer the account served, so neither is recorded;
 // a non-idle end, clean or not, still ends the turn in progress.
 func turnTracking(prior observation, had bool, o observation) (turnStart, cleanTurnStart time.Time) {
-	if !had {
+	// A sighting that read no screen (noteSighting) is not a settled state a
+	// turn could have started from.
+	if !had || prior.status == "" {
 		return time.Time{}, time.Time{}
 	}
 	turnStart = prior.turnStart

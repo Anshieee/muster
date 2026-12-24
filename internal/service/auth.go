@@ -439,6 +439,11 @@ func grantForVerb(r *http.Request) Grant {
 	switch {
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/sessions"):
 		return GrantCreate
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/v1/runtimes/") && strings.HasSuffix(path, "/relaunch"):
+		// It closes sessions, which no other grant may stand in for; the handler
+		// asks for create and send as well (muster #714). An unlisted route would
+		// read as a read.
+		return GrantClose
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/input"):
 		return GrantSend
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/respond"):

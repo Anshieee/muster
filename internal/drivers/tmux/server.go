@@ -205,7 +205,8 @@ func (d *Driver) routeArgs(ctx context.Context, args []string) (toDefault bool, 
 				}
 				continue
 			}
-			name := strings.TrimPrefix(val, "=")
+			// "=name" pins an exact name; "=name:" the same, as a window target.
+			name := strings.TrimSuffix(strings.TrimPrefix(val, "="), ":")
 			if d.def.hasName(name) {
 				if e := note(tagDefault); e != nil {
 					return false, nil, e

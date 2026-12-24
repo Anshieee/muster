@@ -774,15 +774,18 @@ func (d *Driver) checkUnpinnedDefault(ctx context.Context, srv *server, cwd flee
 func (d *Driver) settleModel(ctx context.Context, srv *server, model string, first modelCatalog) (modelCatalog, map[string][]string, error) {
 	seen := first
 	efforts := map[string][]string{}
-	window := time.NewTimer(d.catalogSettle)
-	defer window.Stop()
+	after := d.catalogWindow
+	if after == nil {
+		after = time.After
+	}
+	window := after(d.catalogSettle)
 	tick := time.NewTicker(d.catalogPoll)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, nil, &driver.StepTimeout{Step: stepCatalog, Err: ctx.Err()}
-		case <-window.C:
+		case <-window:
 			return seen, efforts, nil
 		case <-tick.C:
 		}

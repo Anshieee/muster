@@ -890,11 +890,15 @@ Three places say what is actually in force:
 
 ### Which opencode runtime version to install
 
-The supported runtime is **opencode 1.19.6**, the version the gated integration
-test (`FLEET_OPENCODE_INTEGRATION=1`) is run against. The minimum is the first
-1.19.x release built on Bun 1.4.2 or later (1.19.4, by the upstream release notes;
-1.19.6 embeds Bun 1.4.4, read from its official builds). Releases of the 1.18 line
-are built on an older Bun and are not supported for long-lived sessions.
+The supported runtimes are **opencode 1.19.6** and **opencode 2.6.6**, one per
+line, the versions the gated integration test (`FLEET_OPENCODE_INTEGRATION=1`)
+is run against (muster #704). On the 1.x line the minimum is the first 1.19.x
+release built on Bun 1.4.2 or later (1.19.4, by the upstream release notes;
+1.19.6 embeds Bun 1.4.4, read from its official builds); releases of the 1.18
+line are built on an older Bun and are not supported for long-lived sessions. On
+the 2.x line exactly one build, 2.6.6, is supported: a 2.x version nobody measured
+must not ride in on a neighbour's evidence, so 2.6.6 is an exact version and not
+the head of a range (ADR 575).
 
 Why the floor is a Bun version and not a feature: on the older Bun, a `node:http`
 response never emits `close` when its client drops. The runtime frees an event
@@ -903,20 +907,29 @@ restart, a network cut) leaves a stream that never ends, and its per-subscriber
 queue grows without bound until the process is restarted. Those streams add up to
 the resident-memory growth of a long session. Bun 1.4 also fixed allocator
 retention after very large strings. Any runtime built on Bun 1.4.2 or later has
-both fixes; the 2.x line adds a bounded per-subscriber queue and is the target
-after 1.19.6 (muster #561).
+both fixes; the 2.x line adds a bounded per-subscriber queue and is supported
+at exactly 2.6.6 (muster #561, #704).
 
-The driver **enforces** that range since muster #667: a runtime below 1.19.4 or on
-the 2.x line is refused by name. `GET /v1/runtimes` lists it as `unavailable` with
-cause `unsupported-version` and a reason naming the version found and the range
-supported, a create or revive on it is refused before any side effect, and the
-`runtime.opencode.version` row of `muster doctor` shows the same verdict. The
-verdict is keyed to the binary file itself, so replacing it with a supported build
-clears the refusal without a restart, and an already-running engine and its
-adoption are untouched. The one place the range lives is the driver's
+The driver **enforces** that set since muster #667: a runtime below 1.19.4, or on
+the 2.x line other than exactly 2.6.6, is refused by name. `GET /v1/runtimes`
+lists it as `unavailable` with cause `unsupported-version` and a reason naming the
+version found and the set supported, a create or revive on it is refused before
+any side effect, and the `runtime.opencode.version` row of `muster doctor` shows
+the same verdict. The verdict is keyed to the binary file itself, so replacing it
+with a supported build clears the refusal without a restart, and an already-running
+engine and its adoption are untouched. The one place the set lives is the driver's
 `supportedRuntime`; a binary that reports no version this service can read is not
 refused on that account, so a stand-in that does not answer `--version` cleanly is
 never mistaken for an unsupported build.
+
+**Moving a session from the 1.x line to 2.x is one way** (muster #704): a session
+recorded on the 1.x line is relaunched on 2.x the first time the machine's runtime
+is 2.6.6, which is the upgrade this support exists for, but a session recorded on
+the 2.x line is refused on a 1.x runtime and does not move back (its record, and
+the wire it holds, are not read by 1.19.x). Only the 2.x to 1.x refusal happens
+before any process exists, and it names the line the record holds and the line
+installed; the 1.x to 2.x move is not refused — it goes ahead at that first
+relaunch.
 
 The statements elsewhere in this page that name opencode 1.18 (how an operator
 agent merges with a project agent, how the instruction files combine) were
@@ -955,7 +968,8 @@ finished, while the packages themselves did arrive, so a start in such a project
 spent longer than the driver's readiness budget (muster #722). The driver starts a
 1.x session with `npm_config_audit=false` (`env.go`), which cured it: the session
 was ready in 5 to 9 s and the plugin ran, where it was not ready without it. The
-2.x line is not measured, so the default is not set there.
+2.x line was then measured on Linux: the plugin-project test passed with 2.6.6, in
+about 2.4 s, so it needs no such setting and the default is not set there.
 
 The default is not an owned variable, so a machine's `sessionEnv` entry or a
 create's own `env` replaces it (set it to `true` to turn the audit back on). It is
@@ -974,16 +988,27 @@ reason keeps the plain budget message.
 
 ### The runtime's file watcher is off
 
-The driver starts every opencode runtime with `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1`
-(muster #682). On runtime 1.19.6 the runtime's own file watcher hung about half of first
+The driver starts every opencode runtime with its file watcher disabled (muster #682), and
+the variable that does it differs by line: the 1.x line reads
+`OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER`, the 2.x line reads `OPENCODE_DISABLE_FILEWATCHER`.
+The older `EXPERIMENTAL_` name has **no effect** on 2.x, so setting the wrong one would leave
+the watcher on. On runtime 1.19.6 the runtime's own file watcher hung about half of first
 turns: the message was accepted, an empty assistant message was opened, and the runtime
 stopped answering until the driver stopped it as wedged. The driver itself uses no watcher
-event, so a session loses nothing by it. It was measured on Linux only; macOS and the 2.x
-line are not measured yet.
+event, so a session loses nothing by it. The 1.x line was measured on Linux; the 2.x line was
+measured with `OPENCODE_DISABLE_FILEWATCHER` (0 of 20 hung, ADR 575 §"the file watcher"). macOS
+is not measured yet.
 
-To turn the watcher back on for this machine, add a `sessionEnv` entry that sets
-`OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER` to `0`; a create's own `env` can do the same for
-one session. The variable is not one the driver owns, so either replaces the default.
+To turn the watcher back on for this machine, add a `sessionEnv` entry that sets the variable
+the line reads to `0`; a create's own `env` can do the same for one session. A machine that
+starts both lines needs one entry for each — `OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER` for
+1.x and `OPENCODE_DISABLE_FILEWATCHER` for 2.x. Neither variable is one the driver owns, so an
+entry replaces the default.
+
+The 2.x runtime (measured in 2.6.6) also reads `OPENCODE_FILEWATCHER_DISABLE`, and reads it
+**first**: when that name is set, its value alone decides and `OPENCODE_DISABLE_FILEWATCHER` is
+not looked at. The driver does not set it, so an entry that does overrides the driver's default,
+and `0` there turns the watcher back on.
 
 ### Agents every opencode session on this machine receives
 
@@ -1460,8 +1485,19 @@ the machine's own decision:
   read of its seed). Anything wider is `400` with `reason: "sandbox-required"`, naming the grant and the
   paths the machine would accept. A `posture` that confines is the create's own sandbox and is judged the
   same way; an agent definition's `knowledge.home` is a path grant like any other, so under `required` it
-  must lie inside the profile. Containment is on the path as written: a symbolic link inside a granted
-  directory is not followed, so keep a directory you grant free of links that leave it.
+  must lie inside the profile. The policy compares paths as written (both sides absolute and clean,
+  ADR 438), so a create's grant that reaches into a granted directory through a symbolic link is not read
+  as inside it.
+- **The runtime's own outside-directory ask is not a boundary.** On both opencode lines the ask the
+  runtime raises for a path outside the session's working directory judges the path as it is written and
+  does **not** follow a symbolic link (muster #704, measured on 1.19.6 and 2.6.6). A link inside the working
+  directory that names a file outside it is read and written with no ask, so that ask confines a session
+  no more than its agent's own rules do. What confines it is the sandbox above. The profile's own
+  enforcement is not textual, though: on the Linux mechanism it follows a link to the directory it points
+  at, so a write through a link into a granted directory passes, and into an ungranted one is denied
+  (measured on 2.6.6). A link that leaves every grant is denied by where its target lies, not by the path
+  the write names. Where a session must be unable to reach the rest of the machine, a sandbox is the
+  boundary, not the ask.
 - **A runtime that cannot enforce a `required` profile refuses the create** `501` `unsupported`, with
   `reason: "sandbox-required"`, and never starts the session weaker or unconfined. That includes a runtime
   with no sandbox on this host (`sandboxUnavailable` in `GET /v1/runtimes` says why), the terminal runtime

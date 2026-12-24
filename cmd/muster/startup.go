@@ -88,6 +88,10 @@ func finishStartup(ctx context.Context, svc *service.Service, localDriver driver
 		log.Printf("muster: startup: changes to sessions are accepted (%dms after start)", driver.Millis(time.Since(startedAt)))
 	}
 
+	// muster #714: a paced relaunch the last process left unfinished goes on, now
+	// that the drivers are registered and what was found has been reconciled.
+	svc.ResumeRelaunches()
+
 	// Sessions that ended while this service was down are found missing by
 	// one complete local read, and get their closed-session record (#179).
 	// Runs for every runtime, reconciling driver or not.

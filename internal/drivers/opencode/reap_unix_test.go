@@ -534,3 +534,56 @@ func TestEnvHidden(t *testing.T) {
 		t.Error("a line with an environment was read as hidden")
 	}
 }
+
+// muster #704 (rework 3): after SIGKILL a killed process leaves the process table
+// only once it is reaped, and a re-parented engine is reaped by the system, which
+// takes a moment — so stopGroups must wait a bounded time after the kill before
+// it reports survivors, or it calls a dead process alive (macOS measured 19
+// stopped engines reported still running). This is that wait, exercised with a
+// stand-in for the process table (stillRunning) so it needs no real process and
+// no sleep that races one: whether the pid "left the table" is decided poll by
+// poll, so the test is deterministic. No test in this package calls t.Parallel,
+// so swapping the package variable for the length of a subtest is safe.
+func TestWaitGroupGone_WaitsForTheTableAndReportsWhatIsLeft(t *testing.T) {
+	restore := stillRunning
+	t.Cleanup(func() { stillRunning = restore })
+
+	t.Run("every pid gone ends the wait at once", func(t *testing.T) {
+		stillRunning = func(int) bool { return false }
+		start := time.Now()
+		if left := waitGroupGone([]int{11, 12}, time.Minute); len(left) != 0 {
+			t.Fatalf("left = %v; want none", left)
+		}
+		if waited := time.Since(start); waited > 100*time.Millisecond {
+			t.Errorf("waited %v with nothing left; want the wait to end at once", waited)
+		}
+	})
+
+	t.Run("a pid that leaves after a few polls is not reported, and the wait ends early", func(t *testing.T) {
+		var calls int
+		stillRunning = func(int) bool { calls++; return calls <= 3 }
+		const grace = 5 * time.Second
+		start := time.Now()
+		if left := waitGroupGone([]int{11}, grace); len(left) != 0 {
+			t.Fatalf("left = %v; want none: the pid left after three polls", left)
+		}
+		if waited := time.Since(start); waited >= grace {
+			t.Errorf("waited %v; want it to end early once the pid is gone", waited)
+		}
+	})
+
+	t.Run("a pid that never leaves is reported after the grace", func(t *testing.T) {
+		stillRunning = func(int) bool { return true }
+		const grace = 150 * time.Millisecond
+		start := time.Now()
+		left := waitGroupGone([]int{11, 12}, grace)
+		if len(left) != 2 || left[0] != 11 || left[1] != 12 {
+			t.Fatalf("left = %v; want both pids", left)
+		}
+		if waited := time.Since(start); waited < grace {
+			t.Errorf("waited %v; want the full grace %v before reporting", waited, grace)
+		} else if waited > grace+2*time.Second {
+			t.Errorf("waited %v; want it to stop soon after the grace %v", waited, grace)
+		}
+	})
+}

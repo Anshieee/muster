@@ -428,6 +428,14 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 		return true
 	}
 	changed := false
+	// §5.4: a different start time is a different run under the same id. What this
+	// record holds about how the OLD run was launched (the recipe among it, muster
+	// #713) is not this run's, and a relaunch that read it would start the session
+	// the way another one was started. observe ends the old record and starts a new
+	// one before it gets here; relabel comes here directly (muster #714).
+	if s.StartedAt != nil && r.StartedAt != nil && !r.StartedAt.Equal(*s.StartedAt) {
+		r.Launch, r.ObsMode, changed = nil, "", true
+	}
 	if mode != "" && mode != r.ObsMode {
 		r.ObsMode, changed = mode, true
 	}

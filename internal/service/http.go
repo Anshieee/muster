@@ -169,6 +169,12 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/effort", withAuth(svc, cfg, mutating(svc, cfg, handleSwitch(svc, switchEffort))))
 	mux.HandleFunc("POST /v1/machines/{machine}/sessions/{id}/revive", withAuth(svc, cfg, mutating(svc, cfg, handleRevive(svc))))
 	mux.HandleFunc("DELETE /v1/machines/{machine}/sessions/{id}", withAuth(svc, cfg, mutating(svc, cfg, handleClose(svc))))
+	// The paced relaunch (muster #714): every session of one runtime of THIS
+	// machine closed and resumed, a few at a time. It names no machine and is
+	// never relayed.
+	mux.HandleFunc("POST /v1/runtimes/{runtime}/relaunch", withAuth(svc, cfg, mutating(svc, cfg, handleRelaunchStart(svc))))
+	mux.HandleFunc("GET /v1/runtimes/{runtime}/relaunch/{id}", withAuth(svc, cfg, reading(handleRelaunchGet(svc))))
+	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/relaunch/{id}", withAuth(svc, cfg, mutating(svc, cfg, handleRelaunchCancel(svc))))
 	mux.HandleFunc("GET /v1/events", withAuth(svc, cfg, reading(handleEvents(svc))))
 	// The owner-signed machine list, handed from one machine to another (#352).
 	// Serving it is a read; accepting one is its own grant, checked before the
@@ -367,7 +373,7 @@ func mutating(svc *Service, cfg Config, next http.HandlerFunc) http.HandlerFunc 
 			logActingDrop(p, r)
 			func() {
 				defer gw.settle()
-				next(aw, r)
+				svc.unlessRelaunching(aw, r, next)
 			}()
 			logMutation(p, need, target, r, aw)
 			return
@@ -390,8 +396,27 @@ func mutating(svc *Service, cfg Config, next http.HandlerFunc) http.HandlerFunc 
 		}
 		gw := &generationWriter{ResponseWriter: w, svc: svc}
 		defer gw.settle()
-		next(gw, r)
+		svc.unlessRelaunching(gw, r, next)
 	}
+}
+
+// unlessRelaunching runs next unless it would change a session a paced relaunch
+// holds (muster #714), and counts the call while it runs, so a run does not take
+// a session somebody is changing. It applies to a session of this machine; every
+// route of one carries the machine and the id.
+func (svc *Service) unlessRelaunching(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
+	machine, id := fleet.MachineId(r.PathValue("machine")), r.PathValue("id")
+	if id == "" || machine != svc.Self() {
+		next(w, r)
+		return
+	}
+	done, ok := svc.relaunch.admit(id, fleet.RuntimeId(r.URL.Query().Get("runtime")))
+	if !ok {
+		writeError(w, relaunchingRefusal(machine, id))
+		return
+	}
+	defer done()
+	next(w, r)
 }
 
 // generationWriter moves the list snapshot's generation when a verb that was
@@ -1655,87 +1680,25 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			body.noPackageCache = mapped.NoPackageCache
 		}
 
-		// muster #438: the operator's sandbox policy. After the lowering above, so a
-		// sandbox a posture asked for is the create's own; before anything reads
-		// body.Sandbox. A relayed create carries on untouched: the machine that runs
-		// the session applies its own policy.
-		if via != resolvedPeer {
-			if ferr := svc.applySandboxPolicy(machine, resolvedRuntime, d.Capabilities(), &body); ferr != nil {
-				writeError(w, ferr)
-				return
-			}
-			// muster #499: the machine's default package cache, after the sandbox
-			// policy above so a sandbox it gave counts as the create's own.
-			svc.applyPackageCachePolicy(resolvedRuntime, d.Capabilities(), &body)
-		}
-
-		// #180: refuse env naming a variable this machine's delivery module
-		// reserves, as a 400 naming it. A relaying driver does not report
-		// reserved names; the owning machine's handler checks its own.
-		if rr, ok := d.(driver.ReservedEnvReporter); ok {
-			if err := delivery.CheckReservedEnv(body.Env, rr.ReservedEnv()); err != nil {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#180)", Machine: machine})
-				return
-			}
-		}
-		// #185: the same guard by prefix. A delivery module declares the
-		// prefixes it reserves in its own handshake, so they cannot be listed
-		// ahead of time; the driver answers from what it last recorded, which
-		// is why this holds whether or not the module is running right now.
-		if pr, ok := d.(driver.ReservedEnvPrefixReporter); ok {
-			if err := delivery.CheckReservedEnvPrefixes(body.Env, pr.ReservedEnvPrefixes()); err != nil {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#185)", Machine: machine})
-				return
-			}
-		}
-		// muster #637: the session-credential variable is reserved whether or
-		// not the setting is on. This machine serves the call, so its handler is
-		// the one that refuses it; a relayed create is refused by the machine
-		// that runs the session (via != resolvedPeer below).
-		if via != resolvedPeer {
-			if err := sessioncred.CheckCallerEnv(body.Env); err != nil {
-				writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#637)", Machine: machine})
-				return
-			}
-		}
-
-		// muster #256: a resume that names no permissionMode (or no settings)
-		// launches with what the conversation's previous session ran in. Only for
-		// a create this machine serves — a relayed one is carried by the peer that
-		// holds the conversation's record, and the answer comes back in its response.
+		// What this machine applies to a create it serves: its sandbox and
+		// package-cache policies, the reserved environment names, and the resume
+		// carry. A relayed create carries on untouched — the machine that runs the
+		// session applies its own. The paced relaunch (#714) runs the same function.
 		var launch resumeLaunch
 		if via != resolvedPeer {
 			var cerr *fleet.Error
-			launch, cerr = svc.carryResumeLaunch(r, machine, resolvedRuntime, d.Capabilities(), &body)
+			// The sandbox the create itself asked for, captured after the posture is
+			// lowered and before any policy runs over it, for the launch recipe
+			// (#713, #714).
+			r = captureOwnSandbox(r, body.Sandbox)
+			launch, cerr = svc.prepareLocalCreate(r, machine, resolvedRuntime, d, &body)
 			if cerr != nil {
 				writeError(w, cerr)
 				return
 			}
-			// The explicit ordinary mode ("default") reaches the driver as
-			// itself (#329): a runtime that is told nothing starts in whatever
-			// mode its own configuration names, which need not be the ordinary
-			// one. The launch record below still stores it as the absence of a
-			// mode, which is what it is.
 		}
 
-		spec := fleet.SessionSpec{
-			// Machine is filled from the URL path, not the request body
-			// (session.go's SessionSpec doc comment) — the wire body
-			// deliberately does not repeat a value the path already
-			// carries.
-			Machine: machine, Runtime: body.Runtime, Cwd: body.Cwd,
-			Agent: body.Agent, AgentSpec: body.AgentSpec, Model: body.Model, Effort: body.Effort,
-			Name: body.Name, Prompt: body.Prompt, ContextRef: body.ContextRef,
-			Marker: body.Marker, RemoteControl: body.RemoteControl,
-			TrustCwd: body.TrustCwd, Env: body.Env, Resume: body.Resume,
-			ConversationId: body.ConversationId, IsolateEnvironment: body.IsolateEnvironment,
-			IsolateConfiguration: body.IsolateConfiguration,
-			StatusLinePlanLimits: body.StatusLinePlanLimits,
-			Sandbox:              body.Sandbox,
-			PermissionMode:       body.PermissionMode, Consents: body.Consents,
-			McpConfig: body.McpConfig, Labels: body.Labels,
-			Settings: body.Settings,
-		}
+		spec := localSpec(machine, &body)
 
 		deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
 		ctx, cancel := context.WithTimeout(r.Context(), deadline)
@@ -1820,57 +1783,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		// muster #84/#85/#86: the driver builds the response now — it is
-		// the only party that knows what a create actually did — so this
-		// handler no longer synthesizes a Session from the caller's own
-		// request. Two fields still need a fallback here, both for reasons
-		// that predate this change and still apply unchanged:
-		//
-		// Runtime on the response names the driver that ACTUALLY served this
-		// on THIS machine — resolvedRuntime, not spec.Runtime/body.Runtime,
-		// which is empty on precisely the request this resolution exists
-		// for: a caller that supplied no hint and got the default. Echoing
-		// the (possibly empty) caller hint back here would silently discard
-		// the one piece of information guardrail 2 asks this response to
-		// carry. resolvedRuntime is itself empty only for a relayed create
-		// (resolvedPeer) — this machine never learns which runtime the PEER
-		// used, so the caller's own hint is the best available answer there,
-		// same as before this resolution existed. A driver that already
-		// filled Runtime itself (a relayed create adopting the peer's own
-		// answer, §13.2) is left alone.
-		if sess.Runtime == "" {
-			sess.Runtime = resolvedRuntime
-		}
-		if sess.Runtime == "" {
-			sess.Runtime = spec.Runtime
-		}
-		// State: most drivers do not read it back inside Create (a fresh
-		// session's state is knowable the moment it is asked for, not
-		// necessarily cheaper to compute inline), so this is the ordinary
-		// path, not a fallback for a driver that forgot. A driver that DID
-		// resolve its own State inside Create (a relayed create adopting the
-		// peer's) is left alone.
-		if sess.State.Status == "" {
-			stateStart := time.Now()
-			sess.State, _ = d.State(ctx, requestFrom(r), sess.SessionRef)
-			driver.NotePhase(r.Context(), "state", stateStart)
-		}
-		// Labels (muster #153). A local session's are this service's to
-		// store; a relayed create's are the peer's, and arrive on its answer.
-		if via != resolvedPeer {
-			if sess.Carried == nil {
-				sess.Carried = launch.carried
-			}
-			// Labels before the history record (muster #613): created folds
-			// this session into its seen record, and a close that arrives
-			// before any listing must already have the labels to keep.
-			stored, added := svc.labels.setIfAbsent(resolvedRuntime, sess.ID, sess.StartedAt, body.Labels)
-			sess.Labels = stored
-			svc.history.created(resolvedRuntime, sess, launch.facts)
-			if added {
-				svc.publishLabels(svc.Self(), sess)
-			}
-		}
+		svc.completeCreate(ctx, r, d, &sess, spec, resolvedRuntime, via != resolvedPeer, launch)
 		// muster #743: settle what the claim reserved with what the driver did. A
 		// replay handed nothing over, so its pending record is dropped. A relayed
 		// create writes here that it forwarded the call; the machine that OWNS the
@@ -1885,6 +1798,114 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			svc.inputAudit.recordOnce(createRecordID(machine, key), relayRec, auditAt)
 		}
 		writeJSON(w, http.StatusCreated, sess)
+	}
+}
+
+// prepareLocalCreate applies to body what this machine applies to every create it
+// serves, after the posture has been lowered: the operator's sandbox policy and
+// default package cache, the environment names the delivery modules and this
+// service reserve, and the resume carry. body is rewritten in place; the result is
+// what completeCreate records about the launch.
+//
+// The create route and the paced relaunch (#714) both come through here, so a
+// relaunched session is held to today's policy exactly as a new one is.
+func (s *Service) prepareLocalCreate(r *http.Request, machine fleet.MachineId, rt fleet.RuntimeId, d driver.Driver, body *createSessionBody) (resumeLaunch, *fleet.Error) {
+	// muster #438: the operator's sandbox policy. After the posture lowering, so a
+	// sandbox a posture asked for is the create's own; before anything reads
+	// body.Sandbox.
+	if ferr := s.applySandboxPolicy(machine, rt, d.Capabilities(), body); ferr != nil {
+		return resumeLaunch{}, ferr
+	}
+	// muster #499: the machine's default package cache, after the sandbox policy
+	// above so a sandbox it gave counts as the create's own.
+	s.applyPackageCachePolicy(rt, d.Capabilities(), body)
+
+	if ferr := reservedEnvRefusal(d, machine, body.Env); ferr != nil {
+		return resumeLaunch{}, ferr
+	}
+
+	// muster #256: a resume that names no permissionMode (or no settings) launches
+	// with what the conversation's previous session ran in. Only for a create this
+	// machine serves — a relayed one is carried by the peer that holds the
+	// conversation's record, and the answer comes back in its response.
+	//
+	// The explicit ordinary mode ("default") reaches the driver as itself (#329): a
+	// runtime that is told nothing starts in whatever mode its own configuration
+	// names, which need not be the ordinary one. The launch record stores it as the
+	// absence of a mode, which is what it is.
+	return s.carryResumeLaunch(r, machine, rt, d.Capabilities(), body)
+}
+
+// reservedEnvRefusal refuses caller environment naming a variable this machine
+// keeps for itself: a delivery module's names (#180) and prefixes (#185), and the
+// session-credential variable (#637), which is reserved whether or not the setting
+// is on. A relaying driver reports no reserved names; the owning machine checks its
+// own.
+func reservedEnvRefusal(d driver.Driver, machine fleet.MachineId, env map[string]string) *fleet.Error {
+	if rr, ok := d.(driver.ReservedEnvReporter); ok {
+		if err := delivery.CheckReservedEnv(env, rr.ReservedEnv()); err != nil {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#180)", Machine: machine}
+		}
+	}
+	// #185: the same guard by prefix. A delivery module declares the prefixes it
+	// reserves in its own handshake, so they cannot be listed ahead of time; the
+	// driver answers from what it last recorded, which is why this holds whether or
+	// not the module is running right now.
+	if pr, ok := d.(driver.ReservedEnvPrefixReporter); ok {
+		if err := delivery.CheckReservedEnvPrefixes(env, pr.ReservedEnvPrefixes()); err != nil {
+			return &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#185)", Machine: machine}
+		}
+	}
+	if err := sessioncred.CheckCallerEnv(env); err != nil {
+		return &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#637)", Machine: machine}
+	}
+	return nil
+}
+
+// completeCreate fills in what a driver's Create answer leaves out, and — for a
+// session this machine serves — records what the service keeps about it: labels,
+// then the seen record with the launch recipe.
+func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.Driver, sess *fleet.Session, spec fleet.SessionSpec, rt fleet.RuntimeId, local bool, launch resumeLaunch) {
+	// muster #84/#85/#86: the driver builds the response — it is the only party
+	// that knows what a create actually did — so nothing here synthesizes a
+	// Session from the caller's own request. Two fields still need a fallback.
+	//
+	// Runtime names the driver that ACTUALLY served this on THIS machine — rt, not
+	// spec.Runtime, which is empty on precisely the request the default resolution
+	// exists for. rt is itself empty only for a relayed create — this machine never
+	// learns which runtime the PEER used, so the caller's hint is the best answer
+	// there. A driver that filled Runtime itself (a relayed create adopting the
+	// peer's answer, §13.2) is left alone.
+	if sess.Runtime == "" {
+		sess.Runtime = rt
+	}
+	if sess.Runtime == "" {
+		sess.Runtime = spec.Runtime
+	}
+	// State: most drivers do not read it back inside Create (a fresh session's
+	// state is knowable the moment it is asked for), so this is the ordinary path,
+	// not a fallback for a driver that forgot. A driver that DID resolve its own
+	// State inside Create (a relayed create adopting the peer's) is left alone.
+	if sess.State.Status == "" {
+		stateStart := time.Now()
+		sess.State, _ = d.State(ctx, requestFrom(r), sess.SessionRef)
+		driver.NotePhase(r.Context(), "state", stateStart)
+	}
+	// Labels (muster #153). A local session's are this service's to store; a
+	// relayed create's are the peer's, and arrive on its answer.
+	if local {
+		if sess.Carried == nil {
+			sess.Carried = launch.carried
+		}
+		// Labels before the history record (muster #613): created folds this
+		// session into its seen record, and a close that arrives before any listing
+		// must already have the labels to keep.
+		stored, added := s.labels.setIfAbsent(rt, sess.ID, sess.StartedAt, spec.Labels)
+		sess.Labels = stored
+		s.history.created(rt, *sess, launch.facts)
+		if added {
+			s.publishLabels(s.Self(), *sess)
+		}
 	}
 }
 

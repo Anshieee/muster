@@ -58,6 +58,17 @@ default rules (`* allow`; a rule only the configuration names is missing from
 server started in the runs watched by hand). This is what 2.5.1 showed as `allow`
 for rules the configuration denies.
 
+**The load is per folder and starts on first use (muster #704 finding 5, rework 3).**
+A comment written while fixing finding 4 said a working directory reached through a
+symbolic link does not get the session's configuration, so its rules never enter force.
+That is not the cause. Measured on 2.6.6: for a folder reached through a link the
+readiness marker is missing when the agent list is first read (375 ms after it was used)
+and present a moment later (619 ms), and a real folder with no relation to a running
+session behaves the same. The runtime loads a folder's configuration the first time that
+folder is used, so what a create sees depends on how long after the first read it looks
+— which is exactly why the start waits for the marker (its readiness-marker poll) instead
+of trusting the first answer. The link is not the cause; the per-folder load is.
+
 **What holds from the first prompt, measured (`TestV2Probe_PermissionRulesHoldFromFirstPrompt`:
 4 fresh servers per arm, a prompt sent the moment the server answered):**
 
@@ -163,6 +174,33 @@ The allow covers the two output directories and **not** the data directory that 
 the session's credentials and its conversation database stay behind the ask, which a unit test
 pins. The gated test `TestV2Wire_ASessionReadsItsOwnSavedOutputWithoutAsking` covers both the
 parking control and the unparked read.
+
+**The outside-directory ask does not follow a symbolic link, on either line
+(muster #704 finding 2).** The ask judges the path as it is written, so a link
+inside the session's working directory that names a file outside it is read and
+written with **no** ask. The ask is therefore not a boundary between a session and
+the rest of the machine; a sandbox is. Measured on both lines, the same result for
+a link to a file and a link to a directory, and for reads and writes:
+
+| Line | Rule | Outside path, named directly | Through a link in the working directory |
+|---|---|---|---|
+| 1.19.6 | none | ask | **no ask** |
+| 1.19.6 | catch-all ask | ask | **no ask** |
+| 2.6.6 | none | no ask | **no ask** |
+| 2.6.6 | catch-all ask | ask | **no ask** |
+
+Through the driver's own `Create` on 2.6.6, the catch-all ask the driver writes
+holds for a **direct** outside path — reads ask for the runtime's default agent,
+`build`, `plan` and an operator's agent, and a write asks for the default agent —
+but **not** for a link: a read through a link returned the private file with no ask
+for all four agents, also through a link under the session's own `shell/` directory,
+and after a 1.x-origin session was relaunched on 2.6.6; a write through a link
+changed the outside file with no ask. This is **not a regression** on the 2.x line —
+1.19.6 does the same — so it does not block admitting 2.6.6, but no statement that
+such a path "is not exposed here" can stand against it. The gated test
+`TestV2Wire_AnOutsideAskDoesNotFollowASymbolicLink` pins the behaviour through
+`Create`, with a direct-path control, so a runtime that starts resolving links is
+noticed.
 
 ## 3. The mapping
 

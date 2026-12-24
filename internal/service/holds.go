@@ -585,6 +585,11 @@ func (s *Service) releaseHolds() {
 				s.endHold(head, fleet.HoldExpired, "", "the hold expired before the session could take it")
 				continue
 			}
+			// A paced relaunch is closing and resuming the session: the text waits
+			// for the new one (muster #714).
+			if s.relaunch.markedID(session) {
+				break
+			}
 			if !s.attemptRelease(head) {
 				break
 			}

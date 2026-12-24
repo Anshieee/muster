@@ -577,18 +577,29 @@ func jsonGet(raw []byte, path ...string) any {
 var (
 	v2IDPattern = regexp.MustCompile(`^(ses|msg|per|frm|evt|prj|sh|pty|cred|prt|call)_[0-9A-Za-z]+$`)
 	v2IDInside  = regexp.MustCompile(`\b(ses|msg|per|frm|evt|prj|sh|pty|cred|prt)_[0-9A-Za-z]{8,}`)
-	v2Volatile  = map[string]bool{"created": true, "updated": true, "busy": true, "idle": true, "ran": true,
+	// v2WordStream recognises the streaming text the SLOW stub emits: one or more
+	// words of `w0 w1 …`, each with a trailing space, and nothing else. Only such a
+	// whole run is read as its first word, so a run of any length matches the
+	// recorded one (how many words had arrived when the interrupt landed is timing)
+	// while text that is not the words is compared as it is, not partly dropped
+	// (muster #704 finding 1, rework 3).
+	v2WordStream = regexp.MustCompile(`^(w[0-9]+ )(?:w[0-9]+ )*$`)
+	v2Volatile   = map[string]bool{"created": true, "updated": true, "busy": true, "idle": true, "ran": true,
 		"completed": true, "firstToken": true, "streamed": true, "started": true, "at": true, "expires": true, "pid": true}
 )
 
 // v2Norm replaces the parts of a recording that differ between two runs of the same
 // steps: ids by their order of appearance, times by 0, the working directory by a
-// word. What is left is the shape and the words the server chose.
+// word. What is left is the shape and the words the server chose. stream marks a
+// case whose streaming text depends on when an interrupt landed rather than on what
+// the turn did (the abort case): accumulated words are read as the first, so the
+// verdict does not turn on how many arrived.
 type v2Norm struct {
-	ids  map[string]string
-	kind map[string]int
-	work string
-	ver  string
+	ids    map[string]string
+	kind   map[string]int
+	work   string
+	ver    string
+	stream bool
 }
 
 func newV2Norm(work, ver string) *v2Norm {
@@ -610,8 +621,106 @@ func (n *v2Norm) str(s string) string {
 	if v2IDPattern.MatchString(s) {
 		return n.id(s)
 	}
+	if n.stream {
+		// The accumulated text of an interrupted turn reads as its first word, so a
+		// turn stopped after one word (`w0 `) and one stopped after two (`w0 w1 `)
+		// agree. Only a whole run of the stub's words is so read; anything else is
+		// compared as it is (see v2WordStream).
+		if m := v2WordStream.FindStringSubmatch(s); m != nil {
+			s = m[1]
+		}
+	}
 	s = strings.ReplaceAll(s, n.work, "<work>")
 	return v2IDInside.ReplaceAllStringFunc(s, n.id)
+}
+
+// muster #704 finding 1 (rework 3): in a streaming case only a whole run of the
+// stub's `w<N> ` words is read as its first word, so a turn interrupted after one
+// word and one interrupted after two compare equal, while any other text is left
+// alone instead of being partly dropped. This needs no server, so it runs ungated.
+func TestV2Norm_StreamingWordsOnly(t *testing.T) {
+	n := newV2Norm("/work", "2.6.6")
+	n.stream = true
+	for _, tc := range []struct{ in, want string }{
+		{"w0 ", "w0 "},
+		{"w0 w1 ", "w0 "},
+		{"w0 w1 w2 ", "w0 "},
+		{"w0", "w0"},           // no trailing space: not the stub's word run
+		{"w0 junk", "w0 junk"}, // not only the words: compared as it is
+		{"done", "done"},       // the plain answer is not touched
+		{"", ""},               // nothing streamed yet
+		{"w10 w11 ", "w10 "},   // two digits
+	} {
+		if got := n.str(tc.in); got != tc.want {
+			t.Errorf("str(%q) = %q; want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// muster #704 finding 7 (rework 3): the abort fixture must fail on a text delta the
+// runtime streams after it recorded the stop, told apart from a delta already in
+// flight when the interrupt request returned. This pins that reading, which needs
+// no server, so it runs ungated. See deltasAfterInterrupt.
+func TestDeltasAfterInterrupt_OnlyAfterTheRuntimesStop(t *testing.T) {
+	ev := func(typ, sid string) v2Event {
+		return v2Event{typ: typ, data: json.RawMessage(`{"data":{"sessionID":"` + sid + `"}}`)}
+	}
+	// notRead: the stream holds no stop for the session, so there is nothing to
+	// read "after" and the answer must not pass for "no delta".
+	const notRead = -1
+	for _, tc := range []struct {
+		name string
+		sid  string
+		evs  []v2Event
+		want int
+	}{
+		{"no stop recorded, a delta still running", "s1", []v2Event{ev("session.text.delta", "s1")}, notRead},
+		{"a delta after the stop", "s1", []v2Event{ev("session.execution.interrupted", "s1"), ev("session.text.delta", "s1")}, 1},
+		{"a delta before the stop is in flight, not after it", "s1", []v2Event{ev("session.text.delta", "s1"), ev("session.execution.interrupted", "s1")}, 0},
+		{"two deltas after the stop", "s1", []v2Event{ev("session.execution.interrupted", "s1"), ev("session.text.delta", "s1"), ev("session.text.delta", "s1")}, 2},
+		{"a delta after another session's stop is not this one", "s1", []v2Event{ev("session.execution.interrupted", "s2"), ev("session.text.delta", "s1")}, notRead},
+		{"the last stop is the one that counts", "s1", []v2Event{ev("session.execution.interrupted", "s1"), ev("session.text.delta", "s1"), ev("session.execution.interrupted", "s1")}, 0},
+		{"a non-delta after the stop is not counted", "s1", []v2Event{ev("session.execution.interrupted", "s1"), ev("session.text.ended", "s1")}, 0},
+		{"no session named", "", []v2Event{ev("session.execution.interrupted", "s1"), ev("session.text.delta", "s1")}, notRead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, found := deltasAfterInterrupt(tc.evs, tc.sid)
+			if !found {
+				got = notRead
+			}
+			if got != tc.want {
+				t.Errorf("deltasAfterInterrupt = %d; want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// A closing event that never comes must fail the case and say so, and one that
+// comes late must be waited for. Needs no server, so it runs ungated.
+func TestV2Events_AwaitClosing(t *testing.T) {
+	ev := func(typ, sid string) v2Event {
+		return v2Event{typ: typ, data: json.RawMessage(`{"data":{"sessionID":"` + sid + `"}}`)}
+	}
+	const closing = "session.execution.interrupted"
+	e := &v2Events{events: []v2Event{ev("session.step.streamed", "s1"), ev(closing, "s2")}}
+	err := e.awaitClosing("s1", closing, 50*time.Millisecond)
+	if err == nil {
+		t.Fatal("another session's closing event passed for this one's")
+	}
+	for _, want := range []string{closing, "did not arrive", "1 event(s) did: session.step.streamed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the failure does not say %q: %v", want, err)
+		}
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.events = append(e.events, ev(closing, "s1"))
+	}()
+	if err := e.awaitClosing("s1", closing, v2ClosingLimit); err != nil {
+		t.Errorf("a late closing event was not waited for: %v", err)
+	}
 }
 
 func (n *v2Norm) value(key string, v any) any {
@@ -685,6 +794,11 @@ type v2Case struct {
 	norm *v2Norm
 	fx   v2Fixture
 	sid  string
+	// interrupted marks the abort case, so finish can fail on a text delta that
+	// arrives after the turn was told to stop (muster #704 finding 1, rework 3).
+	interrupted bool
+	// closing is the event the scenario's turn ends with, which finish waits for.
+	closing string
 }
 
 // do performs a step and records it.
@@ -755,9 +869,98 @@ func (c *v2Case) idle() []byte {
 	}, 30*time.Second)
 }
 
+// eventSessionID is the session an event names, empty when it names none.
+func eventSessionID(e v2Event) string {
+	var o struct {
+		Data map[string]any `json:"data"`
+	}
+	_ = json.Unmarshal(e.data, &o)
+	sid, _ := o.Data["sessionID"].(string)
+	return sid
+}
+
+// deltasAfterInterrupt is how many text deltas for sid arrive in the stream after
+// the last session.execution.interrupted for sid — the runtime's own record that it
+// acted on the interrupt. AFTER is read inside the stream, not against a wall clock:
+// the interrupt request returning is not the runtime acting on it, so a delta already
+// in flight is delivered a few ms later by scheduling alone. A single SSE stream is
+// ordered, so a delta past the interrupted event was generated after the runtime
+// recorded the stop, which a wall clock taken at the request cannot say. found is
+// false when the stream holds no such event for sid (or sid is empty): then nothing
+// was checked, which the caller must not read as no delta (muster #704 finding 1,
+// rework 3).
+func deltasAfterInterrupt(evs []v2Event, sid string) (n int, found bool) {
+	if sid == "" {
+		return 0, false
+	}
+	after := -1
+	for i, e := range evs {
+		if e.typ == "session.execution.interrupted" && eventSessionID(e) == sid {
+			after = i
+		}
+	}
+	if after < 0 {
+		return 0, false
+	}
+	for i, e := range evs {
+		if i > after && e.typ == "session.text.delta" && eventSessionID(e) == sid {
+			n++
+		}
+	}
+	return n, true
+}
+
+// v2ClosingLimit bounds the wait for a scenario's closing event. It is far past
+// any delay a loaded machine adds: reaching it means the event is not coming.
+const v2ClosingLimit = 30 * time.Second
+
+// awaitClosing waits until the stream holds the closing event of sid's turn. The
+// event stream is read apart from the HTTP routes, so the session's list showing
+// idle says nothing about how far the stream has been read. The error lists what
+// did arrive, so an event the runtime never sent reads as that.
+func (e *v2Events) awaitClosing(sid, closing string, limit time.Duration) error {
+	if _, _, ok := e.waitFor(0, limit, func(ev v2Event) bool {
+		return ev.typ == closing && eventSessionID(ev) == sid
+	}); ok {
+		return nil
+	}
+	var got []string
+	for _, ev := range e.snapshot() {
+		if s := eventSessionID(ev); s == "" || s == sid {
+			got = append(got, ev.typ)
+		}
+	}
+	return fmt.Errorf("the closing event %s of session %s did not arrive on the event stream within %s; %d event(s) did: %s",
+		closing, sid, limit, len(got), strings.Join(got, ", "))
+}
+
 func (c *v2Case) finish() v2Fixture {
 	c.t.Helper()
-	time.Sleep(400 * time.Millisecond) // trailing events
+	if err := c.ev.awaitClosing(c.sid, c.closing, v2ClosingLimit); err != nil {
+		c.t.Fatal(err)
+	}
+	// Anything the runtime sends after the closing event belongs in the comparison
+	// too. Nothing announces that there is no more, so this one stays a fixed wait:
+	// it can miss an extra event, never fail a run for a late one.
+	time.Sleep(400 * time.Millisecond)
+	// A text delta that arrives after the turn was told to stop means the runtime
+	// kept streaming after the interrupt: a real difference, not timing, so the run
+	// fails instead of the delta being dropped along with the ones the count hides
+	// (the collapse below; muster #704 finding 1, rework 3).
+	if c.interrupted {
+		n, found := deltasAfterInterrupt(c.ev.snapshot(), c.sid)
+		switch {
+		case !found:
+			c.t.Error("the stream holds no session.execution.interrupted for the session, so text after the interrupt was not checked")
+		case n > 0:
+			c.t.Errorf("%d text delta(s) arrived after the interrupt", n)
+		}
+	}
+	// A streaming case collapses consecutive deltas to the first per message: how
+	// many words had arrived when the interrupt landed is timing, not the turn's
+	// shape (muster #704 finding 1). Only the first delta is kept, the way the
+	// accumulated text is read as its first word above.
+	seenDelta := map[string]bool{}
 	for _, e := range c.ev.snapshot() {
 		if !(strings.HasPrefix(e.typ, "session.") || strings.HasPrefix(e.typ, "permission.") || strings.HasPrefix(e.typ, "form.")) || v2Skipped[e.typ] {
 			continue
@@ -770,6 +973,13 @@ func (c *v2Case) finish() v2Fixture {
 		if sid, _ := o.Data["sessionID"].(string); sid != "" && sid != c.sid {
 			continue
 		}
+		if c.norm.stream && o.Type == "session.text.delta" {
+			aid, _ := o.Data["assistantMessageID"].(string)
+			if seenDelta[aid] {
+				continue
+			}
+			seenDelta[aid] = true
+		}
 		c.fx.Events = append(c.fx.Events, map[string]any{"type": o.Type, "data": c.norm.value("data", o.Data)})
 	}
 	return c.fx
@@ -777,24 +987,26 @@ func (c *v2Case) finish() v2Fixture {
 
 type v2CaseDef struct {
 	name string
-	run  func(c *v2Case)
+	// closing is the last event of the scenario's turn, as its fixture records it.
+	closing string
+	run     func(c *v2Case)
 }
 
 var v2Cases = []v2CaseDef{
-	{"text-turn", func(c *v2Case) {
+	{"text-turn", "session.execution.succeeded", func(c *v2Case) {
 		c.create(nil)
 		c.prompt("say done")
 		c.idle()
 		c.do("GET", "/api/session/"+c.sid+"/message", nil)
 		c.do("GET", "/api/session/"+c.sid, nil)
 	}},
-	{"tool-call", func(c *v2Case) {
+	{"tool-call", "session.execution.succeeded", func(c *v2Case) {
 		c.create(nil)
 		c.prompt("TOOL:shell echo hi")
 		c.idle()
 		c.do("GET", "/api/session/"+c.sid+"/message", nil)
 	}},
-	{"permission-ask", func(c *v2Case) {
+	{"permission-ask", "session.execution.succeeded", func(c *v2Case) {
 		// The rule rides on the create body, so it is in force from the first prompt.
 		c.create(map[string]any{"permissions": []any{map[string]any{"action": "shell", "resource": "*", "effect": "ask"}}})
 		c.prompt("TOOL:shell echo hi")
@@ -807,7 +1019,7 @@ var v2Cases = []v2CaseDef{
 		c.idle()
 		c.do("GET", "/api/session/"+c.sid+"/message", nil)
 	}},
-	{"permission-reject", func(c *v2Case) {
+	{"permission-reject", "session.execution.succeeded", func(c *v2Case) {
 		c.create(map[string]any{"permissions": []any{map[string]any{"action": "shell", "resource": "*", "effect": "ask"}}})
 		c.prompt("TOOL:shell echo hi")
 		raw := c.poll("/api/session/"+c.sid+"/permission", func(raw []byte) bool { d, _ := jsonGet(raw, "data").([]any); return len(d) > 0 }, 30*time.Second)
@@ -816,7 +1028,7 @@ var v2Cases = []v2CaseDef{
 		c.idle()
 		c.do("GET", "/api/session/"+c.sid+"/message", nil)
 	}},
-	{"question-form", func(c *v2Case) {
+	{"question-form", "session.execution.succeeded", func(c *v2Case) {
 		c.create(nil)
 		c.prompt(`TOOL:question {"questions":[{"question":"Pick one","header":"H","options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}]}`)
 		raw := c.poll("/api/session/"+c.sid+"/form", func(raw []byte) bool { d, _ := jsonGet(raw, "data").([]any); return len(d) > 0 }, 30*time.Second)
@@ -828,7 +1040,13 @@ var v2Cases = []v2CaseDef{
 		c.idle()
 		c.do("GET", "/api/session/"+c.sid+"/message", nil)
 	}},
-	{"abort", func(c *v2Case) {
+	{"abort", "session.execution.interrupted", func(c *v2Case) {
+		// How many words had streamed when the interrupt landed is timing, not the
+		// turn: read the accumulated text as its first word and keep only the first
+		// delta, so the comparison does not turn on the interrupt's moment. But a
+		// delta that arrives AFTER the interrupt is not timing — the runtime was
+		// told to stop — and finish() fails on one (muster #704 finding 1, rework 3).
+		c.norm.stream = true
 		c.create(nil)
 		c.prompt("SLOW go")
 		if _, _, ok := c.ev.waitFor(0, 30*time.Second, func(e v2Event) bool { return e.typ == "session.text.delta" }); !ok {
@@ -836,11 +1054,12 @@ var v2Cases = []v2CaseDef{
 		}
 		c.do("GET", "/api/session/active", nil)
 		c.do("POST", "/api/session/"+c.sid+"/interrupt", map[string]any{})
+		c.interrupted = true
 		c.idle()
 		c.do("GET", "/api/session/"+c.sid+"/message", nil)
 		c.do("GET", "/api/session/"+c.sid, nil)
 	}},
-	{"failed-turn", func(c *v2Case) {
+	{"failed-turn", "session.execution.failed", func(c *v2Case) {
 		c.create(nil)
 		c.prompt("FAILTURN")
 		c.idle()
@@ -899,7 +1118,7 @@ func TestV2Probe_Fixtures(t *testing.T) {
 			if _, ok := rt.ready(60 * time.Second); !ok {
 				t.Fatalf("the server never answered %s; log:\n%s", rt.readyPath(), readLog(rt.log))
 			}
-			c := &v2Case{t: t, rt: rt, ev: rt.subscribe(), norm: newV2Norm(rt.work, ver)}
+			c := &v2Case{t: t, rt: rt, ev: rt.subscribe(), norm: newV2Norm(rt.work, ver), closing: def.closing}
 			c.fx = v2Fixture{Case: def.name, Binary: ver}
 			def.run(c)
 			got := c.finish()
@@ -1006,13 +1225,14 @@ func TestV2Probe_ToolProcessesDieWithServer(t *testing.T) {
 				t.Fatalf("never ready: %s", readLog(rt.log))
 			}
 			n := 31000 + os.Getpid()%9000 + len(mode)
-			fg, bg, dt := fmt.Sprintf("sleep %d1", n), fmt.Sprintf("sleep %d2", n), fmt.Sprintf("sleep %d3", n)
+			dtArg := fmt.Sprintf("%d3", n)
+			fg, bg, dt := fmt.Sprintf("sleep %d1", n), fmt.Sprintf("sleep %d2", n), "sleep "+dtArg
 			defer func() {
 				for _, m := range []string{fg, bg, dt} {
 					_ = exec.Command("pkill", "-f", m).Run()
 				}
 			}()
-			for _, cmd := range []string{fg, bg + " & echo started", "setsid nohup " + dt + " >/dev/null 2>&1 & echo detached"} {
+			for _, cmd := range []string{fg, bg + " & echo started", detachedCommand("sleep", dtArg) + " & echo detached"} {
 				sid, _ := jsonGet(rt.must("POST", "/api/session", map[string]any{"title": "p", "model": map[string]any{"providerID": "stub", "id": "m"}}), "data", "id").(string)
 				rt.must("POST", "/api/session/"+sid+"/prompt", map[string]any{"text": "TOOL:shell " + cmd})
 			}
@@ -1029,8 +1249,13 @@ func TestV2Probe_ToolProcessesDieWithServer(t *testing.T) {
 				_ = rt.cmd.Process.Signal(syscall.SIGTERM)
 			}
 			<-rt.done
+			// Time for what the server ended to be gone. A foreground process that
+			// should have died is given longer before it counts as a survivor.
 			time.Sleep(2 * time.Second)
-			t.Logf("%s: after the server ended — foreground survives: %v, backgrounded with &: %v, detached with setsid: %v",
+			for deadline := time.Now().Add(30 * time.Second); v2Alive(fg) && time.Now().Before(deadline); {
+				time.Sleep(100 * time.Millisecond)
+			}
+			t.Logf("%s: after the server ended — foreground survives: %v, backgrounded with &: %v, detached: %v",
 				mode, v2Alive(fg), v2Alive(bg), v2Alive(dt))
 			if v2Alive(fg) {
 				t.Errorf("a process the model started in the foreground outlived the server")
@@ -1543,9 +1768,18 @@ func TestV2Probe_SessionDataBothWays(t *testing.T) {
 	if _, raw, _ := r2.call("GET", "/api/experimental/migration/v1", nil); len(raw) > 0 {
 		t.Logf("2.x migration status: %s", truncate(raw, 300))
 	}
-	time.Sleep(3 * time.Second)
-	code, raw, _ := r2.call("GET", "/api/session", nil)
-	listed := strings.Contains(string(raw), sid)
+	// The 1.x data is moved over after the server answers, at its own pace.
+	var (
+		code   int
+		raw    []byte
+		listed bool
+	)
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		code, raw, _ = r2.call("GET", "/api/session", nil)
+		if listed = strings.Contains(string(raw), sid); listed || time.Now().After(deadline) {
+			break
+		}
+	}
 	t.Logf("2.x lists the 1.x session: %v (status %d)", listed, code)
 	n2 := v2MessageCount(r2, sid)
 	t.Logf("2.x reads %d messages of the session (1.x wrote %d)", n2, n1)

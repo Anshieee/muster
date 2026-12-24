@@ -43,17 +43,19 @@ import (
 //   - OPENCODE_DISABLE_CLAUDE_CODE=1: by default opencode loads the user's
 //     Claude Code instructions and skills, which a session that asked for a
 //     clean environment did not ask for.
-//   - OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER=1 (muster #682): the runtime's own
-//     file watcher hangs about half of first turns. The runtime accepts the
-//     message, opens an empty assistant message and stops answering at 0% CPU;
-//     the wedge detector stops it ten minutes later and the turn is lost.
-//     Measured on runtime 1.19.6 (Linux, stub model, a new home and data
-//     directory per run, hung = silent 18 s after the message): 19 of 30 hung as
-//     the driver started it before this default, 0 of 46 with it. The driver
-//     handles no file.watcher.* event, so nothing is lost. Not measured on macOS
-//     or on 2.x (#575 repeats it before the variable is kept). The name is not
-//     an owned one: a sessionEnv entry or the create's env replaces it, e.g.
-//     with 0 to turn the watcher back on.
+//   - the file watcher is disabled (muster #682), and the variable differs by
+//     line: 1.x takes OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER, 2.x takes
+//     OPENCODE_DISABLE_FILEWATCHER (the older EXPERIMENTAL_ name has no effect on
+//     2.x; docs/adr/575 §"the file watcher"). The runtime's own file watcher hangs
+//     about half of first turns: it accepts the message, opens an empty assistant
+//     message and stops answering at 0% CPU; the wedge detector stops it ten
+//     minutes later and the turn is lost. Measured on runtime 1.19.6 (Linux, stub
+//     model, a new home and data directory per run, hung = silent 18 s after the
+//     message): 19 of 30 hung as the driver started it before this default, 0 of
+//     46 with it; measured on 2.6.6 with OPENCODE_DISABLE_FILEWATCHER (0 of 20 hung,
+//     ADR 575). The driver handles no file.watcher.* event, so nothing is lost. Not
+//     measured on macOS. Neither name is an owned one: a sessionEnv entry or the
+//     create's env replaces it, e.g. with 0 to turn the watcher back on.
 //   - npm_config_audit=false (muster #722): before a session's server answers, the
 //     runtime resolves and installs the packages a project's plugins need, and on
 //     runtime 1.19.6 (Linux, a new home and configuration directory per run) the

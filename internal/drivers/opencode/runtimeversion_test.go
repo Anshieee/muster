@@ -12,10 +12,13 @@ import (
 	fleet "github.com/futurelastic/muster"
 )
 
-// muster #667: the supported-runtime check. The table pins the one range, the
-// parse and the judge; the driver tests then prove the two ends of the ask —
-// a runtime outside the line is refused by name before any side effect, and a
-// binary swapped under a running driver is judged again rather than trusted.
+// muster #667, #704: the supported-runtime check. The table pins the supported
+// set (a 1.x range plus one admitted 2.x build), the parse and the judge; the
+// driver tests then prove the two ends of the ask — a runtime outside the set is
+// refused by name before any side effect, and a binary swapped under a running
+// driver is judged again rather than trusted. The refused 2.x used throughout is
+// 2.6.5, the neighbour of the admitted 2.6.6: admitting one build must not admit
+// the line.
 
 func TestParseRuntimeVersion(t *testing.T) {
 	for _, tc := range []struct {
@@ -41,8 +44,9 @@ func TestParseRuntimeVersion(t *testing.T) {
 	}
 }
 
-// The ONE place the range lives. A change to supportedRuntime must move these
-// rows; a version no parse could read is never refused.
+// The ONE place the supported set lives. A change to supportedRuntime must move
+// these rows; a version no parse could read is never refused. muster #704 admits
+// exactly 2.6.6, so its neighbours on the 2.x line are refused.
 func TestSupportedRuntimeRange(t *testing.T) {
 	for _, tc := range []struct {
 		version   semver
@@ -54,7 +58,11 @@ func TestSupportedRuntimeRange(t *testing.T) {
 		{semver{major: 1, minor: 19, patch: 6, set: true}, true},
 		{semver{major: 1, minor: 99, patch: 0, set: true}, true},
 		{semver{major: 2, minor: 0, patch: 0, set: true}, false},
-		{semver{major: 2, minor: 6, patch: 6, set: true}, false},
+		{semver{major: 2, minor: 5, patch: 0, set: true}, false},
+		{semver{major: 2, minor: 6, patch: 5, set: true}, false},
+		{semver{major: 2, minor: 6, patch: 6, set: true}, true}, // the one admitted build
+		{semver{major: 2, minor: 6, patch: 7, set: true}, false},
+		{semver{major: 2, minor: 7, patch: 0, set: true}, false},
 		{semver{}, true}, // unread: not a version, so not refused
 	} {
 		if got := supportedRuntime.supports(tc.version); got != tc.supported {
@@ -62,8 +70,8 @@ func TestSupportedRuntimeRange(t *testing.T) {
 		}
 	}
 	named := SupportedRuntimeRange()
-	if !strings.Contains(named, "1.19.4") || !strings.Contains(named, "2.0.0") {
-		t.Errorf("SupportedRuntimeRange() = %q, want it to name both bounds", named)
+	if !strings.Contains(named, "1.19.4") || !strings.Contains(named, "2.0.0") || !strings.Contains(named, "2.6.6") {
+		t.Errorf("SupportedRuntimeRange() = %q, want it to name both bounds and the admitted build", named)
 	}
 }
 
@@ -76,7 +84,8 @@ func TestJudgeRuntimeVersion(t *testing.T) {
 		known     bool
 	}{
 		{"a supported line", "fake-opencode 1.19.6", "1.19.6", true, true},
-		{"an unsupported line", "fake-opencode 2.6.6", "2.6.6", false, true},
+		{"the admitted 2.x build", "fake-opencode 2.6.6", "2.6.6", true, true},
+		{"an unsupported line", "fake-opencode 2.6.5", "2.6.5", false, true},
 		{"an unparseable line", "stand-in 1.0", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -158,15 +167,15 @@ func TestVersionGate_AFailedProbeIsNotAVerdict(t *testing.T) {
 // binary's version is a property of.
 func TestRuntimeRefusal_UnsupportedRuntimeRefusesCreateAndSaysWhy(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
-	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
+	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.5")
 	d, root := newIsolatedDriver(t)
 
 	cause, reason, refused := d.RuntimeRefusal(context.Background())
 	if !refused || cause != fleet.CauseUnsupportedVersion {
 		t.Fatalf("RuntimeRefusal = (%q, %q, %v), want unsupported-version and refused", cause, reason, refused)
 	}
-	if !strings.Contains(reason, "2.6.6") || !strings.Contains(reason, "1.19.4") || !strings.Contains(reason, "2.0.0") {
-		t.Errorf("reason = %q, want it to name the version found and the range supported", reason)
+	if !strings.Contains(reason, "2.6.5") || !strings.Contains(reason, "1.19.4") || !strings.Contains(reason, "2.0.0") || !strings.Contains(reason, "2.6.6") {
+		t.Errorf("reason = %q, want it to name the version found and the set supported (including the admitted 2.6.6)", reason)
 	}
 	if strings.Contains(reason, root) || strings.Contains(reason, string(os.PathSeparator)+"opencode") {
 		t.Errorf("reason = %q, want no filesystem path", reason)
@@ -181,7 +190,7 @@ func TestRuntimeRefusal_UnsupportedRuntimeRefusesCreateAndSaysWhy(t *testing.T) 
 	if fe.Kind != fleet.ErrorUnsupported || fe.Retryable || fe.Reason != fleet.ReasonRuntimeUnavailable {
 		t.Errorf("Create = %+v, want 501-equivalent unsupported, not retryable, runtime-unavailable", fe)
 	}
-	if !strings.Contains(fe.Message, "2.6.6") {
+	if !strings.Contains(fe.Message, "2.6.5") {
 		t.Errorf("message = %q, want it to name the unsupported version", fe.Message)
 	}
 
@@ -219,8 +228,9 @@ func TestRuntimeRefusal_AnUnsupportedRuntimeStillAdoptsALiveEngine(t *testing.T)
 		t.Fatal("the engine was stopped by a clean stop of the service")
 	}
 
-	// The restarted service reads a 2.x binary: it must still adopt the engine.
-	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.6")
+	// The restarted service reads a 2.x binary outside the set: it must still
+	// adopt the engine.
+	t.Setenv("FAKE_OPENCODE_VERSION", "2.6.5")
 	d2 := newStateDriver(t, state, WithAdoption(true))
 	t.Cleanup(func() { _ = d2.Shutdown() })
 
@@ -253,10 +263,10 @@ func TestRuntimeRefusal_ASwapIsJudgedAgainWithoutARestart(t *testing.T) {
 	}
 
 	// The swap: different bytes, so the fingerprint moves and the probe runs.
-	writeVersionStandIn(t, dir, "#!/bin/sh\n# swapped for an unsupported build\necho fake-opencode 2.6.6\n")
+	writeVersionStandIn(t, dir, "#!/bin/sh\n# swapped for an unsupported build\necho fake-opencode 2.6.5\n")
 	cause, reason, refused := d.RuntimeRefusal(context.Background())
-	if !refused || cause != fleet.CauseUnsupportedVersion || !strings.Contains(reason, "2.6.6") {
-		t.Fatalf("after the swap: RuntimeRefusal = (%q, %q, %v), want unsupported-version naming 2.6.6", cause, reason, refused)
+	if !refused || cause != fleet.CauseUnsupportedVersion || !strings.Contains(reason, "2.6.5") {
+		t.Fatalf("after the swap: RuntimeRefusal = (%q, %q, %v), want unsupported-version naming 2.6.5", cause, reason, refused)
 	}
 
 	// Put a supported binary back: the refusal clears, still with no restart.
@@ -268,7 +278,7 @@ func TestRuntimeRefusal_ASwapIsJudgedAgainWithoutARestart(t *testing.T) {
 
 // A read the CALLER cancelled says nothing about the binary, so it must not
 // open a retry window an unsupported start can slip through (muster #667): a
-// 1.19.6 binary swapped for 2.6.6 is refused by the very next start even though
+// 1.19.6 binary swapped for 2.6.5 is refused by the very next start even though
 // a list read was cancelled in between. The window this closes is the one
 // gap-probe.go.txt at the rework review demonstrated.
 func TestRuntimeRefusal_ACancelledReadDoesNotOpenAStartWindow(t *testing.T) {
@@ -281,7 +291,7 @@ func TestRuntimeRefusal_ACancelledReadDoesNotOpenAStartWindow(t *testing.T) {
 		t.Fatal("a supported runtime was refused at start-up")
 	}
 
-	writeVersionStandIn(t, dir, "#!/bin/sh\n# swapped for an unsupported build\necho fake-opencode 2.6.6\n")
+	writeVersionStandIn(t, dir, "#!/bin/sh\n# swapped for an unsupported build\necho fake-opencode 2.6.5\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -295,7 +305,7 @@ func TestRuntimeRefusal_ACancelledReadDoesNotOpenAStartWindow(t *testing.T) {
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != fleet.ReasonRuntimeUnavailable {
 		t.Fatalf("Create = %v, want an unsupported refusal right after a cancelled read", err)
 	}
-	if !strings.Contains(fe.Message, "2.6.6") {
+	if !strings.Contains(fe.Message, "2.6.5") {
 		t.Errorf("message = %q, want it to name the unsupported version", fe.Message)
 	}
 	if len(d.live) != 0 {
@@ -324,7 +334,7 @@ func TestRuntimeRefusal_ASelfTimedOutProbeDoesNotOpenAStartWindow(t *testing.T) 
 		"  : > '"+marker+"'\n"+
 		"  exec sleep 30\n"+
 		"fi\n"+
-		"echo fake-opencode 2.6.6\n")
+		"echo fake-opencode 2.6.5\n")
 
 	if _, _, refused := d.RuntimeRefusal(context.Background()); refused {
 		t.Fatal("a probe that did not answer was read as a refusal")
@@ -336,12 +346,58 @@ func TestRuntimeRefusal_ASelfTimedOutProbeDoesNotOpenAStartWindow(t *testing.T) 
 	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnsupported || fe.Reason != fleet.ReasonRuntimeUnavailable {
 		t.Fatalf("Create = %v, want an unsupported refusal right after a self-timed-out probe", err)
 	}
-	if !strings.Contains(fe.Message, "2.6.6") {
+	if !strings.Contains(fe.Message, "2.6.5") {
 		t.Errorf("message = %q, want it to name the unsupported version", fe.Message)
 	}
 	if len(d.live) != 0 {
 		t.Errorf("a refused create started %d engines", len(d.live))
 	}
+}
+
+// A start whose runtime the service could NOT read a version from is not refused
+// (docs/install.md, muster #667) — but it says so (muster #704), because "could
+// not read" and "a version I do not support" are different facts and a silent
+// start on the first would hide the gate's blindness behind the same calm as a
+// supported one. A supported start says nothing.
+func TestRuntimeRefusal_AnUnreadableVersionIsNotRefusedButSaysSo(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+
+	var sink logSink
+	// The stand-in reports a line no version can be read from ("fake-opencode
+	// unreadable"), which is the same "no version" a probe that did not answer
+	// gives.
+	t.Setenv("FAKE_OPENCODE_VERSION", "unreadable")
+	d, _ := newIsolatedDriver(t, WithLogf(sink.add))
+
+	if _, _, refused := d.RuntimeRefusal(context.Background()); refused {
+		t.Fatal("a runtime whose version could not be read was refused")
+	}
+	if err := d.requireSupportedRuntime(context.Background()); err != nil {
+		t.Fatalf("a start whose version could not be read was refused: %v", err)
+	}
+	if !logSinkHas(sink, "without reading its version") {
+		t.Errorf("no line about the unread version; log = %q", sink.lines)
+	}
+
+	// A supported runtime is silent: the notice is for the unread case only.
+	var quiet logSink
+	t.Setenv("FAKE_OPENCODE_VERSION", "1.19.6")
+	d2, _ := newIsolatedDriver(t, WithLogf(quiet.add))
+	if err := d2.requireSupportedRuntime(context.Background()); err != nil {
+		t.Fatalf("a supported runtime was refused: %v", err)
+	}
+	if logSinkHas(quiet, "without reading its version") {
+		t.Errorf("a supported runtime still said it could not read the version: %q", quiet.lines)
+	}
+}
+
+func logSinkHas(l logSink, substr string) bool {
+	for _, line := range l.lines {
+		if strings.Contains(line, substr) {
+			return true
+		}
+	}
+	return false
 }
 
 // writeVersionStandIn writes an executable stand-in at dir/opencode and returns

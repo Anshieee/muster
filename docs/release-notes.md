@@ -14,6 +14,21 @@ every entry sits under the release that actually carries it.
   field. **What to do:** nothing, unless you want the smaller list. A service
   that predates the value answers `400`, so fall back to `summary` against it.
 
+- **opencode 2.6.6 is now a supported runtime** (muster #704). The driver admits
+  exactly one build of the 2.x line, **2.6.6**, on the strength of the full gated
+  integration suite run on both lines; every other 2.x build is refused by name,
+  and the 1.x floor is unchanged at 1.19.4. A machine holding 2.6.6 starts its
+  sessions on the 2.x wire, and a session recorded on 1.x is relaunched onto 2.x
+  the first time. **Moving a session to 2.x is one way**: a 2.x session is refused
+  on a 1.x runtime and does not move back. See `docs/install.md` and ADR 575.
+- **A paced relaunch of a runtime's sessions** (muster #714): `POST
+  /v1/runtimes/{runtime}/relaunch` closes and resumes them a few at a time, as a run that
+  survives a restart of the service; `GET` and `DELETE …/relaunch/{id}` read and cancel it.
+  It needs the `close`, `create` and `send` grants together. New in the capabilities:
+  `relaunches`, declared by the terminal runtime when it can read conversations, and declared
+  false by the opencode runtime. New refusal: a call that would change a session while a run
+  holds it is `409` with reason `relaunching`, retryable. See `docs/api.md`.
+
 - **On Linux, session runtimes start in a low-weight systemd slice** (muster #706):
   `muster_sessions.slice`, CPU and IO weight 20, so work inside a session cannot take
   the CPU the service needs to answer. It applies to runtimes started after the

@@ -13,15 +13,16 @@ import (
 	fleet "github.com/futurelastic/muster"
 )
 
-// The supported-runtime check (muster #667): the `opencode` line this driver
-// runs sessions on. A build outside it is refused by name — the row that says
-// whether a session can start is unavailable with a typed cause, a create is
-// refused before any side effect, and a binary swapped under a running service
-// is judged again rather than trusted from start-up.
+// The supported-runtime check (muster #667): the `opencode` versions this
+// driver runs sessions on. A build outside them is refused by name — the row
+// that says whether a session can start is unavailable with a typed cause, a
+// create is refused before any side effect, and a binary swapped under a running
+// service is judged again rather than trusted from start-up.
 //
-// Everything here is one variable plus the reading of it: the version range,
-// the parse, and a small gate that remembers a verdict only while the binary
-// file it was made against is unchanged.
+// Everything here is one variable plus the reading of it: the supported set (a
+// 1.x range plus the one admitted 2.x build, muster #704), the parse, and a
+// small gate that remembers a verdict only while the binary file it was made
+// against is unchanged.
 
 // versionRange is an inclusive lower bound and an exclusive upper bound. Both
 // bounds and the versions they are compared against are three-field integers:
@@ -54,25 +55,64 @@ func (v semver) String() string {
 	return strconv.Itoa(v.major) + "." + strconv.Itoa(v.minor) + "." + strconv.Itoa(v.patch)
 }
 
-// supportedRuntime is the ONE place the range of opencode versions this driver
-// supports lives (muster #667). A build on the 2.x line — or older than the
-// 1.19 floor the driver relies on — is refused.
-var supportedRuntime = versionRange{
-	min:   semver{major: 1, minor: 19, patch: 4, set: true},
-	below: semver{major: 2, minor: 0, patch: 0, set: true},
+// supportedVersions is the set of opencode versions this driver runs sessions
+// on (muster #667, #704): a range on the 1.x line the driver was written for,
+// plus the single 2.x build the gated suite measured and the ADR names — exactly
+// one. A 2.x version nobody measured must not ride in on a neighbour's evidence
+// (ADR 575), so 2.6.6 is an exact version and not the head of a range.
+type supportedVersions struct {
+	ranges []versionRange
+	exact  []semver
 }
 
-// supports reports whether v is inside the range. A version that could not be
+// supportedRuntime is the ONE place the versions this driver supports live
+// (muster #667, #704). The floor is 1.19.4, the first 1.19.x release built on
+// the Bun the driver relies on (docs/install.md); 2.6.6 is the one 2.x build
+// admitted, by hand, on the strength of the full gated suite on both lines.
+var supportedRuntime = supportedVersions{
+	ranges: []versionRange{{
+		min:   semver{major: 1, minor: 19, patch: 4, set: true},
+		below: semver{major: 2, minor: 0, patch: 0, set: true},
+	}},
+	exact: []semver{{major: 2, minor: 6, patch: 6, set: true}},
+}
+
+// supports reports whether v is one this driver supports: inside one of the
+// ranges, or equal to one of the exact versions. A version that could not be
 // read is NOT refused: "no version I could read" and "a version I do not
 // support" are different facts, and only the second is a refusal.
-func (r versionRange) supports(v semver) bool {
+func (s supportedVersions) supports(v semver) bool {
 	if !v.set {
 		return true
 	}
-	return !v.less(r.min) && v.less(r.below)
+	for _, r := range s.ranges {
+		if !v.less(r.min) && v.less(r.below) {
+			return true
+		}
+	}
+	for _, e := range s.exact {
+		if v == e {
+			return true
+		}
+	}
+	return false
 }
 
-// String names the range the way a person reads it, for a reason or a doctor
+// String names the set the way a person reads it, for a reason or a doctor row:
+// "1.19.4 or newer, but older than 2.0.0, or exactly 2.6.6". It never names a
+// path.
+func (s supportedVersions) String() string {
+	parts := make([]string, 0, len(s.ranges)+len(s.exact))
+	for _, r := range s.ranges {
+		parts = append(parts, r.String())
+	}
+	for _, e := range s.exact {
+		parts = append(parts, "exactly "+e.String())
+	}
+	return strings.Join(parts, ", or ")
+}
+
+// String names one range the way a person reads it, for a reason or a doctor
 // row. It never names a path.
 func (r versionRange) String() string {
 	return fmt.Sprintf("%s or newer, but older than %s", r.min, r.below)
@@ -252,6 +292,20 @@ func (g *versionGate) judge(ctx context.Context, bin string, timeout time.Durati
 	return read, true
 }
 
+// held reports the version judged for the binary, if a verdict is still held for
+// the file as it stands. It costs one os.Stat and never probes: a caller that
+// must not run the binary (Capabilities, muster #704) reads the last verdict
+// rather than asking for a fresh one. ok is false when no verdict is held for
+// the file now, in which case there is no claim about its version.
+func (g *versionGate) held(bin string) (semver, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.judged || !fingerprintOf(bin).same(g.probed) {
+		return semver{}, false
+	}
+	return g.version, true
+}
+
 // RuntimeRefusal reports whether this driver's runtime is a version outside the
 // range it supports, right now (driver.RuntimeRefusalReporter, muster #667).
 //
@@ -294,22 +348,32 @@ func (d *Driver) refuse(v semver, ok bool) (fleet.UnavailableCause, string, bool
 // Unlike the reporter it does NOT honour the retry gap (checkForStart): a start
 // must have a verdict for the file it is about to run, so a probe that failed a
 // moment ago cannot let an unsupported binary start. A start whose own probe
-// does not answer is still not refused.
+// does not answer is still not refused — but it says so, in the log (muster
+// #704): "could not read the version" and "a version I do not support" are
+// different facts, and a silent start on the first would hide the gate's own
+// blindness behind the same calm as a supported one.
 func (d *Driver) requireSupportedRuntime(ctx context.Context) error {
 	if d.baseURL != "" {
 		return nil
 	}
 	v, ok := d.runtimeGate.checkForStart(ctx, d.bin, d.probeTimeout)
 	_, reason, refused := d.refuse(v, ok)
-	if !refused {
-		return nil
+	if refused {
+		return &fleet.Error{
+			Kind:    fleet.ErrorUnsupported,
+			Machine: d.machine,
+			Reason:  fleet.ReasonRuntimeUnavailable,
+			Message: reason,
+		}
 	}
-	return &fleet.Error{
-		Kind:    fleet.ErrorUnsupported,
-		Machine: d.machine,
-		Reason:  fleet.ReasonRuntimeUnavailable,
-		Message: reason,
+	if !v.set {
+		// Not a refusal — a runtime whose version the service could not read is
+		// not refused on that account (docs/install.md, muster #667). The start
+		// is allowed, and the line it runs on is decided by runtimeWireFor.
+		d.say("opencode: started the runtime without reading its version, so its wire is assumed to be the 1.x line; "+
+			"the runtime at %s did not answer a version this service could read", d.bin)
 	}
+	return nil
 }
 
 // runtimeWireFor reports the wire protocol of the runtime a start will run on
@@ -327,5 +391,26 @@ func (d *Driver) runtimeWireFor(ctx context.Context) wireProtocol {
 		return d.shared.wire
 	}
 	v, _ := d.runtimeGate.checkForStart(ctx, d.bin, d.probeTimeout)
+	return wireForVersion(v)
+}
+
+// wireForCapabilities reports the wire protocol Capabilities should describe
+// (muster #704). It differs from runtimeWireFor in one way: it must not run the
+// binary, and it is not on a path that may block on a probe — Capabilities
+// takes no context. So an isolated driver reads the LAST verdict the gate holds
+// for the binary (one os.Stat), and a driver that has not judged the binary yet
+// falls back to the 1.x line, the same "no claim" default runtimeWireFor makes
+// for a version that could not be read. A shared driver keeps its caller's wire.
+func (d *Driver) wireForCapabilities() wireProtocol {
+	if d.baseURL != "" {
+		if d.shared == nil {
+			return wire1
+		}
+		return d.shared.wire
+	}
+	v, ok := d.runtimeGate.held(d.bin)
+	if !ok {
+		return wire1
+	}
 	return wireForVersion(v)
 }

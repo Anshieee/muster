@@ -391,6 +391,23 @@ type RecordHolder interface {
 	Holds(id string) bool
 }
 
+// SessionProber is an OPTIONAL capability: a driver whose runtime can say that
+// it holds a session for far less than a State read costs. The service uses it
+// to find which of several local runtimes a bare id belongs to, where the state
+// itself would only be thrown away (muster #728).
+//
+// Unlike RecordHolder it asks the runtime, so it runs under the probe's
+// deadline, and it is not a substitute for State: only true is an answer.
+type SessionProber interface {
+	// ProbeSession reports that the runtime holds id now. false means only that
+	// this cheap look did not show it — absent, ended, or could not be asked —
+	// and the caller then asks State, which tells those apart.
+	//
+	// A true answer leaves behind whatever a State read would have left that a
+	// later operation on the session depends on.
+	ProbeSession(ctx context.Context, req fleet.Request, ref fleet.SessionRef) bool
+}
+
 // ClosedLister is an OPTIONAL capability: a driver fronting a PEER that can
 // read that peer's own closed-session records (muster #179). Local
 // drivers never implement it — the records are kept by the service, not by a
@@ -1002,6 +1019,15 @@ type HoldRelayer interface {
 type StrandFinisher interface {
 	StrandedSessions() []string
 	FinishStranded(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (receipt fleet.DeliveryReceipt, handled bool, err error)
+}
+
+// MarkerEnvironment is an OPTIONAL capability (muster #714): a driver whose
+// machine environment can be scoped to a session marker says whether spec would
+// be started with a different set of it without that marker. A paced relaunch
+// cannot pass a marker the session's name no longer ends with — the create would
+// append it — so it leaves such a session alone instead.
+type MarkerEnvironment interface {
+	EnvironmentNeedsMarker(spec fleet.SessionSpec) bool
 }
 
 // ReservedEnvReporter is an OPTIONAL capability: a driver whose delivery

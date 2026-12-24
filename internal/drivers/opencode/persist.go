@@ -47,8 +47,20 @@ type sessionRecord struct {
 	Version int `json:"version"`
 	// ID is the runtime's own session id.
 	ID string `json:"id"`
-	// Cwd is the working directory the session was created in.
+	// Cwd is the working directory the session was created in, as the CALLER
+	// named it.
 	Cwd string `json:"cwd"`
+	// RuntimeDir is the directory the runtime itself reported for the session at
+	// create (muster #704 finding 4, rework 3): on the 2.x line the kernel's
+	// getcwd returns the REAL directory behind any symbolic link the caller named,
+	// and that is the folder the runtime keys its project by. A relaunch starts the
+	// process in it and grants the sandbox it, so a link repointed between the
+	// create and the relaunch cannot move a running session or widen what it may
+	// write. Optional, so a record from before it existed reads as "the caller's
+	// path is also the runtime's" and the record's version is unchanged; a build
+	// that does not know the field ignores it. Absent on a 1.x record, where Cwd
+	// already holds the runtime's own directory.
+	RuntimeDir string `json:"runtimeDir,omitempty"`
 	// Name and Agent are the title and agent the runtime reported at create.
 	Name  string `json:"name,omitempty"`
 	Agent string `json:"agent,omitempty"`

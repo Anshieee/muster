@@ -283,6 +283,10 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 	}
 	// muster #466: a relaunch applies the operator's tool servers as they are now, and
 	// is not accepted unless the runtime connected every one it was configured with.
+	// muster #704 finding 4: the record keeps the path as the caller gave it, and the
+	// 2.x question asks with that same path — exchangeWire2 resolves it to the real
+	// directory behind any link at the one seam every 2.x request passes; the 1.x
+	// line asks with the path as given, exactly as its create did.
 	if err := d.checkToolServers(ctx, srv, spec.Cwd); err != nil {
 		srv.pauseForShutdown()
 		return nil, nil, err
@@ -360,11 +364,26 @@ func (d *Driver) noteRelaunch(rec *sessionRecord, failed bool) {
 	}
 }
 
+// runtimeDir is the directory the session's runtime runs in: the directory the
+// runtime itself reported when the record kept it (the 2.x line, muster #704
+// finding 4), and the caller's path otherwise. A relaunch starts the process in
+// this directory and grants the sandbox it, so a symbolic link repointed between
+// the create and the relaunch cannot move the session or widen what it may write.
+// A 1.x record has no separate field — its Cwd already holds the runtime's own
+// directory — and an old record without the field reads as the caller's path,
+// exactly as before.
+func (r *sessionRecord) runtimeDir() fleet.AbsolutePath {
+	if r.RuntimeDir != "" {
+		return fleet.AbsolutePath(r.RuntimeDir)
+	}
+	return fleet.AbsolutePath(r.Cwd)
+}
+
 // spec is the create's request as the record kept it: what a start needs to build
 // the session's environment, sandbox and permission posture again.
 func (r *sessionRecord) spec() fleet.SessionSpec {
 	s := fleet.SessionSpec{
-		Cwd: fleet.AbsolutePath(r.Cwd), Agent: fleet.AgentId(r.SpecAgent), Marker: r.SpecMarker,
+		Cwd: r.runtimeDir(), Agent: fleet.AgentId(r.SpecAgent), Marker: r.SpecMarker,
 		Model:   r.SpecModel,  // muster #458: a relaunch judges "is this session bound for the provider" as the create did
 		Effort:  r.SpecEffort, // muster #657: and carries the effort the create asked for
 		Sandbox: r.Sandbox, PermissionMode: r.PermissionMode,
