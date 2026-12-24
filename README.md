@@ -357,6 +357,9 @@ implemented it:
 - ✅ **Metrics** — per route, stream and loop, as JSON or Prometheus text.
 - ✅ **Grants changed by a command** — `muster principal grant` and `revoke`,
   applied to a running service.
+- ✅ **A usage limit and the sessions it cut off as two facts** — and cut-off
+  sessions resumed after the reset, one first, when the operator opts in or a
+  person asks.
 
 Next:
 
@@ -367,8 +370,6 @@ Next:
 - ⬜ **The subprocess runtime at parity with the terminal one** — postures,
   effort, compat checks, and the runtime's 2.x line as the supported one
   (#654, #666).
-- ⬜ **A usage limit and the sessions it cut off as two facts** — and cut-off
-  sessions that resume after the reset (#620).
 - ⬜ **Credential lifecycle.** Principal tokens do not expire, and removing a
   principal is still a file edit. Peer signing keys can be rotated.
 - ⬜ **Spawn cost.** Subprocess spawn cost is known to degrade with host load —
