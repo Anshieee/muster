@@ -167,6 +167,7 @@ every configured peer, exactly one hop — peers never recurse.
 | `POST` · `GET` · `PUT` · `DELETE` | `/v1/runtimes/{runtime}/credentials/{provider}/subscription/login` · `…/login/{id}` · `…/subscription` | Start the subscription sign-in (the address, and the code for a device flow, to show a person) · the machine's state or one attempt · answer an attempt with the code the person was given · sign out | `credentials` | this machine only |
 | `GET` | `/v1/runtimes/{runtime}/accounts` | The accounts this machine holds for a runtime: state, plan figures, sessions on each, which is the default | `read` | this machine only |
 | `PUT` | `/v1/runtimes/{runtime}/accounts/default` | Name the default account; no running session is touched | `credentials` | this machine only |
+| `POST` · `GET` · `PUT` | `/v1/runtimes/{runtime}/accounts/login` · `…/login/{id}` | Add an account through the runtime's own sign-in: start (the address to show a person) · where it stands · hand over the code. Listed only once proved | `credentials` | this machine only |
 | `GET` | `/v1/debug/pprof/` · `…/{name}` | Profile this service's own process (CPU, trace, heap, goroutines); off unless the machine's config switches it on | `debug` | this machine only |
 | `GET` | `/v1/metrics` | Per-route and per-loop latency, per caller, over the last hour and the last day — JSON, or Prometheus text with `?format=prometheus` | `read` | this machine only |
 
@@ -978,6 +979,11 @@ reload that changes it says a restart is needed). `muster doctor` has one row pe
 file (`humanProof.<n>`): `fail` when it cannot be read, `warn` when it holds no
 usable key.
 
+`muster human-proof trust <absolute path>` adds a file to the list, `untrust
+<path>` removes one, and `list` prints each file with the number of keys it
+holds (muster #742; see `docs/install.md`, *Trusting the key list of a sign-in
+service*). It is a local command; no HTTP route changes what is trusted.
+
 **A valid proof** makes the call the user's own turn: an `input` is delivered
 with no `[from: …]` line and slash commands allowed, and its audit row reads
 `humanRelay: true`, `person` (the proof's person), `issuer` (the key's fingerprint)
@@ -1742,6 +1748,10 @@ its key. Repeat the same call: it adopts the session the first one started
 (never typing its `prompt`, so `promptDelivery` is `refused`), answers the same
 `504` with `Retry-After` while it is too early to say, or starts again once a
 look has found nothing. See [`spec/api-http.md`](spec/api-http.md) §3.3.
+
+A repeat of an `Idempotency-Key` with a **different** body is `409` (`reason:
+"idempotency-key-reused"`), with nothing started or delivered — muster #758. An
+exact repeat is still a replay. See [`spec/api-http.md`](spec/api-http.md) §3.3.
 
 Replaying a spent `Idempotency-Key` against a session that has since ended is
 `409` (`reason: "replay-of-ended-session"`), not `201` — muster #234. The

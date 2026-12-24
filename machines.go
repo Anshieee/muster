@@ -674,6 +674,9 @@ type CredentialLogin struct {
 	// Account names the account a plan sign-in is signed in to, as the engine's
 	// own metadata reports it, once known (muster #617). It carries no token.
 	Account *RuntimeCredentialAccount `json:"account,omitempty"`
+	// AccountID is the id, in the account list, of the account an approved add
+	// listed or renewed (muster #794). Absent on every other answer.
+	AccountID string `json:"accountId,omitempty"`
 }
 
 // CredentialRemoval is the answer of the unlink and sign-out routes (muster #498).

@@ -184,6 +184,20 @@ func (a *inputAuditStore) dropClaim(c createClaim) {
 	a.forgetLocked(c.id)
 }
 
+// refuseClaim removes the record of a call refused because its key was first
+// used with another body (muster #758): nothing was handed over, so there is
+// nothing to account for. Unlike a replay it says nothing about the key's
+// session, so the first create's decision stays on offer to its exact retry;
+// only an entry this very claim opened goes with it.
+func (a *inputAuditStore) refuseClaim(c createClaim) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if c.id == c.keyID && a.openCreate[c.keyID] == c.open {
+		delete(a.openCreate, c.keyID)
+	}
+	a.forgetLocked(c.id)
+}
+
 // nextIDLocked mints a fresh record id, the same shape begin() uses for an
 // input's records, so a later create for a key never collides with the key's own
 // record.

@@ -1364,6 +1364,7 @@ Request {
   humanProof? : string      // a signed human proof the caller carried, to be judged by the machine that owns the target (muster #743)
   actingSession? : ParentSession  // the session a create was made from, verified where the call entered (muster #612)
   sender?        : Opener         // what the entering machine verified its caller to be; id is the principal's name
+  bodyDigest?    : string         // identifies a create's body as the caller sent it, stored with its idempotency key (muster #758, §10)
 }
 
 Caller {
@@ -1434,6 +1435,11 @@ outcome.
 are what the entering machine verified, never what the caller said, and the
 owning machine judges them again (§2.12a).
 
+`bodyDigest` is set only on a `create`, by the machine that received the body,
+before its own policies rewrite anything. A driver stores it with the
+idempotency key and refuses a repeat whose digest differs (§10). It is not
+forwarded to a peer: the owning machine takes its own from the body it receives.
+
 **What does not belong here:** deadlines, which the context already carries and
 §4.4 already governs — a second field would be a second source of truth about
 the same fact. And anything about the *target*, which stays an argument.
@@ -1496,7 +1502,8 @@ screen is now working (its retry left the screen into a turn), or the generation
 of the store that credential signs in from changed since the block began **and**
 a session on the credential was served. For a credential that names an account
 folder that store is the folder's own (muster #792): its sign-in file where the
-runtime keeps one, else its state file. Neither a session seen working nor a clean turn ends it
+runtime keeps one, else its state file or, when newer, the sign-in file an add
+replaced (muster #794); there the time has to be later, not only different. Neither a session seen working nor a clean turn ends it
 alone — unlike a usage limit, which a clean turn ends and a session merely seen
 working no longer does (#621). A screen a session has not left does not raise
 the block again once it has ended.
@@ -3994,6 +4001,16 @@ This is not a nicety. The failure it prevents is specific and expensive:
 > directory, both writing to the same files, neither aware of the other.
 
 Retention must outlive the caller's retry window. Keys are scoped per machine.
+
+**A key belongs to the body it was first used with** (muster #758). A repeat with
+another body is not a retry: answering it with the existing session tells the
+caller that a request ran when none of it did. A driver stores
+`Request.bodyDigest` (§2.6) with the key and refuses a repeat whose digest
+differs with `conflict`, `reason: "idempotency-key-reused"`, whatever became of
+the first session, also while the first create is still running or its outcome
+is unsettled. Nothing is started and nothing is delivered. A key stored without
+a digest is answered as a repeat. Wire behaviour, including what counts as the
+same body: [`api-http.md`](api-http.md) §3.3.
 
 **A create that does not know its outcome keeps the key** (muster #757). Releasing
 it lets the retry this section exists for start the second session. A driver that

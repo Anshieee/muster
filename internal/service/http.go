@@ -134,11 +134,15 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginStatus(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginCode(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription", withAuth(svc, cfg, credentialsGate(svc, handleSignOut(svc))))
-	// The accounts of a runtime (muster #792). The list is a read; naming the
-	// default decides what new sessions bill, so it is behind the credentials
-	// grant. Local to this machine, never relayed.
+	// The accounts of a runtime (muster #792, #794). The list is a read; naming
+	// the default decides what new sessions bill, and adding an account signs
+	// this machine in, so both are behind the credentials grant. Local to this
+	// machine, never relayed.
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts", withAuth(svc, cfg, reading(handleAccounts(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/default", withAuth(svc, cfg, credentialsGate(svc, handleDefaultAccount(svc))))
+	mux.HandleFunc("POST /v1/runtimes/{runtime}/accounts/login", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginStart(svc))))
+	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginStatus(svc))))
+	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginCode(svc))))
 	// A read in every sense but the verb: it carries a body and changes nothing,
 	// so it needs only the read grant (grantForVerb, #344).
 	mux.HandleFunc("POST /v1/posture/dry-run", withAuth(svc, cfg, reading(handlePostureDryRun(svc))))
@@ -1540,6 +1544,14 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
 			return
 		}
+		// muster #758: taken here, before the posture lowering and this
+		// machine's policies rewrite the body, so an exact repeat reads the
+		// same even when a policy changed between the two calls.
+		bodyDigest, err := createBodyDigest(body)
+		if err != nil {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "request body: " + err.Error(), Machine: machine})
+			return
+		}
 
 		if ferr := rejectOverLength("prompt", body.Prompt, machine, svc.MaxInputBytes()); ferr != nil {
 			writeError(w, ferr)
@@ -1805,6 +1817,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// header is the owner's to judge, and dropping it on a replay would deny
 		// a legitimate retry its person's own turn.
 		req := requestFrom(r)
+		req.BodyDigest = bodyDigest
 		if haveRelay && relayProof.Forward {
 			req.HumanProof = relayProof.Header
 		}
@@ -1838,7 +1851,9 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				// stays. Any other failure may have delivered.
 				var fe *fleet.Error
 				switch {
-				case errors.As(err, &fe) && fe.AskedNothing:
+				case errors.As(err, &fe) && fe.Reason == fleet.ReasonIdempotencyKeyReused:
+					svc.inputAudit.refuseClaim(ownClaim)
+				case fe != nil && fe.AskedNothing:
 					svc.inputAudit.dropClaim(ownClaim)
 				default:
 					ended := fe != nil && fe.Reason == fleet.ReasonReplayOfEndedSession
