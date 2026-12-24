@@ -774,10 +774,11 @@ func WithOperatorToolServers(servers OperatorToolServers) Option {
 	return func(d *Driver) { d.toolServers = servers }
 }
 
-// WithLogf gives the driver somewhere to say that it stopped a server no
-// session held (muster #398): the start-up sweep and the reap of a server the
-// previous service left behind each log one line per process. Nothing else is
-// logged, and no line carries an environment value or a credential.
+// WithLogf gives the driver somewhere to write its notices: that it stopped a
+// server no session held (muster #398: one line per process), what else it did to
+// a session's runtime on its own, what it could not do, and a panic it recovered
+// with its stack (muster #808). No line carries an environment value or a
+// credential.
 func WithLogf(f func(format string, args ...any)) Option { return func(d *Driver) { d.logf = f } }
 
 // withoutStartSweep turns off the sweep New runs before it resumes. Unexported:
