@@ -245,6 +245,14 @@ every entry sits under the release that actually carries it.
   ignores all three fields. A session created with any of them is stored so that an older build
   refuses to relaunch it rather than start it without them. See `docs/api.md` and `docs/install.md`.
 
+- **An opencode session with a large agent definition relaunches again**
+  (muster #762): a definition within the size limit could be stored over the
+  limit it is read back under, because JSON writes characters such as `<`, `>`,
+  `&`, quotes and line breaks longer than they are. Its session was then listed
+  `unknown` after a restart or a park. The read limit now covers the longest
+  encoding, so a session already stored that way comes back too.
+  **What to do:** nothing.
+
 ## v0.28.1
 
 - **Removed: the `inbox` input route** (muster #600; deprecated by #599 in the release before this one). `route: "inbox"` is now an ordinary unrecognised value — `400 invalid`, `route "inbox" is not recognised`, with the accepted values named — instead of the deprecation message. Also removed: the `deliversToInbox` capability field, the `FLEET_INBOX_INDEX` variable (no longer read, and no longer warned about), the `inbox.*` and `inbox_index.*` health counters, and the `muster doctor` rows `inbox.index`, `inbox.mode-class` and `principals.human-relay` (a `--skip` naming one is now a usage error). `inbox` is no longer a reserved delivery-module name. A receipt from an older peer that names `delivery.route: "inbox"` reads as a receipt that names no path. See `docs/deploy.md`.

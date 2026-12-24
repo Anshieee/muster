@@ -97,9 +97,12 @@ const (
 	agentSpecKnowledgeFile  = "knowledge.md"
 
 	// agentSpecDefinitionMaxBytes bounds the stored definition read at a relaunch.
-	// fleet.AgentSpecMaxTotalBytes bounds what a create may carry; this adds room
-	// for the JSON around it.
-	agentSpecDefinitionMaxBytes = fleet.AgentSpecMaxTotalBytes + 64<<10
+	// fleet.AgentSpecMaxTotalBytes bounds the text a create may carry, and the
+	// stored form is JSON, where one byte of it takes up to six (`<`, `>` and `&`
+	// are written as \u003c and the like, muster #762). The rest is room for what
+	// is not that text: names, the model, the knowledge paths and the JSON around
+	// them all.
+	agentSpecDefinitionMaxBytes = 6*fleet.AgentSpecMaxTotalBytes + 64<<10
 )
 
 // builtinAgentNames are the agents the runtime lists with nothing configured
