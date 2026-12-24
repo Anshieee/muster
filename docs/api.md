@@ -510,9 +510,14 @@ names none; a bare `max` means the engine named no rate-limit tier. The row of t
 current is always present,
 saying `{available: false, reason}` when it has no figures of its own. With nobody opted in the
 row says `{available: false, reason}` and the reason names the opt-in. It is the machine's own
-sign-in: sessions that were handed a credential of their own do not speak for it. A window whose
-reset time has passed is left out until the engine reports it again, and `fetchedAt` is the newest
-reading used, so compare it against now to tell which rows are current. See `docs/spec/api-http.md`.
+sign-in: sessions that were handed a credential of their own do not speak for it. **A status line
+redraw is not a reading** (#772): the engine redraws it with the figures of the session's last
+answer, so a session's figures are taken only when a new answer is seen, and each window comes from
+the session that read it last, not the one that redrew last. A session adds no figure until its
+first answer after a start, a cleared conversation or a login switch (up to the second answer after
+a switch). A window whose reset time has passed is left out until the engine reports it again, and
+`fetchedAt` is the newest read time used, so compare it against now to tell which rows are current.
+See `docs/spec/api-http.md`.
 
 **`packageCachePolicy` says which default package-cache seeds reach the runtime** (#499): a list of
 `{seed, managers, allowFullCopy, appliesTo?, enforceable}`, one per rule of the machine's `createPolicy`
