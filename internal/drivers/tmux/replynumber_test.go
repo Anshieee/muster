@@ -40,10 +40,10 @@ func TestSend_ALongNameKeepsItsOriginInTheLabel(t *testing.T) {
 func TestModuleSend_TheRequestIsPartOfTheLedgerKey(t *testing.T) {
 	// The values trunk computed before the request existed.
 	from := &fleet.MessageFrom{Agent: "agent-x", Session: "s-1", Machine: "m"}
-	if got := deliveryKey("deploy it", from, "", ""); got != "a845dddcc36d57009bfff4b1a5fe8f8f57edab24b784acc8ec4e1dfeb6baa7fc" {
+	if got := deliveryKey("deploy it", from, "", "", ""); got != "a845dddcc36d57009bfff4b1a5fe8f8f57edab24b784acc8ec4e1dfeb6baa7fc" {
 		t.Errorf("the key of an ordinary send changed: %s", got)
 	}
-	if got := deliveryKey("deploy it", nil, "Ada", ""); got != "54b487cc02fbfed9039ebf1a1db0d0a0760341988c3b042b68bdbf7bee4b04f8" {
+	if got := deliveryKey("deploy it", nil, "Ada", "", ""); got != "54b487cc02fbfed9039ebf1a1db0d0a0760341988c3b042b68bdbf7bee4b04f8" {
 		t.Errorf("the key of a person's send changed: %s", got)
 	}
 

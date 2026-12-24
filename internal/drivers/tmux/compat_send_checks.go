@@ -143,6 +143,11 @@ func (h *compatHarness) addSendChecks(s *compat.Suite) {
 							bad = append(bad, fmt.Sprintf("%s: promptSource is %q, not typed or queued", n, ps))
 						}
 					}
+					for _, k := range []string{"uuid", "timestamp"} {
+						if v, _ := m[k].(string); v == "" {
+							bad = append(bad, fmt.Sprintf("%s: the user entry has no %s", n, k))
+						}
+					}
 					for _, k := range []string{"isMeta", "isSidechain", "isCompactSummary"} {
 						if v, _ := m[k].(bool); v {
 							bad = append(bad, fmt.Sprintf("%s: %s is set on the user's own turn", n, k))
@@ -160,7 +165,7 @@ func (h *compatHarness) addSendChecks(s *compat.Suite) {
 			for k := range sources {
 				ps = append(ps, k)
 			}
-			return compat.Passed(fmt.Sprintf("%d user entries carry message.content, a human origin and promptSource %v, and none is marked meta, sidechain or a summary", total, ps))
+			return compat.Passed(fmt.Sprintf("%d user entries carry message.content, a human origin and promptSource %v, and a uuid and a timestamp, and none is marked meta, sidechain or a summary", total, ps))
 		}},
 
 		compat.Check{ID: "E-PASTE", Probes: []string{"send.long", "send.multi", "send.control"}, Eval: func() compat.Verdict {

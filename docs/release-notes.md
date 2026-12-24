@@ -7,6 +7,21 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A record entry names who sent it** (muster #738): a user `text` entry of
+  `GET …/record` that this service delivered now carries `sender`, and
+  `labelLine` when a label line was written into the text. Both fields are
+  additive and `format` stays `1`. They come from what the service verified at
+  the call, never from the text, and end with the input audit's retention.
+  **What to do:** to have a principal's messages named, give it a `kind` in the
+  config (`service` or `channel`); without one they read `unknown`. Upgrade both
+  machines of a fleet: a peer on an older build serves and relays entries without
+  the two fields, and its relayed sends read `unknown`.
+
+- **Two people's identical text is two messages** (muster #738): sends carrying
+  different human proofs are no longer folded into one held, unconfirmed or
+  still-posting message on a machine that prints no person line. A repeat by the
+  same person is answered as before. **What to do:** nothing.
+
 - **A record that repeats a message id no longer ends the service** (muster
   #800): on the opencode runtime, when the engine's message list held one id
   twice in a row, a `…/record` read got a cut connection, and with an event

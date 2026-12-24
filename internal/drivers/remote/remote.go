@@ -1916,14 +1916,38 @@ const maxSenderNameBytes = 128
 // the escaped form of an accepted id can be six times its length, which a signer
 // refuses and the create with it.
 func setExtension(req *http.Request, name string, v any) error {
+	raw, err := extensionJSON(v)
+	if err != nil {
+		return fmt.Errorf("remote: encoding %s: %w", name, err)
+	}
+	req.Header.Set(name, peerkey.EncodeExtension(raw))
+	return nil
+}
+
+// extensionJSON is the value setExtension puts in a header.
+func extensionJSON(v any) ([]byte, error) {
 	var raw bytes.Buffer
 	enc := json.NewEncoder(&raw)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
-		return fmt.Errorf("remote: encoding %s: %w", name, err)
+		return nil, err
 	}
-	req.Header.Set(name, peerkey.EncodeExtension(bytes.TrimRight(raw.Bytes(), "\n")))
-	return nil
+	return bytes.TrimRight(raw.Bytes(), "\n"), nil
+}
+
+// senderExtension is the Fleet-Sender header of a send, "" when it cannot be
+// carried. A send is never refused over this header (muster #738): a name the
+// owner would not read is left out, never cut, and a value no signer could sign
+// is not sent at all.
+func senderExtension(said driver.SenderFacts) string {
+	if len(said.Name) > maxSenderNameBytes {
+		said.Name = ""
+	}
+	raw, err := extensionJSON(said)
+	if err != nil || len(raw) > peerkey.MaxExtensionBytes {
+		return ""
+	}
+	return peerkey.EncodeExtension(raw)
 }
 
 // What the missed-call line keeps of the caller's text, in bytes before any
@@ -2148,6 +2172,16 @@ func (d *Driver) Send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 			headers = map[string]string{}
 		}
 		headers[peerkey.ReplyRequestHeader] = peerkey.EncodeExtension([]byte(opts.ReplyRequest))
+	}
+	// muster #738: who sent it, as this machine verified it, so the owner's
+	// record can say so. The owner judges each claim again.
+	if opts.Sender != nil {
+		if v := senderExtension(*opts.Sender); v != "" {
+			if headers == nil {
+				headers = map[string]string{}
+			}
+			headers[peerkey.SenderHeader] = v
+		}
 	}
 	if opts.ReplyTo == "" {
 		path = withRuntimeHint(req, path)

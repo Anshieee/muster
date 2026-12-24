@@ -188,10 +188,13 @@ var catalogue = []Spec{
 		ReliedOn: []string{"internal/drivers/tmux/terminalpath2.go#sanitizeForBracketedPaste"},
 	},
 	{
-		ID:       "E-USER",
-		Gate:     GateMust,
-		Asserts:  "The user turn the runtime records for a send carries the fields delivery confirmation reads: message content, a human origin, a typed or queued prompt source, and no meta, sidechain or summary marking.",
-		ReliedOn: []string{"internal/drivers/tmux/terminalpath2_transcript.go#extractTranscriptCandidate"},
+		ID:      "E-USER",
+		Gate:    GateMust,
+		Asserts: "The user turn the runtime records for a send carries the fields delivery confirmation reads: message content, a human origin, a typed or queued prompt source, and no meta, sidechain or summary marking; and the `uuid` and `timestamp` that tie a delivery to its entry.",
+		ReliedOn: []string{
+			"internal/drivers/tmux/terminalpath2_transcript.go#extractTranscriptCandidate",
+			"internal/drivers/tmux/deliverylink.go#linkCandidates",
+		},
 	},
 	{
 		ID:       "E-PASTE",

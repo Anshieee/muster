@@ -54,6 +54,8 @@ type strandedTombstone struct {
 	Provisional      bool   `json:"provisional,omitempty"`
 	TranscriptPath   string `json:"transcriptPath,omitempty"`
 	TranscriptOffset int64  `json:"transcriptOffset,omitempty"`
+	// LinkID is the delivery link of the text's write (muster #738).
+	LinkID string `json:"linkId,omitempty"`
 }
 
 // buryLocked records rec as a tombstone for id. d.mu must be held.
@@ -62,7 +64,7 @@ func (d *Driver) buryLocked(id string, rec strandedRecord) {
 		d.tombstones = map[string][]strandedTombstone{}
 	}
 	list := append(d.tombstones[id], strandedTombstone{
-		Text: rec.Text, Cwd: rec.Cwd, ComposerDigest: rec.ComposerDigest, At: d.now(),
+		Text: rec.Text, Cwd: rec.Cwd, ComposerDigest: rec.ComposerDigest, At: d.now(), LinkID: rec.LinkID,
 	})
 	if len(list) > tombstonesPerSession {
 		list = list[len(list)-tombstonesPerSession:]

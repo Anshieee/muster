@@ -165,6 +165,10 @@ type recordScope struct {
 	// a reference names a place in the session the caller holds a grant for, and
 	// the media read does not follow a sub-task (muster #531, ADR 443).
 	noMedia bool
+
+	// links names the user messages this service delivered (muster #738). Nil
+	// for a sub-task's session: its entries name no sender.
+	links *recordLinks
 }
 
 // wireSummary is the runtime's `summary` flag, decoded leniently. The runtime
@@ -388,16 +392,25 @@ func classifyRecordMessage(raw json.RawMessage, sc recordScope) recordMessage {
 	}
 	rec.parts = make([]recordPart, len(m.Parts))
 	created := m.Info.Time.Created
+	var texts []string // a user message's own text parts, whole
+	unread := false
 	for i, p := range m.Parts {
 		var wp wireRecordPart
 		if err := json.Unmarshal(p, &wp); err != nil {
+			unread = true
 			continue // a part that cannot be classified is left out, and only it
+		}
+		if !rec.assistant && wp.Type == "text" && !wp.Synthetic && !wp.Ignored {
+			texts = append(texts, wp.Text)
 		}
 		if rec.assistant {
 			rec.parts[i] = classifyAssistantPart(wp, i, len(m.Parts), m.Info, sc, rec.id)
 		} else {
 			rec.parts[i] = classifyUserPart(wp, i, created, sc, rec.id)
 		}
+	}
+	if !rec.assistant {
+		sc.links.nameUserMessage(&rec, texts, unread, created)
 	}
 	return rec
 }

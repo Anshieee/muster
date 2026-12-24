@@ -204,7 +204,11 @@ func (d *Driver) nothingSentError(ctx context.Context, id string, cause error) *
 // only when there is one: the same words answering two requests are two
 // messages. The text is the caller's own, never the labelled form that is posted,
 // so a reply number can never make a repeat look like a new message.
-func sendKey(id string, caller fleet.Caller, from *fleet.MessageFrom, text, replyTo string) string {
+//
+// muster #738: the proven person's id comes last, behind its own marker and only
+// when a proof verified, so two people's identical words are two messages and a
+// key without a proof is what it was.
+func sendKey(id string, caller fleet.Caller, from *fleet.MessageFrom, text, replyTo, provenPerson string) string {
 	agent, session, machine := "", "", ""
 	if from != nil {
 		agent = from.Agent
@@ -217,6 +221,9 @@ func sendKey(id string, caller fleet.Caller, from *fleet.MessageFrom, text, repl
 	}
 	if replyTo != "" {
 		parts = append(parts, "request", replyTo)
+	}
+	if provenPerson != "" {
+		parts = append(parts, "person", provenPerson)
 	}
 	return strings.Join(parts, "\x00")
 }
@@ -257,16 +264,25 @@ func (l *sendLedger) send(ctx context.Context, req fleet.Request, id, text strin
 	if line := driver.FromLine(opts.From, opts.ReplyNumber); line != "" {
 		posted = line + "\n" + text
 	}
-	return l.submit(ctx, id, posted, sendKey(id, req.Caller, opts.From, text, opts.ReplyTo), openKey)
+	link := postLink{delivery: opts.DeliveryID, labelled: posted != text}
+	return l.submit(ctx, id, posted, sendKey(id, req.Caller, opts.From, text, opts.ReplyTo, opts.PersonID), openKey, link)
 }
 
 // opening is Create's opening prompt: an opening entry keyed by the session, the
 // creating principal and the text.
 func (l *sendLedger) opening(ctx context.Context, caller fleet.Caller, id, text string) (fleet.DeliveryReceipt, error) {
-	return l.submit(ctx, id, text, openingSendKey(id, caller, text), "")
+	return l.submit(ctx, id, text, openingSendKey(id, caller, text), "", postLink{})
 }
 
-func (l *sendLedger) submit(ctx context.Context, id, text, key, openKey string) (fleet.DeliveryReceipt, error) {
+// postLink is what a post's delivery link is made from (muster #738); the zero
+// value links nothing. A repeat answered from the ledger posts nothing, so the
+// first delivery's link stays.
+type postLink struct {
+	delivery string
+	labelled bool
+}
+
+func (l *sendLedger) submit(ctx context.Context, id, text, key, openKey string, link postLink) (fleet.DeliveryReceipt, error) {
 	l.mu.Lock()
 	// Shutdown empties the ledger and cancels every post; a send that arrives
 	// after that must not open a new post the sweep has already passed. Refuse
@@ -327,7 +343,7 @@ func (l *sendLedger) submit(ctx context.Context, id, text, key, openKey string) 
 	// after unlock would let the goroutine outlive the driver).
 	l.wg.Add(1)
 	l.mu.Unlock()
-	go l.run(e, text)
+	go l.run(e, text, link)
 	return l.await(ctx, e)
 }
 
@@ -394,7 +410,7 @@ func (l *sendLedger) leave(ctx context.Context, e *sendEntry) (fleet.DeliveryRec
 // liveFor until the prompt POST's connection is obtained, then releases it — a
 // silent runtime must not hold off the replacement or the park sweep for
 // minutes.
-func (l *sendLedger) run(e *sendEntry, text string) {
+func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	defer l.wg.Done()
 	ctx := e.ctx
 
@@ -412,7 +428,17 @@ func (l *sendLedger) run(e *sendEntry, text string) {
 		release()
 		return
 	}
-	perr := l.d.sendPrompt(withProbe(ctx, e.probe), known.srv, e.id, text, known.specAgent, known.context, known.specEffort)
+	// muster #738: the message's id is chosen and linked before the post.
+	link := l.d.linkMessage(e.id, post.delivery, text, post.labelled)
+	perr := l.d.sendPrompt(withProbe(ctx, e.probe), known.srv, e.id, text, known.specAgent, known.context, known.specEffort, link.Message)
+	switch {
+	case link.ID == "":
+	case perr == nil:
+		link.Until = l.d.now()
+		l.d.links.PutLink(link)
+	case isNotFound(perr), isRuntimeRefusal(perr), !e.probe.mayHaveSent():
+		l.d.links.RemoveLink(link.ID) // nothing was written
+	}
 	if perr == nil {
 		// A new turn supersedes the one a restart interrupted (muster #282), and is
 		// one a listing will have to read the end of (muster #426).

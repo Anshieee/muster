@@ -118,6 +118,26 @@ func (d *Driver) laneTranscript(ctx context.Context, ref fleet.SessionRef) (tran
 	return transcriptSource{}, false
 }
 
+// linkTarget is the session's pane for a delivery link, nil when it cannot be
+// read or nothing is linked.
+func (d *Driver) linkTarget(ctx context.Context, ref fleet.SessionRef) *paneRow {
+	if d.links == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, laneSourceBound)
+	defer cancel()
+	rows, err := d.enumerateRows(ctx, driver.PassLane)
+	if err != nil {
+		return nil
+	}
+	for i := range rows {
+		if rows[i].session == ref.ID && !rows[i].dead {
+			return &rows[i]
+		}
+	}
+	return nil
+}
+
 // laneWriteNeverArrived reports whether the session's own records prove that an
 // unconfirmed lane write did not arrive, so the hold on its text may be let go.
 // Every doubt answers false.
@@ -154,6 +174,7 @@ func (d *Driver) releaseLaneHold(ctx context.Context, req fleet.Request, ref fle
 		return false
 	}
 	d.dropUnconfirmed(ref.ID, key)
+	d.dropLink(e.LinkID) // muster #738: it never arrived
 	d.counters.incr(counterRouteGuardModuleReleased)
 	log.Printf("route: session %s: a write to module %q's lane from %s was never recorded in the session's transcript; its hold is released and a resend goes out",
 		logSessionID(ref.ID), e.Module, e.At.UTC().Format(time.RFC3339))

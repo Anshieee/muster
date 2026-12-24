@@ -222,7 +222,7 @@ func (d *Driver) recordHead(ctx context.Context, ref fleet.SessionRef) (cursor s
 // recordPage is the read Record and recordHead share, after the session has been
 // opened and corroborated and the limit validated.
 func (d *Driver) recordPage(ctx context.Context, srv *server, ref fleet.SessionRef, created time.Time, q fleet.RecordQuery, limit int) (fleet.RecordPage, error) {
-	sc := recordScope{session: ref.ID, created: created.UnixMilli()}
+	sc := recordScope{session: ref.ID, created: created.UnixMilli(), links: d.recordLinksOf(srv, ref.ID)}
 
 	if q.Before != "" {
 		if q.Since != "" {

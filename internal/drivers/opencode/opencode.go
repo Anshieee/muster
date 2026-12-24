@@ -276,6 +276,11 @@ const DefaultDeadlineMs = defaultDeadlineMs
 // already-running server it did not start, for tests. Shared mode cannot
 // isolate anything and says so (Capabilities.IsolatesEnvironment is false).
 type Driver struct {
+	// links keeps which message each delivery became (muster #738); msgIDs
+	// makes the ids.
+	links  driver.DeliveryLinks
+	msgIDs messageIDs
+
 	machine  fleet.MachineId
 	runtime  fleet.RuntimeId
 	bin      string

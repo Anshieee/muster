@@ -519,7 +519,15 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 	// can say the text never reached it (modulelane_release.go). Best effort: a
 	// session whose transcript cannot be located keeps the plain hold.
 	src, srcOK := d.laneTranscript(ctx, ref)
+	// muster #738: the write's link, made before it.
+	link := d.newLink(ctx, ref, d.linkTarget(ctx, ref), labelled, opts.DeliveryID, paneLabelAdded(labelled, opts))
 	res, err := mod.deliver(ctx, delivery.Delivery{Req: req, Ref: ref, Text: labelled, Opts: opts}, &tr)
+	switch {
+	case err != nil || res.Declined != "" || res.Receipt.Outcome == fleet.OutcomeRefused:
+		d.dropLink(link.link.ID) // nothing was written, or the runtime rejected it
+	case res.Receipt.Outcome != fleet.OutcomeUnknown:
+		d.proveLink(ctx, ref, link, labelled)
+	}
 	if err != nil {
 		d.counters.incr(delivery.CounterPrefix + name + ".error")
 		if pinned != "" {
@@ -548,8 +556,8 @@ func (d *Driver) sendViaModule(ctx context.Context, req fleet.Request, ref fleet
 	if res.Receipt.Outcome == fleet.OutcomeUnknown {
 		snap, _ := h.snapshot(ref.ID)
 		entry := unconfirmedEntry{
-			Key: deliveryKey(text, opts.From, person, opts.ReplyTo), Cwd: snap.Cwd,
-			Module: name, LaneKey: tr.laneKey, SendID: tr.sendID, Partial: tr.lost,
+			Key: deliveryKey(text, opts.From, person, opts.ReplyTo, opts.PersonID), Cwd: snap.Cwd,
+			Module: name, LaneKey: tr.laneKey, SendID: tr.sendID, Partial: tr.lost, LinkID: link.link.ID,
 		}
 		if srcOK {
 			entry.TranscriptPath, entry.TranscriptOffset, entry.needle = src.path, src.offset, laneNeedle(text)
@@ -643,6 +651,7 @@ func (d *Driver) answerFromModuleLedger(ctx context.Context, req fleet.Request, 
 		}.WithModule(e.Module), true
 	case "rejected":
 		d.dropUnconfirmed(ref.ID, key)
+		d.dropLink(e.LinkID) // muster #738: it never arrived
 		return fleet.DeliveryReceipt{}, false
 	}
 	return held("the module has seen no evidence it arrived")

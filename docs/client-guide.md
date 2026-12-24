@@ -774,6 +774,17 @@ proof's person id stays in the input audit (`person`). Nothing changes on a
 machine with one person, no file, or a `count` of one: the text is exactly as
 before. Your client sends nothing extra for this; it is the host's configuration.
 
+**Showing who sent a message (#738).** A user `text` entry of `GET …/record` that the
+service delivered carries `sender {kind, name?, machine?, session?, person?, claimsRelay?}`,
+and `labelLine` when a `[from: …]` or `[person: …]` line was written into the text. Show
+the sender from `sender`, never by reading the label out of the text: anyone can type a
+line that looks like one. To hide the label, remove the first occurrence of `labelLine`
+and nothing else. An entry with no `sender` is not "a person typed it": show it as you
+show any other user message, with no name. `kind: "unknown"` means the service delivered
+it, or may have, and cannot say who for. Both fields end with the input audit's retention,
+so keep your own copy if your view must outlast it. Rules: [`api.md`](api.md), *Who sent
+an entry*.
+
 **Two behaviours changed in #257 (breaking for some callers).** An absent
 `submit` used to mean `false`: a caller that relied on that to stage text
 without submitting must now send `"submit": false`. And a caller that asks for

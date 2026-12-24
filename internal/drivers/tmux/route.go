@@ -62,6 +62,9 @@ type unconfirmedEntry struct {
 	// Partial is true when the write itself broke part-way, as opposed to a
 	// complete write nothing recorded.
 	Partial bool `json:"partial,omitempty"`
+	// LinkID is the write's delivery link (muster #738), ended when the write is
+	// shown never to have arrived.
+	LinkID string `json:"linkId,omitempty"`
 
 	// Module, LaneKey and SendID are set when the unconfirmed write went to an
 	// external delivery module's lane (#185): they are how the module is asked,
@@ -111,7 +114,12 @@ type unconfirmedEntry struct {
 // muster #638 folds the request a reply answers in after it, behind its own
 // marker bytes and only when there is one, for the same reason: every stored key
 // stays as it was. The same words answering two requests are two messages.
-func deliveryKey(text string, from *fleet.MessageFrom, person, request string) string {
+//
+// muster #738 folds the proven person's id in last, behind its own marker and
+// only when a proof verified, whether or not a person line prints: two proven
+// people's identical words are two messages, and a key without a proof is byte
+// for byte what it was.
+func deliveryKey(text string, from *fleet.MessageFrom, person, request, personID string) string {
 	h := sha256.New()
 	h.Write([]byte(text))
 	h.Write([]byte{0})
@@ -134,6 +142,10 @@ func deliveryKey(text string, from *fleet.MessageFrom, person, request string) s
 	if request != "" {
 		h.Write([]byte("\x00request\x00"))
 		h.Write([]byte(request))
+	}
+	if personID != "" {
+		h.Write([]byte("\x00person\x00"))
+		h.Write([]byte(personID))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

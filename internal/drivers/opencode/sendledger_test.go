@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -373,5 +374,37 @@ func TestNothingSentError_NamesTheRuntimeSilentUnlessTheCallerHungUp(t *testing.
 	cancelHung()
 	if fe2 := d.nothingSentError(hung, "ses_x", nil); fe2.Reason != "" {
 		t.Errorf("Reason = %q, want empty — the caller hung up, which says nothing about the runtime", fe2.Reason)
+	}
+}
+
+// muster #738: two proven people who send the same words are two messages, even
+// while the first post is unanswered and no person line is printed.
+func TestSend_TwoPeopleUnansweredPostTwice(t *testing.T) {
+	f := newFakeServer(t)
+	f.promptHold = make(chan struct{})
+	d := newTestDriver(t, f)
+	d.sendBound = 2 * time.Second
+	ref := createOne(t, d, "/work/x", "k-738-1")
+
+	var wg sync.WaitGroup
+	for i, person := range []string{"boss", "other"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = d.Send(ctx, fleet.RequestFrom(ledgerCaller), fleet.SessionRef{ID: ref.ID},
+				"the same words", driver.SendOptions{Submit: true, PersonID: person})
+		}()
+		if i == 0 {
+			waitFor(t, "the first prompt", func() bool { return len(f.promptsFor(ref.ID)) == 1 })
+			cancel()
+			continue
+		}
+		defer cancel()
+	}
+	close(f.promptHold)
+	wg.Wait()
+	if got := len(f.promptsFor(ref.ID)); got != 2 {
+		t.Fatalf("the runtime received %d prompts, want both people's", got)
 	}
 }

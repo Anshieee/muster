@@ -235,6 +235,9 @@ func (hs *holdStore) openFor(session string) bool {
 // display name, so two people who render the same name are still distinct. The
 // idempotency-key branch is the caller's own contract and is left alone.
 //
+// muster #738: the id is compared whether or not a person line prints, so two
+// proven people are two sends on a machine with no people file too.
+//
 // muster #638: the text match also requires the same request a reply answers.
 // "done" sent to two requests is two replies, and holding the second as a repeat
 // of the first would lose it while telling its sender it was accepted. It also
@@ -252,7 +255,7 @@ func (hs *holdStore) duplicate(session, principal, sha, key, person, personID, r
 		textMatch := r.SHA256 == sha && r.ReplyTo == replyTo &&
 			(r.TargetHandle == "" || r.TargetHandle == target) &&
 			(r.Person != "") == (person != "") &&
-			(person == "" || r.Audit.Person == personID)
+			r.Audit.provenPerson() == personID
 		if keyMatch || textMatch {
 			if best == nil || r.Seq < best.Seq {
 				best = r
@@ -684,6 +687,11 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 		LiveLaneOnly:     true,
 		ReplyNumber:      h.replyNumber(),
 		ReplyTo:          h.ReplyTo,
+		// #738: the entry this release writes belongs to the call that was
+		// answered `deferred`. A hold saved by a build before that has no id,
+		// and its entry names no sender.
+		DeliveryID: h.Audit.ID,
+		PersonID:   h.Audit.provenPerson(),
 	})
 	switch {
 	case errors.Is(err, driver.ErrSessionNotReady):

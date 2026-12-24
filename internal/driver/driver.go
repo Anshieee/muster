@@ -261,6 +261,23 @@ type SendOptions struct {
 	// (the create-time prompt, the title sync, /discard, /keys, /respond) leave
 	// it false and keep their terminal path.
 	LiveLaneOnly bool
+
+	// DeliveryID (muster #738) is the input-audit id of the call that wrote this
+	// text. A driver that links its writes to its record entries keeps it on the
+	// link; empty means no call asked for this write. It is never part of a key
+	// a driver recognises a repeat by.
+	DeliveryID string
+
+	// Sender (muster #738) is what the service verified about the caller. Only a
+	// driver that forwards the call reads it: it travels in the Fleet-Sender
+	// header, and the owning machine judges it.
+	Sender *SenderFacts
+
+	// PersonID (muster #738) is the id a valid human proof established, set
+	// whether or not the text gets a person line. A driver that recognises a
+	// repeat by its text compares it, so two people's identical words are two
+	// messages.
+	PersonID string
 }
 
 // SenderLabel renders from as "agent · session · machine", skipping empty

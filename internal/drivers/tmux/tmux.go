@@ -351,6 +351,9 @@ type CommandBuilder func(spec fleet.SessionSpec, contextFile string) []string
 //
 // The zero value is not usable; use New.
 type Driver struct {
+	// links keeps which transcript line each delivery became (muster #738).
+	links driver.DeliveryLinks
+
 	machine fleet.MachineId
 	runtime fleet.RuntimeId
 	bin     string
@@ -3340,7 +3343,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// write of this same text that could not be confirmed may already be in the
 	// receiver's hands: nothing is written on EITHER path, whatever the flags —
 	// a resumeIfStranded retry is a terminal operation and would paste it again.
-	if receipt, held := d.answerFromLedger(ctx, req, ref, deliveryKey(text, opts.From, person, opts.ReplyTo)); held {
+	if receipt, held := d.answerFromLedger(ctx, req, ref, deliveryKey(text, opts.From, person, opts.ReplyTo, opts.PersonID)); held {
 		return receipt, nil
 	}
 
@@ -3561,6 +3564,9 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		}, nil
 	}
 
+	// repasted is the link of a write that never rendered and is about to be
+	// pasted again (muster #738).
+	repasted := ""
 	pending, composerScanResult := composerText(screenNow)
 	if composerScanResult == composerClipped {
 		// muster#216: a composer cut off by the bottom of the pane reads
@@ -3636,6 +3642,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			if record.NeverRendered {
 				d.counters.incr(counterResumeRepastedNeverRendered)
 				tr.resumed = true
+				repasted = record.LinkID
 			} else {
 				// Either no transcript could be resolved at strand time, or it
 				// did not show this text accepted within its own window. Refuse
@@ -3827,6 +3834,9 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 					Reason:  d.withRestartNoteReason(ref.ID, preSubmitReason(v, true)),
 				}, nil
 			}
+			// muster #738: the write's own link, marked before the key if this
+			// caller is not the one who made it.
+			link := d.resumeLink(ctx, ref, target, resumeRecord.LinkID, opts.DeliveryID)
 			if _, err := d.run(ctx, d.bin, "send-keys", "-t", target.paneID, "Space", "C-m"); err != nil {
 				return fleet.DeliveryReceipt{}, fmt.Errorf("send: submitting stranded text: %w", err)
 			}
@@ -3865,7 +3875,9 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			d.forgetStranded(ref.ID)
 			if !turnProven {
 				d.noteProvisional(ref.ID, target.cwd, text, src, srcOK) // #240
+				d.keepLink(ref.ID, target.cwd, text, link.link.ID)
 			}
+			d.proveLink(ctx, ref, link, text) // muster #738
 			tr.resumed = true
 			return fleet.DeliveryReceipt{
 				// Queued, not submitted — matching the first-attempt path's
@@ -4023,10 +4035,24 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// took. Everything confirmLandedV2 and confirmSubmittedV2 attribute to
 	// THIS delivery is a CHANGE relative to this snapshot; see markerCounts
 	// for why the presence of a marker was never enough on its own.
+	// muster #738: the write's link is made before the write. Ahead of the
+	// foreground check, so nothing slow sits between that check and the paste.
+	delivery := opts.DeliveryID
+	if repasted != "" {
+		// Nothing of the first paste ever reached the runtime, so its link ends.
+		// A finish with no caller of its own keeps the sender who wrote it.
+		if old, ok := d.linkByID(repasted, target); ok && delivery == "" {
+			delivery = old.Delivery
+		}
+		d.dropLink(repasted)
+	}
+	link := d.newLink(ctx, ref, target, text, delivery, paneLabelAdded(text, opts))
+
 	// #180 H2: the pane's foreground process must be the runtime before
 	// anything is pasted — a shell under a composer frame the runtime left
 	// behind reads as an empty composer, and would receive the text.
 	if ok, why := d.foregroundIsRuntime(ctx, target); !ok {
+		d.dropLink(link.link.ID)
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
 			Reason:  why + "; nothing was pasted",
@@ -4046,6 +4072,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// bracketed paste cannot be confirmed available.
 	if err := d.pasteBracketed(ctx, target.paneID, text); err != nil {
 		if errors.Is(err, errBracketPasteUnavailable) {
+			d.dropLink(link.link.ID)
 			return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: err.Error()}, nil
 		}
 		return fleet.DeliveryReceipt{}, err
@@ -4131,6 +4158,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		// a later resume may paste again when it finds the composer empty.
 		strandDigest := d.currentComposerDigest(ctx, target.paneID)
 		d.noteStrandedLanding(ref.ID, target.cwd, text, strandDigest, strandSrc, strandSrcOK, land, strandDigest == "")
+		d.keepLink(ref.ID, target.cwd, text, link.link.ID)
 		if land.preempted {
 			return fleet.DeliveryReceipt{
 				Outcome: fleet.OutcomeUnknown,
@@ -4194,6 +4222,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// resolveTranscriptSource's own list-panes/`ps`/file-read window opened.
 	if v := d.preSubmitCheck(ctx, target, text, freshCheck); v != preSubmitOK {
 		d.noteStrandedLanding(ref.ID, target.cwd, text, d.currentComposerDigest(ctx, target.paneID), src, srcOK, land, false)
+		d.keepLink(ref.ID, target.cwd, text, link.link.ID)
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeUnknown,
 			Reason:  d.withRestartNoteReason(ref.ID, preSubmitReason(v, false)),
@@ -4226,6 +4255,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 			return r, nil
 		}
 		d.noteStrandedLanding(ref.ID, target.cwd, text, d.currentComposerDigest(ctx, target.paneID), src, srcOK, land, false)
+		d.keepLink(ref.ID, target.cwd, text, link.link.ID)
 		return fleet.DeliveryReceipt{}, fmt.Errorf("send: submitting (the text may be sitting in the composer "+
 			"unsent, and a stranded record was kept for it — retry the same send with resumeIfStranded to submit it): %w", err)
 	}
@@ -4286,6 +4316,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		}
 		unsentDigest := d.currentComposerDigest(ctx, target.paneID)
 		d.noteStrandedLanding(ref.ID, target.cwd, text, unsentDigest, src, srcOK, land, false)
+		d.keepLink(ref.ID, target.cwd, text, link.link.ID)
 		if strings.HasPrefix(submitEvidence, differentTurnComposerEmptied) {
 			return fleet.DeliveryReceipt{
 				Outcome: fleet.OutcomeUnknown,
@@ -4315,8 +4346,10 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	// dropped above. Keep a provisional record so that, if the text comes
 	// back, it is known to be this driver's own and its sender can resume it.
 	reason := "text rendered in the composer and the submit registered; " + submitEvidence
+	d.proveLink(ctx, ref, link, text) // muster #738
 	if !submitTurnProven {
 		d.noteProvisional(ref.ID, target.cwd, text, src, srcOK)
+		d.keepLink(ref.ID, target.cwd, text, link.link.ID)
 		reason += ". This shows the runtime took the text off the composer, not that it " +
 			"started a turn on it: if it is handed back to the composer unsent (a queued " +
 			"message returned after the running turn was interrupted or failed), the session " +
@@ -4619,6 +4652,9 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 			ErrAmbiguousTarget, expectDigest, got)
 	}
 
+	// muster #738: whose link this text is, asked while it is still on screen.
+	linkID := d.linkShownBy(ref.ID, live.cwd, pending, sc)
+
 	// #87: this EXACT residue may already be proven to resist a clear pass —
 	// a prior call spent a full, content-sized budget (clearComposer's own
 	// expectedLines+clearPressMargin, capped at maxClearPresses) pressing
@@ -4659,6 +4695,7 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 		if cleared {
 			// Terminal path v2 / item e.
 			d.forgetStranded(ref.ID)
+			d.dropLink(linkID)
 			d.counters.incr(delivery.CounterPrefix + d.deliveryModule().Name() + "." + string(delivery.Discarded))
 			return fleet.Ack{Accepted: true}, nil
 		}
@@ -4673,6 +4710,7 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	if cleared {
 		// Terminal path v2 / item e.
 		d.forgetStranded(ref.ID)
+		d.dropLink(linkID)
 		d.counters.incr(delivery.CounterPrefix + d.deliveryModule().Name() + "." + string(delivery.Discarded))
 		return fleet.Ack{Accepted: true}, nil
 	}
@@ -8283,6 +8321,9 @@ type strandedRecord struct {
 	// turn unless its own transcript says so, and a resume checks that
 	// first.
 	NeverRendered bool `json:"neverRendered,omitempty"`
+
+	// LinkID is the delivery link of the text's write (muster #738).
+	LinkID string `json:"linkId,omitempty"`
 }
 
 func (r strandedRecord) pasteKey() pasteKey {
@@ -8354,6 +8395,9 @@ func (d *Driver) noteStrandedLanding(id, cwd, text, composerDigest string, src t
 		rec.PasteIndex, rec.PasteLines, rec.PasteLanded = l.key.index, l.key.lines, true
 	}
 	rec.NeverRendered = neverRendered
+	if prior, ok := d.stranded[id]; ok && prior.Text == text && prior.Cwd == cwd {
+		rec.LinkID = prior.LinkID // the same write, muster #738
+	}
 	if srcOK {
 		rec.TranscriptPath = src.path
 		rec.TranscriptOffset = src.offset
@@ -8480,6 +8524,9 @@ func (d *Driver) tryReplaceStranded(ctx context.Context, ref fleet.SessionRef, t
 	// The draft rule's proof — the record or the caller's expect digest —
 	// was established by the caller (Send) against this same read.
 
+	// muster #738: the text's link ends with it, when the composer still shows
+	// it. One cleared on the caller's expect digest alone stays unproven.
+	linkID := d.linkShownBy(ref.ID, target.cwd, pending, sc)
 	left, moved, didClear, err := d.clearComposer(ctx, target.paneID, ref.ID, target.cwd, pending, expectedLines, sc)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, false, err
@@ -8501,6 +8548,7 @@ func (d *Driver) tryReplaceStranded(ctx context.Context, ref fleet.SessionRef, t
 	}
 
 	d.forgetStranded(ref.ID)
+	d.dropLink(linkID) // muster #738
 	return fleet.DeliveryReceipt{}, true, nil
 }
 
@@ -8566,6 +8614,7 @@ func (d *Driver) tryClearUnrecordedComposer(ctx context.Context, ref fleet.Sessi
 		}, false, nil
 	}
 
+	linkID := d.linkShownBy(ref.ID, target.cwd, pending, sc)
 	left, moved, didClear, err := d.clearComposer(ctx, target.paneID, ref.ID, target.cwd, pending, expectedLines, sc)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, false, err
@@ -8588,6 +8637,7 @@ func (d *Driver) tryClearUnrecordedComposer(ctx context.Context, ref fleet.Sessi
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: reason}, false, nil
 	}
 
+	d.dropLink(linkID) // muster #738
 	return fleet.DeliveryReceipt{}, true, nil
 }
 

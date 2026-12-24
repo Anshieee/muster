@@ -217,6 +217,8 @@ type recordedPrompt struct {
 	parts      []string
 	variant    string
 	hasVariant bool
+	// messageID is the id the prompt asked its message to have (muster #738).
+	messageID string
 }
 
 // promptsFor returns the prompts the fake received for one session.
@@ -239,12 +241,13 @@ func decodePrompt(session string, raw []byte) recordedPrompt {
 		Agent   *string `json:"agent"`
 		System  *string `json:"system"`
 		Variant *string `json:"variant"`
+		Message string  `json:"messageID"`
 		Parts   []struct {
 			Text string `json:"text"`
 		} `json:"parts"`
 	}
 	_ = json.Unmarshal(raw, &body)
-	p := recordedPrompt{session: session}
+	p := recordedPrompt{session: session, messageID: body.Message}
 	if body.Agent != nil {
 		p.agent, p.hasAgent = *body.Agent, true
 	}

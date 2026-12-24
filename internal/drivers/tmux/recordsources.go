@@ -749,7 +749,9 @@ func readRecordAt(path, since string, limit int, now time.Time) (fleet.RecordPag
 // session names it and ix, when non-nil, lets a newest page start where the
 // index says the entries it will take begin instead of widening a tail window
 // from the end of the file. A nil session or index is the plain read.
-func readRecordAtIdx(path, since string, limit int, now time.Time, session string, ix *recIndexStore) (fleet.RecordPage, error) {
+//
+// links, when given, names the entries this service delivered (muster #738).
+func readRecordAtIdx(path, since string, limit int, now time.Time, session string, ix *recIndexStore, links ...*recLinks) (fleet.RecordPage, error) {
 	conv := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 
 	f, err := os.Open(path)
@@ -782,6 +784,9 @@ func readRecordAtIdx(path, since string, limit int, now time.Time, session strin
 
 	reads := []*recRead{{src: recSource{path: path}, f: f, size: info.Size()}}
 	reads[0].sc = reads[0].src.scope(conv)
+	if len(links) > 0 {
+		reads[0].sc.links = links[0]
+	}
 
 	// Which sub-task files this read follows. Their sidecars are read only for the
 	// ones that survive this choice.

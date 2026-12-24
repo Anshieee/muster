@@ -1294,7 +1294,7 @@ announced a change, a write has not been made, and the last read of the same cur
 gets the same answer from the machine that owns the record. The answer is the same page either
 way, so a client can tell no difference except in time (`record.driver-read` on `GET /v1/metrics`).
 
-One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "media"?, "error"?, "truncated"?}`:
+One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "media"?, "error"?, "truncated"?, "sender"?, "labelLine"?}`:
 
 | Key | |
 |---|---|
@@ -1308,6 +1308,37 @@ One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "m
 | `media` | A reference for an `image`, read through `GET …/record/media/{ref}`; image bytes are never inline. Opaque. |
 | `error` | For a `system` entry that is the runtime's own refusal: its category, e.g. `rate_limit` or `authentication_failed`, with the runtime's text in `text`. Absent on every other entry. |
 | `truncated` | `true` when a field was cut at 64 KiB (for a tool call: its `input`, which then reads as a JSON string holding the leading part, or its `result`). |
+| `sender` | On a user `text` entry this service delivered: who sent it (muster #738). See *Who sent an entry*, below. |
+| `labelLine` | The label line this service wrote into `text`, as the line itself. To show the message without it, remove its first occurrence. Present only with `sender`, and only when a label was written. |
+
+**Who sent an entry** (muster #738;
+`docs/adr/738-a-delivered-entry-names-its-sender.md`). `sender` is
+`{"kind", "name"?, "machine"?, "session"?, "person"?, "claimsRelay"?}`:
+
+| `kind` | The call that delivered the message |
+|---|---|
+| `session` | A session, acting with its own credential. `session` is its id at delivery, `name` its recorded name. |
+| `channel` / `service` | A principal the operator configured with that `kind` (`install.md`, *Say what a principal is*). `name` is the principal's. |
+| `person` | A caller with a valid human proof, verified on the machine that owns the session. `name` is from that machine's people file. A session or a channel that carries a proof keeps its own `kind` and adds `person`. |
+| `unknown` | Delivered by this service, or possibly so, and it cannot say by whom. |
+
+`machine` is where the call entered the fleet. `claimsRelay` is the caller's own
+`from.relayOfHuman`, a statement and not a finding. Nothing here comes from the
+message's text or from `from`'s names: a typed `[from: …]` line changes nothing.
+
+- **No `sender` does not mean a person typed it.** It is also what an opening prompt,
+  a slash command, an entry older than the input audit, and an entry that could not
+  be tied to a delivery read as.
+- **The machine prefers no answer to a wrong one.** Identical texts delivered by two
+  senders at nearly the same time, a stuck text that someone else submitted, or a
+  message that no longer holds exactly what was delivered read `unknown` or nothing.
+- **It expires.** `sender` and `labelLine` live in the input audit
+  (`inputAuditRetentionDays`, default 14); after that an entry has neither.
+- **Sending your own credential is what gets a session named.** A session that sends
+  with its operator's or a shared token reads as that principal.
+- `turns`, live events and sub-task entries carry neither field. A runtime's own
+  record can be written by whatever runs in the session, so this is a fact about what
+  the service delivered and not a signature on the record.
 
 `format` is `1`. It changes only when a key is renamed or removed; new kinds do
 not change it. `next` is returned even when `messages` is empty, so a poller

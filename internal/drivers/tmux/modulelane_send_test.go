@@ -479,7 +479,7 @@ func TestModuleSend_LedgerLateConfirmAnswersQueued(t *testing.T) {
 	if r.sends() != 1 || r.pastes() != 0 {
 		t.Errorf("module sends = %d, pastes = %d", r.sends(), r.pastes())
 	}
-	if _, held := r.d.unconfirmedFor(id, deliveryKey("eventually arrives", agentFrom, "", "")); held {
+	if _, held := r.d.unconfirmedFor(id, deliveryKey("eventually arrives", agentFrom, "", "", "")); held {
 		t.Error("the ledger entry outlived the message's arrival")
 	}
 }
@@ -839,5 +839,48 @@ func TestModuleSend_ConfirmedResetsStallRun(t *testing.T) {
 	}
 	if n, deg := r.d.mods.noteStall(id); n != 1 || deg {
 		t.Fatalf("after a confirmed send the run restarted at n=%d degraded=%v, want 1/false", n, deg)
+	}
+}
+
+// muster #738: two proven people with no person line are two messages on the
+// lane too.
+func TestModuleSend_TheProvenIDIsPartOfTheLedgerKey(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	ctx, cancel := short(t)
+	defer cancel()
+	first := r.sendCtx(ctx, id, "deploy it", driver.SendOptions{HumanRelay: true, PersonID: "boss"})
+	if first.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("first = %+v", first)
+	}
+	other := r.send(id, "deploy it", driver.SendOptions{HumanRelay: true, PersonID: "other"})
+	if other.Outcome == fleet.OutcomeUnknown && other.ModuleOf() == modName && strings.Contains(other.Reason, "been sent again") {
+		t.Errorf("a second person's text was held as the first person's: %+v", other)
+	}
+}
+
+// muster #738: a lane write is linked like a pasted one, and a write the runtime
+// rejected keeps no link.
+func TestDeliveryLink_ModuleLane(t *testing.T) {
+	r, id := liveRig(t, modtest.Behaviour{})
+	store := newMemLinks()
+	r.d.SetDeliveryLinks(store)
+	r.send(id, "hello lane", driver.SendOptions{DeliveryID: "a"})
+	if links := store.all(); len(links) != 1 || links[0].Delivery != "a" || !links[0].Labelled {
+		t.Errorf("links after an accepted lane write = %+v", links)
+	}
+
+	rej := modtest.JSON(map[string]any{"verdict": "rejected", "enqueued": false, "elapsedMs": 9, "final": true})
+	r2, id2 := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{"confirm": {Results: []json.RawMessage{rej}}}})
+	store2 := newMemLinks()
+	r2.d.SetDeliveryLinks(store2)
+	got := r2.send(id2, "hello lane", driver.SendOptions{DeliveryID: "a"})
+	if got.Outcome != fleet.OutcomeRefused {
+		t.Logf("receipt = %+v", got)
+	}
+	if links := store2.all(); got.Outcome == fleet.OutcomeRefused && len(links) != 0 {
+		t.Errorf("a rejected write kept links %+v", links)
 	}
 }

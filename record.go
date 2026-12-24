@@ -50,6 +50,50 @@ const (
 	RecordRoleAssistant RecordRole = "assistant"
 )
 
+// SenderKind says what sent the message behind a record entry (muster #738). It
+// uses the words of OpenerKind and is its own type because one differs:
+// "person" here means a signed human proof verified on the machine that owns the
+// session, while Session.openedBy takes an acting-person claim the operator
+// trusts.
+type SenderKind string
+
+const (
+	// SenderSession is a session acting with its own credential.
+	SenderSession SenderKind = "session"
+	// SenderChannel is a principal configured as a channel.
+	SenderChannel SenderKind = "channel"
+	// SenderPerson is a caller that carried a valid human proof.
+	SenderPerson SenderKind = "person"
+	// SenderService is a principal configured as a service.
+	SenderService SenderKind = "service"
+	// SenderUnknown says this service delivered the message, or may have, and
+	// cannot say who sent it.
+	SenderUnknown SenderKind = "unknown"
+)
+
+// RecordSender is what this service established about who sent the message an
+// entry holds (muster #738). Nothing in it is read from the message's text.
+type RecordSender struct {
+	Kind SenderKind `json:"kind"`
+
+	// Name is the session's recorded name, the principal's name, or a proven
+	// person's display name. Absent when none is known.
+	Name string `json:"name,omitempty"`
+
+	// Machine is where the call entered the fleet, absent when not established.
+	Machine MachineId `json:"machine,omitempty"`
+
+	// Session is the sending session's id at delivery, for Kind "session".
+	Session string `json:"session,omitempty"`
+
+	// Person is the id a human proof established, whatever Kind is.
+	Person string `json:"person,omitempty"`
+
+	// ClaimsRelay is the caller's own from.relayOfHuman: a statement, not a
+	// finding.
+	ClaimsRelay bool `json:"claimsRelay,omitempty"`
+}
+
 // RecordMessage is one entry of a session's record: what was said or done, by
 // whom, and when.
 //
@@ -110,6 +154,22 @@ type RecordMessage struct {
 	// be the input (which then reads as a JSON string holding the leading part of
 	// the input's JSON text) or the result.
 	Truncated bool `json:"truncated,omitempty"`
+
+	// Sender says who sent the message behind a user entry that this service
+	// delivered (muster #738). Absent means: not delivered by this service, a
+	// session's opening prompt, a slash command, older than the input audit's
+	// retention, or not linkable. It never means "a person typed it".
+	Sender *RecordSender `json:"sender,omitempty"`
+
+	// LabelLine is the label line this service put into the entry's text, as
+	// the line itself (muster #738): a client that leaves it out removes it
+	// where it first occurs in Text. It comes and goes with Sender.
+	LabelLine string `json:"labelLine,omitempty"`
+
+	// Delivery is the input-audit id a driver found the entry to belong to. It
+	// is how the driver's answer reaches the service, which turns it into
+	// Sender; it is never serialised.
+	Delivery string `json:"-"`
 }
 
 // RecordTool is a tool call and its result, for a message of kind tool.

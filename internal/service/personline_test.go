@@ -197,7 +197,7 @@ func TestHold_ReplaysThePersonLine(t *testing.T) {
 // proof's person id, never the display name.
 func TestHolds_DuplicateKeepsTwoPeopleApart(t *testing.T) {
 	hs := newHoldStore()
-	hs.add(holdRecord{Session: "s1", Principal: "p", SHA256: "abc", Person: "Ada", Audit: InputRecord{Person: "id-ada"}}, time.Time{})
+	hs.add(holdRecord{Session: "s1", Principal: "p", SHA256: "abc", Person: "Ada", Audit: InputRecord{Via: inputViaProof, Person: "id-ada"}}, time.Time{})
 
 	for _, tc := range []struct {
 		name, person, personID string

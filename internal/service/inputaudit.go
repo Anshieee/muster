@@ -19,6 +19,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/privfs"
 	"github.com/futurelastic/muster/internal/state"
 )
@@ -193,6 +194,10 @@ type InputRecord struct {
 	// two read, in order, deferred → queued (or whatever the release got), and
 	// share every fact about who sent the text.
 	HoldID string `json:"holdId,omitempty"`
+	// Sender is what a send's record entry will say about who sent it (muster
+	// #738). The input-audit route does not return it: that route needs only the
+	// read grant, and the record has its own.
+	Sender *fleet.RecordSender `json:"sender,omitempty"`
 }
 
 // The values of InputRecord.Via (muster #566). They name the path that made a
@@ -204,6 +209,15 @@ const (
 	inputViaList  = "list"
 	inputViaPeer  = "peer"
 )
+
+// provenPerson is the id a valid human proof established for the call, "" when
+// none did. An acting-person claim is not one (muster #738).
+func (rec InputRecord) provenPerson() string {
+	if rec.Via != inputViaProof {
+		return ""
+	}
+	return rec.Person
+}
 
 // withActing copies a request's acting-person decision into the record.
 func (rec InputRecord) withActing(a actingResult) InputRecord {
@@ -227,6 +241,8 @@ type inputAuditLine struct {
 	// Drop is the id of a record that no longer counts (muster #752). A version
 	// that predates it ignores the line, and reads the record back.
 	Drop string `json:"drop,omitempty"`
+	// Link is a delivery link, or the end of one (muster #738).
+	Link *linkLine `json:"link,omitempty"`
 }
 
 // InputAuditPage is the read's answer.
@@ -260,14 +276,19 @@ type inputAuditStore struct {
 	byID   map[string]*InputRecord
 	// openCreate maps a create key's record id to what is remembered of its
 	// first create (muster #743); createaudit.go says when an entry exists. In memory only. A record that leaves the log takes its entry.
-	openCreate  map[string]*openCreate
+	openCreate map[string]*openCreate
+	// links are the delivery links by id (muster #738); linksOf lists those of
+	// each record, and unowned those of none, oldest first.
+	links       map[string]*driver.DeliveryLink
+	linksOf     map[string][]string
+	unowned     []string
 	retention   time.Duration
 	coveredFrom time.Time
 	lastCompact time.Time
 	// maxRecords is maxInputAuditRecords; a test lowers it.
 	maxRecords int
-	// lines counts the record and drop lines in the file. Those beyond len(recs)
-	// are what a compaction removes.
+	// lines counts the record, drop and link lines in the file. Those beyond the
+	// live records and links are what a compaction removes.
 	lines int
 	seq   int64
 	epoch string
@@ -279,6 +300,8 @@ func newInputAuditStore() *inputAuditStore {
 	return &inputAuditStore{
 		byID:        map[string]*InputRecord{},
 		openCreate:  map[string]*openCreate{},
+		links:       map[string]*driver.DeliveryLink{},
+		linksOf:     map[string][]string{},
 		retention:   DefaultInputAuditRetention,
 		coveredFrom: now,
 		lastCompact: now,
@@ -311,7 +334,7 @@ func (a *inputAuditStore) load(st *state.Store) error {
 		// an hour from now: a service restarted more often than that would
 		// otherwise never shed them. Records that are only expired do not count
 		// here; retention is not known yet.
-		if a.lines > len(a.recs) {
+		if a.lines > a.liveLocked() {
 			a.lastCompact = time.Time{}
 		}
 		if torn >= 0 {
@@ -419,6 +442,14 @@ func (a *inputAuditStore) readLogLocked(path string) (torn int64, unterminated, 
 				a.removeLocked(ln.Drop)
 				a.lines++
 			}
+			if ln.Link != nil {
+				if ln.Link.Gone {
+					a.removeLinkLocked(ln.Link.ID)
+				} else {
+					a.adoptLinkLocked(ln.Link.DeliveryLink)
+				}
+				a.lines++
+			}
 			unterminated = !terminated
 		} else if !terminated {
 			return start, false, true, nil // trailing blanks with no newline: a torn tail too
@@ -468,6 +499,7 @@ func (a *inputAuditStore) removeLocked(id string) bool {
 	if _, ok := a.byID[id]; !ok {
 		return false
 	}
+	a.dropLinksLocked(id)
 	delete(a.byID, id)
 	for i := len(a.recs) - 1; i >= 0; i-- {
 		if a.recs[i].ID == id {
@@ -485,6 +517,7 @@ func (a *inputAuditStore) dropOldestLocked() {
 	r := a.recs[0]
 	delete(a.byID, r.ID)
 	delete(a.openCreate, r.ID)
+	a.dropLinksLocked(r.ID)
 	if r.At.After(a.coveredFrom) {
 		a.coveredFrom = r.At
 	}
@@ -698,6 +731,7 @@ func (a *inputAuditStore) pruneLocked(now time.Time) {
 	if cut.After(a.coveredFrom) {
 		a.coveredFrom = cut
 	}
+	a.pruneLinksLocked(cut)
 	a.compactLocked(now)
 }
 
@@ -717,7 +751,7 @@ func (a *inputAuditStore) compactLocked(now time.Time) {
 		if now.Before(a.reopenAfter) {
 			return
 		}
-	} else if a.lines-len(a.recs) < max(inputAuditCompactBatch, len(a.recs)) && now.Sub(a.lastCompact) < inputAuditCompactEvery {
+	} else if a.lines-a.liveLocked() < max(inputAuditCompactBatch, a.liveLocked()) && now.Sub(a.lastCompact) < inputAuditCompactEvery {
 		return
 	}
 	err := a.rewriteLocked()
@@ -731,7 +765,7 @@ func (a *inputAuditStore) compactLocked(now time.Time) {
 		}
 		// Wait for the next batch or hour: retrying on the next call would make
 		// every input pay for a rewrite that is failing.
-		a.lines = len(a.recs)
+		a.lines = a.liveLocked()
 	}
 	a.lastCompact = now
 }
@@ -754,6 +788,15 @@ func (a *inputAuditStore) rewriteLocked() error {
 	_ = enc.Encode(inputAuditLine{Begin: &begin})
 	for _, r := range a.recs {
 		_ = enc.Encode(inputAuditLine{Rec: r})
+	}
+	// After the records: load keeps a link only when it already holds its record.
+	for _, r := range a.recs {
+		for _, id := range a.linksOf[r.ID] {
+			_ = enc.Encode(inputAuditLine{Link: &linkLine{DeliveryLink: *a.links[id]}})
+		}
+	}
+	for _, id := range a.unowned {
+		_ = enc.Encode(inputAuditLine{Link: &linkLine{DeliveryLink: *a.links[id]}})
 	}
 	if err := w.Flush(); err != nil {
 		tmp.Close()
@@ -779,7 +822,7 @@ func (a *inputAuditStore) rewriteLocked() error {
 		}
 		return fmt.Errorf("input audit: %w", err)
 	}
-	a.lines = len(a.recs)
+	a.lines = a.liveLocked()
 	return a.openLocked()
 }
 
@@ -931,7 +974,12 @@ func handleInputAudit(svc *Service) http.HandlerFunc {
 				Message: "name what to look for: session, sha256 or since (a window)"})
 			return
 		}
-		writeJSON(w, http.StatusOK, svc.inputAudit.query(query))
+		page := svc.inputAudit.query(query)
+		// Who sent is the record's to say, under its own grant (muster #738).
+		for i := range page.Records {
+			page.Records[i].Sender = nil
+		}
+		writeJSON(w, http.StatusOK, page)
 	}
 }
 

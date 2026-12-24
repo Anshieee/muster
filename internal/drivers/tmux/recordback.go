@@ -386,7 +386,7 @@ func readRecordBefore(path, before string, limit int) (fleet.RecordPage, error) 
 // page start where the index says the items before the cursor begin instead of
 // widening a window back from the cursor. A nil session or index is the plain
 // read.
-func readRecordBeforeIdx(path, before string, limit int, session string, ix *recIndexStore) (fleet.RecordPage, error) {
+func readRecordBeforeIdx(path, before string, limit int, session string, ix *recIndexStore, links ...*recLinks) (fleet.RecordPage, error) {
 	conv := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 
 	f, err := os.Open(path)
@@ -410,6 +410,9 @@ func readRecordBeforeIdx(path, before string, limit int, session string, ix *rec
 
 	main := &recRead{src: recSource{path: path}, f: f, size: info.Size()}
 	main.sc = main.src.scope(conv)
+	if len(links) > 0 {
+		main.sc.links = links[0]
+	}
 	mainScan, err := scanBack(main, "", cut.mainEnd, cut.key, limit, session, ix)
 	if err != nil {
 		return fleet.RecordPage{}, err
