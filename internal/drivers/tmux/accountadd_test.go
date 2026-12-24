@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -59,6 +60,7 @@ type playedCLI struct {
 	// environment file: only its command says where it signs in, and without that
 	// it is this folder, the machine's own.
 	envLostTo string
+	loginArgs []string // the command of the last sign-in session
 }
 
 func (c *playedCLI) live() []string {
@@ -137,6 +139,9 @@ func (c *playedCLI) run(ctx context.Context, args []string) ([]byte, error, bool
 		out, rc := signInRunPaths(args)
 		c.mu.Lock()
 		login := out == ""
+		if login {
+			c.loginArgs = args
+		}
 		if login && c.envLostTo != "" {
 			s.folder = c.envLostTo
 		}
@@ -558,6 +563,12 @@ func TestAccountAddSignsInToTheStagedFolderWithoutTheStagedEnvironment(t *testin
 	}
 	if got.State != fleet.LoginApproved {
 		t.Errorf("outcome = %+v", got)
+	}
+	// Nor does the CLI open a browser on the machine the service runs on.
+	a.cli.mu.Lock()
+	defer a.cli.mu.Unlock()
+	if !slices.Contains(a.cli.loginArgs, "BROWSER=true") {
+		t.Errorf("sign-in command = %q", a.cli.loginArgs)
 	}
 }
 

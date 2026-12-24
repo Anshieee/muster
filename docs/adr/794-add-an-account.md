@@ -59,6 +59,8 @@ runtime can put a sign-in in the system's keychain instead of the account's fold
   the renewed sign-in file (not measured).
 - A session renewing its token at the instant of the replacement can write its own back over the new
   sign-in. The account stays one account, signed in.
+- When somebody signing in by hand has stored the sign-in but the folder does not name the new
+  address yet, the add still overwrites it.
 - One address in two organisations is one account: the second sign-in replaces the first.
 - A folder whose sign-in was ended with the runtime's own sign-out names no address, so signing that
   address in again makes a new account beside it.

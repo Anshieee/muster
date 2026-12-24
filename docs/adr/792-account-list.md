@@ -39,10 +39,10 @@ not inside it.
 - Outside Linux a new sign-in of an account folder is read from its state file, which the runtime
   also writes for other reasons: a session mid-turn can end the block of an account still refused.
   The machine's own sign-in is measured on its state file on every platform, as before.
-- A refusal ends on that route only when the file's time is later than the one recorded with the
-  block, never merely different (muster #794: the time can be the newer of two files, and removing
-  one must not count). A sign-in restored with an older time does not count either: that block ends
-  when a session that stood on the sign-in screen works again.
+- Outside Linux that time is the newer of the folder's state file and its sign-in file (muster
+  #794), so there a refusal ends on that route only when it is later than the one recorded, never
+  merely different: removing one file must not count. A sign-in restored there with an older time
+  does not count either: that block ends when a session that stood on the sign-in screen works again.
 - The machine's own sign-in with no account named reads `unknown`. With an account named and, on
   Linux, no sign-in file, it reads `sign-in-required` even if a token in the environment signs a
   session in.

@@ -8143,8 +8143,8 @@ func (d *Driver) noteQuotaBlock(credential string, ev quotaEvidenceResult, hint 
 //   - a session that stood on the screen is now working: its retry left the
 //     screen into a turn; or
 //   - the generation of the files the credential signs in from
-//     (refusalGeneration) is later than when the block began AND a session on
-//     the credential was served.
+//     (refusalGeneration) changed since the block began AND a session on the
+//     credential was served.
 //
 // Neither "a session is working" nor "a clean turn" ends it alone, as they end
 // a usage limit: a session that was mid-turn when the credential was revoked is
@@ -8179,9 +8179,13 @@ func (d *Driver) noteRefusal(credential string, refused, working []string, serve
 			}
 		}
 		gen := d.refusalGeneration(credential)
-		// Later, not only different: the generation can be the newest of two
-		// files (muster #794), and removing one must not read as a new sign-in.
-		changed := gen != nil && !a.generation.IsZero() && gen.After(a.generation)
+		changed := gen != nil && !a.generation.IsZero() && !gen.Equal(a.generation) && !gen.Equal(signedOut)
+		// An account folder read from its state file is measured on the newer of
+		// two files (muster #794), and removing one must not read as a new
+		// sign-in: there the time has to be later, not only different.
+		if !d.signInInFile && credential != credentialDefault {
+			changed = changed && gen.After(a.generation)
+		}
 		if retried || (changed && served) {
 			a.block = nil
 			a.sinceObserved = false
