@@ -1,0 +1,19 @@
+{
+  "name": "linux-reduced-motion-running-with-meter",
+  "for": "The same status line once the runtime counts the turn: verb, ellipsis, elapsed time and tokens behind a filled circle (#832).",
+  "source": "#832",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux with reduced motion on, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

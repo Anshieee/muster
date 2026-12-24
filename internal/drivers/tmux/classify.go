@@ -1888,6 +1888,7 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		p.Nonce = promptNonce(p)
 	}
 	shape.closed, shape.onClosing = closing, onClosing
+	shape.ask = askCard
 	p.MultiSelect = (tabBar || closing) && multiSelectBoxes(p, closing) > 0
 	p.FreeText = freeTextOffered(p, shape)
 	preview := ""
@@ -2538,6 +2539,12 @@ func usageLimit(s screen) (resetHint string, blocked bool) {
 			continue
 		}
 		seen++
+		// The reduced-motion status line opens with ● (muster#832). It is the
+		// runtime's row, not agent output, and never a notice.
+		if reducedMotionStatus(s, i) {
+			running = true
+			continue
+		}
 		// Read as painted: statusLine keys on the verb's capital.
 		if busy, ok := statusLine(strings.TrimSpace(s.lines[i])); ok && busy {
 			running = true
@@ -3011,6 +3018,9 @@ func spinner(s screen) (running bool, found bool) {
 		if isTitleRow(s, i) {
 			continue
 		}
+		if reducedMotionStatus(s, i) {
+			return true, true
+		}
 		if running, ok := statusLine(strings.TrimSpace(s.lines[i])); ok {
 			return running, true
 		}
@@ -3051,6 +3061,65 @@ func statusLine(line string) (running bool, ok bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// reducedMotionStatus reports whether row i is the running status line as the
+// runtime draws it with reduced motion on: a filled circle in the first column,
+// `● Nucleating…`, in place of an animation frame (muster#832, measured on
+// 2.1.358 on Linux). The finished line keeps its own glyph and is statusLine's.
+//
+// statusLine cannot take this row by admitting one more glyph: ● is also the
+// response bullet on Linux (muster#827), so a tool call and an answer open the
+// same way, and an answer can be worded exactly like a status,
+// `● Done, now checking…`. What tells them apart is paint. The status line's
+// words are drawn in the glyph's own colour; a row the agent wrote has its
+// bullet in one colour and its words in another.
+//
+// With no colour on the bullet (colour switched off, or a redacted capture) only
+// the words are left, and then only the shapes the runtime's own words take are
+// read: one word and its ellipsis, or a phrase with the elapsed time after it.
+func reducedMotionStatus(s screen, i int) bool {
+	rest, ok := strings.CutPrefix(s.lines[i], linuxResponseBullet+" ")
+	if !ok {
+		return false
+	}
+	if first, _ := utf8.DecodeRuneInString(rest); !unicode.IsUpper(first) {
+		return false
+	}
+	phrase, meter, ok := strings.Cut(rest, runningSuffixMarker)
+	if !ok || (meter != "" && !strings.HasPrefix(meter, " (")) {
+		return false
+	}
+	if glyph, words := bulletPaint(s, i); glyph != "" {
+		return words == glyph
+	}
+	if meter == "" {
+		return !strings.Contains(phrase, " ")
+	}
+	return elapsedMeter.MatchString(meter)
+}
+
+// elapsedMeter is what follows a status line's ellipsis once the runtime counts
+// the turn's time: ` (5s)`, ` (1m 2s · ↓ 3.1k tokens)`.
+var elapsedMeter = regexp.MustCompile(`^ \((?:\d+[dhms] ?)+(?:\)| ·)`)
+
+// bulletPaint is the foreground of row i's first visible rune and of the next
+// one, "" for the terminal's default.
+func bulletPaint(s screen, i int) (glyph, words string) {
+	seen := 0
+	paintRows(s.raw, i, func(row int, r rune, p paint) {
+		if row != i || unicode.IsSpace(r) {
+			return
+		}
+		switch seen {
+		case 0:
+			glyph = p.fg
+		case 1:
+			words = p.fg
+		}
+		seen++
+	})
+	return glyph, words
 }
 
 // hasSpinnerGlyph reports whether a line begins with the status line's leading

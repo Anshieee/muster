@@ -7,6 +7,60 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`choice` no longer types into a question card's text field** (muster #829):
+  with the highlight on the free-text row, the option's digit was typed into it
+  and the receipt read `submitted` while the question stayed up. The driver now
+  moves the highlight off the field first. Also: accepting a filled row no longer
+  adds a space to its text; accepting, or naming, the empty row from there is
+  `refused`; and `choice` naming the empty free-text row of a multi-select
+  question is `refused` instead of only ticking it. **What to do:** nothing;
+  upgrade the machines.
+
+- **An account can be added through the service** (muster #794):
+  `POST /v1/runtimes/{runtime}/accounts/login`, then the code with
+  `PUT …/accounts/login/{id}` (`credentials` grant for all three, the read
+  included). The sign-in runs for a new account folder in the sessions' context,
+  and the account is listed only once a throwaway session has answered on it.
+  The same address again renews that account; the machine's own address is
+  refused. **What to do:** nothing. On macOS, adding needs the service and its
+  session server in the Background context.
+
+- **A reused `Idempotency-Key` with a different body is now refused** (muster
+  #758): such a create answered with the first session, as if it were a repeat,
+  so the caller believed its own request had run. It now answers `409`
+  `conflict`, `reason: "idempotency-key-reused"`, and starts and delivers
+  nothing. This holds on both runtimes. An exact repeat is still answered with
+  the first session; key order and white space do not count. The machine that
+  owns the session compares, so the change takes effect when that machine is
+  upgraded, and a key recorded before the upgrade is answered as before.
+  **What to do:** a client whose retry rebuilds the body (a new time stamp or a
+  changed `prompt`, for example) must send the same body again, or mint a fresh
+  key.
+
+- **A command trusts a key list for signed human proofs** (muster #742):
+  `muster human-proof trust|untrust|list` edits `humanProof.trust` in the config
+  file, with a check that the file holds a key and a dated backup. **What to do:**
+  an installer can call `trust` in place of editing the config, then restart the
+  service.
+
+- **A session with reduced motion is read as working** (muster #832): with that
+  setting on, the runtime draws its running status line as `● Nucleating…`, which
+  the driver did not read, so a turn in progress showed `unknown` and then
+  `idle`, and could be sent more work (measured on 2.1.358 on Linux). **What to
+  do:** nothing; upgrade the machines. Their `status` for those screens changes
+  to `working`.
+
+- **`muster compat --opencode` judges a 2.x build** (muster #797): it spoke only
+  the 1.x routes, so 2.6.6 could not be certified. A 2.x candidate is now checked
+  over its own wire, with one turn against a model the check serves on loopback:
+  no account, no spend. **What to do:** run it before a machine takes a build of
+  either line.
+
+- **On 2.x an agent's pinned model is judged at create** (muster #797): the 2.x
+  agent list spells the pin differently and it read as "none", so a create naming
+  an agent whose model the provider policy does not allow was accepted. **What to
+  do:** nothing, unless a definition pins such a model; its create is now refused.
+
 - **A state document that cannot be saved now says so** (muster #776): a failed
   save of the session labels or the session history was discarded, and the next
   restart lost what had not been written. The service now logs it, once when the

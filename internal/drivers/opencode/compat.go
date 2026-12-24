@@ -45,6 +45,14 @@ import (
 // decode (compat_shape.go). A field renamed or retyped on the wire leaves the
 // struct zero, and this catches it by name and path before the fleet does.
 //
+// # Two wires
+//
+// The candidate's own version chooses the wire, as it does for a session
+// (wireForVersion): each line has its own probes and judges, under the same
+// check IDs. This file holds the 1.x suite, compat_wire2.go the 2.x one
+// (muster #797), which runs one real turn against a model the check serves
+// itself on loopback. What follows describes the 1.x suite.
+//
 // Two things it cannot observe without a model turn, and says so rather than
 // guessing: O-MESSAGE judges a list the probe seeds first — a user message and a
 // tool call, asked for with POST /session/{id}/message and /shell, neither of
@@ -90,6 +98,9 @@ type CompatOptions struct {
 	// seam: the synthetic runtime a test builds answers the pinned shapes (or a
 	// changed one), and Bin then only names the candidate in the report. In a
 	// real run BaseURL is empty and every check drives the binary itself.
+	// Version is the build that server stands for, which chooses the wire as a
+	// real candidate's does; empty is the 1.x line. It is read only with BaseURL.
+	Version  string
 	BaseURL  string
 	Username string
 	Password string
@@ -159,14 +170,25 @@ func RunCompat(ctx context.Context, o CompatOptions) (compat.Report, error) {
 	// can be reported. It is idempotent, and does nothing when no server was
 	// ever started.
 	defer h.teardown()
-	suite := newOpencodeCompatSuite(h)
-	// Validate the suite and --only before any expensive work, so a typo costs
-	// nothing.
-	if err := suite.Validate(); err != nil {
-		return compat.Report{}, fmt.Errorf("internal: the opencode compat suite is inconsistent: %w", err)
+	// Validate both suites and --only before any expensive work, so a typo costs
+	// nothing; which one runs is known once the candidate is identified.
+	var suite compat.Suite
+	for _, w := range []wireProtocol{wire2, wire1} {
+		h.wire = w
+		suite = newOpencodeCompatSuite(h)
+		if err := suite.Validate(); err != nil {
+			return compat.Report{}, fmt.Errorf("internal: the opencode %s compat suite is inconsistent: %w", w, err)
+		}
+		if _, err := compat.ErroredAll(suite, only, ""); err != nil {
+			return compat.Report{}, err
+		}
 	}
-	if _, err := compat.ErroredAll(suite, only, ""); err != nil {
-		return compat.Report{}, err
+	// use picks the suite of the candidate's line. No supportedRuntime question is
+	// asked here: a build no machine may run yet is exactly what gets certified.
+	use := func(version string) {
+		v := parseRuntimeVersion(version)
+		h.wire, h.version = wireForVersion(v), v.String()
+		suite = newOpencodeCompatSuite(h)
 	}
 
 	var pack *compatPack
@@ -181,6 +203,9 @@ func RunCompat(ctx context.Context, o CompatOptions) (compat.Report, error) {
 	if shared {
 		cand := compat.Candidate{Path: o.Bin}
 		rep.Opencode = &cand
+		if o.Version != "" {
+			use(o.Version)
+		}
 		results, err = compat.Run(ctx, suite, compat.RunOptions{Only: only, Log: o.Log})
 	} else {
 		cand, ierr := describeOpencodeCandidate(ctx, o.Bin, resolved, getenv)
@@ -189,6 +214,7 @@ func RunCompat(ctx context.Context, o CompatOptions) (compat.Report, error) {
 			// Nothing can be judged about a build that cannot even say what it is.
 			results, err = compat.ErroredAll(suite, only, "could not identify the candidate: "+ierr.Error())
 		} else {
+			use(cand.Version)
 			results, err = compat.Run(ctx, suite, compat.RunOptions{Only: only, Log: o.Log})
 		}
 	}
@@ -237,6 +263,19 @@ type compatHarness struct {
 	username string
 	password string
 
+	// wire and version are the candidate's line and its own version.
+	wire    wireProtocol
+	version string
+	// two is what only the 2.x probes record (compat_wire2.go).
+	two wire2Compat
+	// pluginJSON is the opencode.json written for a 1.x session that names a
+	// plugin, pluginURLs what it was given to list, pluginLoader the loader file
+	// and pluginArgs that session's serve argv. All are O-SESSIONCONFIG's.
+	pluginJSON   []byte
+	pluginURLs   []string
+	pluginLoader string
+	pluginArgs   []string
+
 	// dir is the session-scoped directory the config probe made, removed with
 	// the server. sessionID is what the create answered, when it answered one.
 	dir       string
@@ -263,6 +302,9 @@ func (h *compatHarness) teardown() {
 		if h.srv != nil {
 			h.srv.teardown()
 		}
+		if h.two.stub != nil {
+			h.two.stub.close()
+		}
 		if h.dir != "" {
 			if err := os.RemoveAll(h.dir); err != nil {
 				h.tearErrs = append(h.tearErrs, fmt.Errorf("removing the session directory: %w", err))
@@ -275,6 +317,9 @@ func (h *compatHarness) teardown() {
 // A step that adds checks adds its probes and checks here, together with their
 // catalogue rows and their rows in docs/compat.md.
 func newOpencodeCompatSuite(h *compatHarness) compat.Suite {
+	if h.wire == wire2 {
+		return h.wire2Suite()
+	}
 	var s compat.Suite
 	h.addStatic(&s)
 	h.addServer(&s)
@@ -477,9 +522,42 @@ func (h *compatHarness) addStatic(s *compat.Suite) {
 			}
 			h.configJSON = raw
 			h.serveArgs = buildServeCmd("opencode", dir, 1234, "muster-compat", "secret", nil, nil, bypassArgs()...).Args
+			h.configErr = h.writePluginSessionConfig(policy)
 			return nil
 		},
 	})
+}
+
+// compatPluginSource is the plugin of the check's plugin session: the least a
+// plugin file may be. Nothing loads it; the check reads what is written.
+const compatPluginSource = "export default async () => ({})\n"
+
+// writePluginSessionConfig writes, through the driver's own writers, what a
+// session that names a plugin gets (muster #631): not a pre-approved one, which
+// --pure would keep the plugin out of. It goes in a directory of its own, so the
+// configuration the running server reads is not changed.
+func (h *compatHarness) writePluginSessionConfig(policy providerPolicy) error {
+	dir := filepath.Join(h.dir, "with-plugin")
+	for _, sub := range sessionSubdirs() {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			return err
+		}
+	}
+	urls, _, err := writePlugins(dir, dir, []startPlugin{{name: "probe", ext: ".js", data: []byte(compatPluginSource)}})
+	if err != nil {
+		return err
+	}
+	if err := writeSessionConfig(dir, false, nil, policy, nil, nil, withPlugins(urls)); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, permissionConfigRel))
+	if err != nil {
+		return err
+	}
+	h.pluginJSON, h.pluginURLs = raw, urls
+	h.pluginLoader = filepath.Join(dir, agentSpecDirName, pluginsDirName, pluginNumber(0)+".js")
+	h.pluginArgs = buildServeCmd("opencode", dir, 1234, "muster-compat", "secret", nil, nil).Args
+	return nil
 }
 
 // addServer registers the probe that starts the candidate's own server.
@@ -875,13 +953,41 @@ func (h *compatHarness) judgeSessionConfig() compat.Verdict {
 	if _, ok := perm["external_directory"]; !ok {
 		return compat.Failed("the written permission carries no external_directory rules")
 	}
-	if !containsArg(h.serveArgs, pureFlag) {
-		return compat.Failed("the serve command does not carry " + pureFlag)
-	}
 	if containsArg(h.serveArgs, "--mdns") {
 		return compat.Failed("the serve command carries --mdns")
 	}
-	return compat.Passed("the session configuration and the serve command carry what the driver writes")
+	if h.wire == wire2 {
+		return h.judgeWire2Launch()
+	}
+	if !containsArg(h.serveArgs, pureFlag) {
+		return compat.Failed("the serve command does not carry " + pureFlag)
+	}
+	if v := h.judgePluginConfig(); !v.Pass {
+		return v
+	}
+	return compat.Passed("the session configuration and the serve command carry what the driver writes, and a session that names a plugin lists it")
+}
+
+// judgePluginConfig holds what was written for a session that names a plugin: the
+// file lists exactly the loaders, each is on disk, and its server is not started
+// with --pure. An `auto` session depends on the listed plugin being loaded.
+func (h *compatHarness) judgePluginConfig() compat.Verdict {
+	var cfg struct {
+		Plugin []string `json:"plugin"`
+	}
+	if err := json.Unmarshal(h.pluginJSON, &cfg); err != nil {
+		return compat.Failed("the configuration of a session that names a plugin is not readable: " + err.Error())
+	}
+	if len(cfg.Plugin) != 1 || len(h.pluginURLs) != 1 || cfg.Plugin[0] != h.pluginURLs[0] {
+		return compat.Failed(fmt.Sprintf("the configuration of a session that names a plugin has no `plugin` list naming its loader (it lists %d)", len(cfg.Plugin)))
+	}
+	if _, err := os.Stat(h.pluginLoader); err != nil || cfg.Plugin[0] != fileURL(h.pluginLoader) {
+		return compat.Failed("the `plugin` entry of a session that names a plugin does not name a loader file that was written")
+	}
+	if containsArg(h.pluginArgs, pureFlag) {
+		return compat.Failed("the serve command of a session that names a plugin carries " + pureFlag + ", which keeps the plugin out")
+	}
+	return compat.Passed("the plugin is listed")
 }
 
 // firstNotPassed returns the first verdict that did not pass, or the last one

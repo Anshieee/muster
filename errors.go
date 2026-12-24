@@ -188,6 +188,34 @@ func quoteAll(in []string) []string {
 // the caller's fix is to mint a FRESH key, not to retry this one.
 const ReasonReplayOfEndedSession = "replay-of-ended-session"
 
+// ReasonIdempotencyKeyReused marks the ErrorConflict a create answers when its
+// Idempotency-Key was first used with a different body (api-http.md §3.3,
+// muster #758). Nothing was started and nothing was delivered. The key keeps
+// its first meaning, so the caller's fix is to send the first body again, or to
+// mint a FRESH key for the new request.
+const ReasonIdempotencyKeyReused = "idempotency-key-reused"
+
+// BodyChanged reports whether a repeat of an idempotency key carries another
+// body than the one the key was first used with: recorded is the digest stored
+// with the key, sent is Request.BodyDigest. An empty side cannot be compared —
+// a record written before digests were stored, or a create with no body — and
+// reads as unchanged.
+func BodyChanged(recorded, sent string) bool {
+	return recorded != "" && sent != "" && recorded != sent
+}
+
+// KeyReusedError is the refusal a driver answers when BodyChanged.
+func KeyReusedError(key string, machine MachineId) *Error {
+	return &Error{
+		Kind:   ErrorConflict,
+		Reason: ReasonIdempotencyKeyReused,
+		Message: fmt.Sprintf("create: idempotency key %q was first used with a different request body; "+
+			"nothing was started or delivered. Repeat the first body, or mint a fresh key for this request (§10)", key),
+		Machine:      machine,
+		AskedNothing: true,
+	}
+}
+
 // ReasonRuntimeUnavailable marks the error a create returns when it names a
 // runtime the operator enabled and that has no working driver at this moment
 // (api-http.md §3.1, muster #297). The runtime exists; it is not usable.

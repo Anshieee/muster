@@ -675,3 +675,31 @@ func TestWire2Create_DirectoryScopedReadsUseTheResolvedDirectory(t *testing.T) {
 		t.Errorf("the create's directory was %v, want the real directory %q", loc["directory"], resolved)
 	}
 }
+
+// TestWire2Create_AnAgentsPinnedModelIsJudged pins the one field the 2.x agent
+// list spells differently (muster #797): 2.6.6 lists a pinned model as
+// `model:{id, providerID}`, and the driver decodes `modelID`. Untranslated, the
+// pin reads as "none", and a create naming an agent whose model the provider
+// policy does not allow is accepted.
+func TestWire2Create_AnAgentsPinnedModelIsJudged(t *testing.T) {
+	s := &wire2StandIn{reply: func(w http.ResponseWriter, path string) {
+		w.Write([]byte(`{"data":[{"id":"coder","name":"Coder","model":{"id":"m","providerID":"elsewhere"}}]}`))
+	}}
+	d, srv := newWire2Driver(t, s)
+	policy, err := newProviderPolicy([]string{"allowed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.providers = policy
+
+	agents, _, err := d.readAgentEntries(context.Background(), srv, "/w")
+	if err != nil {
+		t.Fatalf("readAgentEntries: %v", err)
+	}
+	if len(agents) != 1 || agents[0].model != "elsewhere/m" {
+		t.Fatalf("the listed agents are %+v, want the pinned model elsewhere/m", agents)
+	}
+	if err := d.checkAgent(context.Background(), srv, "/w", "coder"); err == nil {
+		t.Fatal("an agent pinning a model on a provider the policy does not allow was accepted")
+	}
+}
