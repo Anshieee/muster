@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -257,6 +258,57 @@ func (s *listenerSet) statusLocked() []addrStatus {
 		out = append(out, st)
 	}
 	return out
+}
+
+// handlerSwitch serves whichever handler was last put in it, so a listener bound
+// while the service is still starting keeps its connections when the service
+// takes over (muster #639).
+type handlerSwitch struct{ current atomic.Pointer[http.Handler] }
+
+func (h *handlerSwitch) use(next http.Handler) { h.current.Store(&next) }
+
+func (h *handlerSwitch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	(*h.current.Load()).ServeHTTP(w, r)
+}
+
+// splitLoopback divides FLEET_ADDR entries into those a process on this machine
+// reaches over loopback — an explicit loopback bind or a wildcard, neither of
+// which can be absent — and the rest.
+func splitLoopback(addrs []string) (loopback, rest []string) {
+	for _, a := range addrs {
+		host, _, err := net.SplitHostPort(a)
+		ip := net.ParseIP(host)
+		if err == nil && (host == "" || isLoopbackHost(host) || (ip != nil && ip.IsUnspecified())) {
+			loopback = append(loopback, a)
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return loopback, rest
+}
+
+// loopbackURL is the URL a process on this machine reaches path on, from the
+// listeners that are up, or "" when none of them is reachable over loopback. The
+// port is the bound one, so an entry that asked for port 0 names a real one.
+func loopbackURL(listening []addrStatus, path string) string {
+	v6 := ""
+	for _, st := range listening {
+		host, port, err := net.SplitHostPort(st.Listening)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(host)
+		switch {
+		case ip == nil:
+		case ip.IsUnspecified():
+			return "http://" + net.JoinHostPort("127.0.0.1", port) + path
+		case ip.IsLoopback() && ip.To4() != nil:
+			return "http://" + net.JoinHostPort(host, port) + path
+		case ip.IsLoopback():
+			v6 = "http://" + net.JoinHostPort(host, port) + path
+		}
+	}
+	return v6
 }
 
 // checkableIP is the IP an entry names, or nil when presence cannot be judged

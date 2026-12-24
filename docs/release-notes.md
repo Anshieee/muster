@@ -496,6 +496,17 @@ every entry sits under the release that actually carries it.
   encoding, so a session already stored that way comes back too.
   **What to do:** nothing.
 
+- **Every opencode session starts with the messaging tool** (muster #639): with
+  `sessionCredentials` on, a session the `opencode` runtime starts in isolated
+  mode is given the tool that lists sessions, sends to one and answers one, and
+  its state says so in `messagingTool`, or says why not. With the setting off,
+  the default, those states carry `messagingTool.available: false`. The same
+  change bounds messages between sessions on **both** runtimes: a session takes
+  at most 30 an hour from other sessions, and one more is `refused` with the
+  reason (until muster #750 replaces the bound). **What to do:** nothing to
+  switch on beyond `sessionCredentials`; give `FLEET_ADDR` a fixed port; a
+  session that was already running gets the tool when its runtime next starts.
+
 ## v0.28.1
 
 - **Removed: the `inbox` input route** (muster #600; deprecated by #599 in the release before this one). `route: "inbox"` is now an ordinary unrecognised value — `400 invalid`, `route "inbox" is not recognised`, with the accepted values named — instead of the deprecation message. Also removed: the `deliversToInbox` capability field, the `FLEET_INBOX_INDEX` variable (no longer read, and no longer warned about), the `inbox.*` and `inbox_index.*` health counters, and the `muster doctor` rows `inbox.index`, `inbox.mode-class` and `principals.human-relay` (a `--skip` naming one is now a usage error). `inbox` is no longer a reserved delivery-module name. A receipt from an older peer that names `delivery.route: "inbox"` reads as a receipt that names no path. See `docs/deploy.md`.

@@ -259,6 +259,14 @@ type server struct {
 	// was configured with (muster #466), which the status check after the runtime is up
 	// asks about. Written once, before the server is tracked, and read-only after.
 	toolServers []string
+	// messagingName is what the service's messaging tool is called in this server's
+	// configuration, empty when it was not given (muster #639; messagingtool.go).
+	// Written once, before the server is tracked, and read-only after. It is not in
+	// toolServers: that list refuses a start, and this tool never does.
+	messagingName string
+	// messaging is what a state says of the tool. It is atomic because the start
+	// writes it after the server is tracked, where a listing may already read it.
+	messaging atomic.Pointer[fleet.MessagingTool]
 	// plugins is what must have loaded before this session is answered (muster
 	// #631), nil when its definition names none. Written once, before the server is
 	// tracked, and read-only after.
