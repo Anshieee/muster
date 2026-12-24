@@ -67,29 +67,11 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	// One create per key at a time: a repeat of a completed key replays it, a
 	// repeat of an IN-FLIGHT key waits for it and then replays or, if it
-	// failed, takes over.
+	// failed, takes over. The table is read only while the key is held, so a
+	// create that finishes between a read and the claim is never missed.
 	for {
-		if ref, ok := d.idemLookup(key); ok {
-			// A repeat of an already-completed create: report the same applied
-			// facts the original create observed and cached (markSeen), not a
-			// fresh echo of this call's own spec — muster #84 is exactly
-			// the failure of reporting a request as if it were a fact.
-			info, _ := d.wasSeen(ref.ID)
-			return fleet.Session{
-				SessionRef: ref, Cwd: spec.Cwd, Agent: fleet.AgentId(info.agent),
-				// By now a turn may have run; its record is the one thing that can
-				// resolve the agent pin (muster #362).
-				Pins:         pinOutcomeForAgent(spec, d.turnEvidenceFor(ctx, info, ref.ID, spec), info.specEffortChecked),
-				Conversation: info.conversationRef(),
-				// muster #743: this is a repeat of a completed key, not a session
-				// started by this call. The caller must not attribute this call's
-				// spec — above all its prompt — to the session answered here.
-				Replayed: true,
-			}, nil
-		}
 		wait, leader := d.idemBegin(key)
 		if leader {
-			defer d.idemEnd(key)
 			break
 		}
 		select {
@@ -98,6 +80,32 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			return fleet.Session{}, ctx.Err()
 		}
 	}
+	if prior, ok := d.idemLookup(key); ok {
+		// The record is complete: nothing is left to serialise.
+		d.idemEnd(key)
+		// muster #758: another body under a used key is not a repeat.
+		if fleet.BodyChanged(prior.bodyDigest, req.BodyDigest) {
+			return fleet.Session{}, fleet.KeyReusedError(key, d.machine)
+		}
+		ref := prior.ref
+		// A repeat of an already-completed create: report the same applied
+		// facts the original create observed and cached (markSeen), not a
+		// fresh echo of this call's own spec — muster #84 is exactly
+		// the failure of reporting a request as if it were a fact.
+		info, _ := d.wasSeen(ref.ID)
+		return fleet.Session{
+			SessionRef: ref, Cwd: spec.Cwd, Agent: fleet.AgentId(info.agent),
+			// By now a turn may have run; its record is the one thing that can
+			// resolve the agent pin (muster #362).
+			Pins:         pinOutcomeForAgent(spec, d.turnEvidenceFor(ctx, info, ref.ID, spec), info.specEffortChecked),
+			Conversation: info.conversationRef(),
+			// muster #743: this is a repeat of a completed key, not a session
+			// started by this call. The caller must not attribute this call's
+			// spec — above all its prompt — to the session answered here.
+			Replayed: true,
+		}, nil
+	}
+	defer d.idemEnd(key)
 	if spec.Cwd == "" {
 		return fleet.Session{}, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "create: cwd is required", Machine: d.machine}
 	}
@@ -455,7 +463,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// failure of THIS create — a caller retrying with the same
 			// idempotency key gets the session back (see below) and may
 			// resend the prompt via Send.
-			d.idemStore(key, ref)
+			d.idemStore(key, ref, req.BodyDigest)
 			return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt failed: %w", sess.ID, err)
 		}
 		if rec.Outcome == fleet.OutcomeUnknown {
@@ -464,14 +472,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// into a second turn. The create is reported as failed (it did not
 			// settle), and replaying the same Idempotency-Key returns the session
 			// without resending.
-			d.idemStore(key, ref)
+			d.idemStore(key, ref, req.BodyDigest)
 			return fleet.Session{}, fmt.Errorf("create: session %s was started but its opening prompt may still arrive "+
 				"(the runtime did not answer in time); replaying the same Idempotency-Key returns the session and does not resend", sess.ID)
 		}
 		// turnStarted is called by the detached post goroutine once the runtime
 		// accepted the prompt (muster #426).
 	}
-	d.idemStore(key, ref)
+	d.idemStore(key, ref, req.BodyDigest)
 	// No turn has run yet, so there is nothing to resolve the agent pin from.
 	return fleet.Session{
 		SessionRef: ref, Cwd: spec.Cwd, Agent: fleet.AgentId(sess.Agent),
