@@ -1,12 +1,8 @@
 // Package stub provides a driver.Driver that implements no runtime at all:
-// every operation returns driver.ErrUnsupported. It exists to exercise
-// internal/service's routing, deadline, error-mapping, and idempotency
-// paths without a real substrate underneath.
-//
-// This is the only driver this repository ships in its current phase — see
-// NOTES.local.md's sequencing: the local driver wrapping today's tmux
-// behaviour, and the remote HTTP driver, are both future work, proven
-// against this same Driver interface once it exists.
+// every operation returns driver.ErrUnsupported. It exists for tests of
+// routing and error mapping in internal/service, and of the deadlines and
+// idempotency around them, without a real substrate underneath. cmd/muster
+// registers it only when FLEET_RUNTIME is "stub".
 package stub
 
 import (

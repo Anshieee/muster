@@ -156,6 +156,27 @@ func TestRedactKeepsMultiSelectChromeAndNothingElse(t *testing.T) {
 	}
 }
 
+// muster#827: a row behind the Linux bullet keeps the bullet and loses the
+// words, as a ⏺ row does, so a redacted capture replays as it was read. An
+// indented ● is chrome, not a bullet, and must not come out as one.
+func TestRedactKeepsTheLinuxBulletAndNothingElse(t *testing.T) {
+	cases := map[string]string{
+		"● A private sentence.":              "● " + placeholderToken,
+		"● Bash(echo waiting for a private)": "● " + placeholderToken,
+		"⏺ A private sentence.":              "⏺ " + placeholderToken,
+		"      ● high · /effort":             "      " + placeholderToken,
+	}
+	for in, want := range cases {
+		got := redactLine(in)
+		if got != want {
+			t.Errorf("redactLine(%q) = %q, want %q", in, got, want)
+		}
+		if again := redactLine(got); again != got {
+			t.Errorf("redactLine is not a fixed point on %q: second pass gave %q", got, again)
+		}
+	}
+}
+
 // #212: a compat pack exists so a tool outside this repository can replay its
 // own classifiers over the states a run saw. The external-imports dialog's two
 // options are what the classifier reads, so they must survive redaction — with

@@ -592,8 +592,10 @@ PlanWindow {
   receives once it has seen a window (`five_hour` → `5h`, `seven_day` → `weekly`,
   `seven_day_<model>` → `<model>-weekly`), so a session reports them only when it was started
   with `statusLinePlanLimits` (§3.3) and the service's relay was its status line. The rows are
-  the machine's own sign-in: figures reported by sessions that run on a credential of their own
-  are not used. **There is one row per account the machine has been signed in to** (muster
+  the machine's own sign-in and its account folders (§3.1.3, muster #793): a session on an
+  account folder reports under that folder's sign-in, and a figure is taken from it only when
+  it is stamped with the address the folder is signed in to now. Figures reported by sessions
+  that were handed a token are not used. **There is one row per account the machine has been signed in to** (muster
   #632): a session keeps each account's figures under that account, so a login switch leaves
   the account that is gone its own row rather than merging the two. Each row names its account
   in `account: {email, plan}` — the email the engine's own account metadata holds and the plan
@@ -1220,6 +1222,7 @@ RuntimeAccount {
   reason?   : string              // one sentence for a person; present unless state is "ok"
   default   : bool                // the default account for new sessions
   sessions? : number              // live sessions this service started on it; absent when unknown
+  planLimits? : PlanLimits        // this account's plan figures and reset times (muster #793)
 }
 
 AccountDefault {
@@ -1242,6 +1245,19 @@ AccountDefault {
   screen into a turn ends it too. For an account folder, a new sign-in is read from that folder:
   from its sign-in file on Linux, and elsewhere from its state file, which the runtime also
   writes for other reasons.
+- **`planLimits` is this account's own** (muster #793): the value a `credentials` row carries,
+  with the same windows, `resetsAt` and `fetchedAt`. On the terminal runtime it is read from the
+  sessions running on this account's sign-in: the machine's own, or an account folder's. A
+  session handed a token reports for the token, so it speaks for no account here. Only figures
+  stamped with the address the account is signed in to now are shown (and those the relay could
+  not stamp). A session on an account folder started by a build before this one stamps its
+  figures with the machine's own address for as long as it runs, so they are shown nowhere.
+  Every row of the terminal runtime carries the field, saying `available: false` and why when
+  there is no figure; a row without it comes from a build before this one. A runtime with one
+  sign-in carries its `credentials` row's value.
+- **A usage limit is the account's.** A block is kept under the credential whose session was
+  refused, marks that account and its sessions alone, survives a restart, and ends only on
+  evidence from that same credential.
 - **`sessions`** counts the live sessions this service started on the account. A session handed
   a token and nothing else is bound to the token and counts on none. A session this service did
   not start is never guessed at. **Absent is not zero.** When the sessions cannot be listed the
@@ -1271,7 +1287,8 @@ AccountDefault {
   `account` is the account's opaque credential digest (`-` when none was reached), never its
   address.
 
-The `credentials` rows of `GET /v1/runtimes` are unchanged.
+The `credentials` rows of `GET /v1/runtimes` keep their shape; on the terminal runtime they
+now include the account folders' accounts (muster #793).
 
 ### 3.1.4 The metrics endpoint
 
@@ -2866,8 +2883,14 @@ counted under `route.refused.lane_unresolved`.
   caller that does not name itself is labelled with the one fact the service
   holds — the authenticated principal (on a trusted relay, the principal the
   request was made on behalf of), then the machine where the request entered. A
-  caller's own `agent` and `session` are never replaced. This holds for an
-  explicit `terminal` and for a module route as well (since #257 they are
+  caller's own `agent` and `session` are never replaced while the label prints.
+  **When they would leave no label line (muster #787)**, for example when one
+  holds a code point the service's Unicode tables do not assign, they are
+  changed as far as the line needs: a `session` that does not print is dropped,
+  an `agent` that does not print reads `unidentified`, and a part that does
+  print stays. The machine is dropped only if the line still does not print.
+  The changed values are what is delivered and what crosses to a peer. This
+  holds for an explicit `terminal` and for a module route as well (since #257 they are
   labelled, not refused): an agent's send is never recorded as human-typed
   input, which is what #180 M8 guaranteed.
 - **The human-relay fact is never inferred from anything a caller sets** — not a
@@ -2943,8 +2966,8 @@ the receiving session as follows:
   `[from: …]`, added after the runtime-syntax guard has judged the caller's own
   text. The name in it is normalised to a single printable line with no bracket
   other than round ones (muster #638); a name that normalises to nothing adds no
-  line at all. A message that records a request reads `[from #<number>: …]`
-  (§3.4). A lane and the `opencode` runtime carry the same first line.
+  line at all, which only a human relay's `from` can be (`route`, above). A
+  message that records a request reads `[from #<number>: …]` (§3.4). A lane and the `opencode` runtime carry the same first line.
 - **The name on that line is at most 64 code points (muster #760).** A longer
   `agent · session · machine` is not cut from the end. `agent` is cut first,
   then `session`, each to no less than 16 code points, and `machine` only when

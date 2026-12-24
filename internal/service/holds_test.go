@@ -340,7 +340,11 @@ func TestDeferred_ASendBehindAnOpenHoldWaitsEvenOnAnIdleSession(t *testing.T) {
 	svc.setHoldPoll(time.Hour) // the loop sleeps; only a send or a kick wakes it
 
 	first := receiptOf(t, postInput(t, srv, "agent-token", nil, map[string]any{"text": "first"}))
-	holdWait(t, "the first attempt", func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.attempts >= 1 })
+	// Three attempts, all refused: the POST's own send, then the two passes a
+	// starting release loop makes (on start, and on the wake queued before it
+	// started). After fewer, a pass may still be coming that finds the composer
+	// clear and delivers the first hold before the second send arrives (#765).
+	holdWait(t, "the loop's start-up passes", func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.attempts >= 3 })
 	d.setUnsent(false)
 	second := receiptOf(t, postInput(t, srv, "agent-token", nil, map[string]any{"text": "second"}))
 	if second.Outcome != fleet.OutcomeDeferred || second.HoldID == first.HoldID {

@@ -1,0 +1,40 @@
+
+ [redacted]
+[redacted]
+ [redacted]
+
+
+❯ <input>
+
+● [redacted]
+  You've hit your weekly limit
+
+  [redacted]
+
+✻ Sautéed for 0s · done 2:53 AM
+
+❯ <input>
+  ⎿  You've hit your weekly limit · resets <redacted>
+
+You've hit your weekly limit
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  You've hit your weekly limit · resets <redacted>
+    [redacted] · esc to cancel
+  ⏸ manual mode on · ? for shortcuts

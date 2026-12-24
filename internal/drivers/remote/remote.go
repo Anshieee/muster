@@ -62,17 +62,23 @@
 // pass. The authorization is silently widened, and nothing reports it,
 // because the symptom of the bug is that everything works.
 //
-// fleet.Caller is now a parameter of every operation, and this driver holds
-// NO credential of its own. That second half matters more than the first:
-// refusing to fall back is a policy a driver can get wrong, whereas having
-// nothing to fall back TO is a property of the type. The confused deputy is
-// not prevented here; it is unrepresentable.
+// fleet.Caller is now a parameter of every operation, so there is no
+// out-of-band value to forget. What a request presents to the peer is decided
+// in one place, bearerFor:
 //
-// Reads are included. An earlier revision let List and State fall back to
-// the driver's own token on the reasoning that reading is harmless — but
-// "which sessions exist, in which directories, on which machine" is exactly
-// the reconnaissance an unauthorized req wants, and §6 grants read
-// permission broadly rather than universally.
+//   - With WithSigner or WithIdentity, this machine's own credential on that
+//     peer, with the caller's principal sent beside it as an assertion. The
+//     peer authorizes this machine, not the caller (§6, and see the identity
+//     field).
+//   - With neither (shared-token mode), the caller's credential, forwarded.
+//     This driver then has nothing of its own to fall back to, so a request
+//     carrying no credential is not sent (ErrNoCallerAuthority).
+//
+// Reads are decided the same way as writes. An earlier revision let List and
+// State fall back to the driver's own token on the reasoning that reading is
+// harmless — but "which sessions exist, in which directories, on which
+// machine" is exactly the reconnaissance an unauthorized req wants, and §6
+// grants read permission broadly rather than universally.
 package remote
 
 import (
@@ -116,10 +122,11 @@ const defaultDeadlineMs = 3000
 // well under the ceiling.
 const capabilityStaleness = 5 * time.Minute
 
-// ErrNoCallerAuthority is returned when an operation arrives with no
-// credential to present to the peer. Every operation checks it, reads
-// included: this driver has no credential of its own to substitute, so an
-// empty one means the request simply cannot be made (§13).
+// ErrNoCallerAuthority is returned when there is no credential to present to
+// the peer: the driver was built with neither WithIdentity nor WithSigner, and
+// the request carries no caller credential to forward. Every operation checks
+// for it, reads included (§13). A driver built with either option
+// authenticates as this machine and never returns it.
 var ErrNoCallerAuthority = errors.New(
 	"remote: req carries no credential; a proxied request presents the " +
 		"original caller's authority, and this proxy holds none of its own (§13)")
