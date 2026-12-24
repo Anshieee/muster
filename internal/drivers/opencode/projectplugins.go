@@ -252,5 +252,5 @@ func addReadinessPluginHint(err error, workdir string) {
 // — and does not on the 2.x line, which starts it with the project's
 // configuration disabled (`OPENCODE_DISABLE_PROJECT_CONFIG`, docs/adr/575).
 func startLoadsProjectPlugins(bypass bool, wire wireProtocol) bool {
-	return !(bypass && wire == wire2)
+	return !projectConfigDisabled(bypass, wire)
 }
