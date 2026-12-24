@@ -309,6 +309,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		d.discardServer(srv)
 		return fleet.Session{}, err
 	}
+	// muster #639: the service's own tool is asked about, never required.
+	d.checkMessagingTool(ctx, srv, spec.Cwd)
 
 	// muster #419: a session is about to appear on this server, and a prompt may
 	// start it; whatever was read of the server before is no longer the truth.
@@ -708,6 +710,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 	// read, so it is stamped on whatever the read concluded — including dead.
 	if known, ok := d.wasSeen(ref.ID); ok && known.srv != nil {
 		st.Sandbox = known.srv.sandbox
+		st.MessagingTool = known.srv.messagingTool()
 		st.PermissionMode = known.srv.permission // muster #283
 		// muster #285: only where the session has a live server to ask. A read
 		// that failed or found the session gone has no figures worth adding.
@@ -1387,7 +1390,8 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		}
 
 		if info.srv != nil {
-			st.Sandbox = info.srv.sandbox           // muster #281
+			st.Sandbox = info.srv.sandbox // muster #281
+			st.MessagingTool = info.srv.messagingTool()
 			st.PermissionMode = info.srv.permission // muster #283
 			// muster #285: what a State read or a turn's end last learned, with no
 			// request made here; AsOf says how old it is.

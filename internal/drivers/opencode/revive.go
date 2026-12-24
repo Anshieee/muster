@@ -223,6 +223,7 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	st := classify(false, wireStatus{})
 	st.LastTurn = interrupted
 	st.Sandbox, st.PermissionMode = srv.sandbox, srv.permission
+	st.MessagingTool = srv.messagingTool()
 	d.publish(cur, ref, fleet.Event{
 		Machine: d.machine,
 		Kind:    fleet.EventSessionState,

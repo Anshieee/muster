@@ -2351,6 +2351,18 @@ header `Authorization: Bearer <token>`, the token read from the file named by
 `MUSTER_SESSION_TOKEN_FILE`. It needs `sessionCredentials` on (see
 [install.md](install.md)).
 
+An `opencode` session started in isolated mode needs none of that: it is given
+this endpoint in its own configuration (muster #639), and its state says so in
+`messagingTool` (`{"available", "reason"?}`; absent = the driver does not say).
+
+A token that has just been minted, for a session that does not have an id yet,
+may connect and list the tools; a tool call with it answers a tool result of kind
+`unreachable` saying the session is still starting.
+
+**A bound on messages between sessions, until muster #750.** A session accepts at
+most 30 messages an hour from other sessions. One more gets a receipt of outcome
+`refused` with the reason, and is not held.
+
 ### `POST …/{id}/respond` — answer a blocked session
 
 ```json

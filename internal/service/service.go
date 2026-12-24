@@ -136,6 +136,9 @@ type Service struct {
 	// holds keeps the sends a session could not take yet, and the loop that
 	// delivers them (muster #588) — see holds.go.
 	holds *holdStore
+	// sessionRate bounds the messages a session takes from other sessions
+	// (muster #639, until #750).
+	sessionRate sessionRate
 	// relaunch holds the paced relaunch runs and the sessions they hold (muster #714).
 	relaunch *relaunchRunner
 	// requests keeps what a session's sends asked to have answered, and the

@@ -861,6 +861,12 @@ type SessionState struct {
 	// material change: it moves with every allocation.
 	Memory *ResidentMemory `json:"memory,omitempty"`
 
+	// MessagingTool says whether this session was started with the service's
+	// messaging tool (muster #639; see MessagingTool). Nil means the driver
+	// does not say — a driver that gives no session the tool, a session it did
+	// not start — and is never a finding that the session has none.
+	MessagingTool *MessagingTool `json:"messagingTool,omitempty"`
+
 	// CredentialGeneration is the local credential store's own modification
 	// time, as read at the moment this state was produced (#12).
 	//
@@ -1031,6 +1037,9 @@ func (s SessionState) MateriallyDiffers(other SessionState) bool {
 	if !sameStall(s.Stalled, other.Stalled) {
 		return true
 	}
+	if !sameMessagingTool(s.MessagingTool, other.MessagingTool) {
+		return true
+	}
 	if !sameControlChannel(s.ControlChannel, other.ControlChannel) {
 		return true
 	}
@@ -1044,6 +1053,30 @@ func (s SessionState) MateriallyDiffers(other SessionState) bool {
 		return true
 	}
 	return !sameStamp(s.CredentialGeneration, other.CredentialGeneration)
+}
+
+// MessagingTool says whether a session has the service's messaging tool, the
+// one that lists sessions, sends to one and answers one (muster #639).
+//
+// A session is started either way: a session that never messages anyone must
+// not fail to start because the tool could not be given to it. This is where
+// that is said instead.
+type MessagingTool struct {
+	// Available is true when the session's runtime reported the tool connected
+	// when it started.
+	Available bool `json:"available"`
+	// Reason says why the tool is not available, in words for a person. Empty
+	// when it is.
+	Reason string `json:"reason,omitempty"`
+}
+
+// sameMessagingTool compares what two states say of the tool. A relaunch can
+// lose it or give it back, and a client should hear of either.
+func sameMessagingTool(a, b *MessagingTool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // sameTurns compares #111's liveness count. A caller branches on it (that is

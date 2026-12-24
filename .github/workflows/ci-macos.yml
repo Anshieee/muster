@@ -79,3 +79,27 @@ jobs:
         run: |
           go test ./internal/accountfolder ./internal/trustseed -count=1 -v
           go test ./internal/drivers/tmux -run '^(TestCreateOnAnAccountFolder|TestProcessRecordWrittenThroughAnAccountFolder|TestCreateRefusesAnUnusableAccountFolder|TestCreateGivesOneAccountOnePath|TestCreateCarriesTheAnswers|TestSandbox(GrantCannotReachAnotherAccount|DefaultAccountOwnsNoAccountFolder|NarrowsItsOwnGrant|NarrowedGrant|GrantsLessWhere|ChecksTheFinishedPlan|GrantsNoAccountFolder|DoesNotFollowALink)|TestAConfigurationFolderOutsideTheAccountFolders|TestAccount|TestSetDefaultAccount|TestARefusedAccountFolder|TestAFolderRefused|TestTheMachinesOwnSignIn)' -count=1 -v
+      # muster #639: a session sends a message to another through the service's
+      # messaging tool, with a real runtime, unsandboxed and sandboxed. The
+      # sandbox differs per platform (a closed network keeps loopback here and
+      # not on Linux), and nothing else runs a real runtime on macOS. Both
+      # supported lines, each release checked against its published digest. The
+      # model is a stand-in served by the test: no account or key is involved.
+      # Steps of this job rather than jobs of their own, so that they ask for no
+      # further macOS runner.
+      - name: the messaging tool with a real runtime
+        run: |
+          set -euo pipefail
+          for release in \
+            v1.19.6:c0be3f34dde2fdcb31b25120f303c6ed5b69b828f16e5e0fbecff21a882adda1 \
+            v2.6.6:bb743972e90a818371c432e7076646b7fb2872b94c8b3ebd31717de4c636253d; do
+            version="${release%%:*}"
+            dir="$RUNNER_TEMP/opencode-$version"
+            mkdir "$dir"
+            curl -fsSL -o "$dir.zip" "https://github.com/anomalyco/opencode/releases/download/$version/opencode-darwin-arm64.zip"
+            echo "${release#*:}  $dir.zip" | shasum -a 256 -c -
+            unzip -q "$dir.zip" -d "$dir"
+            "$dir/opencode" --version
+            FLEET_OPENCODE_INTEGRATION=1 FLEET_OPENCODE_BIN="$dir/opencode" \
+              go test ./cmd/muster -run '^TestServeMessagingToolWithARealRuntime$' -count=1 -v
+          done

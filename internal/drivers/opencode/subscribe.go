@@ -922,6 +922,7 @@ func (s *subscription) state(ref fleet.SessionRef, srv *server, key string, st f
 	t.last = key
 	s.mu.Unlock()
 	st.Sandbox = srv.sandbox
+	st.MessagingTool = srv.messagingTool()
 	s.push(fleet.Event{
 		Machine: s.d.machine,
 		Kind:    fleet.EventSessionState,
@@ -1073,6 +1074,7 @@ func (d *Driver) announceCreated(srv *server, info knownSession, ref fleet.Sessi
 		Conversation: info.conversationRef(),
 	}
 	sess.State.Sandbox = srv.sandbox
+	sess.State.MessagingTool = srv.messagingTool()
 	for _, s := range subs {
 		if !s.filter.Matches(ref.ID, string(info.cwd)) {
 			continue

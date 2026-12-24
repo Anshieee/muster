@@ -566,6 +566,12 @@ SessionState {
   usage?         : Usage           // what the session has spent, as its RUNTIME reports it (#285): summed over every request; absent = not yet known, never zero
   scratch?       : ScratchUsage    // how much the session's scratch directory holds (#419, #431); absent = no such directory, or not measured yet — never zero
   memory?        : ResidentMemory  // the resident memory the session's runtime process group holds (#535); Linux only; absent = no process of the session's own to measure, or not measured yet — never zero
+  messagingTool? : MessagingTool   // whether the session was started with the service's messaging tool (#639); absent = the driver does not say, never "it has none"
+}
+
+MessagingTool {
+  available : boolean      // the session's runtime reported the tool connected when it started
+  reason?   : string       // why the tool is not available, in words for a person; absent when it is
 }
 
 ScratchUsage {

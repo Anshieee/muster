@@ -905,6 +905,46 @@ func main() {
 	// does, instead of staying out until the next restart.
 	var opencodeDriver atomic.Pointer[opencode.Driver]
 	stopOpencode := func() {}
+
+	// --- listeners ------------------------------------------------------
+	//
+	// Bind narrowly by default (§6.1: "Default to loopback. Exposure
+	// beyond it is explicit configuration, never a side effect of
+	// enabling federation.") No specific host or port is hardcoded here —
+	// the fleet's actual port assignment is an operational fact, not a
+	// specification one. Loopback is always among them (see withLoopback).
+	//
+	// They are made here and, for most of a start, bound far below. muster #639:
+	// with the opencode runtime and per-session credentials both on, the loopback
+	// ones are bound now, because the runtimes that driver starts — the sessions
+	// it starts again as it is built — connect the messaging tool as they come
+	// up and never try a failed connection again. Until the service is ready
+	// they answer that handshake and nothing else (service.StartupHandler).
+	addrs := withLoopback(splitList(getenv("FLEET_ADDR", "127.0.0.1:0")))
+	serving := &handlerSwitch{}
+	srv := &http.Server{Handler: serving}
+	announceListening := func(addr string) {
+		log.Printf("muster: listening on %s (machine=%s runtime=%s)", addr, self, runtimeLabel(runtimeID))
+	}
+	var ready atomic.Bool
+	listeners := newListenerSet(srv, func(ln net.Listener) {
+		if !ready.Load() {
+			log.Printf("muster: startup: %s is bound for the sessions' messaging tool only until the service is ready (#639)", ln.Addr())
+			return
+		}
+		announceListening(ln.Addr().String())
+	})
+	// The messaging tool's address, empty when a session is not given it.
+	messagingURL := ""
+	if sessionCreds != nil && getenv("FLEET_RUNTIME_OPENCODE", "") == "1" {
+		first, rest := splitLoopback(addrs)
+		serving.use(svc.StartupHandler())
+		if err := listeners.start(first); err != nil {
+			log.Fatalf("muster: %v", err)
+		}
+		addrs = rest
+		messagingURL = loopbackURL(listeners.status(), service.MCPPath)
+	}
 	// muster #451: the one refresher of this machine's ChatGPT sign-in. It idles —
 	// one small file read every half minute — until someone runs `muster grant
 	// login`, so a machine that never does behaves exactly as it did before. It is
@@ -1004,6 +1044,9 @@ func main() {
 					// #637: the credential a session acts as itself with, minted at
 					// create and handed over in MUSTER_SESSION_TOKEN_FILE.
 					opencode.WithSessionCredentials(sessionCreds),
+					// muster #639: and the messaging tool that credential authenticates,
+					// written into every session's own configuration.
+					opencode.WithMessagingTool(messagingURL),
 					// muster #280: opencode sessions run in a process of their own with a
 					// BUILT environment. The machine's sessionEnv reaches them too, and
 					// FLEET_OPENCODE_PATH (comma-separated, absolute, none under the
@@ -1311,18 +1354,12 @@ func main() {
 	// retryably, until the result is applied (service.SetReconciling).
 	reconciles := takeBaseline(svc, localDriver)
 
-	// Bind narrowly by default (§6.1: "Default to loopback. Exposure
-	// beyond it is explicit configuration, never a side effect of
-	// enabling federation.") No specific host or port is hardcoded here —
-	// the fleet's actual port assignment is an operational fact, not a
-	// specification one.
-	addrs := splitList(getenv("FLEET_ADDR", "127.0.0.1:0"))
-	for _, a := range addrs {
+	// Said of the whole configured list, loopback entries already bound included.
+	for _, a := range splitList(getenv("FLEET_ADDR", "127.0.0.1:0")) {
 		if strings.HasPrefix(a, "0.0.0.0:") {
 			log.Print("muster: WARNING binding 0.0.0.0 — this service can read paths and (when mutations are enabled) start processes; bind a specific interface instead")
 		}
 	}
-	addrs = withLoopback(addrs)
 
 	// Listen on every configured address, and always on loopback (see
 	// withLoopback). Each entry is wanted, not required (#335): one whose
@@ -1332,10 +1369,16 @@ func main() {
 	// fatal at startup: a service that came up on some of its addresses
 	// because the rest were misconfigured is a service whose reachability
 	// depends on which client you ask, and that is the ambiguity F36 was about.
-	srv := &http.Server{Handler: mux}
-	listeners := newListenerSet(srv, func(ln net.Listener) {
-		log.Printf("muster: listening on %s (machine=%s runtime=%s)", ln.Addr(), self, runtimeLabel(runtimeID))
-	})
+	//
+	// The baseline is read and the record store held: everything is served from
+	// here on, by the listeners bound early as well as by the rest.
+	serving.use(mux)
+	ready.Store(true)
+	for _, st := range listeners.status() {
+		if st.Listening != "" {
+			announceListening(st.Listening)
+		}
+	}
 	if err := listeners.start(addrs); err != nil {
 		log.Fatalf("muster: %v", err)
 	}

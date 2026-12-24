@@ -4480,7 +4480,14 @@ streamable HTTP transport, for a session to use from inside its own runtime.
   with kind `unauthorized`, reason `not-loopback`. This is the one refusal whose
   status departs from its kind's. It adds no listener.
 - **A live session credential only.** Any other valid credential is `401`,
-  reason `session-only`.
+  reason `session-only`. **One exception (muster #639):** a token minted for a
+  session that has no id yet may `initialize`, `ping`, `tools/list` and notify,
+  and every `tools/call` with it is a tool result of kind `unreachable`. A
+  runtime connects its tool servers as it starts and does not try a failed one
+  again, and some name their session only afterwards. It reaches no other route.
+- **While the service is starting**, a machine that gives sessions this tool
+  answers the handshake on its loopback listeners and drops every other request
+  without an answer (muster #639).
 - Each request is one JSON-RPC 2.0 message and each answer one
   `application/json` body; there is no stream and no `Mcp-Session-Id`, and `GET`
   and `DELETE` are `405`. Protocol revisions `2025-06-18` and `2025-11-25` are
@@ -4497,6 +4504,12 @@ credential and `Fleet-Deadline-Ms` are carried over: no header of the MCP reques
 can assert a person or a relayed caller. A delivery receipt of any outcome is an
 ordinary tool result; an error answer is a tool result with `isError`, carrying
 `kind`, `reason`, `message` and `machine`.
+
+**Interim bound (muster #639, replaced by #750).** The machine that owns the
+receiving session accepts at most 30 submitted sends and replies an hour into it
+from senders that are sessions, local or relayed. One over the bound is a receipt
+of outcome `refused` with the reason; it is not held and does not clear by itself.
+A send that was not accepted is not counted. The count is kept in memory.
 
 ### 3.5 The paced relaunch (muster #714)
 

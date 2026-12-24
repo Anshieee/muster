@@ -424,6 +424,9 @@ type Driver struct {
 	// #466): the definitions are fixed here, each is judged again against a session on
 	// every create and relaunch. Empty means the machine defines none.
 	toolServers OperatorToolServers
+	// messaging is the service's own messaging tool, when the driver gives it
+	// (WithMessagingTool, muster #639).
+	messaging messagingOffer
 	// plugins are the operator's plugin files by name (muster #631), loaded only
 	// by a session whose definition names one.
 	plugins OperatorPlugins

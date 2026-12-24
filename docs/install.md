@@ -1852,6 +1852,49 @@ other authority here is denied until written down — and once on, any session c
 type into any session this machine or its peers allow. The full reasoning is in
 [ADR 637](adr/637-a-session-holds-its-own-credential.md).
 
+#### The messaging tool every opencode session starts with
+
+With `sessionCredentials` on, every session the `opencode` runtime starts in
+isolated mode is given the service's own tool that lists sessions, sends to one
+and answers one. There is nothing else to set: it applies to every permission
+mode, sandboxed or not, and is added again when a session is relaunched or woken
+from parking. It is a remote server named `muster-sessions` under the session's
+own `mcp` key, beside `opencode.mcp` and the project's servers, which it never
+replaces (an operator server of that name moves it to `muster-sessions-2`; a
+**project's** server of the same name is merged over it by the runtime). Its
+credential is written as `{file:{env:MUSTER_SESSION_TOKEN_FILE}}`, so the token
+is in no configuration file. The 2.x runtime offers a tool server's tools to the
+model through its `execute` tool; the 1.x line offers them one by one.
+
+A start never fails for want of the tool. Each session's state says what
+happened, in `messagingTool`: `{"available": true}`, or `false` with the reason.
+The reasons are: `sessionCredentials` is off; the session has no credential of its
+own (it was created before the setting was on); the service has no loopback
+address; the sandbox closes the network on Linux, which takes loopback with it
+(macOS's closed network keeps it); the runtime did not report the tool connected;
+or a runtime taken over across a restart was started before the tool was offered,
+or on another address. The last two end when that runtime next starts. Give
+`FLEET_ADDR` a **fixed port**: with port `0` every restart moves the address.
+
+The service listens on its loopback entries **earlier in a start** than on the
+rest while the runtime and the setting are both on, because a runtime connects its
+tool servers as it comes up and never tries a failed one again, and the sessions
+are started again during the service's own start. Until the service is ready those
+listeners answer the tool's handshake and drop everything else without an answer,
+so a health check reads "not up yet", as it did before.
+
+A session that needs a proxy (`HTTP_PROXY` or one of its variants in
+`sessionEnv` or the create) has the loopback names added to its `NO_PROXY` on the
+1.x line, which would otherwise send the tool's requests to the proxy.
+
+**Two sessions can wake each other without end, and every wake is a paid turn.**
+Until [muster #750](https://github.com/futurelastic/muster/issues/750) replaces
+it, the machine that owns a session accepts at most **30 messages an hour** into
+it from other sessions (sends and answers made with a session's own credential,
+local or relayed). One more is refused with the reason; it is not held. The count
+is in memory, so a restart starts it again. The reasoning is in
+[ADR 639](adr/639-every-opencode-session-starts-with-the-messaging-tool.md).
+
 ## Windows
 
 muster runs on Windows as a per-user service, started by a scheduled task. Read

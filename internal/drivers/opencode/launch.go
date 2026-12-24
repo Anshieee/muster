@@ -298,6 +298,11 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 			}
 		}
 	}
+	// muster #639: the service's messaging tool, judged once the sandbox is known.
+	messaging := d.messagingFor(spec, plan, toolServers)
+	if messaging.entry != nil && wire == wire1 {
+		exemptLoopbackFromProxy(extra)
+	}
 	var args []string
 	bypass := spec.PermissionMode == fleet.PermissionModeBypass
 	// muster #656: auto takes bypass's permission block and none of what follows
@@ -327,8 +332,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	}
 	var configOpts []configOption
 	var pluginsLoaded *pluginCheck
-	if len(toolServers.rendered) > 0 {
-		configOpts = append(configOpts, withToolServers(toolServers.rendered))
+	// muster #466, #639: the operator's servers and the service's own tool share the
+	// one `mcp` key.
+	if servers := messaging.servers(toolServers.rendered); len(servers) > 0 {
+		configOpts = append(configOpts, withToolServers(servers))
 	}
 	if agentDef != nil {
 		entry, defPaths, err := writeAgentSpecFiles(dir, agentDef)
@@ -464,6 +471,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 	}
 	srv.credential = cred.kind
 	srv.toolServers = toolServers.names()
+	srv.messagingName = messaging.name
+	if messaging.absent != "" {
+		srv.setMessaging(false, messaging.absent)
+	}
 	srv.plugins = pluginsLoaded
 	srv.dir = dir
 	// muster #696: the marker afterStart will wait for. startServerWire already
