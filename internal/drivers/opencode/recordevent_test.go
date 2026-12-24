@@ -107,6 +107,22 @@ func TestSubscribe_RecordEventIsOnePerWindowWithACursorAfterTheLastEntry(t *test
 	}
 }
 
+// The feed reads the record on a goroutine nothing recovers, so a panic there ends
+// the whole service: a repeated message id must still be an event (muster #800).
+func TestSubscribe_RecordEventOverARepeatedMessageID(t *testing.T) {
+	f, d, ref := newRecordSession(t)
+	f.addMessage(ref.ID, tUser("msg_u1", 1, "q"))
+	f.addMessage(ref.ID, tUser("msg_u1", 1, "q"))
+	s := subscribe(t, d, driver.SubscribeFilter{})
+	waitFor(t, "the bus connection", func() bool { return f.busConns() == 1 })
+
+	f.emit(growthHint("message.updated", ref.ID))
+	p := recordPayload(t, next(t, s))
+	if head := getRecord(t, d, ref, "", 0).Next; p.Cursor != head {
+		t.Fatalf("event cursor %q != the route's next %q", p.Cursor, head)
+	}
+}
+
 // The payload is a reference and a cursor and nothing else.
 func TestSubscribe_RecordEventCarriesNoContent(t *testing.T) {
 	f, d, ref := newRecordSession(t)
