@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,9 +138,6 @@ func TestQuotaResumeTerminal(t *testing.T) {
 		time.Now().Add(-5*time.Minute).UTC().Format("3:04pm") + " (UTC)"
 	answered := Step{Kind: stepAssistant, Text: "carried on"}
 
-	// A refused session is refused on its first turn: an answer above the notice
-	// would keep the driver from reading it off the screen (#826).
-	//
 	// The one not cut off answered before the limit was met, so its answer says
 	// nothing about the account now.
 	before := Step{Kind: stepAssistant, Text: "done", Ago: 30 * time.Minute}
@@ -240,5 +238,29 @@ func TestQuotaResumeTerminal(t *testing.T) {
 	}
 	if got := spared.prompts(); len(got) != 1 {
 		t.Errorf("the session not cut off was given %q", got)
+	}
+}
+
+// TestRefusalAfterAnAnswerTerminal: a session that answered once and was then
+// refused reads quota_blocked, with its answer still on the screen above the
+// notice (muster#826).
+func TestRefusalAfterAnAnswerTerminal(t *testing.T) {
+	h := newHarness(t, ownTerminal{}, Scenario{})
+	const words = "You’ve hit your session limit · resets 3:40pm (UTC)"
+	s := h.openScripted("delta",
+		turn(echo(), Step{Kind: stepAssistant, Text: "done", Ago: 30 * time.Minute}, idle()),
+		turn(echo(), limited(words, 20*time.Minute), idle()))
+
+	s.sendQueued("work on it")
+	s.release("1")
+	s.settled("1")
+	waitFor(t, "the answer", func() bool { return h.listed()[s.id].Status == fleet.StatusIdle })
+
+	s.sendQueued("carry on")
+	s.release("2")
+	s.settled("2")
+	waitFor(t, "the refusal", func() bool { return h.listed()[s.id].Status == fleet.StatusQuotaBlocked })
+	if st := h.listed()[s.id]; st.Quota == nil || st.Quota.CutOffAt == nil || !strings.Contains(st.Quota.ResetHint, "3:40pm") {
+		t.Fatalf("the refused session reads %+v (%s), want its cut-off and reset words", st.Quota, st.Evidence)
 	}
 }
