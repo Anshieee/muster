@@ -310,6 +310,9 @@ func ValidGrant(g Grant) bool {
 
 // Principal is one identity this service accepts (§6).
 type Principal struct {
+	// Kind says what sort of caller this is, "service" or "channel", for
+	// Session.openedBy (muster #612). Empty is unknown. It grants nothing.
+	Kind string
 	// Name is what appears in the audit trail and in Request.Caller. It is
 	// an identity, not an address — the whole point of the change.
 	Name string

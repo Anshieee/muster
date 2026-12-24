@@ -11,9 +11,22 @@
 // so a session that is to report them is started with the service's own command
 // in the status line slot (Relay). The command leaves the figures in a file in
 // the service's state directory (Figures, Write) and the service reads them back
-// (Read). Nothing here reads a credential, and nothing but a percentage, a window
-// name and a reset time is ever written: the rest of the document (the
-// transcript's path, the working directory, the cost) is never kept.
+// (Read). Nothing here reads a credential. What is written is each window's name,
+// percentage, reset time and read time, the signed-in account's email and plan,
+// and the two values that tell a new answer from a redraw (the document's
+// session_id and its API time counter). The rest of the document (the
+// transcript's path, the working directory, the cost in money) is never kept.
+//
+// # A redraw is not a reading
+//
+// The document carries the figures of the session's last API answer, and the
+// status line is redrawn without one: a mode key, a timer, a `/clear`. So a
+// redraw's figures are saved only when it proves a new answer (muster #772):
+// cost.total_api_duration_ms grew since the last redraw of the same session_id
+// under the same signed-in account. The counter grows with an answer only, stays
+// put on an idle redraw and falls back to 0 when a conversation is cleared, while
+// the old figures stay in the document. Each saved window keeps the time it was
+// proven, and that time, not the time of the last redraw, orders two readings.
 //
 // # The person's own status line
 //
@@ -50,11 +63,14 @@ const FileName = "figures.json"
 
 // Window is one usage window as the relay recorded it. Window is the wire name
 // (see WindowName), UsedPercent is 0 to 100 and may exceed 100, ResetsAt is when
-// the window starts again.
+// the window starts again. ReadAt is when a redraw proving a new API answer last
+// carried this window; it is zero on a window ParseRedraw returns, and on one
+// saved by a build that did not record it (muster #772).
 type Window struct {
 	Window      string    `json:"window"`
 	UsedPercent float64   `json:"usedPercent"`
 	ResetsAt    time.Time `json:"resetsAt"`
+	ReadAt      time.Time `json:"readAt,omitzero"`
 }
 
 // Account is the engine account a relay run was signed in to (muster #632): the
@@ -74,9 +90,43 @@ type Account struct {
 // one (muster #632). Account is the zero Account for a relay that could read no
 // account metadata; the reader attributes such a reading to whoever is signed in.
 type AccountReading struct {
-	Account   Account   `json:"account"`
-	Windows   []Window  `json:"windows"`
+	Account Account  `json:"account"`
+	Windows []Window `json:"windows"`
+	// FetchedAt is when this account's reading was last saved. A build before
+	// muster #772 stamped it on every redraw, so it is not a read time: each
+	// window's ReadAt is.
 	FetchedAt time.Time `json:"fetchedAt"`
+}
+
+// ProvenAt is the newest read time among the reading's windows, zero when a build
+// that recorded none saved them all.
+func (r AccountReading) ProvenAt() time.Time {
+	var at time.Time
+	for _, w := range r.Windows {
+		if w.ReadAt.After(at) {
+			at = w.ReadAt
+		}
+	}
+	return at
+}
+
+// Baseline is what the relay's last redraw saw: the conversation it was for, that
+// conversation's API time counter and the email of the account then signed in
+// (empty when none was read). The next redraw is compared with it to tell a new
+// answer from a redraw of an old one (muster #772).
+type Baseline struct {
+	SessionID     string  `json:"sessionId"`
+	APIDurationMS float64 `json:"apiDurationMs"`
+	Account       string  `json:"account,omitempty"`
+}
+
+// provenBy reports whether a redraw that saw next carries figures of an answer
+// received since the redraw that saw b: the same conversation under the same
+// account, and a counter that grew. An equal counter is an idle redraw and a
+// lower one is a reset.
+func (b *Baseline) provenBy(next Baseline) bool {
+	return b != nil && b.SessionID == next.SessionID && b.Account == next.Account &&
+		next.APIDurationMS > b.APIDurationMS
 }
 
 // Figures is what one session's relay last saw. Credential names the credential
@@ -85,8 +135,12 @@ type AccountReading struct {
 // Accounts holds one reading per account the session has recorded under, so a
 // login switch mid-session keeps both accounts' figures rather than erasing the
 // account that is gone (muster #632).
+// Baseline is absent until a redraw carried a conversation and a counter. A file
+// may hold a baseline and no account reading: the session has redrawn but no
+// answer is proven yet.
 type Figures struct {
 	Credential string           `json:"credential"`
+	Baseline   *Baseline        `json:"baseline,omitempty"`
 	Accounts   []AccountReading `json:"accounts"`
 }
 
@@ -97,6 +151,7 @@ type Figures struct {
 func (f *Figures) UnmarshalJSON(data []byte) error {
 	var doc struct {
 		Credential string           `json:"credential"`
+		Baseline   *Baseline        `json:"baseline"`
 		Accounts   []AccountReading `json:"accounts"`
 		Account    *Account         `json:"account,omitempty"`
 		Windows    []Window         `json:"windows"`
@@ -106,6 +161,7 @@ func (f *Figures) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	f.Credential = doc.Credential
+	f.Baseline = doc.Baseline
 	if len(doc.Accounts) > 0 {
 		f.Accounts = doc.Accounts
 		return nil
@@ -139,7 +195,40 @@ func WindowName(key string) string {
 	return strings.ReplaceAll(key, "_", "-")
 }
 
-// input is the part of the CLI's document this package reads.
+// Redraw is what one status line document says that the figures depend on: the
+// conversation it is for, that conversation's API time counter (nil when the
+// document has none) and the plan windows it carries.
+type Redraw struct {
+	SessionID     string
+	APIDurationMS *float64
+	Windows       []Window
+}
+
+// ParseRedraw reads a Redraw out of the CLI's document. A field the document
+// lacks, or that is not of the expected kind, is absent from the result; it never
+// fails on a document it does not understand.
+func ParseRedraw(doc []byte) Redraw {
+	r := Redraw{Windows: ParseFigures(doc)}
+	// Each field on its own, so one of an unexpected kind does not hide the other.
+	var id struct {
+		SessionID string `json:"session_id"`
+	}
+	if json.Unmarshal(doc, &id) == nil {
+		r.SessionID = id.SessionID
+	}
+	var cost struct {
+		Cost struct {
+			TotalAPIDurationMS *float64 `json:"total_api_duration_ms"`
+		} `json:"cost"`
+	}
+	if json.Unmarshal(doc, &cost) == nil {
+		r.APIDurationMS = cost.Cost.TotalAPIDurationMS
+	}
+	return r
+}
+
+// input is the part of the CLI's document this package reads for its windows and
+// its working directory.
 type input struct {
 	Cwd       string `json:"cwd"`
 	Workspace struct {
@@ -302,79 +391,46 @@ func maxTier(base, userTier, organizationTier string) string {
 	return base
 }
 
-// Write records a session's figures in dir as FileName, atomically and owner-only,
-// keeping one reading per account (muster #632). Within one account it merges with
-// what is there: a window the document no longer carries keeps its last reading
-// (the CLI sends a window only once it has seen it, and a status line redraw that
-// lacks one says nothing about it). A window whose reset time has passed is
-// dropped, as the reader does, and an account left with no live window is dropped
-// with it. Each account keeps its own fetchedAt. Write with no windows changes
-// nothing.
+// Write records one redraw in dir as FileName, atomically and owner-only. Every
+// redraw that names a conversation and carries a counter moves the baseline; its
+// windows are saved only when it proves a new answer since the last one (muster
+// #772). One that names no conversation or carries no counter proves nothing and
+// changes nothing, as does an exact repeat of the last redraw's baseline.
 //
-// account is the account this redraw was recorded under. A window identical to one
-// another account's reading already holds (same name, percent and reset time) is
-// not recorded for this account: it is the previous account's figures the document
-// still carries, and stamping them with the new account would misstate them
-// (muster #632). A redraw whose windows are all such echoes changes nothing.
-func Write(dir, credential string, account Account, windows []Window, now time.Time) error {
-	if len(windows) == 0 {
+// Saved windows are kept one reading per account (muster #632). Within one account
+// they merge with what is there: a window the document no longer carries keeps its
+// last value and read time (the CLI sends a window only once it has seen it, and a
+// document that lacks one says nothing about it). A window whose reset time has
+// passed is dropped, as the reader does, and an account left with no live window
+// is dropped with it. account is the account signed in at this redraw.
+func Write(dir, credential string, account Account, redraw Redraw, now time.Time) error {
+	if redraw.SessionID == "" || redraw.APIDurationMS == nil {
 		return nil
 	}
-	var readings []AccountReading
-	if prev, err := ReadFile(filepath.Join(dir, FileName)); err == nil {
-		readings = prev.Accounts
+	var prev Figures
+	if f, err := ReadFile(filepath.Join(dir, FileName)); err == nil {
+		prev = f
 	}
+	next := Baseline{SessionID: redraw.SessionID, APIDurationMS: *redraw.APIDurationMS, Account: account.Email}
+	if prev.Baseline != nil && *prev.Baseline == next {
+		return nil
+	}
+	proven := prev.Baseline.provenBy(next)
+
 	// Drop windows past their reset, and any account they leave empty.
-	kept := readings[:0]
-	for _, r := range readings {
+	readings := prev.Accounts[:0]
+	for _, r := range prev.Accounts {
 		r.Windows = liveWindows(r.Windows, now)
 		if len(r.Windows) > 0 {
-			kept = append(kept, r)
+			readings = append(readings, r)
 		}
 	}
-	readings = kept
-
-	incoming := make([]Window, 0, len(windows))
-	for _, w := range windows {
-		if heldByAnotherAccount(readings, account, w) {
-			continue
-		}
-		incoming = append(incoming, w)
+	if proven && len(redraw.Windows) > 0 {
+		readings = record(readings, account, redraw.Windows, now.UTC())
 	}
-	if len(incoming) == 0 {
-		return nil
-	}
-
-	idx := -1
-	for i, r := range readings {
-		if sameAccount(r.Account, account) {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		readings = append(readings, AccountReading{Account: account})
-		idx = len(readings) - 1
-	}
-	merged := map[string]Window{}
-	for _, w := range readings[idx].Windows {
-		merged[w.Window] = w
-	}
-	for _, w := range incoming {
-		merged[w.Window] = w
-	}
-	r := readings[idx]
-	r.Account = account
-	r.Windows = r.Windows[:0]
-	for _, w := range merged {
-		r.Windows = append(r.Windows, w)
-	}
-	sort.Slice(r.Windows, func(i, j int) bool { return r.Windows[i].Window < r.Windows[j].Window })
-	r.FetchedAt = now.UTC().Truncate(time.Second)
-	readings[idx] = r
 	sort.Slice(readings, func(i, j int) bool { return readings[i].Account.Email < readings[j].Account.Email })
 
-	f := Figures{Credential: credential, Accounts: readings}
+	f := Figures{Credential: credential, Baseline: &next, Accounts: readings}
 	data, err := json.Marshal(f)
 	if err != nil {
 		return err
@@ -407,6 +463,37 @@ func Write(dir, credential string, account Account, windows []Window, now time.T
 	return nil
 }
 
+// record merges windows proven at now into account's reading, adding the reading
+// when the account has none.
+func record(readings []AccountReading, account Account, windows []Window, now time.Time) []AccountReading {
+	idx := -1
+	for i, r := range readings {
+		if sameAccount(r.Account, account) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		readings = append(readings, AccountReading{})
+		idx = len(readings) - 1
+	}
+	merged := map[string]Window{}
+	for _, w := range readings[idx].Windows {
+		merged[w.Window] = w
+	}
+	for _, w := range windows {
+		w.ReadAt = now
+		merged[w.Window] = w
+	}
+	r := AccountReading{Account: account, FetchedAt: now.Truncate(time.Second)}
+	for _, w := range merged {
+		r.Windows = append(r.Windows, w)
+	}
+	sort.Slice(r.Windows, func(i, j int) bool { return r.Windows[i].Window < r.Windows[j].Window })
+	readings[idx] = r
+	return readings
+}
+
 // liveWindows is the windows whose reset time has not passed.
 func liveWindows(windows []Window, now time.Time) []Window {
 	out := windows[:0]
@@ -418,34 +505,11 @@ func liveWindows(windows []Window, now time.Time) []Window {
 	return out
 }
 
-// heldByAnotherAccount reports whether w is identical to a window another
-// account's reading already holds: the previous account's figures a redraw after a
-// login switch would otherwise stamp with the new account (muster #632).
-func heldByAnotherAccount(readings []AccountReading, account Account, w Window) bool {
-	for _, r := range readings {
-		if sameAccount(r.Account, account) {
-			continue
-		}
-		for _, held := range r.Windows {
-			if sameWindow(held, w) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // sameAccount reports whether two readings are of the same account: they are when
 // they name the same email. Two unnamed accounts are the same account, so a build
 // whose metadata could not be read still keeps one reading.
 func sameAccount(a, b Account) bool {
 	return a.Email == b.Email
-}
-
-// sameWindow reports whether two windows are the same reading: same name, same
-// percent and same reset time.
-func sameWindow(a, b Window) bool {
-	return a.Window == b.Window && a.UsedPercent == b.UsedPercent && a.ResetsAt.Equal(b.ResetsAt)
 }
 
 // ReadFile reads one figures file.
@@ -462,24 +526,48 @@ func ReadFile(path string) (Figures, error) {
 }
 
 // Merge is the figures of one account across the sessions that reported it: each
-// window comes from the newest reading that carries it, a window whose reset time
-// has passed is left out (its usage is unknown until the CLI reports it again), and
-// fetchedAt is the newest reading used. ok is false when nothing is left.
+// window comes from the reading that proved it last, never the one redrawn last
+// (muster #772). A window saved with no read time, by a build that recorded none,
+// ranks below any proven one, and among themselves those are ordered by their
+// reading's FetchedAt. A window whose reset time has passed is left out (its usage
+// is unknown until the CLI reports it again). fetchedAt is the newest read time
+// among the windows used, or the newest FetchedAt when none of them has one. ok is
+// false when nothing is left.
 func Merge(readings []AccountReading, now time.Time) (windows []Window, fetchedAt time.Time, ok bool) {
-	sorted := append([]AccountReading(nil), readings...)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].FetchedAt.After(sorted[j].FetchedAt) })
-	seen := map[string]bool{}
-	for _, r := range sorted {
+	type candidate struct {
+		window Window
+		saved  time.Time
+	}
+	newerThan := func(a, b candidate) bool {
+		if !a.window.ReadAt.Equal(b.window.ReadAt) {
+			return a.window.ReadAt.After(b.window.ReadAt)
+		}
+		return a.saved.After(b.saved)
+	}
+	best := map[string]candidate{}
+	for _, r := range readings {
 		for _, w := range r.Windows {
-			if seen[w.Window] || !w.ResetsAt.After(now) {
+			if !w.ResetsAt.After(now) {
 				continue
 			}
-			seen[w.Window] = true
-			windows = append(windows, w)
-			if r.FetchedAt.After(fetchedAt) {
-				fetchedAt = r.FetchedAt
+			c := candidate{window: w, saved: r.FetchedAt}
+			if held, has := best[w.Window]; !has || newerThan(c, held) {
+				best[w.Window] = c
 			}
 		}
+	}
+	var saved time.Time
+	for _, c := range best {
+		windows = append(windows, c.window)
+		if c.window.ReadAt.After(fetchedAt) {
+			fetchedAt = c.window.ReadAt
+		}
+		if c.saved.After(saved) {
+			saved = c.saved
+		}
+	}
+	if fetchedAt.IsZero() {
+		fetchedAt = saved
 	}
 	sort.Slice(windows, func(i, j int) bool { return windows[i].Window < windows[j].Window })
 	return windows, fetchedAt, len(windows) > 0
@@ -528,7 +616,7 @@ func Relay(ctx context.Context, in io.Reader, out io.Writer, o Options) error {
 		if o.AccountPath != "" {
 			account = ReadAccount(o.AccountPath)
 		}
-		_ = Write(o.Dir, o.Credential, account, ParseFigures(doc), now())
+		_ = Write(o.Dir, o.Credential, account, ParseRedraw(doc), now())
 	}
 	cmd := OwnCommand(doc, o)
 	if cmd == "" {

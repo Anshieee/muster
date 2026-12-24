@@ -944,7 +944,13 @@ func handleListSessions(svc *Service) http.HandlerFunc {
 		// with no body at all (muster #464; listsnapshot.go for what unchanged may
 		// mean and when this declines). Declining is not an error: the read below
 		// is exactly what every read used to be.
-		served, serr := svc.listFromSnapshot(r.Context(), requestFrom(r), scope, filter, detail, parseDeadline(r),
+		// muster #612: a session reads less of openedBy than other callers, so
+		// its answers are built and cached apart.
+		view := viewFull
+		if p, ok := principalOf(r); ok && p.isSession() {
+			view = viewSession
+		}
+		served, serr := svc.listFromSnapshot(r.Context(), requestFrom(r), scope, filter, detail, view, parseDeadline(r),
 			strings.Join(r.Header.Values("If-None-Match"), ","))
 		if serr != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: serr.Error()})
@@ -968,6 +974,9 @@ func handleListSessions(svc *Service) http.HandlerFunc {
 		}
 		if resumable {
 			col = col.WithFeed(cursor, epoch)
+		}
+		if view == viewSession {
+			col = sessionView(col)
 		}
 		if detail != DetailFull {
 			body, err := encodeList(col, detail)
@@ -1765,6 +1774,17 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// the peer that does — and a driver notes the steps inside it under the
 		// same context (tmux: `terminal`, which is NESTED inside `create`).
 		createStart := time.Now()
+		// muster #611: what tells this session's run from an earlier one under
+		// the same name is read before the driver is asked.
+		// muster #612: who is opening it, from the request. A session served here
+		// is recorded with it; a create for a peer carries what was verified, for
+		// the owner to judge.
+		caller := svc.createCallerOf(r)
+		if via == resolvedPeer {
+			req.ActingSession = caller.parent
+			req.Sender = &fleet.Opener{Kind: caller.sender.Kind, ID: caller.sender.Name, Machine: caller.sender.Machine}
+		}
+		made := createOrigin{at: svc.history.now(), openedBy: caller.openedBy, parent: caller.parent}
 		sess, err := d.Create(ctx, req, key, spec)
 		driver.NotePhase(r.Context(), "create", createStart)
 		if err != nil {
@@ -1783,7 +1803,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			return
 		}
 
-		svc.completeCreate(ctx, r, d, &sess, spec, resolvedRuntime, via != resolvedPeer, launch)
+		svc.completeCreate(ctx, r, d, &sess, spec, resolvedRuntime, via != resolvedPeer, launch, made)
 		// muster #743: settle what the claim reserved with what the driver did. A
 		// replay handed nothing over, so its pending record is dropped. A relayed
 		// create writes here that it forwarded the call; the machine that OWNS the
@@ -1862,10 +1882,21 @@ func reservedEnvRefusal(d driver.Driver, machine fleet.MachineId, env map[string
 	return nil
 }
 
+// createOrigin is what a create knows about itself beside the driver's answer.
+type createOrigin struct {
+	// at is the time read just before the driver was asked (muster #611).
+	at time.Time
+	// openedBy and parent are the request's, or on a relaunch the closed
+	// session's (muster #612).
+	openedBy *fleet.Opener
+	parent   *fleet.ParentSession
+}
+
 // completeCreate fills in what a driver's Create answer leaves out, and — for a
 // session this machine serves — records what the service keeps about it: labels,
-// then the seen record with the launch recipe.
-func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.Driver, sess *fleet.Session, spec fleet.SessionSpec, rt fleet.RuntimeId, local bool, launch resumeLaunch) {
+// then the seen record with the launch recipe, then any exit the driver
+// captured while it was creating.
+func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.Driver, sess *fleet.Session, spec fleet.SessionSpec, rt fleet.RuntimeId, local bool, launch resumeLaunch, made createOrigin) {
 	// muster #84/#85/#86: the driver builds the response — it is the only party
 	// that knows what a create actually did — so nothing here synthesizes a
 	// Session from the caller's own request. Two fields still need a fallback.
@@ -1900,13 +1931,44 @@ func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.
 		// Labels before the history record (muster #613): created folds this
 		// session into its seen record, and a close that arrives before any listing
 		// must already have the labels to keep.
-		stored, added := s.labels.setIfAbsent(rt, sess.ID, sess.StartedAt, spec.Labels)
+		since := made.at
+		if sess.Replayed {
+			since = time.Time{} // a repeat: what is stored is this session's own
+		}
+		stored, added := s.labels.setIfAbsent(rt, sess.ID, sess.StartedAt, spec.Labels, since)
 		sess.Labels = stored
-		s.history.created(rt, *sess, launch.facts)
+		s.history.created(rt, *sess, createdFacts{launch: launch.facts, at: made.at, replayed: sess.Replayed, openedBy: made.openedBy, parent: made.parent})
+		// muster #611: after the record, so that a session which exited during
+		// its own create ends that record and not an earlier one.
+		s.drainCreateExits(d, rt)
+		s.history.describe(rt, sess)
 		if added {
 			s.publishLabels(s.Self(), *sess)
 		}
 	}
+}
+
+// drainCreateExits settles the exits a driver captured while a create ran, the
+// way a listing does (muster #611): the credential of an exited session ends,
+// its final figure is kept, and its record is closed.
+func (s *Service) drainCreateExits(d driver.Driver, rt fleet.RuntimeId) {
+	er, ok := d.(driver.ExitReporter)
+	if !ok {
+		return
+	}
+	exits := er.DrainExits()
+	if len(exits) == 0 {
+		return
+	}
+	if s.sessionCreds != nil {
+		for _, e := range exits {
+			s.sessionCreds.End(rt, e.ID, e.Exit.At)
+		}
+	}
+	if fr, ok := d.(driver.FinalUsageReporter); ok {
+		s.history.stashFinal(rt, fr.DrainFinalUsage())
+	}
+	s.history.captured(rt, exits)
 }
 
 // handleSessionEnvironment reports what a session's process actually received
@@ -2006,6 +2068,7 @@ func handleGetSession(svc *Service) http.HandlerFunc {
 			if s, ok := listedSession(col.Items(), id, peerHint); ok {
 				if via != resolvedPeer {
 					s.Labels = svc.labels.get(resolvedRuntime, s.ID, s.StartedAt)
+					svc.history.describe(resolvedRuntime, &s)
 				}
 				writeJSON(w, http.StatusOK, s)
 				return
@@ -2632,7 +2695,7 @@ func handleClose(svc *Service) http.HandlerFunc {
 		// Read the time BEFORE the driver's Close (muster #637): if a create
 		// grabs the same name the instant Close returns, End must not take the
 		// new session's credential. The earlier time spares it.
-		closedAt := time.Now()
+		closedAt := svc.history.now()
 		ack, err := d.Close(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
@@ -2655,7 +2718,7 @@ func handleClose(svc *Service) http.HandlerFunc {
 // End take the new session's credential. Passing the earlier time spares any
 // record that claimed the name after it.
 func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id string, at time.Time) {
-	s.labels.remove(runtime, id)
+	s.labels.remove(runtime, id, at)
 	if s.sessionCreds != nil {
 		s.sessionCreds.End(runtime, id, at)
 	}
@@ -2666,7 +2729,7 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 	if fr, ok := d.(driver.FinalUsageReporter); ok {
 		s.history.stashFinal(runtime, fr.DrainFinalUsage())
 	}
-	s.history.closedByRequest(runtime, id)
+	s.history.closedByRequest(runtime, id, at)
 	s.endSessionHolds(id)
 }
 
@@ -2685,7 +2748,7 @@ func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id s
 	defer cancel()
 	// Read the time before the driver acts, the same rule afterLocalClose's own
 	// doc records (muster #637).
-	closedAt := time.Now()
+	closedAt := s.history.now()
 	if _, err := d.Close(cctx, req, fleet.SessionRef{Machine: s.self, ID: id}); err != nil {
 		return err
 	}
@@ -2766,7 +2829,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 		// a create that takes the OLD name between the driver renaming and this
 		// bookkeeping must not be moved along by the service's Rename, so the
 		// store only moves records that claimed the name no later than this.
-		renameAt := time.Now()
+		renameAt := svc.history.now()
 		// muster #638: until the holds have moved, "no session under the old
 		// id" says nothing about a held send.
 		renamed := func() {}
@@ -2804,7 +2867,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 		// label store's retain either way.
 		if via != resolvedPeer {
 			svc.labels.rekey(resolvedRuntime, id, name)
-			svc.history.renamed(resolvedRuntime, id, name)
+			svc.history.renamed(resolvedRuntime, id, name, renameAt)
 			if svc.sessionCreds != nil {
 				svc.sessionCreds.Rename(resolvedRuntime, id, name, renameAt)
 			}
@@ -2881,6 +2944,9 @@ func handleLabels(svc *Service) http.HandlerFunc {
 			return
 		}
 
+		// muster #611: read before the evidence below. A close that completes
+		// after that evidence was read is newer than it, and stands.
+		began := svc.history.now()
 		// The live session, read the way handleGetSession reads it: from a
 		// listing, because that is where startedAt is.
 		var live *fleet.Session
@@ -2910,6 +2976,11 @@ func handleLabels(svc *Service) http.HandlerFunc {
 			return
 		}
 
+		// muster #611: the write answers before any listing may have shown that
+		// a session recorded as ended is alive, so it restores it first: the
+		// patch then applies to the labels the session really has.
+		svc.restoreLabels(svc.history.resume(resolvedRuntime, id, live.StartedAt, began))
+
 		merged, err := svc.labels.merge(resolvedRuntime, id, live.StartedAt, body.Labels)
 		if err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error() + " (#153)", Machine: machine})
@@ -2925,7 +2996,8 @@ func handleLabels(svc *Service) http.HandlerFunc {
 		// Keep the closed-session record's copy of these labels current
 		// (muster #613), so a session that ends later still reads with the
 		// labels it was last written with.
-		svc.history.relabel(resolvedRuntime, *live)
+		svc.history.relabel(resolvedRuntime, *live, began)
+		svc.history.describe(resolvedRuntime, live)
 		svc.publishLabels(machine, *live)
 		writeJSON(w, http.StatusOK, *live)
 	}
@@ -3101,6 +3173,7 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 			receipt fleet.DeliveryReceipt
 			err     error
 		)
+		began := svc.history.now()
 		if kind == switchModel {
 			receipt, err = sw.SwitchModel(ctx, req, ref, value)
 		} else {
@@ -3109,6 +3182,11 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return
+		}
+		// muster #611: a confirmed value is kept with the session's record, by
+		// the machine that holds the session.
+		if via != resolvedPeer && receipt.SwitchedRun != nil {
+			svc.restoreLabels(svc.history.switched(resolvedRuntime, id, receipt.SwitchedRun, kind, value, began))
 		}
 		writeJSON(w, http.StatusOK, receipt)
 	}

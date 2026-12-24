@@ -42,6 +42,31 @@ type labelDriver struct {
 	pendingExits []driver.CapturedExit
 }
 
+// A create whose answer carried no start time leaves a label record that any
+// start would match. A session that started after the record was written is not
+// the one created (muster #611).
+func TestLabels_AStartAfterTheWriteIsAnotherRun(t *testing.T) {
+	stored := func() *labelStore {
+		ls := newLabelStore()
+		ls.setIfAbsent("rt", "a", nil, map[string]string{"job": "old"}, time.Now().Add(-time.Second))
+		return ls
+	}
+	own := fleet.Timestamp(time.Now().Add(-time.Second).Truncate(time.Second))
+	later := fleet.Timestamp(time.Now().Add(3 * time.Hour))
+
+	if got := stored().get("rt", "a", &later); len(got) != 0 {
+		t.Errorf("a later session reads %v, want none", got)
+	}
+	if got := stored().get("rt", "a", &own); got["job"] != "old" {
+		t.Errorf("the created session reads %v, want its labels", got)
+	}
+	ls := stored()
+	ls.retain("rt", []fleet.Session{{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &later}}, time.Now().Add(time.Second))
+	if got := ls.get("rt", "a", nil); len(got) != 0 {
+		t.Errorf("after a listing showing a later session, the record holds %v, want it gone", got)
+	}
+}
+
 func newLabelDriver() *labelDriver {
 	return &labelDriver{
 		Driver:   stub.Driver{DeadlineMs: 2000},
@@ -555,7 +580,7 @@ var labelTestStart = time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
 func TestLabels_AGetWithAWrongStartedAtDoesNotForget(t *testing.T) {
 	ls := newLabelStore()
 	started := labelTestStart
-	ls.setIfAbsent("tmux", "s1", &started, map[string]string{"issue": "547"})
+	ls.setIfAbsent("tmux", "s1", &started, map[string]string{"issue": "547"}, time.Time{})
 
 	wrong := started.Add(time.Minute)
 	if got := ls.get("tmux", "s1", &wrong); len(got) != 0 {
@@ -572,7 +597,7 @@ func TestLabels_AGetWithAWrongStartedAtDoesNotForget(t *testing.T) {
 func TestLabels_RetainDropsARecycledIdAndBackfillsAStart(t *testing.T) {
 	ls := newLabelStore()
 	started := labelTestStart
-	ls.setIfAbsent("tmux", "s1", nil, map[string]string{"issue": "547"}) // no start known yet
+	ls.setIfAbsent("tmux", "s1", nil, map[string]string{"issue": "547"}, time.Time{}) // no start known yet
 
 	live := []fleet.Session{{SessionRef: fleet.SessionRef{ID: "s1"}, StartedAt: &started}}
 	ls.retain("tmux", live, time.Now().Add(time.Second))
@@ -595,7 +620,7 @@ func TestLabels_RetainDropsARecycledIdAndBackfillsAStart(t *testing.T) {
 func TestLabels_AnAmbiguousOrphanIsKeptNotGuessed(t *testing.T) {
 	ls := newLabelStore()
 	started := labelTestStart
-	ls.setIfAbsent("tmux", "old", &started, map[string]string{"issue": "547"})
+	ls.setIfAbsent("tmux", "old", &started, map[string]string{"issue": "547"}, time.Time{})
 
 	live := []fleet.Session{
 		{SessionRef: fleet.SessionRef{ID: "a"}, StartedAt: &started},

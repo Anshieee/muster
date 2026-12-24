@@ -128,8 +128,7 @@ func TestLaunchRecipe_EveryKeptFieldSurvivesReloadAndRename(t *testing.T) {
 	assertFullRecipe(t, recipe)
 
 	started := time.Now()
-	svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}, StartedAt: &started},
-		&launchFacts{Recipe: recipe})
+	svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}, StartedAt: &started}, createdFacts{launch: &launchFacts{Recipe: recipe}})
 
 	// In memory, beside the run it describes.
 	rec, ok := svc.history.seenRecipe("confined", "s1")
@@ -138,7 +137,7 @@ func TestLaunchRecipe_EveryKeptFieldSurvivesReloadAndRename(t *testing.T) {
 	}
 
 	// A rename carries the record, and the recipe with it.
-	svc.history.renamed("confined", "s1", "s2")
+	svc.history.renamed("confined", "s1", "s2", time.Now())
 	rec, ok = svc.history.seenRecipe("confined", "s2")
 	if !ok || rec.Launch == nil || !recipeEqual(recipe, rec.Launch.Recipe) {
 		t.Fatalf("after rename = %+v %v, want the recipe", rec.Launch, ok)
@@ -326,7 +325,7 @@ func TestLaunchRecipe_ReaderVerdicts(t *testing.T) {
 		"unknown":     {launch: &launchFacts{Recipe: &launchRecipe{SandboxUnknown: true}}},
 	}
 	for id, s := range seeds {
-		svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: id}, StartedAt: s.start}, s.launch)
+		svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: id}, StartedAt: s.start}, createdFacts{launch: s.launch})
 	}
 
 	cases := []struct {
@@ -442,7 +441,7 @@ func TestLaunchRecipe_ARecordWithoutARecipeLoadsAsUnrecorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: "outside"}}, nil)
+	svc.history.created("confined", fleet.Session{SessionRef: fleet.SessionRef{ID: "outside"}}, createdFacts{})
 
 	st2, err := state.Open(dir)
 	if err != nil {

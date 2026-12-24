@@ -121,7 +121,7 @@ func TestEndedReceiptReadsTheStatusOfAnAlreadyReapedSession(t *testing.T) {
 	var d *Driver
 	d = endedDriver(f, exitOnSubmit(f, false, func() {
 		f.dropSession("alpha💬")
-		d.notePendingExit("alpha💬", fleet.SessionExit{Status: 3})
+		d.notePendingExit("alpha💬", nil, fleet.SessionExit{Status: 3})
 		d.DrainExits() // the service took it
 	}))
 
@@ -195,7 +195,7 @@ func TestRecentExitMemoryIsBoundedAndExpires(t *testing.T) {
 	d := New("testbox", withClock(func() time.Time { return now }))
 
 	for i := 0; i < recentExitsCap+20; i++ {
-		d.notePendingExit("s"+intToStr(i), fleet.SessionExit{Status: i})
+		d.notePendingExit("s"+intToStr(i), nil, fleet.SessionExit{Status: i})
 		now = now.Add(time.Second)
 	}
 	d.DrainExits()

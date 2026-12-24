@@ -71,6 +71,14 @@ type Request struct {
 	// for the CALLER. Empty means the call carries no proof, which is every
 	// call made before this field existed.
 	HumanProof string
+
+	// ActingSession and Sender are what a create's entering machine verified
+	// about its caller, for a remote driver to forward beside Caller.Person
+	// (muster #612): the session the caller acts for, and the caller itself,
+	// with Sender.ID its name. The machine that owns the new session judges both
+	// again. Nil on every other operation.
+	ActingSession *ParentSession
+	Sender        *Opener
 }
 
 // Expectation is the caller's own observation of the target, supplied so a

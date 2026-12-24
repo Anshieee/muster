@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -335,7 +336,9 @@ func TestRead_ByIDResolvesTheModelPinAfterATurn(t *testing.T) {
 				t.Fatalf("Create: %v", err)
 			}
 			msg := func(role, provider, model string) wireMessage {
-				return wireMessage{Info: wireMessageInfo{Role: role, ProviderID: provider, ModelID: model}}
+				m := wireMessage{Info: wireMessageInfo{Role: role, ProviderID: provider, ModelID: model}}
+				m.Info.Time.Completed = time.Now().UnixMilli()
+				return m
 			}
 
 			// Before a turn: requested, unresolved, with the reason, and no model.
@@ -346,14 +349,14 @@ func TestRead_ByIDResolvesTheModelPinAfterATurn(t *testing.T) {
 			if p := got.Pins.Model; p.Requested != model || p.Honoured != nil || p.Evidence == "" {
 				t.Errorf("before any turn: pin = %+v, want requested %s, unresolved, with a reason", p, model)
 			}
-			if got.Model != "" {
-				t.Errorf("before any turn: Model = %q, want empty: nothing has been observed", got.Model)
+			if got.ModelObserved != "" {
+				t.Errorf("before any turn: ModelObserved = %q, want empty: nothing has been observed", got.ModelObserved)
 			}
 
 			// A user message is what was asked for, not what ran.
 			f.setLastMessage(sess.ID, msg("user", provider, modelID))
-			if got := readOne(t, d, sess.ID); got.Pins.Model.Honoured != nil || got.Model != "" {
-				t.Errorf("with only a user message: pin = %+v, Model = %q, want unresolved and empty", got.Pins.Model, got.Model)
+			if got := readOne(t, d, sess.ID); got.Pins.Model.Honoured != nil || got.ModelObserved != "" {
+				t.Errorf("with only a user message: pin = %+v, ModelObserved = %q, want unresolved and empty", got.Pins.Model, got.ModelObserved)
 			}
 
 			// The turn ran on the requested model.
@@ -366,24 +369,24 @@ func TestRead_ByIDResolvesTheModelPinAfterATurn(t *testing.T) {
 			if p.Applied != model || p.Source != fleet.PinObserved || p.Requested != model {
 				t.Errorf("pin = %+v, want requested and applied %s, source observed", p, model)
 			}
-			if got.Model != model {
-				t.Errorf("Model = %q, want %q: the session read names the model the turn ran on", got.Model, model)
+			if got.ModelObserved != model {
+				t.Errorf("ModelObserved = %q, want %q: the session read names the model the turn ran on", got.ModelObserved, model)
 			}
 
 			// The next turn fell back to another model: not honoured, and named.
 			f.setLastMessage(sess.ID, msg("assistant", "openai", "gpt"))
 			got = readOne(t, d, sess.ID)
 			p = got.Pins.Model
-			if p.Honoured == nil || *p.Honoured || p.Applied != "openai/gpt" || got.Model != "openai/gpt" {
-				t.Errorf("a turn that ran on openai/gpt: pin = %+v, Model = %q, want honoured=false and applied openai/gpt", p, got.Model)
+			if p.Honoured == nil || *p.Honoured || p.Applied != "openai/gpt" || got.ModelObserved != "openai/gpt" {
+				t.Errorf("a turn that ran on openai/gpt: pin = %+v, ModelObserved = %q, want honoured=false and applied openai/gpt", p, got.ModelObserved)
 			}
 
 			// Half a model is not a model.
 			for _, half := range []wireMessage{msg("assistant", provider, ""), msg("assistant", "", modelID), msg("assistant", "", "")} {
 				f.setLastMessage(sess.ID, half)
-				if got := readOne(t, d, sess.ID); got.Pins.Model.Honoured != nil || got.Model != "" {
-					t.Errorf("a record naming %q/%q: pin = %+v, Model = %q, want unresolved and empty",
-						half.Info.ProviderID, half.Info.ModelID, got.Pins.Model, got.Model)
+				if got := readOne(t, d, sess.ID); got.Pins.Model.Honoured != nil || got.ModelObserved != "" {
+					t.Errorf("a record naming %q/%q: pin = %+v, ModelObserved = %q, want unresolved and empty",
+						half.Info.ProviderID, half.Info.ModelID, got.Pins.Model, got.ModelObserved)
 				}
 			}
 		})
@@ -446,8 +449,8 @@ func TestRead_OnlyAReadByIDAsksTheRuntimeForTheRecord(t *testing.T) {
 	// The evidence read is the one with the tail the create replay uses.
 	const evidenceQuery = "limit=8"
 	before := messageReadsWith(f, evidenceQuery)
-	if got := readOne(t, d, plain.ID); got.Pins != nil || got.Model != "" {
-		t.Errorf("a session that pinned nothing: Pins = %+v, Model = %q, want neither", got.Pins, got.Model)
+	if got := readOne(t, d, plain.ID); got.Pins != nil || got.ModelObserved != "" {
+		t.Errorf("a session that pinned nothing: Pins = %+v, ModelObserved = %q, want neither", got.Pins, got.ModelObserved)
 	}
 	if n := messageReadsWith(f, evidenceQuery) - before; n != 0 {
 		t.Errorf("a read of a session that pinned nothing read the evidence %d time(s), want 0", n)
@@ -481,8 +484,8 @@ func TestRead_OnlyAReadByIDAsksTheRuntimeForTheRecord(t *testing.T) {
 		if m := s.Pins.Model; m.Requested != "anthropic/claude" || m.Honoured != nil || m.Evidence != pinUnreadListing {
 			t.Errorf("a listing: model pin = %+v, want requested, unresolved, evidence %q", m, pinUnreadListing)
 		}
-		if s.Model != "" {
-			t.Errorf("a listing: Model = %q, want empty (nothing was observed)", s.Model)
+		if s.ModelObserved != "" {
+			t.Errorf("a listing: ModelObserved = %q, want empty (nothing was observed)", s.ModelObserved)
 		}
 	}
 	if !seen {
@@ -513,8 +516,8 @@ func TestRead_AFailedReadOfTheRecordIsNotReportedAsNoTurn(t *testing.T) {
 	if m := got.Pins.Model; m.Honoured != nil || m.Evidence != pinUnreadFailed {
 		t.Errorf("model pin = %+v, want unresolved with evidence %q", m, pinUnreadFailed)
 	}
-	if got.Model != "" {
-		t.Errorf("Model = %q, want empty", got.Model)
+	if got.ModelObserved != "" {
+		t.Errorf("ModelObserved = %q, want empty", got.ModelObserved)
 	}
 }
 

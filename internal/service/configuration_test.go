@@ -252,8 +252,8 @@ func TestResumeOfAnOrdinaryConversationCarriesNoConfiguration(t *testing.T) {
 // refusal names the way out.
 func TestResumeRefusedWhereTheRuntimeCannotKeepTheConfiguration(t *testing.T) {
 	svc, _, plain, srv := configCarryServer(t)
-	svc.history.created("plain", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}}, &launchFacts{
-		IsolateConfiguration: true, Conversation: convBypass})
+	svc.history.created("plain", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}}, createdFacts{launch: &launchFacts{
+		IsolateConfiguration: true, Conversation: convBypass}})
 
 	body := fmt.Sprintf(`{"runtime":"plain","cwd":"/w","resume":%q}`, convBypass)
 	code, _, raw := carryCreate(t, srv, testToken, "x1", body)
@@ -279,15 +279,15 @@ func TestResumeRefusedWhereTheRuntimeCannotKeepTheConfiguration(t *testing.T) {
 // The launch record survives a restart with the new fact in it.
 func TestLaunchRecordKeepsIsolateConfiguration(t *testing.T) {
 	svc := New("testbox")
-	svc.history.created("stub", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}}, &launchFacts{
-		IsolateConfiguration: true, Conversation: convBypass})
+	svc.history.created("stub", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}}, createdFacts{launch: &launchFacts{
+		IsolateConfiguration: true, Conversation: convBypass}})
 	rec, ok := svc.history.launchFor("stub", convBypass)
 	if !ok || !rec.IsolateConfiguration {
 		t.Fatalf("launchFor = %+v %v", rec, ok)
 	}
 	// A later launch of the same conversation that drops it is a change, and is
 	// written — otherwise the opt-out would never reach the next resume.
-	svc.history.created("stub", fleet.Session{SessionRef: fleet.SessionRef{ID: "s2"}}, &launchFacts{Conversation: convBypass})
+	svc.history.created("stub", fleet.Session{SessionRef: fleet.SessionRef{ID: "s2"}}, createdFacts{launch: &launchFacts{Conversation: convBypass}})
 	if rec, _ := svc.history.launchFor("stub", convBypass); rec.IsolateConfiguration {
 		t.Errorf("record still carries isolateConfiguration after a launch without it: %+v", rec)
 	}
