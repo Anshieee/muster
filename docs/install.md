@@ -1650,6 +1650,9 @@ first and to the rest only after that one answers, at most 4 in 25 seconds. A
 person can start the same run by hand with the setting off
 ([`POST /v1/runtimes/{runtime}/quota/resume`](api.md)).
 
+To stop a run already going, set `off` and restart: an unfinished automatic run
+ends there, having sent nothing more. A run a person started by hand goes on.
+
 Two things to know before turning it on:
 
 - **It spends usage.** Every resumed session starts a turn, after a limit that

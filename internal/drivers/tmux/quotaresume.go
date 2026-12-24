@@ -3,6 +3,7 @@ package tmux
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
@@ -12,8 +13,10 @@ import (
 
 // The driver's half of a resume (muster #623): the facts about which sessions a
 // usage limit cut off, and the claim that stops one being sent to twice for one
-// refusal. The claim lives on the cut-off record itself, because rename,
-// recycled ids and pruning already work there.
+// refusal. A claim is keyed on the conversation and the refusal, not on the
+// session's cut-off entry: that entry is forgotten with the process, while a
+// session closed and resumed as a new one reads the same refusal from the same
+// conversation.
 
 var _ driver.QuotaResumer = (*Driver)(nil)
 
@@ -28,7 +31,7 @@ func (d *Driver) CutOffs() []driver.CutOff {
 		}
 		cut := driver.CutOff{
 			ID: id, StartedAt: c.created, Credential: c.credential, Refusal: c.refusal,
-			Claimed: !c.claimed.Before(c.refusal),
+			Claimed: d.claimIndexLocked(c) >= 0,
 		}
 		if !c.resetsAt.IsZero() {
 			at := c.resetsAt
@@ -54,24 +57,43 @@ var (
 	errClaimNoStore = errors.New("this machine keeps no state directory, so a claim would not survive a restart")
 )
 
+// resumeClaim is one refusal a resume has been spent on.
+type resumeClaim struct {
+	Conversation string    `json:"conversation"`
+	Refusal      time.Time `json:"refusal"`
+}
+
+// resumeClaimMemory is how long a claim is kept after its refusal: longer than
+// any resume reaches back.
+const resumeClaimMemory = 9 * 24 * time.Hour
+
+// claimIndexLocked is where c's refusal is claimed, or -1. Caller holds d.mu.
+func (d *Driver) claimIndexLocked(c *quotaCutOff) int {
+	return slices.IndexFunc(d.resumeClaims, func(x resumeClaim) bool {
+		return x.Conversation == c.conversation && x.Refusal.Equal(c.refusal)
+	})
+}
+
 // ClaimResume implements driver.QuotaResumer.
 func (d *Driver) ClaimResume(id string, startedAt, refusal time.Time) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	c := d.cutOffs[id]
-	if c == nil || !c.observed || !c.live() || !c.created.Equal(startedAt) || !c.refusal.Equal(refusal) {
+	if c == nil || !c.observed || c.conversation == "" || !c.live() || !c.created.Equal(startedAt) || !c.refusal.Equal(refusal) {
 		return errClaimGone
 	}
-	if !c.claimed.Before(refusal) {
+	if d.claimIndexLocked(c) >= 0 {
 		return errClaimed
 	}
 	if d.store == nil {
 		return errClaimNoStore
 	}
-	before := c.claimed
-	c.claimed = refusal
+	before := d.resumeClaims
+	horizon := d.now().Add(-resumeClaimMemory)
+	kept := slices.DeleteFunc(slices.Clone(before), func(x resumeClaim) bool { return x.Refusal.Before(horizon) })
+	d.resumeClaims = append(kept, resumeClaim{Conversation: c.conversation, Refusal: c.refusal})
 	if err := d.saveQuotaLocked(); err != nil {
-		c.claimed = before
+		d.resumeClaims = before
 		return err
 	}
 	return nil
@@ -82,11 +104,13 @@ func (d *Driver) ReleaseResume(id string, startedAt, refusal time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	c := d.cutOffs[id]
-	if c == nil || !c.created.Equal(startedAt) || !c.claimed.Equal(refusal) {
+	if c == nil || !c.created.Equal(startedAt) || !c.refusal.Equal(refusal) {
 		return
 	}
-	c.claimed = time.Time{}
-	_ = d.saveQuotaLocked()
+	if i := d.claimIndexLocked(c); i >= 0 {
+		d.resumeClaims = slices.Delete(slices.Clone(d.resumeClaims), i, i+1)
+		_ = d.saveQuotaLocked()
+	}
 }
 
 // ResumeVerdict implements driver.QuotaResumer.

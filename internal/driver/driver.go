@@ -1392,7 +1392,8 @@ type QuotaResumer interface {
 	CutOffs() []CutOff
 	// QuotaBlocks lists every credential's block as it stands.
 	QuotaBlocks() []fleet.QuotaBlock
-	// ClaimResume marks one refusal of one session as spent on a resume, and
+	// ClaimResume marks one refusal of one session's conversation as spent on a
+	// resume, so the mark holds for a later process of that conversation too. It
 	// returns only once that mark is on disk. It fails, leaving nothing
 	// marked, when the cut-off is no longer there, was claimed already, or
 	// cannot be saved: the caller sends nothing.

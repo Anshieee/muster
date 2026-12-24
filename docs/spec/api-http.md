@@ -4566,7 +4566,7 @@ QuotaResumeRun {
   eligible   : number        // how many sessions could be sent to when it started
   skipped    : [ { id, reason } ]
   sessions   : [ { id, state, role: "probe" | "paced", outcome?, at } ]
-  joined?    : boolean       // this call found the run already going and started none
+  joined?    : boolean       // this call found a run already going and started none
 }
 ```
 
@@ -4574,8 +4574,8 @@ QuotaResumeRun {
 record shows an answer), `refused` (its record shows the limit again) or
 `account_changed_dialog` (it stands on the *account-changed* dialog; the service
 reports it and **never answers it**). `reason` is `completed`, `probe_refused`,
-`refused`, `probe_timeout`, `still_blocked`, `nothing_sent`, `nothing_eligible`
-or `credential_refused`. Both sets, and the skip reasons (`prompt`, `working`,
+`refused`, `probe_timeout`, `still_blocked`, `nothing_sent`, `nothing_eligible`,
+`credential_refused` or `setting_off`. Both sets, and the skip reasons (`prompt`, `working`,
 `unsent_input`, `not_waiting`, `hold`, `done`, `relaunching`, `state_unread`,
 `already_resumed`, `claim_failed`, `not_accepted`, `stalled`, `not_ready`,
 `ended`, `state_not_saved`), are open on read.
@@ -4583,7 +4583,9 @@ or `credential_refused`. Both sets, and the skip reasons (`prompt`, `working`,
 **Two triggers.** A person's call, above, works with the setting off, and before
 the reset time: the probe keeps the cost of being early to one refused message.
 It takes every cut-off refused in the last 8 days that has not been resumed
-already, whether or not its refusal named a time. With `quota.resumeAfterReset:
+already, whether or not its refusal named a time. A call that finds an automatic
+run going **takes it over**: the run reads `trigger: "manual"`, sends under the
+caller's name and covers everything a call covers. With `quota.resumeAfterReset:
 "on"` the service also starts a run by itself, and only then:
 
 - the cut-off's refusal named a reset time, and it is **2 minutes or more past**;
@@ -4607,6 +4609,17 @@ the new reset time. A probe with no answer in 10 minutes ends the run, and the
 automatic trigger waits 15 minutes before the next, doubling to 4 hours. A send
 whose outcome is unknown is never made again for that refusal. Runs, the claims
 and the pace survive a restart.
+
+**Stopping a run.** `quota` is read at start and no route cancels a run, so the
+way to stop an automatic one is to set `resumeAfterReset` to `off` and restart:
+the service ends every unfinished automatic run before it sends anything, with
+`reason: "setting_off"`. A run a person asked for, or took over, goes on. A call
+whose run cannot be saved is refused (`unreachable`, retryable) and changes
+nothing.
+
+**One claim per conversation and refusal.** The claim is not tied to the process:
+a session closed and resumed into the same conversation reads the same refusal
+and is not sent to again.
 
 **What is sent** is the machine's `quota.resumeText`, by default *"The usage
 limit has reset. Continue where you stopped, or reply done if nothing is

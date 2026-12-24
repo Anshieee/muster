@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -62,10 +63,10 @@ type quotaCutOff struct {
 	// resetsAt is when this refusal's own words say the limit lifts, zero when
 	// they carry no time (#623).
 	resetsAt time.Time
-	// claimed is the refusal a resume has already been spent on (#623): a
-	// session is resumed at most once for one refusal. Written only by
-	// ClaimResume and ReleaseResume.
-	claimed time.Time
+	// conversation is the runtime's conversation this refusal was read from,
+	// empty for a screen-only entry. With refusal it is what a resume's claim
+	// is keyed on (#623, quotaresume.go), which outlives this entry.
+	conversation string
 }
 
 // live reports whether a cut-off still counts: the refusal must be newer than
@@ -103,14 +104,10 @@ func (d *Driver) setCutOff(id string, c *quotaCutOff) {
 		d.cutOffs = map[string]*quotaCutOff{}
 	}
 	cp := *c
-	if cur := d.cutOffs[id]; cur != nil && cur.created.Equal(cp.created) {
+	if cur := d.cutOffs[id]; cur != nil && cur.created.Equal(cp.created) && cur.endedAt.After(cp.endedAt) {
 		// c was worked out from an entry read before this lock was taken, and a
-		// claim or a send may have landed since (#623). The claim on disk is the
-		// one that counts, and a send never moves backwards.
-		cp.claimed = cur.claimed
-		if cur.endedAt.After(cp.endedAt) {
-			cp.endedAt = cur.endedAt
-		}
+		// send may have landed since (#623). A send never moves backwards.
+		cp.endedAt = cur.endedAt
 	}
 	d.cutOffs[id] = &cp
 	d.saveQuotaLocked()
@@ -232,6 +229,8 @@ type cutOffRecord struct {
 	hint string
 	// resetsAt is the time those words name, zero when they name none (#623).
 	resetsAt time.Time
+	// conversation is whose record said it, when refused.
+	conversation string
 }
 
 // readCutOffRecord reads one session's record the way the cut-off rule needs
@@ -248,6 +247,8 @@ func (d *Driver) readCutOffRecord(path string) cutOffRecord {
 		rec.refused = true
 		rec.at = f.at
 		rec.hint = f.resetHintText()
+		// The runtime names a record file after its conversation.
+		rec.conversation = strings.TrimSuffix(filepath.Base(path), ".jsonl")
 		if at := resetsAtOf(f.text, f.at); at != nil {
 			rec.resetsAt = *at
 		}
@@ -278,9 +279,10 @@ func cutOffNext(prev *quotaCutOff, credential string, created time.Time, st flee
 			next := &quotaCutOff{
 				credential: credential, created: created,
 				refusal: rec.at, hint: rec.hint, resetsAt: rec.resetsAt, observed: true,
+				conversation: rec.conversation,
 			}
 			if prev != nil {
-				next.endedAt, next.claimed = prev.endedAt, prev.claimed
+				next.endedAt = prev.endedAt
 				switch {
 				case !prev.observed:
 					// The previous entry was the screen's first sighting, only
@@ -294,7 +296,7 @@ func cutOffNext(prev *quotaCutOff, credential string, created time.Time, st flee
 					}
 				case prev.refusal.After(next.refusal):
 					next.refusal, next.hint, next.observed = prev.refusal, prev.hint, prev.observed
-					next.resetsAt = prev.resetsAt
+					next.resetsAt, next.conversation = prev.resetsAt, prev.conversation
 				default:
 					if next.hint == "" {
 						next.hint = prev.hint
@@ -330,7 +332,7 @@ func cutOffNext(prev *quotaCutOff, credential string, created time.Time, st flee
 		next.hint = q.ResetHint
 	}
 	if prev != nil {
-		next.endedAt, next.claimed = prev.endedAt, prev.claimed
+		next.endedAt = prev.endedAt
 		if prev.refusal.After(next.refusal) {
 			next.refusal, next.hint = prev.refusal, prev.hint
 		}
@@ -352,7 +354,7 @@ func sameCutOff(a, b *quotaCutOff) bool {
 		a.observed == b.observed &&
 		a.endedAt.Equal(b.endedAt) &&
 		a.resetsAt.Equal(b.resetsAt) &&
-		a.claimed.Equal(b.claimed)
+		a.conversation == b.conversation
 }
 
 // settleCutOffs settles every session on one credential's own cut-off from
@@ -593,8 +595,7 @@ type quotaPersistedCutOff struct {
 	Refusal   time.Time `json:"refusal"`
 	EndedAt   time.Time `json:"endedAt,omitzero"`
 	ResetHint string    `json:"resetHint,omitempty"`
-	// ResetsAt and Claimed are a resume's (#623). Claimed must survive a
-	// restart: it is what stops a second send for the same refusal.
-	ResetsAt time.Time `json:"resetsAt,omitzero"`
-	Claimed  time.Time `json:"claimed,omitzero"`
+	// ResetsAt and Conversation are a resume's (#623).
+	ResetsAt     time.Time `json:"resetsAt,omitzero"`
+	Conversation string    `json:"conversation,omitempty"`
 }

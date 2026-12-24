@@ -2864,9 +2864,11 @@ curl -X POST "$BASE/v1/runtimes/$RUNTIME/quota/resume" -H "Authorization: Bearer
 Needs `send`. The body may be empty, or `{"credential":"…"}` to resume one
 credential's sessions. It covers this machine only and is never relayed. `200`
 means nothing could be sent to, and `skipped` says why; a second call while a run
-is going returns it with `joined: true`. The service never sends to a session with
+is going returns it with `joined: true`, and an automatic run joined this way
+becomes yours (`trigger: "manual"`). The service never sends to a session with
 a question on screen, unsent text, a held send or the `done` label, never twice
-for one refusal, and never answers a dialog. Read each session's result in
+for one refusal (a session resumed into the same conversation included), and never
+answers a dialog. Read each session's result in
 `GET /v1/health` (`quotaResume.runs[].sessions[].state`: `sent`, `resumed`,
 `refused`, `account_changed_dialog`), or follow `session.resumed` events.
 

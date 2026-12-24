@@ -38,6 +38,13 @@ import (
 // quota_blocked, with no prompt, no unsent text, no waiting send and no `done`
 // label. It never answers a dialog.
 //
+// # Who may start and stop a run
+//
+// The setting starts automatic runs, and turning it off ends one a previous
+// process left unfinished: `quota` is read at start and there is no cancel call,
+// so that is the only way to stop a run. A run a person asked for goes on. A
+// call that finds an automatic run makes it the person's.
+//
 // # Durability
 //
 // What a run is about to do is written before it does it, and the claim is on
@@ -148,7 +155,8 @@ func (r *resumeRun) send(id string) *resumeSend {
 
 // quotaResumer holds the runs and the loop that walks them.
 type quotaResumer struct {
-	// stepMu keeps one pass of the loop at a time.
+	// stepMu keeps one pass of the loop at a time. A call that changes a run
+	// already going takes it too, so a pass never sees a run change under it.
 	stepMu sync.Mutex
 
 	// mu guards everything below. It is never held across a driver call.
@@ -414,6 +422,8 @@ func (s *Service) quotaResumeStep(ctx context.Context) {
 	qr.stepMu.Lock()
 	defer qr.stepMu.Unlock()
 	ctx = driver.WithPassReason(ctx, driver.PassResume)
+	// Before anything is sent, and before anything that can return early.
+	qr.endAutoRunsIfOff()
 	if reconciling, _ := s.Reconciling(); reconciling {
 		return
 	}
@@ -431,6 +441,23 @@ func (s *Service) quotaResumeStep(ctx context.Context) {
 			s.stepResumeRun(ctx, rt, e)
 		}
 	}
+}
+
+// endAutoRunsIfOff ends every unfinished automatic run when the setting is not
+// `on`. Only a run a previous process saved can be one: with the setting off
+// none is started.
+func (qr *quotaResumer) endAutoRunsIfOff() {
+	_ = qr.update(func() {
+		if qr.mode == fleet.QuotaResumeOn {
+			return
+		}
+		for _, e := range qr.entries {
+			if r := e.Run; r.active() && r.Trigger == fleet.QuotaResumeAuto {
+				r.Phase, r.Reason, r.EndedAt, r.Probe = fleet.QuotaResumeDone, fleet.QuotaResumeSettingOff, qr.now(), ""
+				r.prev = nil
+			}
+		}
+	})
 }
 
 // relist takes a full listing, which is what moves the driver's facts: a new
@@ -727,6 +754,12 @@ func (s *Service) stepResumeRun(ctx context.Context, rt resumeRuntime, e *resume
 		if qr.stopping() || !s.paceAllows(rt.id) {
 			return
 		}
+		// A session that may not be sent to costs one read of itself and no
+		// verdict reads.
+		if reason := s.resumeSkip(ctx, rt, c); reason != "" {
+			s.skipResume(run, c.ID, reason)
+			continue
+		}
 		// Before each send: one refusal among those already sent stops it all.
 		if refused := s.readVerdicts(ctx, rt, run); refused != "" {
 			s.stopRefused(ctx, rt, e, run, refused)
@@ -814,26 +847,29 @@ func (s *Service) resumeSkip(ctx context.Context, rt resumeRuntime, c driver.Cut
 	return ""
 }
 
+// skipResume records why a run did not send to a session.
+func (s *Service) skipResume(run *resumeRun, id, reason string) {
+	_ = s.quotaResume.update(func() {
+		if run.Skipped == nil {
+			run.Skipped = map[string]string{}
+		}
+		run.Skipped[id] = reason
+	})
+}
+
 // resumeOne sends the resume text to one session. It reports whether the send
 // counts: the text was written, or may have been.
 func (s *Service) resumeOne(ctx context.Context, rt resumeRuntime, e *resumeEntry, run *resumeRun, c driver.CutOff, role string) bool {
 	qr := s.quotaResume
-	skip := func(reason string) {
-		_ = qr.update(func() {
-			if run.Skipped == nil {
-				run.Skipped = map[string]string{}
-			}
-			run.Skipped[c.ID] = reason
-		})
-	}
+	// Read again: the verdict reads since the first look take time.
 	if reason := s.resumeSkip(ctx, rt, c); reason != "" {
-		skip(reason)
+		s.skipResume(run, c.ID, reason)
 		return false
 	}
 	// A relaunch may not close this session while the text is being written.
 	release, ok := s.relaunch.admit(c.ID, rt.id)
 	if !ok {
-		skip(fleet.QuotaSkipRelaunching)
+		s.skipResume(run, c.ID, fleet.QuotaSkipRelaunching)
 		return false
 	}
 	defer release()
@@ -1006,20 +1042,11 @@ func (s *Service) startQuotaResume(ctx context.Context, rt fleet.RuntimeId, prin
 		byCredential[c.Credential] = append(byCredential[c.Credential], c)
 	}
 
-	started := false
-	for _, cred := range slices.Sorted(maps.Keys(byCredential)) {
-		qr.mu.Lock()
-		e := qr.entryLocked(rt, cred)
-		if e.Run.active() {
-			view := resumeView(rt, cred, e.Run)
-			qr.mu.Unlock()
-			view.Joined = true
-			out.Runs = append(out.Runs, view)
-			started = true
-			continue
-		}
-		qr.mu.Unlock()
-
+	// What a new run on each credential would be, read before anything is
+	// locked.
+	credentials := slices.Sorted(maps.Keys(byCredential))
+	planned := make(map[string]*resumeRun, len(credentials))
+	for _, cred := range credentials {
 		next := &resumeRun{
 			ID: "qr_" + randomHex(), Trigger: fleet.QuotaResumeManual, Principal: principal,
 			Phase: fleet.QuotaResumeProbing, StartedAt: now, Skipped: map[string]string{},
@@ -1036,32 +1063,83 @@ func (s *Service) startQuotaResume(ctx context.Context, rt fleet.RuntimeId, prin
 				}
 			}
 		}
-		var view fleet.QuotaResumeRun
-		var err error
-		joined := false
-		err = qr.update(func() {
-			if e.Run.active() { // another call got there while states were read
-				view, joined = resumeView(rt, cred, e.Run), true
-				return
-			}
-			if next.Eligible == 0 {
-				next.Phase, next.Reason, next.ID, next.EndedAt = fleet.QuotaResumeDone, fleet.QuotaResumeNothingEligible, "", now
-				view = resumeView(rt, cred, next)
-				return
-			}
-			e.Run = next
-			view = resumeView(rt, cred, next)
-		})
-		if err != nil {
-			return out, false, &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: machine, Retryable: true,
+		planned[cred] = next
+	}
+
+	started, err := s.applyQuotaResume(rt, credentials, planned, &out)
+	if err != nil {
+		return fleet.QuotaResumeStarted{Runs: []fleet.QuotaResumeRun{}}, false,
+			&fleet.Error{Kind: fleet.ErrorUnreachable, Machine: machine, Retryable: true,
 				Message: "the run could not be saved, so it was not started: " + err.Error()}
-		}
-		view.Joined = joined
-		started = started || view.Phase != fleet.QuotaResumeDone
-		out.Runs = append(out.Runs, view)
 	}
 	s.kickQuotaResume()
 	return out, started, nil
+}
+
+// applyQuotaResume puts a person's runs in place, all of them or none: when
+// they cannot be saved, every entry is put back, so no run the caller was told
+// about as not started stays in memory to send later. It reports whether any
+// run is going.
+func (s *Service) applyQuotaResume(rt fleet.RuntimeId, credentials []string, planned map[string]*resumeRun, out *fleet.QuotaResumeStarted) (bool, error) {
+	qr := s.quotaResume
+	qr.stepMu.Lock()
+	defer qr.stepMu.Unlock()
+	qr.mu.Lock()
+	defer qr.mu.Unlock()
+
+	var undo []func()
+	started := false
+	for _, cred := range credentials {
+		next := planned[cred]
+		e := qr.entryLocked(rt, cred)
+		switch {
+		case e.Run.active():
+			r := e.Run
+			if r.Trigger == fleet.QuotaResumeAuto {
+				was := *r
+				undo = append(undo, func() { *r = was })
+				takeOverLocked(r, next)
+			}
+			view := resumeView(rt, cred, r)
+			view.Joined = true
+			out.Runs = append(out.Runs, view)
+			started = true
+		case next.Eligible == 0:
+			next.Phase, next.Reason, next.ID, next.EndedAt = fleet.QuotaResumeDone, fleet.QuotaResumeNothingEligible, "", next.StartedAt
+			out.Runs = append(out.Runs, resumeView(rt, cred, next))
+		default:
+			was := e.Run
+			undo = append(undo, func() { e.Run = was })
+			e.Run = next
+			out.Runs = append(out.Runs, resumeView(rt, cred, next))
+			started = true
+		}
+	}
+	if err := qr.saveLocked(); err != nil {
+		for _, f := range undo {
+			f()
+		}
+		log.Printf("muster: quota resume: could not persist the runs: %v (#623)", err)
+		return false, err
+	}
+	return started, nil
+}
+
+// takeOverLocked makes the automatic run r a person's. asked is the new run
+// their call would have started. r takes their reach (every cut-off a call covers,
+// not only those the automatic trigger does), their name on the sends, and it
+// survives the setting being turned off.
+func takeOverLocked(r, asked *resumeRun) {
+	r.Trigger, r.Principal, r.prev = asked.Trigger, asked.Principal, nil
+	skipped := map[string]string{}
+	maps.Copy(skipped, r.Skipped)
+	for id, reason := range asked.Skipped {
+		if r.send(id) == nil {
+			skipped[id] = reason
+		}
+	}
+	r.Skipped = skipped
+	r.Eligible = len(r.Sends) + asked.Eligible
 }
 
 // resumeView is one run as the API reports it. The caller holds qr.mu, or owns

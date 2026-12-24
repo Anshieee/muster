@@ -524,6 +524,10 @@ type Driver struct {
 	// fleet on one blocked credential does not all read quota_blocked. Durable
 	// for the same reason, and guarded by mu.
 	cutOffs map[string]*quotaCutOff
+	// resumeClaims is the refusals a resume has been spent on (#623,
+	// quotaresume.go). Durable and guarded by mu; kept apart from cutOffs so it
+	// outlives a session's process.
+	resumeClaims []resumeClaim
 
 	// stranded remembers, per session, text this driver delivered and could
 	// not confirm — the record a resume is checked against.
@@ -8181,6 +8185,10 @@ type quotaPersisted struct {
 	// cut off yet".
 	CutOffs map[string]quotaPersistedCutOff `json:"cutOffs,omitempty"`
 
+	// ResumeClaims is the refusals a resume has been spent on (#623). It must
+	// survive a restart: it is what stops a second send for one refusal.
+	ResumeClaims []resumeClaim `json:"resumeClaims,omitempty"`
+
 	// The old, single-block shape. Read, never written.
 	Since         time.Time `json:"since,omitzero"`
 	ResetHint     string    `json:"resetHint,omitempty"`
@@ -8245,9 +8253,10 @@ func (d *Driver) saveQuotaLocked() error {
 		p.CutOffs[id] = quotaPersistedCutOff{
 			Credential: c.credential, Created: c.created,
 			Refusal: c.refusal, EndedAt: c.endedAt, ResetHint: c.hint,
-			ResetsAt: c.resetsAt, Claimed: c.claimed,
+			ResetsAt: c.resetsAt, Conversation: c.conversation,
 		}
 	}
+	p.ResumeClaims = d.resumeClaims
 	return d.store.Save("quota", p)
 }
 
@@ -8278,6 +8287,9 @@ func (d *Driver) loadQuota() {
 		a.generation = b.Generation
 		a.raisedBy = quotaRaiser{id: b.RaisedBy, created: b.RaisedByCreated}
 	}
+	d.mu.Lock()
+	d.resumeClaims = p.ResumeClaims
+	d.mu.Unlock()
 	if len(p.CutOffs) > 0 {
 		d.mu.Lock()
 		if d.cutOffs == nil {
@@ -8287,7 +8299,7 @@ func (d *Driver) loadQuota() {
 			d.cutOffs[id] = &quotaCutOff{
 				credential: c.Credential, created: c.Created,
 				refusal: c.Refusal, hint: c.ResetHint, observed: true,
-				endedAt: c.EndedAt, resetsAt: c.ResetsAt, claimed: c.Claimed,
+				endedAt: c.EndedAt, resetsAt: c.ResetsAt, conversation: c.Conversation,
 			}
 		}
 		d.mu.Unlock()

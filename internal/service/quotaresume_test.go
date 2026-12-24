@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -62,6 +63,10 @@ type resumeDriver struct {
 	opts     []driver.SendOptions
 	texts    []string
 	lists    int
+	reads    int // every State
+	// verdictReads counts every ResumeVerdict.
+	verdictReads int
+	senders      []string // the principal of every Send that wrote
 }
 
 func newResumeDriver(clock *resumeClock) *resumeDriver {
@@ -139,13 +144,14 @@ func (d *resumeDriver) claimed(id string) bool {
 func (d *resumeDriver) State(_ context.Context, _ fleet.Request, ref fleet.SessionRef) (fleet.SessionState, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reads++
 	if st, ok := d.states[ref.ID]; ok {
 		return st, nil
 	}
 	return fleet.SessionState{Status: fleet.StatusQuotaBlocked}, nil
 }
 
-func (d *resumeDriver) Send(_ context.Context, _ fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
+func (d *resumeDriver) Send(_ context.Context, req fleet.Request, ref fleet.SessionRef, text string, opts driver.SendOptions) (fleet.DeliveryReceipt, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.tried = append(d.tried, ref.ID)
@@ -153,6 +159,7 @@ func (d *resumeDriver) Send(_ context.Context, _ fleet.Request, ref fleet.Sessio
 		return f()
 	}
 	d.sent = append(d.sent, ref.ID)
+	d.senders = append(d.senders, req.Caller.Principal)
 	d.opts = append(d.opts, opts)
 	d.texts = append(d.texts, text)
 	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeSubmitted}, nil
@@ -225,6 +232,7 @@ func (d *resumeDriver) ReleaseResume(id string, _ time.Time, refusal time.Time) 
 func (d *resumeDriver) ResumeVerdict(_ context.Context, id string, _ time.Time) (driver.ResumeVerdict, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.verdictReads++
 	if v, ok := d.verdicts[id]; ok {
 		return v, nil
 	}
@@ -866,6 +874,193 @@ func TestProbeOnAccountDialogIsReportedAndTheNextTried(t *testing.T) {
 	d.verdict(driver.ResumeServed, "s2")
 	svc.step()
 	wantSent(t, d, "s1", "s2", "s3")
+}
+
+// The setting is read at start and nothing cancels a run, so turning it off is
+// the only way to stop one: an automatic run saved in either phase sends nothing
+// more.
+func TestOffEndsAnAutomaticRunLeftUnfinished(t *testing.T) {
+	for _, phase := range []fleet.QuotaResumePhase{fleet.QuotaResumeProbing, fleet.QuotaResumeResuming} {
+		clock := &resumeClock{t: resumeT0}
+		d := newResumeDriver(clock)
+		resetPassed(d, 10)
+		st := resumeStore(t)
+		svc := resumeRig(t, st, d, fleet.QuotaResumeOn)
+		svc.step()
+		if phase == fleet.QuotaResumeResuming {
+			d.verdict(driver.ResumeServed, "s1")
+			svc.step()
+		}
+		if r := latestRun(t, svc, "c"); r.Phase != phase {
+			t.Fatalf("%s: setup: run = %+v", phase, r)
+		}
+		before := d.gotSent()
+		_ = svc.Close()
+
+		svc = resumeRig(t, st, d, fleet.QuotaResumeOff)
+		for range 10 {
+			d.verdict(driver.ResumeServed, d.gotSent()...)
+			clock.add(time.Minute)
+			svc.step()
+		}
+		wantSent(t, d, before...)
+		if r := latestRun(t, svc, "c"); r.Phase != fleet.QuotaResumeDone || r.Reason != fleet.QuotaResumeSettingOff {
+			t.Fatalf("%s: run = %+v", phase, r)
+		}
+		_ = svc.Close()
+	}
+}
+
+// A run a person asked for goes on across a restart, whatever the setting.
+func TestAPersonsRunContinuesWithTheSettingOff(t *testing.T) {
+	clock := &resumeClock{t: resumeT0}
+	d := newResumeDriver(clock)
+	loggedInAgain(d, 3)
+	st := resumeStore(t)
+	svc := resumeRig(t, st, d, fleet.QuotaResumeOff)
+	if _, _, ferr := svc.startQuotaResume(context.Background(), "stub", "person", ""); ferr != nil {
+		t.Fatal(ferr)
+	}
+	svc.step()
+	wantSent(t, d, "s1")
+	_ = svc.Close()
+
+	svc = resumeRig(t, st, d, fleet.QuotaResumeOff)
+	d.verdict(driver.ResumeServed, "s1")
+	svc.step()
+	wantSent(t, d, "s1", "s2", "s3")
+}
+
+// breakStore makes every save fail until the returned func is called.
+func breakStore(t *testing.T, dir string) (mend func()) {
+	t.Helper()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A caller told "it was not started" is told the truth: nothing is left in
+// memory to send once saving works again.
+func TestARunThatCouldNotBeSavedNeverSends(t *testing.T) {
+	clock := &resumeClock{t: resumeT0}
+	d := newResumeDriver(clock)
+	loggedInAgain(d, 3)
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := resumeRig(t, st, d, fleet.QuotaResumeOff)
+
+	mend := breakStore(t, dir)
+	_, started, ferr := svc.startQuotaResume(context.Background(), "stub", "person", "")
+	if ferr == nil || ferr.Kind != fleet.ErrorUnreachable || started {
+		t.Fatalf("call = %v %v, want it refused", started, ferr)
+	}
+	mend()
+	svc.step()
+	wantSent(t, d)
+	if runs := svc.quotaResumeHealth().Runs; len(runs) != 0 {
+		t.Fatalf("runs = %+v", runs)
+	}
+	got, _, ferr := svc.startQuotaResume(context.Background(), "stub", "person", "")
+	if ferr != nil || len(got.Runs) != 1 || got.Runs[0].Joined {
+		t.Fatalf("second call = %+v %v, want a run of its own", got, ferr)
+	}
+}
+
+// A join that cannot be saved leaves the automatic run as it was.
+func TestAJoinThatCouldNotBeSavedChangesNothing(t *testing.T) {
+	clock := &resumeClock{t: resumeT0}
+	d := newResumeDriver(clock)
+	resetPassed(d, 3)
+	dir := t.TempDir()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := resumeRig(t, st, d, fleet.QuotaResumeOn)
+	svc.step()
+	mend := breakStore(t, dir)
+	defer mend()
+	if _, _, ferr := svc.startQuotaResume(context.Background(), "stub", "person", ""); ferr == nil {
+		t.Fatal("the join was not refused")
+	}
+	if r := latestRun(t, svc, "c"); r.Trigger != fleet.QuotaResumeAuto {
+		t.Fatalf("run = %+v", r)
+	}
+}
+
+// A person's call that finds an automatic run keeps the reach of a person's
+// call: it becomes theirs.
+func TestACallTakesOverAnAutomaticRun(t *testing.T) {
+	clock := &resumeClock{t: resumeT0}
+	d := newResumeDriver(clock)
+	resetPassed(d, 1)
+	d.cutOff("untimed", "c", time.Hour, time.Time{}) // never automatic
+	st := resumeStore(t)
+	svc := resumeRig(t, st, d, fleet.QuotaResumeOn)
+	svc.step()
+	wantSent(t, d, "s1")
+
+	got, started, ferr := svc.startQuotaResume(context.Background(), "stub", "person", "")
+	if ferr != nil || !started || len(got.Runs) != 1 || !got.Runs[0].Joined ||
+		got.Runs[0].Trigger != fleet.QuotaResumeManual || got.Runs[0].Eligible != 2 {
+		t.Fatalf("call = %+v %v %v", got, started, ferr)
+	}
+	_ = svc.Close()
+
+	// And, a person having asked, it outlives the setting being turned off.
+	svc = resumeRig(t, st, d, fleet.QuotaResumeOff)
+	d.verdict(driver.ResumeServed, "s1")
+	svc.step()
+	wantSent(t, d, "s1", "untimed")
+	if d.senders[1] != "person" {
+		t.Fatalf("senders = %v", d.senders)
+	}
+}
+
+// A session that may not be sent to costs one read of itself, never a round of
+// verdict reads.
+func TestSkippedSessionsCostNoVerdictReads(t *testing.T) {
+	clock := &resumeClock{t: resumeT0}
+	d := newResumeDriver(clock)
+	resetPassed(d, 49)
+	for i := 10; i <= 49; i++ {
+		d.setState(fmt.Sprintf("s%d", i), fleet.SessionState{Status: fleet.StatusQuotaBlocked, ComposerDigest: "draft"})
+	}
+	svc := resumeRig(t, resumeStore(t), d, fleet.QuotaResumeOn)
+	svc.step()
+	d.verdict(driver.ResumeServed, "s1")
+	for range 3 {
+		svc.step()
+		clock.add(resumePaceWindow + time.Second)
+	}
+	if n := len(d.gotSent()); n != 9 {
+		t.Fatalf("setup: %d sends, want 9: the probe and eight unanswered", n)
+	}
+	d.mu.Lock()
+	d.reads, d.verdictReads = 0, 0
+	d.mu.Unlock()
+	svc.step()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Eight verdicts, each with a look for the account dialog, and one read of
+	// each of the forty with a draft.
+	if d.verdictReads != 8 || d.reads != 48 {
+		t.Fatalf("one pass read %d verdicts and %d states, want 8 and 48", d.verdictReads, d.reads)
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -20,10 +20,17 @@ reasonable.** A block still ends only on a recorded answer (#621).
   shows an answer, so a time worked out wrong costs one refused message.
 - The claim that stops a second send is written to disk **before** the send. A
   crash can lose one resume and cannot cause two.
+- The claim is keyed on the conversation and the refusal, not on the session's
+  process: a session closed and resumed reads the same refusal again. A runtime
+  told to fork the conversation on resume would give it a new key; this service
+  does not ask for that.
 - It sends only to a session the runtime refused, with no question on screen, no
   unsent text, no held send and no `done` label. It creates no hold and answers
   no dialog.
 - **Off by default.** A person's call works either way, and before the reset.
+- Turning the setting off ends an unfinished automatic run at the next start,
+  because there is no cancel route. A person's run goes on, and a person's call
+  takes an automatic run over rather than being narrowed to what it covers.
 - A login change is shown (`loginChanged`) and starts nothing.
 
 ## Consequences

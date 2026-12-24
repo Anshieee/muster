@@ -2,7 +2,9 @@ package tmux
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +78,7 @@ func TestResumeClaimSurvivesRestartAndRename(t *testing.T) {
 	}
 	// A recycled id is another session.
 	other := next
-	other.created, other.claimed = next.created.Add(time.Hour), time.Time{}
+	other.created, other.conversation = next.created.Add(time.Hour), "conv-other"
 	r.d.setCutOff("alpha-2", &other)
 	if onlyCutOff(t, r.d, "alpha-2").Claimed {
 		t.Fatal("the claim matched a session that recycled the id")
@@ -136,6 +138,78 @@ func TestClaimFailsWhenStateCannotBeSaved(t *testing.T) {
 	if err := bare.d.ClaimResume(c.ID, c.StartedAt, c.Refusal); err == nil ||
 		!strings.Contains(err.Error(), "state directory") {
 		t.Fatalf("without a store: %v", err)
+	}
+}
+
+// A session closed and resumed as a new process reads the same refusal from the
+// same conversation: the resume spent on it stays spent.
+func TestResumeClaimFollowsTheConversation(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The runtime's per-process records: what identifies the conversation of a
+	// process resumed into one older than itself.
+	sessions, ps := t.TempDir(), &fakePS{}
+	r := newResetRig(t, "", WithState(store), WithProcessSessionsRoot(sessions), withPSExec(ps.exec))
+	r.f.captures["%1"] = limitNotice(weeklyWords)
+	writeConversationWithAPIError(t, r.root, "/work/alpha", resumedConv, "alpha💬", sessionStart,
+		refusalEntry(resumedConv, r.refusedAt, weeklyWords))
+	r.list(t)
+	first := onlyCutOff(t, r.d, "alpha💬")
+	if err := r.d.ClaimResume(first.ID, first.StartedAt, first.Refusal); err != nil {
+		t.Fatal(err)
+	}
+
+	// Closed: the listing forgets its cut-off. Then the service restarts.
+	alpha := r.f.sessions[0]
+	r.f.sessions = r.f.sessions[1:]
+	r.list(t)
+	if got := r.d.CutOffs(); len(got) != 0 {
+		t.Fatalf("a closed session is still cut off: %+v", got)
+	}
+	r.d = r.newDriver()
+
+	// Resumed: another process, another pane.
+	alpha.paneID, alpha.pid, alpha.created = "%7", 700, alpha.created+60
+	r.f.captures["%7"] = limitNotice(weeklyWords)
+	ps.set(700, processStart)
+	record, _ := json.Marshal(map[string]any{
+		"pid": 700, "sessionId": resumedConv, "cwd": "/work/alpha",
+		"procStart": processStart.UTC().Format(psStartTimeLayout),
+	})
+	if err := os.WriteFile(filepath.Join(sessions, "700.json"), record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.f.sessions = append(r.f.sessions, alpha)
+	r.list(t)
+	again := onlyCutOff(t, r.d, "alpha💬")
+	if again.StartedAt.Equal(first.StartedAt) || !again.Refusal.Equal(first.Refusal) {
+		t.Fatalf("setup: not the same refusal on a new process: %+v then %+v", first, again)
+	}
+	if !again.Claimed {
+		t.Error("the claim was lost with the process")
+	}
+	if err := r.d.ClaimResume(again.ID, again.StartedAt, again.Refusal); err == nil {
+		t.Error("the same refusal was claimed twice")
+	}
+
+	// A newer refusal in the same conversation is a new one, and a claim taken
+	// back is free again.
+	newer := first.Refusal.Add(2 * time.Hour)
+	appendRecordLine(t, r.root, "/work/alpha", resumedConv, rateLimitEntry(resumedConv, newer, weeklyWords))
+	r.at(newer.Add(time.Minute))
+	r.list(t)
+	c := onlyCutOff(t, r.d, "alpha💬")
+	if c.Claimed || !c.Refusal.Equal(newer) {
+		t.Fatalf("newer refusal = %+v", c)
+	}
+	if err := r.d.ClaimResume(c.ID, c.StartedAt, c.Refusal); err != nil {
+		t.Fatal(err)
+	}
+	r.d.ReleaseResume(c.ID, c.StartedAt, c.Refusal)
+	if onlyCutOff(t, r.d, "alpha💬").Claimed {
+		t.Error("a released claim stayed")
 	}
 }
 

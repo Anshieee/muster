@@ -60,6 +60,7 @@ const (
 	QuotaResumeNothingSent      = "nothing_sent"  // no candidate could be sent to
 	QuotaResumeNothingEligible  = "nothing_eligible"
 	QuotaResumeCredentialFailed = "credential_refused"
+	QuotaResumeSettingOff       = "setting_off" // an automatic run, and the setting is off now
 )
 
 // What became of one session a run sent to.
