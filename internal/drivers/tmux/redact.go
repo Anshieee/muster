@@ -277,8 +277,12 @@ func redactRow(raw string, afterRule bool) string {
 	// arguments and all, in a corpus this repository publishes (found while
 	// redacting the feedback card's states, muster#217). The spinner's
 	// glyph is an animation frame, and the bullet is not one of them.
-	if strings.HasPrefix(content, responseBullet) {
-		return leading + responseBullet + " " + placeholderToken
+	//
+	// The bullet itself is structural and survives: usageLimit keys on its
+	// PRESENCE to tell live agent output from chrome above it (F55). The words
+	// after it are the agent's own and do not. It is kept as drawn, ⏺ or ●.
+	if bullet, _, ok := cutResponseBullet(trimmed); ok {
+		return leading + bullet + " " + placeholderToken
 	}
 
 	// The spinner/status line. Its verb is drawn from the runtime's own
@@ -337,14 +341,6 @@ func redactRow(raw string, afterRule bool) string {
 	}
 	if selected {
 		return leading + redactComposerLine(raw)
-	}
-
-	// The response bullet is structural: usageLimit and lastTurnFailed both
-	// key on its PRESENCE to tell live agent output from chrome above it
-	// (F55). What follows it is the agent's own words, so the bullet
-	// survives and the words do not.
-	if strings.HasPrefix(content, responseBullet) {
-		return leading + responseBullet + " " + placeholderToken
 	}
 
 	// The question dialog's tab bar (#176) is what corroborates a

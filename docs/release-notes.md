@@ -16,6 +16,14 @@ every entry sits under the release that actually carries it.
   refused. **What to do:** nothing. On macOS, adding needs the service and its
   session server in the Background context.
 
+- **A terminal session on Linux is read with the bullet it draws** (muster #827):
+  the runtime there draws `●` where the driver knew only `⏺` (measured on
+  2.1.358). Such a session could read `quota_blocked` from an old notice it had
+  already worked past, or from an answer that only mentioned a usage limit, and
+  `Turns` returned no text above an open question. **What to do:** nothing;
+  upgrade the machines that run sessions on Linux. Their `status` for those
+  screens changes to `idle`.
+
 - **Plan figures are filed under the account a session runs on** (muster #793):
   the status line of a session on an account folder was told to read the
   machine's own account file, so its figures carried the wrong address and were

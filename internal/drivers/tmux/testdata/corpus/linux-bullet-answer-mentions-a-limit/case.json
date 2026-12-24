@@ -1,0 +1,14 @@
+{
+  "name": "linux-bullet-answer-mentions-a-limit",
+  "for": "A finished answer whose own wrapped row talks of a usage limit, and no refusal. The row is under the agent's bullet, so it is the agent's prose and not a notice; without the filled circle as a bullet the session reads quota_blocked (#827).",
+  "source": "#827",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "idle"
+    }
+  ]
+}

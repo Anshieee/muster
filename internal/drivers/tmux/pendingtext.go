@@ -40,11 +40,12 @@ import (
 //
 // # The indent
 //
-// The runtime draws agent prose as `⏺ <first row>` and every continuation row
-// two columns in. A tool result's continuation rows sit deeper (`  ⎿  …` and then
-// five columns), so when the head is NOT visible the only continuation rows
-// trusted are the ones at exactly two columns. With the head visible a deeper
-// row is the agent's own (a code block, a nested list) and is kept.
+// The runtime draws agent prose as `⏺ <first row>` (`● <first row>` on Linux,
+// see cutResponseBullet) and every continuation row two columns in. A tool
+// result's continuation rows sit deeper (`  ⎿  …` and then five columns), so
+// when the head is NOT visible the only continuation rows trusted are the ones
+// at exactly two columns. With the head visible a deeper row is the agent's own
+// (a code block, a nested list) and is kept.
 const (
 	// pendingContinuationIndent is how far in the runtime draws every row of a
 	// text block after the one carrying the bullet.
@@ -88,7 +89,8 @@ func pendingAgentText(s screen) (text string, truncated bool, nonce string, ok b
 			rows = append(rows, "")
 			continue
 		}
-		if strings.HasPrefix(line, responseBullet) {
+		// The head is in the first column, whichever bullet it is.
+		if _, _, ok := cutResponseBullet(line); ok && indentOf(line) == 0 {
 			head = i
 			break
 		}
@@ -100,7 +102,8 @@ func pendingAgentText(s screen) (text string, truncated bool, nonce string, ok b
 
 	var first string
 	if head >= 0 {
-		first = strings.TrimSpace(strings.TrimPrefix(s.lines[head], responseBullet))
+		_, rest, _ := cutResponseBullet(s.lines[head])
+		first = strings.TrimSpace(rest)
 		if first == "" || toolCallHead.MatchString(first) ||
 			strings.Contains(first, "(MCP)") || strings.Contains(first, "ctrl+o") {
 			return "", false, "", false
