@@ -1,0 +1,25 @@
+
+ [redacted]
+[redacted]
+ [redacted]
+
+[redacted]
+
+❯ <input>
+
+⏺ [redacted]
+  You've hit your weekly limit
+
+✻ Crunched for 0s · done 12:16 AM
+
+❯ <input>
+  ⎿  You've hit your weekly limit · resets <redacted>
+
+You've hit your weekly limit
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  You've hit your weekly limit · resets <redacted>
+    [redacted] · esc to cancel
+  ⏸ manual mode on · ? for shortcuts

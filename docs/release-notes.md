@@ -7,6 +7,12 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A refused session no longer reads `idle` when its earlier output is still on
+  screen** (muster #826): on the terminal runtime, a usage-limit refusal with an
+  earlier answer or a tool call a few rows above it now reads `quota_blocked`,
+  carries `state.quota` and is counted as cut off, so the resume after the reset
+  reaches it. **What to do:** nothing.
+
 - **A session can run on a second account** (muster #790): on the terminal
   runtime, a create whose `CLAUDE_CONFIG_DIR` names a directory under
   `<state dir>/accounts/` now gets that folder prepared before it starts (shared
