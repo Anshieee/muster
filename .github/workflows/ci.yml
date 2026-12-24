@@ -476,8 +476,9 @@ jobs:
           MUSTER_E2EFAKE_REQUIRE: "1"
         run: |
           set -o pipefail
-          go test -race ./internal/e2efake -run '^TestQuotaResumeTerminal$' -count=1 -v -timeout 4m | tee "$RUNNER_TEMP/quota.log"
+          go test -race ./internal/e2efake -run '^(TestQuotaResumeTerminal|TestRefusalAfterAnAnswerTerminal)$' -count=1 -v -timeout 4m | tee "$RUNNER_TEMP/quota.log"
           grep -F -- '--- PASS: TestQuotaResumeTerminal (' "$RUNNER_TEMP/quota.log"
+          grep -F -- '--- PASS: TestRefusalAfterAnAnswerTerminal (' "$RUNNER_TEMP/quota.log"
 
   # The macOS half lives in ci-macos.yml (#568): a hosted macOS runner that never
   # comes ends a job `cancelled`, and that alone turned this whole run red and refused

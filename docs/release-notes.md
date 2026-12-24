@@ -21,6 +21,12 @@ every entry sits under the release that actually carries it.
   older build is settled the old way (matched by name and directory). Running an
   older build again after this one reads an unsettled key without its attempts.
 
+- **A refused session no longer reads `idle` when its earlier output is still on
+  screen** (muster #826): on the terminal runtime, a usage-limit refusal with an
+  earlier answer or a tool call a few rows above it now reads `quota_blocked`,
+  carries `state.quota` and is counted as cut off, so the resume after the reset
+  reaches it. **What to do:** nothing.
+
 - **A record entry names who sent it** (muster #738): a user `text` entry of
   `GET …/record` that this service delivered now carries `sender`, and
   `labelLine` when a label line was written into the text. Both fields are

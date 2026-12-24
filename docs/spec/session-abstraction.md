@@ -5613,6 +5613,15 @@ is the bullet. Two bugs fell out of looking: scanning upward met the
 continuation line first, matched it, and returned — finding the block and
 discarding the reset time, the one detail an operator wants.
 
+**A third came later: output from BEFORE the refusal** (muster#826). The scan
+met the earlier answer's bullet after it had found the notice, and threw the
+notice away, so a session that answered once and was then refused read `idle`.
+The bullet ends the scan and keeps what was found below it — but only a refusal
+the runtime drew itself: a row under its result gutter `⎿`, opening "You've hit
+your" or "You've reached your", with no spinner running. Past a bullet the other
+rows can be the agent's wrapped prose or a tool's output, and either can talk
+about a usage limit.
+
 **And the same corroboration must run in reverse.** A notice sits on screen long
 after the limit lifts, because nobody types into a session that refused them, so
 nothing overwrites it. Measured on a working machine: two sessions reporting
