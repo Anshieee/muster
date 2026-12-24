@@ -13,13 +13,12 @@ import (
 	"time"
 )
 
-// serveChild starts a stand-in engine: a group leader working in dir whose
-// command line carries `serve`, with one variable of its own.
+// serveChild starts a stand-in engine working in dir whose command line carries
+// `serve`, leading its own group when leader is set.
 func serveChild(t *testing.T, dir string, leader bool) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command("sh", "-c", "sleep 60; :", "serve")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "E2E_REVIVE_PROBE=abc123")
 	if leader {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
@@ -176,10 +175,25 @@ func TestStopOwnEngineRefusesWhatIsNotOurs(t *testing.T) {
 	}
 }
 
+// TestHelperEngine is not a test: it is what EnvHolds' subject runs.
+func TestHelperEngine(*testing.T) {
+	if os.Getenv("E2E_HELPER_ENGINE") == "1" {
+		time.Sleep(time.Minute)
+	}
+}
+
 func TestEnvHoldsMatchesTheExactValue(t *testing.T) {
 	dir := t.TempDir()
 	h := NewHost("alpha", "")
-	cmd := serveChild(t, dir, true)
+	// This test binary again, not a shell: macOS may withhold the environment
+	// of a system binary, and a runtime engine is not one.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperEngine$")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "E2E_HELPER_ENGINE=1", "E2E_REVIVE_PROBE=abc123")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	awaitProc(t, h, dir, cmd.Process.Pid)
 	for value, want := range map[string]bool{"abc123": true, "abc12": false, "abc1234": false} {
 		got, err := h.EnvHolds(cmd.Process.Pid, "E2E_REVIVE_PROBE", value)
