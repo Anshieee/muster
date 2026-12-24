@@ -267,6 +267,14 @@ func (d *Driver) finishStarted(ctx context.Context, name string, a idemAttempt) 
 			log.Printf("tmux: create %q: could not record which credential it runs on, its quota will be tracked with the ambient one: %s", name, logtext.Text(err.Error(), logErrorMax))
 		}
 	}
+	// muster #792: name the account folder the session runs on, so the account
+	// list can count it. Without it the session is counted by its credential's
+	// name, which finds it unless it was also handed a token.
+	if a.Account != "" {
+		if _, err := d.run(ctx, d.bin, "set-option", "-t", name, accountOption, a.Account); err != nil {
+			log.Printf("tmux: create %q: could not record which account folder it runs on: %s", name, logtext.Text(err.Error(), logErrorMax))
+		}
+	}
 }
 
 // noteStartFacts writes what a create knows about the session it started, before

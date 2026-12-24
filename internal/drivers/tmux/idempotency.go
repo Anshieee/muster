@@ -125,10 +125,12 @@ type idemAttempt struct {
 	PermissionMode   string             `json:"permissionMode,omitempty"`
 	TrustCwd         bool               `json:"trustCwd,omitempty"`
 	Consents         []fleet.PromptKind `json:"consents,omitempty"`
-	// LaunchRemoteControl and Credential are the values of the two session
-	// options a start records (launchRemoteControlOption, credentialOption).
+	// LaunchRemoteControl, Credential and Account are the values of the
+	// session options a start records (launchRemoteControlOption,
+	// credentialOption, accountOption).
 	LaunchRemoteControl string `json:"launchRemoteControl,omitempty"`
 	Credential          string `json:"credential,omitempty"`
+	Account             string `json:"account,omitempty"`
 }
 
 // unknownSince is when the last outcome of a pending record became unknown.

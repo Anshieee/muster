@@ -1006,6 +1006,35 @@ func TestAdoptionRecordsTheCredentialAndTheEnvironment(t *testing.T) {
 	}
 }
 
+// muster #792 with #757: an adopted session on an account folder is named for
+// it too, so the account list counts it.
+func TestAdoptionRecordsTheAccountFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs a privilege on Windows")
+	}
+	r := newRetryEnv(t, func(d *Driver) {
+		cfg := filepath.Dir(d.conversations.root)
+		WithProcessSessionsRoot(filepath.Join(cfg, "sessions"))(d)
+		WithAccountFolders(AccountFolderOptions{})(d)
+	})
+	r.plans = []startPlan{startLostKilled}
+	spec := plainSpec(r, "gamma")
+	spec.Env = map[string]string{configDirVar: filepath.Join(filepath.Dir(r.root), "accounts", "work")}
+	_, err := r.create("k", spec)
+	unknownOutcome(t, err)
+	if r.optionSet("gamma", accountOption) {
+		t.Fatal("setup: the option was set by the call that got no answer")
+	}
+	if _, err := r.create("k", spec); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(r.f.callsSnapshot(), func(c []string) bool {
+		return slices.Equal(c, []string{"set-option", "-t", "gamma", accountOption, "work"})
+	}) {
+		t.Error("the account folder was not recorded on the adopted session")
+	}
+}
+
 // lanes puts a module host holding one lane, under gamma, on the driver. Its
 // context has ended, so launched marks the lane and starts nothing.
 func (r *retryEnv) lanes(rec laneRecord) *moduleHost {
