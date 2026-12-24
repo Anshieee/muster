@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session change made with the single shared token is now in the service
+  log** (muster #784): with no principal table, a create, send, close,
+  interrupt, rename, respond or any other change wrote no `audit:` line, allowed
+  or refused. It now writes the line a principal's call writes, with
+  `actor="shared-token"` (never the token's value), and a call refused because
+  `FLEET_ALLOW_MUTATIONS` or `FLEET_ALLOW_RELAY` is off writes `outcome=DENIED`.
+  **What to do:** nothing; such an install writes more log lines than before.
+
 - **A send is refused when the composer cannot be read just before the paste**
   (muster #806): on the terminal runtime, when the screen cannot be captured,
   shows no composer, or cuts the composer off so that none of its rows can be
