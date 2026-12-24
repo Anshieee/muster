@@ -24,6 +24,15 @@ every entry sits under the release that actually carries it.
   untitled session: the same prompt, options, kind and nonce, a narrow pane that
   wraps the dialog's key hint included. **What to do:** nothing.
 
+- **Plan usage: a refused request's figure is now saved, and a status line relay that finishes late
+  no longer makes an old figure look new** (muster #777): the engine's API time counter does not grow
+  on a refused request, so a window that reached its limit that way could stay at its earlier
+  percentage until it reset. It is now read from the refusal, and `fetchedAt` moves with it. This
+  completes a change already out since v0.35.0 (muster #772): `fetchedAt` no longer moves on an idle
+  session, and a session reports its figures from its first proven answer, which after an upgrade
+  from an older build can be its second. **What to do:** nothing; an old `fetchedAt` on an idle
+  session is expected.
+
 - **A pre-approved opencode 2.x session now reads the project's `AGENTS.md`**
   (muster #778): such a session is started with the project's configuration
   disabled, which also kept its `AGENTS.md` from the model. The service now copies
