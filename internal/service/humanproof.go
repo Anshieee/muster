@@ -133,6 +133,20 @@ type proofDecision struct {
 	// Refused is the code of the first failed check, when a proof was sent and
 	// did not verify. Never returned to the caller.
 	Refused string
+	// LapsedPerson is the person of a proof refused only because it is spent or
+	// expired (muster #738). See repeatPerson.
+	LapsedPerson string
+}
+
+// repeatPerson is whom a repeat of this call is recognised by: the proven
+// person, or the person of a proof that lapsed, which is what a client's retry
+// of the same request carries. It is for matching a repeat only; it makes
+// nothing the person's and names nobody.
+func (p proofDecision) repeatPerson() string {
+	if p.Valid {
+		return p.Claims.Person
+	}
+	return p.LapsedPerson
 }
 
 // humanProofOf judges the proof on an /input call for session id on machine, with
@@ -173,11 +187,16 @@ func (s *Service) judgeHumanProof(r *http.Request, machineID, verb, target, body
 	if v == nil {
 		return proofDecision{Header: header, Refused: codeProofOff}
 	}
-	claims, code := v.Verify(header, humanproof.Input{
+	in := humanproof.Input{
 		Aud: machineID, Target: target, Verb: verb, Body: body, NowMs: time.Now().UnixMilli(),
-	})
+	}
+	claims, code := v.Verify(header, in)
 	if code != "" {
-		return proofDecision{Header: header, Refused: code}
+		d := proofDecision{Header: header, Refused: code}
+		if c, ok := v.Lapsed(header, in); ok {
+			d.LapsedPerson = c.Person
+		}
+		return d
 	}
 	return proofDecision{Header: header, Valid: true, Claims: claims}
 }

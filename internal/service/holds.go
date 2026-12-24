@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -76,6 +77,9 @@ type holdRecord struct {
 	// arrived: the release does not judge a proof again, it replays the line the
 	// arrival chose. Empty when the send gets no person line.
 	Person string `json:"person,omitempty"`
+	// RepeatPerson is the person id a repeat of this send is matched by
+	// (muster #738): see proofDecision.repeatPerson.
+	RepeatPerson string `json:"repeatPerson,omitempty"`
 	// ReplyTo is the request a held reply answers (muster #638), empty for an
 	// ordinary send, and SenderHandle the session that request was sent by: the
 	// release follows it through a rename and ends the hold if it has closed.
@@ -224,6 +228,12 @@ func (hs *holdStore) openFor(session string) bool {
 	return false
 }
 
+// repeatPerson is whom a repeat of this hold is matched by. A hold stored by an
+// earlier build has only its audit record's proven person.
+func (h holdRecord) repeatPerson() string {
+	return cmp.Or(h.RepeatPerson, h.Audit.provenPerson())
+}
+
 // duplicate returns the open hold a repeat of this send is the same as: the
 // same idempotency key from the same principal, or the same text from the same
 // principal to the same session.
@@ -235,15 +245,16 @@ func (hs *holdStore) openFor(session string) bool {
 // display name, so two people who render the same name are still distinct. The
 // idempotency-key branch is the caller's own contract and is left alone.
 //
-// muster #738: the id is compared whether or not a person line prints, so two
-// proven people are two sends on a machine with no people file too.
+// muster #738: the id alone is compared, whether or not a person line prints, so
+// two proven people are two sends on a machine with no people file too, and one
+// person's retry is one send although its spent proof no longer prints a line.
 //
 // muster #638: the text match also requires the same request a reply answers.
 // "done" sent to two requests is two replies, and holding the second as a repeat
 // of the first would lose it while telling its sender it was accepted. It also
 // requires the same session where the hold is bound to one: target is the handle
 // of the session now under this name.
-func (hs *holdStore) duplicate(session, principal, sha, key, person, personID, replyTo, target string) (holdRecord, bool) {
+func (hs *holdStore) duplicate(session, principal, sha, key, personID, replyTo, target string) (holdRecord, bool) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	var best *holdRecord
@@ -254,8 +265,7 @@ func (hs *holdStore) duplicate(session, principal, sha, key, person, personID, r
 		keyMatch := key != "" && r.Key == key
 		textMatch := r.SHA256 == sha && r.ReplyTo == replyTo &&
 			(r.TargetHandle == "" || r.TargetHandle == target) &&
-			(r.Person != "") == (person != "") &&
-			r.Audit.provenPerson() == personID
+			r.repeatPerson() == personID
 		if keyMatch || textMatch {
 			if best == nil || r.Seq < best.Seq {
 				best = r
@@ -691,7 +701,7 @@ func (s *Service) attemptRelease(h holdRecord) bool {
 		// answered `deferred`. A hold saved by a build before that has no id,
 		// and its entry names no sender.
 		DeliveryID: h.Audit.ID,
-		PersonID:   h.Audit.provenPerson(),
+		PersonID:   h.repeatPerson(),
 	})
 	switch {
 	case errors.Is(err, driver.ErrSessionNotReady):

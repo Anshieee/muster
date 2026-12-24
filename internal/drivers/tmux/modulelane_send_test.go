@@ -861,6 +861,31 @@ func TestModuleSend_TheProvenIDIsPartOfTheLedgerKey(t *testing.T) {
 	}
 }
 
+// muster #738: a retry's proof is spent, so it arrives with the person's id and
+// no person line. It is the same message: not written to the lane again.
+func TestModuleSend_ARetryWithNoPersonLineIsNotWrittenAgain(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	ctx, cancel := short(t)
+	defer cancel()
+	first := r.sendCtx(ctx, id, "deploy it", driver.SendOptions{HumanRelay: true, Person: "Ada", PersonID: "boss"})
+	if first.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("first = %+v", first)
+	}
+	written := func() int {
+		r.d.mu.Lock()
+		defer r.d.mu.Unlock()
+		return len(r.d.unconfirmed[id])
+	}
+	wrote := r.d.counters.Snapshot()[counterModuleLedgerEntryWritten]
+	again := r.send(id, "deploy it", driver.SendOptions{HumanRelay: true, PersonID: "boss"})
+	if written() != 1 || r.d.counters.Snapshot()[counterModuleLedgerEntryWritten] != wrote {
+		t.Errorf("the retry wrote again: %+v", again)
+	}
+}
+
 // muster #738: a lane write is linked like a pasted one, and a write the runtime
 // rejected keeps no link.
 func TestDeliveryLink_ModuleLane(t *testing.T) {

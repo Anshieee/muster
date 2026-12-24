@@ -136,7 +136,9 @@ func deliveryKey(text string, from *fleet.MessageFrom, person, request, personID
 	} else {
 		h.Write([]byte{0})
 	}
-	if person != "" {
+	// muster #738: with a proven id the line's name says nothing the id does
+	// not, and a retry whose proof is spent prints no line.
+	if person != "" && personID == "" {
 		h.Write([]byte(driver.SenderName(person)))
 	}
 	if request != "" {
