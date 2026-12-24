@@ -1149,6 +1149,9 @@ runtime lists such a server's tools like any other, under the posture and the pr
 policy the session already has. A server the machine meant for your session that cannot
 be given to it, or that the runtime does not connect, refuses the create
 (`unsupported`, with the server's name and the reason, and for the operator to repair).
+A server that was still starting when the wait for it ran out is different: the create
+is `unreachable` with `retryable: true`, so send it again. A create can wait up to about
+25 seconds for a tool server, so give it a longer time-out than that.
 
 **The `model` pin on `opencode` resolves the same way** (muster #373). The model
 is carried in the create body and applies to every turn, but the create response

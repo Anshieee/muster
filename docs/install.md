@@ -1332,6 +1332,20 @@ authority than starting a session).
   that cannot be relaunched after a restart for any of these reasons is listed
   `unknown` with the reason. A session is never started without a tool server it was
   meant to have.
+- **A create or a relaunch can wait up to about 25 seconds for a tool server.** 2.6.6
+  answers before a server has started, so the service asks again until it is connected.
+  The wait takes what the request's deadline (30 seconds by default) leaves, less 6
+  seconds for the steps that follow, and is 10 seconds at least; the deadline still ends
+  it first where that comes sooner. A client's own time-out on a create has to be longer
+  than this. 1.19.6 holds its answer while it connects, and a server it then still reports
+  `pending` is asked about for about 3 seconds more.
+- **A wait that runs out is retryable; a server the runtime has given up on is not**
+  (muster #764). Where the server is still `pending`, or still not listed, when the wait
+  ends, the answer is `unreachable` with `retryable: true`: a server that was only slow
+  may make it on the next try, and one that runs out every time needs an operator.
+  `failed`, `disabled` and `needs_auth` are `unsupported`, like a definition that cannot
+  be used at all. Neither kind makes the service try again on its own: a restart gives
+  each session one relaunch attempt, as before, and the next start tries again.
 - **A project's server of the same name wins, field by field**, as a project's agent
   does: the operator's definition is the session's global one. A project can already
   define any server and name any variable in the session's environment, so this adds no
