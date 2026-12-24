@@ -7,6 +7,15 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`choice` no longer types into a question card's text field** (muster #829):
+  with the highlight on the free-text row, the option's digit was typed into it
+  and the receipt read `submitted` while the question stayed up. The driver now
+  moves the highlight off the field first. Also: accepting a filled row no longer
+  adds a space to its text; accepting, or naming, the empty row from there is
+  `refused`; and `choice` naming the empty free-text row of a multi-select
+  question is `refused` instead of only ticking it. **What to do:** nothing;
+  upgrade the machines.
+
 - **A session with reduced motion is read as working** (muster #832): with that
   setting on, the runtime draws its running status line as `● Nucleating…`, which
   the driver did not read, so a turn in progress showed `unknown` and then

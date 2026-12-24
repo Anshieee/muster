@@ -41,11 +41,14 @@ type fakeFreeText struct {
 	declined  bool
 	submitted bool
 
-	swallow      map[string]int
-	noPaste      bool
-	mangle       func(string) string // applied to a paste before it lands
-	wrapAt       int                 // runes the row shows before it wraps; 0 = 60
-	lostConfirms int                 // Enter presses the runtime drops
+	swallow map[string]int
+	noPaste bool
+	mangle  func(string) string // applied to a paste before it lands
+	wrapAt  int                 // runes the row shows before it wraps; 0 = 60
+	// joinOffFocus: a field of several lines is drawn as one once the
+	// highlight leaves it, as measured for muster#829.
+	joinOffFocus bool
+	lostConfirms int // Enter presses the runtime drops
 }
 
 func newFakeFreeText(qs ...ftQuestion) *fakeFreeText {
@@ -107,14 +110,24 @@ func (g *fakeFreeText) press(key string) {
 		switch {
 		case g.sel == free:
 			g.typed[g.cur] += key // the field has focus: a digit is text
+		case g.sel == chat:
+			// muster#829: a digit does nothing below the field
+		case d == free && g.typed[g.cur] != "":
+			g.commit("text:" + g.typed[g.cur]) // muster#829: a filled row's digit hands it in
 		case d == free:
 			g.sel = free // moves there; commits nothing
+		case d == chat:
+			g.declined = true // "Chat about this"
 		case d <= n:
 			g.commit(fmt.Sprintf("opt:%d", d))
 		}
 		return
 	}
 	switch key {
+	case "Space":
+		if g.sel == free {
+			g.typed[g.cur] += " " // muster#829: the field takes it
+		}
 	case "Up":
 		if g.sel > 1 {
 			g.sel--
@@ -176,6 +189,9 @@ func (g *fakeFreeText) screen() string {
 		fmt.Fprintf(&b, "%s%d. %s\n", mark(i+1), i+1, o)
 	}
 	if t := g.typed[g.cur]; t != "" {
+		if g.joinOffFocus && g.sel != n+1 {
+			t = strings.ReplaceAll(t, "\n", "")
+		}
 		first, rest, _ := strings.Cut(t, "\n")
 		wrap := g.wrapAt
 		if wrap == 0 {

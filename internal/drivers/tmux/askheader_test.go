@@ -89,12 +89,18 @@ func (g *fakeAsk) press(key string) {
 	switch {
 	case digit && g.sel == n+1:
 		q.typed += key
+	case digit && g.sel == n+2:
+		// muster#829: a digit does nothing on the Submit row
+	case key == "Space" && g.sel == n+1:
+		q.typed += " "
 	case digit && q.multi:
 		if i := int(key[0] - '0'); i <= n+1 {
 			q.ticks[i-1] = !q.ticks[i-1]
 		}
 	case digit:
-		if i := int(key[0] - '0'); i == n+1 {
+		if i := int(key[0] - '0'); i == n+1 && q.typed != "" {
+			g.advance() // muster#829: a filled row's digit hands its text in
+		} else if i == n+1 {
 			g.sel = i
 		} else if i <= n {
 			q.choice = i
