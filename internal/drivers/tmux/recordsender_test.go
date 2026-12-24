@@ -12,6 +12,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/service"
+	"github.com/futurelastic/muster/internal/service/sendertest"
 )
 
 // muster #738, through the HTTP routes: the terminal runtime's entry says who
@@ -84,4 +85,10 @@ func TestRecordSender_KindPerCallerThroughTheService(t *testing.T) {
 	if _, got := page("?before=" + url.QueryEscape(newest.Prev)); !slices.Equal(got, want[:1]) {
 		t.Errorf("before: senders %q, want %q", got, want[:1])
 	}
+}
+
+// Each kind of caller, on this runtime.
+func TestRecordSender_KindPerCaller(t *testing.T) {
+	r := newLinkRig(t)
+	sendertest.KindPerCaller(t, sendertest.Rig{Runtime: r.d.runtime, Driver: r.d, Session: r.ref.ID})
 }

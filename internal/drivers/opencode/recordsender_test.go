@@ -3,9 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strconv"
@@ -16,7 +14,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
-	"github.com/futurelastic/muster/internal/service"
+	"github.com/futurelastic/muster/internal/service/sendertest"
 )
 
 // muster #738: which message a delivery became is kept by the id the driver
@@ -269,63 +267,14 @@ func TestMessageID_ShapeAndOrder(t *testing.T) {
 	}
 }
 
-// Through the HTTP routes: the entry says who the service saw send it.
-func TestRecordSender_KindPerCallerThroughTheService(t *testing.T) {
+// Each kind of caller, on this runtime, through the HTTP routes.
+func TestRecordSender_KindPerCaller(t *testing.T) {
 	f := newFakeServer(t)
 	d := newTestDriver(t, f)
 	ref := createOne(t, d, "/work/x", "k1")
-	svc := service.New("test-machine")
-	if err := svc.RegisterLocalDriver("opencode", d); err != nil {
-		t.Fatal(err)
-	}
-	all := []service.Grant{service.GrantRead, service.GrantSend, service.GrantRecord}
-	srv := httptest.NewServer(service.NewMux(svc, service.Config{AllowLocalMutations: true, Principals: []service.Principal{
-		{Name: "bot", Kind: "service", Token: "bot-token", Grants: all},
-		{Name: "plain", Token: "plain-token", Grants: all},
-	}}))
-	t.Cleanup(srv.Close)
-	base := srv.URL + "/v1/machines/test-machine/sessions/" + ref.ID
-
-	call := func(method, url, token, body string) []byte {
-		t.Helper()
-		req, err := http.NewRequest(method, url, strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		raw, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("%s %s: %d %s", method, url, resp.StatusCode, raw)
-		}
-		return raw
-	}
-	for _, token := range []string{"bot-token", "plain-token"} {
-		call(http.MethodPost, base+"/input", token, `{"text":"ok","submit":true,"from":{"agent":"`+token+`"}}`)
+	sendertest.KindPerCaller(t, sendertest.Rig{Runtime: "opencode", Driver: d, Session: ref.ID, Delivered: func() {
 		prompts := f.promptsSnapshot()
 		last := prompts[len(prompts)-1]
 		f.addMessage(ref.ID, tUser(last.messageID, time.Now().UnixMilli(), last.text))
-	}
-	var page fleet.RecordPage
-	if err := json.Unmarshal(call(http.MethodGet, base+"/record", "bot-token", ""), &page); err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	for _, m := range page.Messages {
-		if m.Sender == nil {
-			t.Fatalf("an entry names no sender: %+v", m)
-		}
-		if m.LabelLine == "" || !strings.HasPrefix(m.Text, m.LabelLine+"\n") {
-			t.Errorf("labelLine %q is not the entry's first line: %q", m.LabelLine, m.Text)
-		}
-		got = append(got, string(m.Sender.Kind)+" "+m.Sender.Name)
-	}
-	if want := []string{"service bot", "unknown "}; !slices.Equal(got, want) {
-		t.Errorf("senders %q, want %q", got, want)
-	}
+	}})
 }
