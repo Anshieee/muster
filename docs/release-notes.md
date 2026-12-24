@@ -19,6 +19,12 @@ every entry sits under the release that actually carries it.
   changed `prompt`, for example) must send the same body again, or mint a fresh
   key.
 
+- **A command trusts a key list for signed human proofs** (muster #742):
+  `muster human-proof trust|untrust|list` edits `humanProof.trust` in the config
+  file, with a check that the file holds a key and a dated backup. **What to do:**
+  an installer can call `trust` in place of editing the config, then restart the
+  service.
+
 - **A session with reduced motion is read as working** (muster #832): with that
   setting on, the runtime draws its running status line as `● Nucleating…`, which
   the driver did not read, so a turn in progress showed `unknown` and then

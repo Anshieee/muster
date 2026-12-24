@@ -978,6 +978,11 @@ reload that changes it says a restart is needed). `muster doctor` has one row pe
 file (`humanProof.<n>`): `fail` when it cannot be read, `warn` when it holds no
 usable key.
 
+`muster human-proof trust <absolute path>` adds a file to the list, `untrust
+<path>` removes one, and `list` prints each file with the number of keys it
+holds (muster #742; see `docs/install.md`, *Trusting the key list of a sign-in
+service*). It is a local command; no HTTP route changes what is trusted.
+
 **A valid proof** makes the call the user's own turn: an `input` is delivered
 with no `[from: …]` line and slash commands allowed, and its audit row reads
 `humanRelay: true`, `person` (the proof's person), `issuer` (the key's fingerprint)
