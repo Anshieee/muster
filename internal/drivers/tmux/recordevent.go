@@ -49,6 +49,9 @@ type recordMark struct {
 	conv string // the conversation: a new one is a change a client holding an old cursor must hear
 	main int64  // size of the conversation file
 	subs string // "id:size" of the sub-task files, in id order
+	// held counts the ends of holds on this conversation (muster #738): the
+	// file is the same and a read of it now goes further.
+	held uint64
 }
 
 // recordPathOf is the path of a session's conversation file, and whether this
@@ -103,7 +106,7 @@ func (d *Driver) recordMarkOf(sess fleet.Session) (mark recordMark, path string,
 		}
 		sb.WriteString(s.id + ":" + strconv.FormatInt(s.size, 10))
 	}
-	return recordMark{conv: sess.Conversation.ID, main: fi.Size(), subs: sb.String()}, path, true
+	return recordMark{conv: sess.Conversation.ID, main: fi.Size(), subs: sb.String(), held: d.holdsEnded(sess.Conversation.ID)}, path, true
 }
 
 // seedRecordMarks takes the baseline for the sessions Subscribe seeded, before it
@@ -134,7 +137,8 @@ func (s *eventStream) noteRecord(ctx context.Context, sess fleet.Session, firstS
 	if firstSight || !seen || prev == mark {
 		return
 	}
-	page, err := readRecordAtIdx(path, "", 1, s.d.now(), sess.ID, s.d.recIndex)
+	// The cursor stops where Record's would (muster #738).
+	page, err := readRecordAtIdx(path, "", 1, s.d.now(), sess.ID, s.d.recIndex, &recLinks{hold: s.d.holdAt(path)})
 	if err != nil {
 		// The file went away or could not be read this instant. Keep the old mark
 		// so the next pass tries again: the growth is not forgotten, only late.

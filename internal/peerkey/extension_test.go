@@ -181,3 +181,23 @@ func TestSigned_AnOlderKeyedPeerAcceptsTheOpenerHeaders(t *testing.T) {
 		t.Errorf("a value moved between headers: failed %v", failed)
 	}
 }
+
+// muster #738: the same header on a send, naming a session, leaves the signed
+// text as an older peer reads it.
+func TestSigned_AnOlderKeyedPeerAcceptsASenderOnAnInput(t *testing.T) {
+	pub, path := newKey(t)
+	s, err := NewSigner(path, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := signed(t, s, http.MethodPost, "/v1/machines/beta/sessions/s1/input", extBody, "beta", map[string]string{
+		SenderHeader: EncodeExtension([]byte(`{"kind":"session","name":"planner","session":"s-1","machine":"alpha"}`)),
+	})
+	h := parsed(t, r)
+	if !ed25519.Verify(pub, oldSignedText(r, h), h.Sig) {
+		t.Error("an older peer's text does not verify")
+	}
+	if values, failed := CheckExtensions(h, r, "beta", pub); len(failed) != 0 || values[SenderHeader] == "" {
+		t.Errorf("values %v failed %v, want the header signed", values, failed)
+	}
+}

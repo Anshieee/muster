@@ -5,13 +5,21 @@
         "at": "present",
         "kind": "text",
         "role": "user",
-        "text": "start"
+        "text": "start",
+        "sender": {
+          "kind": "unknown",
+          "machine": "owner"
+        }
       },
       {
         "at": "present",
         "kind": "text",
         "role": "user",
-        "text": "again"
+        "text": "again",
+        "sender": {
+          "kind": "unknown",
+          "machine": "owner"
+        }
       },
       {
         "at": "present",

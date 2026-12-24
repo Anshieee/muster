@@ -15,6 +15,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/peerkey"
 )
 
 const peerToken = "the-token-the-peer-accepts"
@@ -1349,5 +1350,30 @@ func TestModelsOfAPeerThatPredatesTheFieldReadNone(t *testing.T) {
 	}
 	if got := d.Models(); got.Source != fleet.ModelsNone || got.IDs == nil || len(got.IDs) != 0 {
 		t.Errorf("a row with no models: %+v, want none with an empty (not null) list", got)
+	}
+}
+
+// muster #738: a send is never refused over its sender header. A name the owner
+// would not read is left out, never cut, and the session id arrives whole.
+func TestSender_ALongNameNeverRefusesASend(t *testing.T) {
+	long := strings.Repeat(`"`, 512)
+	header := senderExtension(driver.SenderFacts{Kind: fleet.OpenerSession, Session: long, Name: long, Machine: "entry"})
+	if header == "" {
+		t.Fatal("no header: a session with a long name would read unknown")
+	}
+	raw, err := peerkey.ParseExtension(header)
+	if err != nil {
+		t.Fatalf("the header does not decode: %v", err)
+	}
+	var said driver.SenderFacts
+	if err := json.Unmarshal(raw, &said); err != nil {
+		t.Fatal(err)
+	}
+	if said.Session != long || said.Name != "" {
+		t.Errorf("session %d bytes, name %q: want the id whole and no name", len(said.Session), said.Name)
+	}
+	huge := senderExtension(driver.SenderFacts{Kind: fleet.OpenerSession, Session: strings.Repeat(`"`, 4096), Machine: "entry"})
+	if huge != "" {
+		t.Error("a value no signer could sign was sent anyway")
 	}
 }

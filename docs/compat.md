@@ -368,7 +368,7 @@ build.
 | `G6` | must | The prompt-mode characters behave as the input guard and the classifier assume: a leading ! in an empty composer enters shell mode, which the driver reads as a composer holding input that opens with "!" (unsent input), while the same text after a space, and a slash after a space, stay plain prompt text. | `internal/drivers/tmux/inputguard.go#refuseAsRuntimeSyntax`, `internal/drivers/tmux/classify.go#isShellModeRow` |
 | `G1` | must | A send lands in an idle session and is confirmed as its own user turn by the runtime's transcript, exactly once, for short, long, multi-line and control-byte text, and the session comes back to an empty composer. | `internal/drivers/tmux/terminalpath2_transcript.go#transcriptTailScan` |
 | `G2` | must | Bracketed paste is on at the composer, and a long single line, a long multi-line paste and text with control bytes each arrive whole and exactly once, with the control bytes removed as the sanitiser assumes. The flag is read through the multiplexer, so on tmux 3.7 or newer it must read `1`. On an older tmux it reads empty and cannot be asked (#333); the check then asks for the evidence only a bracketed paste leaves — a 40-line paste and a 900-byte single line each collapse into the runtime's one paste marker — on top of the same exactly-once sends (#334). That is how a send on an older tmux is proven: run `muster compat` with `FLEET_TMUX_BIN` pointing at it. An unbracketed arrival was measured to look different (a long paste lands as raw rows with no marker, and nothing submits it by itself), which is what lets this check tell the two apart; a short paste lands the same either way, and a send's own pre-Enter read-back is not claimed to catch the long one. | `internal/drivers/tmux/terminalpath2.go#sanitizeForBracketedPaste` |
-| `E-USER` | must | The user turn the runtime records for a send carries the fields delivery confirmation reads: message content, a human origin, a typed or queued prompt source, and no meta, sidechain or summary marking. | `internal/drivers/tmux/terminalpath2_transcript.go#extractTranscriptCandidate` |
+| `E-USER` | must | The user turn the runtime records for a send carries the fields delivery confirmation reads: message content, a human origin, a typed or queued prompt source, and no meta, sidechain or summary marking; and the `uuid` and `timestamp` that tie a delivery to its entry. | `internal/drivers/tmux/terminalpath2_transcript.go#extractTranscriptCandidate`, `internal/drivers/tmux/deliverylink.go#linkCandidates` |
 | `E-PASTE` | must | A long or collapsed paste is recorded as the real text, wrapped or not, and unwraps to exactly the text that was sent; a marker alone is not enough. | `internal/drivers/tmux/terminalpath2_transcript.go#normalizeTranscriptText` |
 | `E-NAME` | must | The transcript is a file named for the session id whose custom-title is the session's name, within the lines the driver reads. | `internal/drivers/tmux/conversation.go#readRecordEntry` |
 | `E-SLUG` | must | A working directory containing a dot, an underscore, a space and a non-ASCII letter is recorded in the directory the driver derives by replacing every non-alphanumeric character. | `internal/drivers/tmux/conversation.go#recordDirFor` |
@@ -556,7 +556,10 @@ not needed. If one is ever needed it gets a new issue. Not built for the termina
 
 - launch and resume: `--resume` continuing the same conversation (**B1**);
 - busy-session delivery and its queue entries (**G4**, **E-QUEUE**), interrupt (**G7**), and
-  pasted text not answering an open dialog (**G5**);
+  pasted text not answering an open dialog (**G5**) — so the queue line's time and the
+  `sentAtMs` that repeats it, which name the sender of a queued message (muster #738), are
+  not measured here: if a release drops them those entries lose their `sender`, never gain
+  a wrong one;
 - the spinner and the permission, question and multi-select dialogs (**F-SPIN**, **F-PERM**,
   **F-ASKQ**, **F-MULTI**), and the respond and multi-select key paths (**G3**);
 - local-command entries in general (**E-CMD**) — `/rename` itself is now measured (**H-RENAME**);

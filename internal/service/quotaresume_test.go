@@ -765,6 +765,15 @@ func TestOneResumedEventPerResume(t *testing.T) {
 			if rec.Principal != "muster" || rec.Bytes != len(fleet.DefaultQuotaResumeText) {
 				t.Errorf("audit record = %+v", rec)
 			}
+			// muster #738: the driver was handed this record's id, so the
+			// session's entry names the service as who sent the text.
+			want := fleet.RecordSender{Kind: fleet.SenderService, Name: "muster", Machine: "owner"}
+			if rec.Sender == nil || *rec.Sender != want {
+				t.Errorf("sender = %+v, want %+v", rec.Sender, want)
+			}
+			if !slices.ContainsFunc(d.opts, func(o driver.SendOptions) bool { return o.DeliveryID == rec.ID }) {
+				t.Errorf("record %s: no send carried its id", rec.ID)
+			}
 		}
 	}
 	if audit != 3 {

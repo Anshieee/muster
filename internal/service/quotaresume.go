@@ -897,6 +897,8 @@ func (s *Service) resumeOne(ctx context.Context, rt resumeRuntime, e *resumeEntr
 		return false
 	}
 
+	auditID := s.auditResume(run, c.ID, text)
+
 	cctx, cancel := s.driverCtx(ctx, rt.d)
 	defer cancel()
 	req := fleet.Request{Caller: fleet.Caller{Principal: run.Principal}, RuntimeHint: rt.id}
@@ -905,6 +907,7 @@ func (s *Service) resumeOne(ctx context.Context, rt resumeRuntime, e *resumeEntr
 		Route:        fleet.RouteAuto,
 		From:         &fleet.MessageFrom{Agent: "muster", Machine: s.self},
 		LiveLaneOnly: true,
+		DeliveryID:   auditID,
 	})
 	outcome := receipt.Outcome
 	var notWritten, gone string
@@ -923,6 +926,7 @@ func (s *Service) resumeOne(ctx context.Context, rt resumeRuntime, e *resumeEntr
 		gone = fleet.QuotaSkipEnded
 	}
 	if notWritten != "" {
+		s.inputAudit.finish(auditID, cmp.Or(string(receipt.Outcome), inputOutcomeError))
 		rt.q.ReleaseResume(c.ID, c.StartedAt, c.Refusal)
 		s.unsend(run, send, notWritten)
 		return false
@@ -930,7 +934,7 @@ func (s *Service) resumeOne(ctx context.Context, rt resumeRuntime, e *resumeEntr
 
 	// Only a send that wrote, or may have, takes a slot in the pace.
 	_ = qr.update(func() { qr.paced[rt.id] = append(qr.paced[rt.id], at) })
-	s.auditResume(run, c.ID, text, outcome)
+	s.inputAudit.finish(auditID, string(outcome))
 	s.publishResumed(e, run, c, role, outcome)
 	if gone != "" {
 		// Maybe written, so the claim stays; no verdict can come from a session
@@ -959,16 +963,20 @@ func (s *Service) unsend(run *resumeRun, send *resumeSend, reason string) {
 	})
 }
 
-func (s *Service) auditResume(run *resumeRun, id, text string, outcome fleet.Outcome) {
+// auditResume records a text the service is about to write itself. It is written
+// before the send, so the driver can link the record's entry to it; the caller
+// gives it its outcome.
+func (s *Service) auditResume(run *resumeRun, id, text string) string {
 	principal := run.Principal
 	if principal == "" {
 		principal = "muster"
 	}
-	rec := s.inputAudit.begin(InputRecord{
+	return s.inputAudit.begin(InputRecord{
 		At: s.quotaResume.now(), Principal: principal, Machine: s.self, Session: id,
 		SHA256: textSHA256(text), Bytes: len(text), Direction: "resumed",
+		// muster #738: these are the service's own words, whoever started the run.
+		Sender: &fleet.RecordSender{Kind: fleet.SenderService, Name: "muster", Machine: s.self},
 	})
-	s.inputAudit.finish(rec, string(outcome))
 }
 
 func (s *Service) publishResumed(e *resumeEntry, run *resumeRun, c driver.CutOff, role string, outcome fleet.Outcome) {
