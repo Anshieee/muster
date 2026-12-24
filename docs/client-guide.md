@@ -214,7 +214,9 @@ GET /v1/sessions?scope=fleet
 
 Optional filters: `machine`, `status`, `agent`, `cwdPrefix`. `machine` reads
 only the machine you name (a peer you did not name is not asked). Add
-`detail=summary` for the lean list — no `evidence` prose, no `attach` argv.
+`detail=summary` for the lean list — no `evidence` prose, no `attach` argv —
+or `detail=list` to also leave out `state.usage.lastTurn`; a service that
+predates `list` answers `400`, so fall back to `summary`.
 
 ```json
 {

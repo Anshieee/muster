@@ -704,10 +704,18 @@ this machine asks no peer at all. A machine this read cannot reach is `404`
 
 `detail=summary` is the lean list: no `evidence` sentences and no `attach`
 argv, every other field as in the full row (`detail=full`, the default). Measured
-on a live list, that is about 40% off the body; `state.usage`,
-`state.sandbox` and the conversation, identity and delivery records are the
-weight that remains, and `GET …/sessions/{id}` keeps the whole record. The two
-shapes have their own `ETag`.
+on a live list, that is about 40% off the body.
+
+`detail=list` leaves out everything `summary` does and `state.usage.lastTurn`
+(the last completed turn's spend). The usage totals, `credential`, `source`,
+`asOf` and `context` stay, and so does `state.lastTurn` (how the last turn
+ended). A service that predates the value answers it `400`; fall back to
+`summary`.
+
+In both lean shapes the usage totals, `state.sandbox` and the conversation,
+identity and delivery records are the weight that remains, and
+`GET …/sessions/{id}` keeps the whole record. The three shapes (`full`,
+`summary`, `list`) have their own `ETag`.
 
 `label=key:value` keeps sessions carrying that exact pair; repeat it and every
 pair must match. It is the answer to "is any machine already working on X" —

@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`GET /v1/sessions?detail=list`, a leaner session list** (muster #608): what
+  `detail=summary` leaves out (`evidence` sentences, the `attach` argv) and also
+  `state.usage.lastTurn`; the usage totals and `context` stay. `full` (the
+  default) and `summary` answer as before, and the session read keeps every
+  field. **What to do:** nothing, unless you want the smaller list. A service
+  that predates the value answers `400`, so fall back to `summary` against it.
+
 - **opencode 2.6.6 is now a supported runtime** (muster #704). The driver admits
   exactly one build of the 2.x line, **2.6.6**, on the strength of the full gated
   integration suite run on both lines; every other 2.x build is refused by name,
