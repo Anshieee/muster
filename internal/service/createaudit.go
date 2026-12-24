@@ -167,6 +167,23 @@ func (a *inputAuditStore) settleCreate(c createClaim, session, outcome string, r
 	a.appendLocked(*r, false, a.now())
 }
 
+// dropClaim removes the record of a call that asked the runtime for nothing and
+// so says nothing about the key: a repeat that could not settle an earlier call
+// (muster #757). The key's first decision stays on offer, because the key may
+// still have no session.
+//
+// A claim holding the key's first record also holds that decision: a first call
+// that was overtaken and only waited. Its record stays, settled as an error.
+func (a *inputAuditStore) dropClaim(c createClaim) {
+	if c.id == c.keyID {
+		a.settleCreate(c, "", inputOutcomeError, false)
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.forgetLocked(c.id)
+}
+
 // nextIDLocked mints a fresh record id, the same shape begin() uses for an
 // input's records, so a later create for a key never collides with the key's own
 // record.

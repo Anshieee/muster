@@ -171,7 +171,7 @@ func TestRowsOnlyCallersRunNoCapture(t *testing.T) {
 		"identity coverage": {call: func(ctx context.Context, d *Driver) { _, _, _ = d.ProcessIdentityCoverage(ctx) }},
 		"create replay":     {call: func(ctx context.Context, d *Driver) { _, _ = d.sessionLive(ctx, ref.ID) }},
 		"interrupted create": {call: func(ctx context.Context, d *Driver) {
-			_, _ = d.resolvePending(ctx, "key", idemRecord{Name: "nobody"})
+			_, _ = d.lookForStarted(ctx, idemRecord{Name: "nobody"})
 		}},
 		"lane pass":         {call: func(ctx context.Context, d *Driver) { _, _ = (&moduleHost{d: d}).paneRows(ctx) }},
 		"lane transcript":   {call: func(ctx context.Context, d *Driver) { _, _ = d.laneTranscript(ctx, ref) }},

@@ -4001,6 +4001,15 @@ This is not a nicety. The failure it prevents is specific and expensive:
 
 Retention must outlive the caller's retry window. Keys are scoped per machine.
 
+**A create that does not know its outcome keeps the key** (muster #757). Releasing
+it lets the retry this section exists for start the second session. A driver that
+asked its runtime for a session and got no answer records that, answers
+`unreachable` with `reason: "create-outcome-unknown"`, and settles the key on a
+later call: it adopts the session if it can show that this create started it,
+and starts again only after a successful look that did not find it. It never
+delivers the prompt of an adopted create. Wire behaviour:
+[`api-http.md`](api-http.md) §3.3.
+
 **Retention that does not outlive the *service* does not satisfy this rule**,
 because a service restart falls inside the caller's retry window — and is one
 very good reason a reply went missing in the first place. Either persist keys,

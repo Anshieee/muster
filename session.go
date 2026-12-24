@@ -696,6 +696,12 @@ type Session struct {
 	// it false.
 	Replayed bool `json:"-"`
 
+	// Adopted is set on a Replayed answer that adopted a session an earlier call
+	// with the same key started without learning that it had (muster #757). Like
+	// Replayed it is not a JSON field: it tells the service that owns the session
+	// what it needs to keep for it.
+	Adopted *Adoption `json:"-"`
+
 	// Delivery is which delivery lane this session's input takes, when an
 	// optional external delivery module is configured on the machine that owns
 	// the session (#185; see DeliveryLane). Nil means nothing is configured or
@@ -742,4 +748,14 @@ type Session struct {
 	Labels map[string]string `json:"labels"`
 
 	State SessionState `json:"state"`
+}
+
+// Adoption is what a driver knows about the first create of an adopted session
+// (muster #757).
+type Adoption struct {
+	// FirstAsked is when the first create asked for the session. A record the
+	// service holds under this id from before then is an earlier session's.
+	FirstAsked Timestamp
+	// Labels are the first create's.
+	Labels map[string]string
 }

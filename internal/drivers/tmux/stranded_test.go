@@ -94,7 +94,7 @@ func TestStrandedRecordExpiresOnReload(t *testing.T) {
 // §5.4 applied to this record: an id match alone is not identity. A durable
 // record can outlive the session it describes, and a resume must not adopt
 // whatever unrelated session later recycled the same id — corroborated here
-// by cwd, the same attribute resolvePending already uses for the analogous
+// by cwd, the same attribute lookByName already uses for the analogous
 // idempotency case.
 func TestStrandedMatchRequiresTheSameCwd(t *testing.T) {
 	f := twoSessions()
