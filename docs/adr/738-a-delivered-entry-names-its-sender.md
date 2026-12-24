@@ -25,6 +25,10 @@ grant) and on the input audit.
    client can leave it out of what it shows. The stored record is not rewritten.
 7. **The proven person's id is part of every "same message" key**, so two people's
    identical text is never folded into one delivery with one sender.
+8. **The service names itself for its own words.** The quota resume (#623) types
+   a configured text into a session. Its entry reads `service`, `muster`, and not
+   the principal that started the run, who wrote none of it. No `sender` would
+   have read as "not delivered by this service", which is untrue.
 
 ## Rejected
 

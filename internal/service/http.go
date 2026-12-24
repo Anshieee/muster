@@ -175,6 +175,9 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("POST /v1/runtimes/{runtime}/relaunch", withAuth(svc, cfg, mutating(svc, cfg, handleRelaunchStart(svc))))
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/relaunch/{id}", withAuth(svc, cfg, reading(handleRelaunchGet(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/relaunch/{id}", withAuth(svc, cfg, mutating(svc, cfg, handleRelaunchCancel(svc))))
+	// Resuming the sessions a usage limit cut off (muster #623). This machine's
+	// only; never relayed.
+	mux.HandleFunc("POST /v1/runtimes/{runtime}/quota/resume", withAuth(svc, cfg, mutating(svc, cfg, handleQuotaResume(svc))))
 	mux.HandleFunc("GET /v1/events", withAuth(svc, cfg, reading(handleEvents(svc))))
 	// The owner-signed machine list, handed from one machine to another (#352).
 	// Serving it is a read; accepting one is its own grant, checked before the
@@ -813,6 +816,9 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			// 400 — or, worse, into an older build that drops the field.
 			"launchSettingsOutsideBypass": fleet.LaunchSettingsOutsideBypass(),
 			"drivers":                     svc.driverSummaries(r.Context()),
+			// Whether this service resumes cut-off sessions itself, and its latest
+			// runs (muster #623): another scheduler reads it to stand aside.
+			"quotaResume": svc.quotaResumeHealth(),
 			// counters is the read path #9 asked for onto the registry #44
 			// built (internal/drivers/tmux/counters.go): an integer per
 			// named fact, keyed by runtime. It is deliberately read here

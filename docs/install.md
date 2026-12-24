@@ -817,7 +817,7 @@ to it.
   `efforts` (the effort levels a client may switch a running session to, `POST …/effort`),
   `maxInputBytes`, `gateRemoteControlInput`, `statusLinePlanLimits`, `closedRetentionDays`,
   `inputAuditRetentionDays`, `deferredExpiryHours`, `profilingEndpoint`, `refuseRecordReads`, `sessionCredentials`, `humanProof`,
-  `humanRelay` and `machineList` are read at start, so an edit that
+  `humanRelay`, `quota` and `machineList` are read at start, so an edit that
   changes one of them is **refused whole**, naming it, and none of that edit —
   principals and peers included — is applied until the service restarts. This is
   the same whole-file refusal an invalid file gets, for a different reason: the
@@ -1631,6 +1631,42 @@ id:
   as a `config.load` failure in `muster doctor`.
 - It is read at start. A reload that changes it is refused whole, like the other
   start-only settings above.
+
+### Resuming sessions after a usage limit: `quota`
+
+When the runtime's usage limit cuts sessions off, they stay cut off after it
+resets until something sends to them. This machine can do that itself:
+
+```json
+"quota": {
+  "resumeAfterReset": "on",
+  "resumeText": "The usage limit has reset. Continue where you stopped, or reply done if nothing is left."
+}
+```
+
+`resumeAfterReset` is `off` (the default) or `on`. `resumeText` is optional; it
+may not be empty, start with `/` or `!`, or exceed `maxInputBytes`. Both are read
+at start. `on` needs `FLEET_STATE_DIR`: the service records whom it has sent to,
+so that no session is sent to twice across a restart. It sends to one session
+first and to the rest only after that one answers, at most 4 in 25 seconds. A
+person can start the same run by hand with the setting off
+([`POST /v1/runtimes/{runtime}/quota/resume`](api.md)).
+
+To stop a run already going, set `off` and restart: an unfinished automatic run
+ends there, having sent nothing more. A run a person started by hand goes on.
+
+Two things to know before turning it on:
+
+- **It spends usage.** Every resumed session starts a turn, after a limit that
+  has only just reset.
+- **One limit can chain into the next.** A refusal within a day of the last known
+  reset counts as the same limit, so sessions still cut off are kept eligible as
+  long as each reset is followed by another refusal within a day. On a machine
+  that hits a daily limit every day, a session can therefore be resumed several
+  days after it was first cut off. Put `done` on a session that should not be.
+
+The runtime has its own "continue automatically" for some limits. A session it
+has already continued reads `working` and is skipped.
 
 ### Sampling a slow service: the profiling endpoint
 

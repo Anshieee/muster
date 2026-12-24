@@ -411,7 +411,11 @@ type eventStream struct {
 	// credentials this stream last saw blocked (muster #490), so a transition of
 	// ONE credential is one event and the rest are not re-announced.
 	quotaKnown   bool
-	quotaBlocked map[string]fleet.QuotaCause
+	quotaBlocked map[string]quotaAnnounced
+	// seededAt is when the stream read what it started from (#623): a reset that
+	// had passed by then was reported by that read, one that passes later is
+	// news even on a stream that has made no pass yet.
+	seededAt time.Time
 
 	// credential generation tracking (#12), owned by run() alone — no lock.
 	// See run()'s own comment for why, unlike quota, the FIRST read never
@@ -458,6 +462,62 @@ type eventStream struct {
 	closeCh  chan struct{}
 }
 
+// quotaAnnounced is what of one credential's block a subscriber acts on, as the
+// stream last announced it: a change in any of it is a new event.
+type quotaAnnounced struct {
+	cause        fleet.QuotaCause
+	state        fleet.QuotaBlockState // reset_due (#623)
+	resetsAt     time.Time
+	loginChanged bool
+}
+
+func announced(b fleet.QuotaBlock) quotaAnnounced {
+	a := quotaAnnounced{cause: b.Cause, state: b.State, loginChanged: b.LoginChanged}
+	if b.ResetsAt != nil {
+		a.resetsAt = *b.ResetsAt
+	}
+	return a
+}
+
+const (
+	// resetTimerCap bounds one wait for a reset time, so a clock change on the
+	// machine cannot leave the timer asleep for days (#623).
+	resetTimerCap = 10 * time.Minute
+	// resetRetry is the wait before trying again when a block is due and the
+	// pass that should have said so did not complete.
+	resetRetry = 5 * time.Second
+)
+
+// nextResetDue is how long until the earliest block not yet announced as
+// reset_due should be looked at again (#623). ok is false when no block is
+// waiting for a time. overdue is true when one is already due and unannounced,
+// which only happens when the pass that should have said so did not complete.
+// Nothing on screen changes when a reset time passes, so this is the one change
+// no notification reports.
+func (s *eventStream) nextResetDue() (wait time.Duration, overdue, ok bool) {
+	now := s.d.now()
+	for _, b := range s.d.quotaBlocks() {
+		if b.ResetsAt == nil {
+			continue
+		}
+		w := b.ResetsAt.Add(quotaResetGrace).Sub(now)
+		if w <= 0 {
+			// Before the first pass the stream has announced nothing, and what
+			// had passed when it seeded was reported by that read; after it, a
+			// block that has been announced is finished with.
+			if (!s.quotaKnown && !b.ResetsAt.Add(quotaResetGrace).After(s.seededAt)) ||
+				s.quotaBlocked[b.Credential].state == fleet.QuotaResetDue {
+				continue
+			}
+			overdue, w = true, resetRetry
+		}
+		if !ok || w < wait {
+			wait, ok = w, true
+		}
+	}
+	return wait, overdue, ok
+}
+
 // reattachState is one session id's re-attach bookkeeping (#172).
 //
 // It exists because the engine's diff cannot see the case it covers. A content
@@ -496,6 +556,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 	// session's creation is missed, and every subsequent change is seen.
 	// Documented rather than papered over; closing it would need a
 	// keep-alive session this driver has no business creating.
+	seededAt := d.now()
 	listCtx, cancelList := d.bounded(ctx)
 	rows, err := d.enumerateRows(listCtx, driver.PassStream)
 	cancelList()
@@ -519,6 +580,7 @@ func (d *Driver) Subscribe(ctx context.Context, req fleet.Request, filter driver
 		req:      req,
 		filter:   filter,
 		cancel:   cancel,
+		seededAt: seededAt,
 		out:      make(chan fleet.Event, 64),
 		errc:     make(chan error, 1),
 		conns:    map[string]ctlConn{},
@@ -842,7 +904,36 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 			settleTimer.Stop()
 		}
 	}()
+	// The one change nothing notifies: a block's reset time passing (#623).
+	resetC := make(chan struct{}, 1)
+	var resetTimer *time.Timer
+	defer func() {
+		if resetTimer != nil {
+			resetTimer.Stop()
+		}
+	}()
+	armReset := func() {
+		wait, _, ok := s.nextResetDue()
+		if !ok {
+			if resetTimer != nil {
+				resetTimer.Stop()
+			}
+			return
+		}
+		wait = min(wait, resetTimerCap)
+		if resetTimer == nil {
+			resetTimer = time.AfterFunc(wait, func() {
+				select {
+				case resetC <- struct{}{}:
+				default:
+				}
+			})
+			return
+		}
+		resetTimer.Reset(wait)
+	}
 	rearm := func() {
+		armReset()
 		rearmBackstop()
 		if armed || len(settling) == 0 {
 			return
@@ -940,6 +1031,13 @@ func (s *eventStream) run(ctx context.Context, trigger <-chan struct{}, known ma
 			return
 		case <-trigger:
 		case <-backstopC:
+		case <-resetC:
+			// Not due yet (the wait was capped, or the clock moved): wait again
+			// without paying for a listing.
+			if wait, overdue, ok := s.nextResetDue(); !ok || (!overdue && wait > 0) {
+				armReset()
+				continue
+			}
 		case <-settleC:
 			armed = false
 			// One follow-up read is being spent on every unsettled session.
@@ -1505,13 +1603,14 @@ func (s *eventStream) quotaEvents(ctx context.Context) {
 	if all == nil {
 		all = []fleet.QuotaBlock{}
 	}
-	now := make(map[string]fleet.QuotaCause, len(blocks))
+	now := make(map[string]quotaAnnounced, len(blocks))
 	for i := range blocks {
-		now[blocks[i].Credential] = blocks[i].Cause
-		// A credential already announced under the same cause is not announced
-		// again; a change of cause (a usage limit that became a refused
-		// credential) is a new fact, so it is.
-		if was, ok := s.quotaBlocked[blocks[i].Credential]; ok && was == blocks[i].Cause {
+		now[blocks[i].Credential] = announced(blocks[i])
+		// A credential already announced as it stands is not announced again. A
+		// change of cause (a usage limit that became a refused credential), of
+		// the reset time, of the reset_due state or a login change is a new
+		// fact, so it is (#623).
+		if was, ok := s.quotaBlocked[blocks[i].Credential]; ok && was == now[blocks[i].Credential] {
 			continue
 		}
 		q := blocks[i]

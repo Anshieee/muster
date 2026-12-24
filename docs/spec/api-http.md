@@ -757,6 +757,12 @@ resets both: it counts what *it* left, and a session revived in the meantime is 
 (the environment is never kept). A build that predates #510 has no key, and a reader treats
 that as "unknown", not as "none".
 
+**`quotaResume` on `GET /v1/health` says whether this service resumes cut-off
+sessions itself** (muster #623, §3.6): `{mode, runs}`. `mode` is `off` or `on`,
+the machine's `quota.resumeAfterReset`; `runs` is the latest run per runtime and
+credential (empty, never absent), in the shape of §3.6. Another scheduler on the
+same machine reads it to stand aside. A build that predates #623 has no key.
+
 **`capabilities.serverContext` on a macOS host's terminal runtime names the
 security-session context its sessions run in** (muster #336). Every process in a
 session server inherits the context of whoever started the server, and an agent
@@ -4537,6 +4543,108 @@ skipped `environment-lost`, and one already closed without a way back is `failed
 `environment-lost`, with the variable names in `error`.
 
 
+### 3.6 Resuming after a usage limit (muster #623)
+
+A usage limit cuts sessions off (session-abstraction.md §2.3, `QuotaBlock`), and
+they stay cut off after it resets, because nothing sends to them. This is the
+service sending: **to one session first, and to the rest only after that one has
+answered.**
+
+```
+POST /v1/runtimes/{runtime}/quota/resume
+{ "credential": "…" }        ← optional; the body may be empty; an unknown field is 400
+
+202 { "runs": [ QuotaResumeRun ] }     a run started, or one already going was joined
+200 { "runs": [ QuotaResumeRun ] }     nothing could be sent to; `skipped` says why ([] = nothing was cut off)
+```
+
+It needs the **`send` grant**. A session credential is refused (§5). It covers
+the sessions of the machine that answers and **is never relayed to a peer**.
+`404` is an unknown runtime; `501 unsupported` is a runtime whose driver does not
+remember which sessions were cut off, or a service with no state directory, which
+could not keep a session from being sent to twice; `409 conflict` is a named
+`credential` the runtime refused (`cause: "credential-refused"`), which no resume
+can help.
+
+```
+QuotaResumeRun {
+  id?        : string        // absent on a run that was not started
+  runtime    : string
+  credential : string
+  trigger    : "auto" | "manual"
+  phase      : "probing" | "resuming" | "done"
+  reason?    : string        // why a done run is over
+  startedAt  : Timestamp
+  endedAt?   : Timestamp
+  eligible   : number        // how many sessions could be sent to when it started
+  skipped    : [ { id, reason } ]
+  sessions   : [ { id, state, role: "probe" | "paced", outcome?, at } ]
+  joined?    : boolean       // this call found a run already going and started none
+}
+```
+
+`sessions[].state` is `sent` (written, nothing recorded since), `resumed` (its
+record shows an answer), `refused` (its record shows the limit again) or
+`account_changed_dialog` (it stands on the *account-changed* dialog; the service
+reports it and **never answers it**). `reason` is `completed`, `probe_refused`,
+`refused`, `probe_timeout`, `still_blocked`, `nothing_sent`, `nothing_eligible`,
+`credential_refused` or `setting_off`. Both sets, and the skip reasons (`prompt`, `working`,
+`unsent_input`, `not_waiting`, `hold`, `done`, `relaunching`, `state_unread`,
+`already_resumed`, `claim_failed`, `not_accepted`, `stalled`, `not_ready`,
+`ended`, `state_not_saved`), are open on read.
+
+**Two triggers.** A person's call, above, works with the setting off, and before
+the reset time: the probe keeps the cost of being early to one refused message.
+It takes every cut-off refused in the last 8 days that has not been resumed
+already, whether or not its refusal named a time. A call that finds an automatic
+run going **takes it over**: the run reads `trigger: "manual"`, sends under the
+caller's name and covers everything a call covers. With `quota.resumeAfterReset:
+"on"` the service also starts a run by itself, and only then:
+
+- the cut-off's refusal named a reset time, and it is **2 minutes or more past**;
+- that time, or the later reset of the same limit, is at most **24 hours** old
+  (a refusal within a day of the last known reset belongs to the same limit);
+- the credential has no block, or one that has read `reset_due` and is at least
+  **15 minutes** old.
+
+**Never resumed:** a session the runtime did not refuse; one with a question on
+screen, unsent text, a send already held for it or the `done` label; one a paced
+relaunch holds; one already resumed for this refusal. A resume never creates a
+hold: a "continue" delivered hours later could land after the person had already
+continued.
+
+**The order.** Oldest refusal first. The probe is one send, and no other follows
+until its record shows an answer. A send that wrote nothing (refused, stalled,
+the session not ready) releases the session and the next oldest probes instead.
+Once the probe is answered the rest follow, **at most 4 in any 25 seconds** per
+runtime. A refusal from any of them ends the run, and nothing more is sent until
+the new reset time. A probe with no answer in 10 minutes ends the run, and the
+automatic trigger waits 15 minutes before the next, doubling to 4 hours. A send
+whose outcome is unknown is never made again for that refusal. Runs, the claims
+and the pace survive a restart.
+
+**Stopping a run.** `quota` is read at start and no route cancels a run, so the
+way to stop an automatic one is to set `resumeAfterReset` to `off` and restart:
+the service ends every unfinished automatic run before it sends anything, with
+`reason: "setting_off"`. A run a person asked for, or took over, goes on. A call
+whose run cannot be saved is refused (`unreachable`, retryable) and changes
+nothing. A call that takes a run over waits for the sends already being made;
+if the caller has gone by then, it changes nothing either.
+
+**One claim per conversation and refusal.** The claim is not tied to the process:
+a session closed and resumed into the same conversation reads the same refusal
+and is not sent to again.
+
+**What is sent** is the machine's `quota.resumeText`, by default *"The usage
+limit has reset. Continue where you stopped, or reply done if nothing is
+left."*, as an ordinary input from `muster` (§2.16 label rules apply). It is
+recorded in the input audit with `direction: "resumed"`, and announced by
+`session.resumed` (§4).
+
+**A login change is not a trigger.** When the runtime records that the login
+changed or ended, the block reads `loginChanged: true`; no run starts, no block
+clears and no time moves. A person who has signed in again calls the route.
+
 ## 4. Events
 
 ```
@@ -4611,6 +4719,7 @@ resumption needs no client code. The server honours that header when no
 | `session.labels` | `{ "ref", "startedAt"?, "labels" }` — a session's labels changed, or a create carried some; `labels` is the **whole** map after the change, never the patch (muster #153). A driver's own `session.created` can be observed before a create's labels are stored and carry `{}`; this event is the guarantee |
 | `session.record` | `{ "ref", "startedAt"?, "cursor" }` — a session's **record** grew (muster #444). A reference and the cursor `GET …/record` would answer as `next` at that moment; **never content**, and these are the only keys |
 | `delivery.deferred`, `delivery.released`, `delivery.ended` | `{ "ref", "holdId", "state", "outcome"?, "reason"?, "sha256"? }` — a deferred send was held, delivered, or ended without delivery (muster #588, §3.3). **Never the text** |
+| `session.resumed` | `{ "ref", "startedAt"?, "credential", "cutOffAt", "runId", "role": "probe"\|"paced", "trigger": "auto"\|"manual", "outcome" }` — a usage-limit resume sent to a session, or may have (muster #623, §3.6): one per send. `cutOffAt` is the refusal it answers. **Never the text** |
 | `source.status` | a machine's reachability changed |
 | `machine.quota` | `{ "machine", "credential", "blocked": bool, "quota"?, "quotas": [...] }` — one **credential** on this machine started or stopped refusing work (muster #490); `quota` is that credential's block while it is blocked, and `quotas` is every credential blocked once this change is applied (empty, never absent, when none is) |
 | `machine.account` | `{ "machine", "generation" }` — this machine's local **credential material** changed |
@@ -4876,7 +4985,7 @@ the only one, which is why the list has no `since=`.
   configuration in which authentication is off — not for loopback, not for
   development.
 - Permissions are **per verb, per machine**. `list` and `state` may be granted
-  broadly; `create` (which also gates `revive`, muster #427; a paced relaunch, §3.5, needs `close`, `create` and `send` together), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
+  broadly; `create` (which also gates `revive`, muster #427; a paced relaunch, §3.5, needs `close`, `create` and `send` together; a usage-limit resume, §3.6, needs `send`), `input`, `interrupt`, `close`, `rename`, `discard`, `keys`,
   `label`, `remote-control`, `model`, `effort`, `push-list`, `debug`, `record`, `credentials` and `acting-person` are granted per peer and default to denied. That default is deliberate
   and applies to a fresh deployment as much as an established one — no grant is
   implied by anything else, including a runtime advertising the capability the

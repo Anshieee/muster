@@ -615,7 +615,10 @@ WaitingReason =
 QuotaBlock {
   credential?: string     // muster #490: the credential this block belongs to — opaque, comparable for equality, never a secret; sessions started with none of their own share "default"
   since     : Timestamp   // when the refusal happened, per a driver able to say so; otherwise when this driver first saw the notice — evidence states which (#56)
-  resetHint?: string      // the runtime's own words on when it lifts; display, never parse
+  resetHint?: string      // the runtime's own words on when it lifts; for people — a program reads `resetsAt`
+  resetsAt? : Timestamp   // muster #623: when those words say the limit lifts, read by this service from the runtime's own record of the refusal. Absent when the record names no time this service can read, or when no record dated the refusal. It never ends the block
+  state?    : "reset_due"  // muster #623: `resetsAt` is two minutes or more past, so asking again is reasonable. The block still stands. Absent = not yet, or no `resetsAt`
+  loginChanged? : boolean // muster #623: the runtime recorded, after this refusal, that the login changed or ended. It clears nothing and moves no time
   cause?    : "credential-refused"  // muster #614: absent = a usage limit. "credential-refused" = the runtime refused the credential itself (revoked or signed out), seen as a session on it standing on the "sign-in-required" prompt; no resetHint exists, and no wait lifts it
   cutOffAt? : Timestamp   // muster #622: present only when THIS session was itself refused — the moment of its own refusal, which is what `status: quota_blocked` now turns on. Absent when the session merely runs on a blocked credential; absent too on a session refused but now working (#622 keeps the observed status)
   lifted?   : boolean     // muster #622: true when this session is still cut off but the credential's account block has ended, so the annotation now says the account is serving again and only this session's refusal stands. Absent (false) while a block is in force, and always absent when there is no cut-off
@@ -999,6 +1002,20 @@ Stall {
 > That session is saved with the block, so this holds across a restart. Where
 > two sessions' notices gave the time, or a block was saved naming none, no
 > record moves it back, and an answer dated after it is what ends it.
+
+> **The reset time never clears a block. It only says when asking again is
+> reasonable (muster #623).** A block still ends only on a recorded answer
+> (#621). The runtime's refusal names when the limit lifts, and this service
+> now reads that into `resetsAt`, from the record only — never from a screen,
+> where the next widget can be glued onto the line. Two minutes after it the
+> block reads `state: "reset_due"`, which changes no status and lifts nothing:
+> it says a single send to one refused session would now be a fair question.
+> A client testing "is a block in force on this session's credential, so that
+> I should not send" reads `quota != null && !quota.lifted && quota.state !=
+> "reset_due"`, and in `reset_due` sends to **one** session and waits for its
+> record to show an answer before sending to more. A time worked out wrong
+> therefore costs one refused message. The service can do exactly that itself
+> (api-http.md, *Resuming after a usage limit*).
 
 > **A credential being blocked and a session being refused are two facts, and
 > `status: quota_blocked` is the second (muster #622).** #621 settled the
@@ -2360,6 +2377,7 @@ RecordMessage {
   model?     : string          // the model that wrote an assistant entry, when the record says
   media?     : string          // a reference for an image, read through the media route (§2.17); never inline; opaque
   error?     : string          // for system: the runtime's own refusal category (muster #624), with the refusal's text in `text`
+  resetsAt?  : Timestamp       // on a `rate_limit` refusal (muster #623): when its words say the limit lifts; absent when they name no time this service can read
   truncated? : boolean         // a field was cut at 64 KiB (for a tool: its input or its result)
   sender?    : RecordSender    // who sent the message behind a user entry this service delivered (muster #738)
   labelLine? : string          // the label line this service put into `text`, as the line itself; comes and goes with `sender`
@@ -5515,7 +5533,8 @@ on the credential (#621). A session merely observed WORKING is not that answer:
 a spinner is a turn that only just started, and a retry a still-refusing account
 will fail looks the same; where no record store exists, a turn this driver saw
 begin after the refusal and then finish clean stands in for the record. The
-scraped reset time is deliberately not used to expire it
+scraped reset time is deliberately not used to expire it (#623 later read the
+record's own words into `resetsAt`, which still expires nothing)
 — a supervisor next door parsed the same line into `"Aug 10 at 12am
 (Asia/Tokyo)      /usage-"`, with the next widget glued on. That hint is worth
 showing a human and is not worth acting on, so it travels as a field a caller

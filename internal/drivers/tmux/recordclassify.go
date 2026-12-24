@@ -456,10 +456,18 @@ func classifyAssistant(e *recEnvelope, ts time.Time) []recEntry {
 // synthetic placeholder that is not an error ("no response requested") never
 // gets here and stays dropped.
 func classifyRefusal(e *recEnvelope, ts time.Time) []recEntry {
-	text, truncated := capText(refusalText(e.Message.Content), fleet.MaxRecordFieldBytes)
+	words := refusalText(e.Message.Content)
+	var resetsAt *time.Time
+	if e.Error == "rate_limit" {
+		// Read from the whole text, before it is capped (muster #623).
+		if at, ok := resetTimeIn(words, ts, time.Local); ok {
+			resetsAt = &at
+		}
+	}
+	text, truncated := capText(words, fleet.MaxRecordFieldBytes)
 	return []recEntry{{kind: recMessage, msg: fleet.RecordMessage{
 		At: ts, Kind: fleet.RecordKindSystem, Role: fleet.RecordRoleAssistant,
-		Text: text, Error: e.Error, Truncated: truncated}}}
+		Text: text, Error: e.Error, ResetsAt: resetsAt, Truncated: truncated}}}
 }
 
 // refusalText is the runtime's own words in a refusal line. The runtime writes

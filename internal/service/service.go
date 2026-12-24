@@ -143,6 +143,9 @@ type Service struct {
 	requests *requestStore
 	// strands finishes this service's own stranded deliveries (muster #589) — see strands.go.
 	strands *strandStore
+	// quotaResume sends the sessions a usage limit cut off back to work (muster
+	// #623) — see quotaresume.go.
+	quotaResume *quotaResumer
 	// closer closes a session that is done or past its idle lease (muster #694)
 	// — see closer.go.
 	closer *closerState
@@ -374,6 +377,11 @@ func NewWithState(self fleet.MachineId, st *state.Store) (*Service, error) {
 	if err := svc.relaunch.load(st); err != nil {
 		return nil, err
 	}
+	// muster #623: a resume left by the last process; its loop starts with
+	// ResumeQuota, after the drivers are registered and reconciled.
+	if err := svc.quotaResume.load(st); err != nil {
+		return nil, err
+	}
 
 	var seq eventSequence
 	found, err := st.Load("events", &seq)
@@ -437,6 +445,7 @@ func newService(self fleet.MachineId) *Service {
 		maxInputBytes: defaultMaxInputBytes,
 	}
 	svc.requests = newRequestStore()
+	svc.quotaResume = newQuotaResumer()
 	return svc
 }
 
@@ -454,6 +463,7 @@ func newService(self fleet.MachineId) *Service {
 // the one a caller acts on, and a handle that outlives Close is the OS's to
 // reclaim.
 func (s *Service) Close() error {
+	s.StopQuotaResume()
 	s.StopRelaunches()
 	s.stopCloser()
 	s.stopHolds()
@@ -688,6 +698,15 @@ func (s *Service) SetMaxInputBytes(n int) error {
 	s.maxInputBytes = n
 	s.mu.Unlock()
 	return nil
+}
+
+// EffectiveMaxInputBytes is the input limit a machine configured with n runs
+// with: n, or the default when n is zero ("not set").
+func EffectiveMaxInputBytes(n int) int {
+	if n == 0 {
+		return defaultMaxInputBytes
+	}
+	return n
 }
 
 // ValidateMaxInputBytes is the range SetMaxInputBytes enforces, on its own: what

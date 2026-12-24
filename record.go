@@ -149,6 +149,12 @@ type RecordMessage struct {
 	// entry. Text carries the refusal's own words.
 	Error string `json:"error,omitempty"`
 
+	// ResetsAt is when the refusal's own words say the usage limit lifts
+	// (muster #623), for a "rate_limit" refusal whose text names a time this
+	// service can place. Absent otherwise. The same value the quota block
+	// carries, read by the same parser.
+	ResetsAt *time.Time `json:"resetsAt,omitempty"`
+
 	// Truncated is true when a field of this entry was cut at
 	// MaxRecordFieldBytes. Absent otherwise. For a tool message the cut field may
 	// be the input (which then reads as a JSON string holding the leading part of

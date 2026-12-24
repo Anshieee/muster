@@ -22,6 +22,21 @@ every entry sits under the release that actually carries it.
   still-posting message on a machine that prints no person line. A repeat by the
   same person is answered as before. **What to do:** nothing.
 
+- **A usage-limit block knows when it resets, and the service can resume what it
+  cut off** (muster #623): `state.quota` gains `resetsAt`, `state`
+  (`reset_due`, two minutes after `resetsAt`) and `loginChanged`; a record's
+  `rate_limit` entry gains `resetsAt`. **The rule changed:** the reset time used
+  to be for display only. It still never clears a block, but `reset_due` now says
+  one session may be asked again, so the test for "do not send" is
+  `state.quota != null && !state.quota.lifted && state.quota.state != "reset_due"`.
+  New: `POST /v1/runtimes/{runtime}/quota/resume` (grant `send`), the
+  `session.resumed` event, `quotaResume` on `GET /v1/health`, and the
+  `quota.resumeAfterReset` setting, **off by default**. A stream also sends
+  `machine.quota` and `session.state` again when a reset time passes or becomes
+  known. **What to do:** a client that decides whether to send may add the
+  `reset_due` test; one that counts `machine.quota` events should expect more
+  than one per block. With the default settings nothing is sent.
+
 - **A record that repeats a message id no longer ends the service** (muster
   #800): on the opencode runtime, when the engine's message list held one id
   twice in a row, a `…/record` read got a cut connection, and with an event
