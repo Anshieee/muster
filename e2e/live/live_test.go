@@ -24,6 +24,9 @@ import (
 const (
 	tierSmoke = "smoke"
 	tierFull  = "full"
+	// tierDisruptive restarts installed services (disruptive_test.go). It runs
+	// preflight and the D cases only.
+	tierDisruptive = "disruptive"
 
 	// teardownReserve is kept back from -timeout so closing sessions has time
 	// even when the cases used the whole budget.
@@ -65,6 +68,9 @@ type harness struct {
 	sessions *kit.Sessions
 	runner   *kit.Runner
 	report   *kit.Report
+
+	// reserve is what -timeout keeps back for teardown.
+	reserve time.Duration
 
 	machines     map[kit.MachineID]kit.MachineItem
 	machinesList *kit.Machines
@@ -160,9 +166,12 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	min, def := minSmokeTimeout, defaultSmokeTimeout
-	if cfg.Tier == tierFull {
+	min, def, reserve := minSmokeTimeout, defaultSmokeTimeout, teardownReserve
+	switch cfg.Tier {
+	case tierFull:
 		min, def = minFullTimeout, defaultFullTimeout
+	case tierDisruptive:
+		min, def, reserve = kit.DisruptiveTimeouts(cfg.RestartWait)
 	}
 	timeout := testTimeout()
 	switch {
@@ -174,7 +183,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(timeout-teardownReserve))
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(timeout-reserve))
 	go watchInterrupt(cancel)
 
 	h, err := newHarness(ctx, cfg)
@@ -182,6 +191,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "live suite: "+err.Error())
 		os.Exit(1)
 	}
+	h.reserve = reserve
 	liveHarness = h
 
 	code := m.Run()
@@ -208,6 +218,12 @@ func TestLive(t *testing.T) {
 	if h.fatalPreflight {
 		t.Logf("live suite: preflight failed: %s", h.fatalReason)
 		h.skipEverything("preflight failed: " + h.fatalReason)
+		h.save()
+		return
+	}
+	if h.cfg.Tier == tierDisruptive {
+		// Nothing runs beside a restart.
+		h.runDisruptive()
 		h.save()
 		return
 	}
@@ -271,6 +287,8 @@ func newHarness(ctx context.Context, cfg *kit.Config) (*harness, error) {
 
 		opened: map[string]openedSession{},
 	}
+	// Zero outside the disruptive tier, which leaves the kit's default.
+	h.sessions.ReconcileWait = cfg.RestartWait
 	return h, nil
 }
 
@@ -363,6 +381,10 @@ func reasonOf(err error, kind kit.Kind) string {
 
 // skipEverything records the fatal-preflight skip for every cell's cases.
 func (h *harness) skipEverything(reason string) {
+	if h.cfg.Tier == tierDisruptive {
+		h.skipDisruptive(reason)
+		return
+	}
 	for _, cell := range h.cells() {
 		h.skipCell(cell, kit.Skip{Reason: reason}, kit.KindSkip)
 		h.skipFixtures(cell, kit.Skip{Reason: reason}, kit.KindSkip)
@@ -469,8 +491,16 @@ func (h *harness) nextDir() int {
 // at the deadline still cleans up. Every close it cannot confirm is a failure
 // row, because a leaked session is a real cost to the next operator.
 func (h *harness) finish() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	budget := 2 * time.Minute
+	if h.cfg.Tier == tierDisruptive {
+		// A service may still be restarting: teardown waits for it first.
+		budget = h.reserve - 30*time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
+	if h.cfg.Tier == tierDisruptive && len(h.opened) > 0 {
+		h.awaitEntry(ctx)
+	}
 
 	var fails []string
 	for id, o := range h.opened {
@@ -497,13 +527,31 @@ func (h *harness) finish() {
 	for _, f := range fails {
 		h.report.AddCase(kit.CaseReport{ID: "TEARDOWN", Entry: string(h.entryID), Kind: string(kit.KindFail), Reason: f})
 	}
-	if !h.fatalPreflight && !h.anyCovered() {
+	if h.cfg.Tier == tierDisruptive {
+		if gap, ok := kit.DisruptiveCoverageGap(h.report.Cases); ok && !h.fatalPreflight {
+			h.report.AddCase(gap)
+		}
+	} else if !h.fatalPreflight && !h.anyCovered() {
 		h.report.AddCase(kit.CaseReport{ID: "COVERAGE", Kind: string(kit.KindFail),
 			Reason: "nothing was tested: no cell passed L1+L2+L3+L8"})
 	}
 	h.report.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	h.report.Complete = true
 	h.save()
+}
+
+// awaitEntry returns once the entry answers health, or ctx is spent. A close
+// refused while the service reconciles is retried by the session helper.
+func (h *harness) awaitEntry(ctx context.Context) {
+	for ctx.Err() == nil {
+		if resp, err := h.entry.Get(ctx, "/v1/health"); err == nil && resp.OK() {
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 func (h *harness) anyCovered() bool {
@@ -658,6 +706,9 @@ func testTimeout() time.Duration {
 
 // command renders the documented invocation for a tier, for a refusal message.
 func command(tier string) string {
+	if tier == tierDisruptive {
+		return "MUSTER_E2E_LIVE=1 MUSTER_E2E_TIER=disruptive MUSTER_E2E_DISRUPTIVE=1 go test -tags live -count=1 -v -timeout 60m ./e2e/live/"
+	}
 	if tier == tierFull {
 		return "MUSTER_E2E_LIVE=1 MUSTER_E2E_TIER=full go test -tags live -count=1 -v -timeout 90m ./e2e/live/"
 	}

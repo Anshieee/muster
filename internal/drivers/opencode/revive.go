@@ -220,7 +220,7 @@ func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.Sessio
 
 	ref.Name = cur.name
 	d.announceRevived(srv, cur, ref)
-	st := classify(false, wireStatus{})
+	st := d.stampSince(ref.ID, classify(false, wireStatus{})) // muster #733
 	st.LastTurn = interrupted
 	st.Sandbox, st.PermissionMode = srv.sandbox, srv.permission
 	st.MessagingTool = srv.messagingTool()
