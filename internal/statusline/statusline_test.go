@@ -591,6 +591,223 @@ func TestMerge(t *testing.T) {
 	}
 }
 
+// at redraws the session at a counter of its own choosing, the way a relay that
+// finishes late does.
+func (e *engine) at(counter float64, when time.Time, windows ...Window) {
+	e.t.Helper()
+	e.counter = counter
+	e.redraw(when, windows...)
+}
+
+// saved is the weekly figure the session holds and the time it was read.
+func (e *engine) saved() (float64, time.Time) {
+	e.t.Helper()
+	for _, r := range e.file().Accounts {
+		for _, w := range r.Windows {
+			if w.Window == "weekly" {
+				return w.UsedPercent, w.ReadAt
+			}
+		}
+	}
+	return -1, time.Time{}
+}
+
+// Two relays of one session can overlap, and the earlier one can finish last. It
+// must not move the baseline back and make an idle redraw look like an answer.
+func TestALateRelayDoesNotMakeAnIdleRedrawCountAsAnAnswer(t *testing.T) {
+	week := now.Add(48 * time.Hour)
+	e := startEngine(t, Account{})
+	e.at(1000, now, win("weekly", 77, week))
+	e.at(2000, now.Add(time.Minute), win("weekly", 77, week))
+	e.at(1000, now.Add(2*time.Minute), win("weekly", 77, week))
+	e.at(2000, now.Add(time.Hour), win("weekly", 77, week))
+	if _, read := e.saved(); !read.Equal(now.Add(time.Minute)) {
+		t.Errorf("read at %v, want %v: the idle redraw saved the old figure again", read, now.Add(time.Minute))
+	}
+}
+
+// A /clear sends the counter to 0, under a new session_id on the engine measured
+// for ADR 577 and, in case another keeps it, under the same one. A relay from
+// before it that finishes after it must not hide the answers that follow.
+func TestAClearIsNotUndoneByARelayThatFinishesAfterIt(t *testing.T) {
+	week := now.Add(48 * time.Hour)
+	for name, newID := range map[string]string{"the same session_id": "c-1", "a new session_id": "c-2"} {
+		for order, late := range map[string]bool{"in order": false, "with a late relay": true} {
+			t.Run(name+", "+order, func(t *testing.T) {
+				e := startEngine(t, Account{})
+				e.at(1000, now, win("weekly", 40, week))
+				e.at(2000, now.Add(time.Minute), win("weekly", 40, week))
+				e.id = newID
+				e.at(0, now.Add(2*time.Minute), win("weekly", 40, week))
+				if late {
+					e.id = "c-1"
+					e.at(2000, now.Add(3*time.Minute), win("weekly", 40, week))
+					e.id = newID
+				}
+				if _, read := e.saved(); !read.Equal(now.Add(time.Minute)) {
+					t.Errorf("read at %v before the next answer, want %v", read, now.Add(time.Minute))
+				}
+				e.at(493, now.Add(4*time.Minute), win("weekly", 41, week))
+				if got, read := e.saved(); got != 41 || !read.Equal(now.Add(4*time.Minute)) {
+					t.Errorf("weekly = %v read %v, want the 41 of the answer after /clear", got, read)
+				}
+			})
+		}
+	}
+}
+
+// Going back to a conversation that was left shows the counter it was left at.
+// Only that one redraw is passed over; the answers after it count again.
+func TestReturningToALeftConversationSkipsAtMostOneAnswer(t *testing.T) {
+	week := now.Add(48 * time.Hour)
+	e := startEngine(t, Account{})
+	e.at(1000, now, win("weekly", 40, week))
+	e.at(2000, now, win("weekly", 40, week))
+	e.id = "c-2"
+	e.at(500, now.Add(time.Minute), win("weekly", 40, week))
+	e.id = "c-1"
+	e.at(2000, now.Add(2*time.Minute), win("weekly", 40, week))
+	e.at(3000, now.Add(3*time.Minute), win("weekly", 50, week))
+	e.at(4000, now.Add(4*time.Minute), win("weekly", 51, week))
+	if got, _ := e.saved(); got != 51 {
+		t.Errorf("weekly = %v, want 51", got)
+	}
+}
+
+// What the engine sends around a refused request, measured for ADR 577: the
+// counter stays where it was and the refusing window's percentage goes up.
+func TestAFigureCarriedOnlyByARefusedRequestIsSaved(t *testing.T) {
+	five, week := now.Add(time.Hour), now.Add(48*time.Hour)
+	doc := func(used float64) []Window { return []Window{win("5h", used, five), win("weekly", 20, week)} }
+	fiveHour := func(e *engine) (float64, time.Time, time.Time) {
+		var used float64 = -1
+		var read, weekly time.Time
+		for _, r := range e.file().Accounts {
+			for _, w := range r.Windows {
+				switch w.Window {
+				case "5h":
+					used, read = w.UsedPercent, w.ReadAt
+				case "weekly":
+					weekly = w.ReadAt
+				}
+			}
+		}
+		return used, read, weekly
+	}
+
+	t.Run("after an answer", func(t *testing.T) {
+		e := startEngine(t, Account{})
+		e.at(410, now, doc(40)...)
+		e.redraw(now.Add(time.Minute), doc(40)...)
+		e.redraw(now.Add(2*time.Minute), doc(100)...) // the refusal
+		used, read, weekly := fiveHour(e)
+		if used != 100 || !read.Equal(now.Add(2*time.Minute)) {
+			t.Errorf("5h = %v read %v, want the refusal's 100", used, read)
+		}
+		if !weekly.Equal(now) {
+			t.Errorf("weekly read at %v, want %v: a figure that did not move is not read again", weekly, now)
+		}
+		e.redraw(now.Add(3*time.Minute), doc(100)...) // idle, and a second refusal
+		if _, read, _ := fiveHour(e); !read.Equal(now.Add(2 * time.Minute)) {
+			t.Errorf("5h read at %v after an idle redraw, want %v", read, now.Add(2*time.Minute))
+		}
+	})
+
+	t.Run("with no answer before it", func(t *testing.T) {
+		e := startEngine(t, Account{})
+		e.redraw(now, doc(100)...)
+		if used, _, _ := fiveHour(e); used != 100 {
+			t.Errorf("5h = %v, want the refusal's 100", used)
+		}
+	})
+
+	t.Run("after a /clear", func(t *testing.T) {
+		e := startEngine(t, Account{})
+		e.at(408, now, doc(40)...)
+		e.id = "c-2"
+		e.at(0, now.Add(time.Minute), doc(40)...)
+		if used, read, _ := fiveHour(e); used != 40 || !read.Equal(now) {
+			t.Errorf("5h = %v read %v, want the /clear redraw not saved", used, read)
+		}
+		e.redraw(now.Add(2*time.Minute), doc(100)...)
+		if used, _, _ := fiveHour(e); used != 100 {
+			t.Errorf("5h = %v, want the refusal's 100", used)
+		}
+	})
+
+	t.Run("a relay from before the refusal finishing after it", func(t *testing.T) {
+		e := startEngine(t, Account{})
+		e.at(410, now, doc(40)...)
+		e.redraw(now.Add(time.Minute), doc(100)...)
+		e.redraw(now.Add(2*time.Minute), doc(40)...)  // late
+		e.redraw(now.Add(3*time.Minute), doc(100)...) // idle
+		if used, read, _ := fiveHour(e); used != 100 || !read.Equal(now.Add(time.Minute)) {
+			t.Errorf("5h = %v read %v, want 100 read at the refusal", used, read)
+		}
+	})
+
+	t.Run("a later window at a lower percentage", func(t *testing.T) {
+		e := startEngine(t, Account{})
+		e.at(410, now, doc(100)...)
+		next := five.Add(5 * time.Hour)
+		e.redraw(five.Add(time.Minute), win("5h", 3, next), win("weekly", 100, week))
+		if used, _, _ := fiveHour(e); used != 3 {
+			t.Errorf("5h = %v, want the new window's 3", used)
+		}
+	})
+
+	t.Run("an old window whose reset has passed", func(t *testing.T) {
+		e := startEngine(t, Account{})
+		e.at(410, now, win("5h", 3, five.Add(5*time.Hour)))
+		e.redraw(five.Add(time.Minute), win("5h", 90, five))
+		if used, _, _ := fiveHour(e); used != 3 {
+			t.Errorf("5h = %v, want the live 3 kept", used)
+		}
+	})
+
+	// The request refused right after a switch may still have been signed in as
+	// the old account, so only an answer under the new one opens the rule again.
+	t.Run("a login switch", func(t *testing.T) {
+		e := startEngine(t, Account{Email: "a@example.com"})
+		e.at(410, now, doc(40)...)
+		e.account = Account{Email: "b@example.com"}
+		e.redraw(now.Add(time.Minute), doc(40)...)
+		e.redraw(now.Add(2*time.Minute), doc(100)...)
+		e.id = "c-2"
+		e.at(0, now.Add(2*time.Minute), doc(100)...)
+		e.redraw(now.Add(2*time.Minute), win("5h", 101, five))
+		if got, _ := merged(t, e.account, now.Add(3*time.Minute), e); len(got) != 0 {
+			t.Errorf("account b = %v, want nothing saved before an answer under it", got)
+		}
+		e.at(800, now.Add(3*time.Minute), doc(30)...)
+		e.redraw(now.Add(4*time.Minute), doc(100)...)
+		if got, _ := merged(t, e.account, now.Add(5*time.Minute), e); got["5h"] != 100 {
+			t.Errorf("account b = %v, want the refusal's 100", got)
+		}
+	})
+}
+
+// A file written before this rule does not say what the last redraw carried, so
+// an idle redraw at its counter cannot be told from a refusal and saves nothing.
+func TestAnIdleRedrawAfterAnUpgradeSavesNothing(t *testing.T) {
+	week := now.Add(48 * time.Hour)
+	e := startEngine(t, Account{})
+	old := `{"credential":"default","baseline":{"sessionId":"c-1","apiDurationMs":410},"accounts":[]}`
+	if err := os.WriteFile(filepath.Join(e.dir, FileName), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.at(410, now, win("weekly", 40, week))
+	e.redraw(now.Add(time.Minute), win("weekly", 40, week))
+	if f := e.file(); len(f.Accounts) != 0 {
+		t.Fatalf("accounts = %+v, want nothing saved", f.Accounts)
+	}
+	// What that redraw carried is now on file, so a refusal after it shows.
+	e.redraw(now.Add(2*time.Minute), win("weekly", 100, week))
+	if got, _ := e.saved(); got != 100 {
+		t.Errorf("weekly = %v, want the refusal's 100", got)
+	}
+}
+
 // ownLine writes a settings file naming a status line command that prints tag and the
 // cwd the CLI reported, so a test can tell which layer's command ran.
 func ownLine(t *testing.T, path, tag string) {
