@@ -74,6 +74,9 @@ func RedactCapture(raw string) string {
 	if last >= 0 {
 		card, hasCard = findFeedbackCardBox(stripped[:last+1])
 	}
+	// The composer's top edge carrying a long session title (muster#773) is
+	// recognised by the rows below it, so it too is found over the whole capture.
+	titles, closings := titleRows(splitScreen(raw))
 	afterRule := false
 	var cardRows []string
 	if hasCard {
@@ -90,12 +93,76 @@ func RedactCapture(raw string) string {
 			afterRule = false
 			continue
 		}
-		out[i] = redactRow(line, afterRule)
+		switch {
+		case titles[i]:
+			out[i] = redactTitleRow(line)
+		case closings[i]:
+			// Its colour is what proves the title row above it, so the box's
+			// closing rule is kept as captured. It is rule runes and nothing else.
+			out[i] = line
+		default:
+			out[i] = redactRow(line, afterRule)
+		}
 		if stripped[i] != "" {
 			afterRule = isRule(stripped[i])
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// titleRows finds the title rows on a screen and, for each, the closing rule of
+// the box it tops, when that rule is rule runes only.
+func titleRows(s screen) (titles, closings map[int]bool) {
+	titles, closings = map[int]bool{}, map[int]bool{}
+	for i := range s.lines {
+		if !isTitleRow(s, i) {
+			continue
+		}
+		titles[i] = true
+		for j := i + 2; j < len(s.lines); j++ {
+			if isRule(s.lines[j]) {
+				// Not a row carrying an OSC sequence: that can hold an address.
+				if strings.Trim(s.lines[j], string(ruleRune)+" ") == "" && !strings.Contains(s.raw[j], "\x1b]") {
+					closings[j] = true
+				}
+				break
+			}
+		}
+	}
+	return titles, closings
+}
+
+// redactTitleRow replaces the title on a title row and keeps everything the
+// classifier reads it by: the colours, the rule runes at either end, and the
+// row's width.
+func redactTitleRow(raw string) string {
+	start, end := -1, 0
+	for i := 0; i < len(raw); {
+		if raw[i] == sgrEscape && i+1 < len(raw) && raw[i+1] == '[' {
+			j := i + 2
+			for j < len(raw) && raw[j] >= 0x20 && raw[j] <= 0x3f {
+				j++
+			}
+			if j < len(raw) {
+				i = j + 1
+				continue
+			}
+		}
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		if r != ruleRune && r != ' ' {
+			if start < 0 {
+				start = i
+			}
+			end = i + size
+		}
+		i += size
+	}
+	if start < 0 {
+		return raw
+	}
+	width := utf8.RuneCountInString(stripEscapes(raw[start:end]))
+	pad := max(width-utf8.RuneCountInString(sessionLabelPlaceholder), 0)
+	return raw[:start] + sessionLabelPlaceholder + strings.Repeat(" ", pad) + raw[end:]
 }
 
 // redactCardRows redacts the rows between a feedback-draft card's borders. The
@@ -206,10 +273,11 @@ func redactRow(raw string, afterRule bool) string {
 	// marker would be. What follows is typed text, so it goes the way a composer's
 	// text goes: kept only as the placeholder, never as written.
 	if isShellModeRow(trimmed) {
+		sep := markerSeparator(strings.TrimPrefix(trimmed, shellModeMarker))
 		if content == shellModeMarker {
-			return shellModeMarker
+			return shellModeMarker + strings.TrimSuffix(sep, " ")
 		}
-		return shellModeMarker + " " + inputPlaceholder
+		return shellModeMarker + sep + inputPlaceholder
 	}
 	selected := strings.HasPrefix(content, composerRuneMarker)
 	body := content
@@ -351,7 +419,13 @@ func redactRuleLine(stripped string) string {
 	// replay reads to tell a composer scrolled past its first rows from a rule
 	// with nothing between.
 	if _, _, ok := composerScrollLabel(stripped); ok {
-		return stripped
+		// A titled session's opening rule carries the title after the label
+		// (muster#773); the label is kept and the title replaced.
+		if len(strings.Fields(strings.Trim(stripped, string(ruleRune)+" "))) == 3 {
+			return stripped
+		}
+		label := strings.Index(stripped, "more") + len("more")
+		return stripped[:label] + redactTitleRow(stripped[label:])
 	}
 	if strings.ContainsAny(stripped, otherBoxDrawing) {
 		return stripped
@@ -382,14 +456,25 @@ func redactRuleLine(stripped string) string {
 // keep that signal rather than merely keep the marker.
 func redactComposerLine(raw string) string {
 	frag := afterMarker(raw)
+	sep := markerSeparator(stripEscapes(frag))
 	text := strings.TrimSpace(stripEscapes(frag))
 	if text == "" {
-		return composerRuneMarker
+		return composerRuneMarker + strings.TrimSuffix(sep, " ")
 	}
 	if allDim(frag) {
-		return composerRuneMarker + " " + sgrDimOn + inputPlaceholder + sgrReset
+		return composerRuneMarker + sep + sgrDimOn + inputPlaceholder + sgrReset
 	}
-	return composerRuneMarker + " " + inputPlaceholder
+	return composerRuneMarker + sep + inputPlaceholder
+}
+
+// markerSeparator is what follows a prompt marker: the runtime's input row uses
+// a no-break space, which is how it is told from a menu's highlighted option
+// (muster#773), so a redacted row keeps the one it was captured with.
+func markerSeparator(after string) string {
+	if strings.HasPrefix(after, "\u00a0") {
+		return "\u00a0"
+	}
+	return " "
 }
 
 // knownOptionPhrases is the same closed, runtime-sourced vocabulary

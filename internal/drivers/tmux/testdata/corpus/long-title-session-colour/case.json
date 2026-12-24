@@ -1,0 +1,11 @@
+{
+  "name": "long-title-session-colour",
+  "for": "A long title on a session given its own colour: the title is painted over that colour as background, not as text in it, and the box must still be found empty.",
+  "source": "#773",
+  "redactedFrom": "real capture, redacted by corpus-redact from a Claude Code 2.1.358 session on a scratch multiplexer server (80x24), started with a made-up 108-column name, after the session's colour command",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "unknown" },
+    { "afterSeconds": 60, "young": false, "want": "idle" }
+  ]
+}

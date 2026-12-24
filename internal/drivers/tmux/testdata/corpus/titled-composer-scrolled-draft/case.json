@@ -1,0 +1,11 @@
+{
+  "name": "titled-composer-scrolled-draft",
+  "for": "A named session with more unsent text than the box has rows for. The top rule carries the scroll label and the name ('─── ↑ 14 more ───── <name> ─'). The label parser took only a bare label, so the composer read as absent over the draft, for any session with a name. It reads 'unknown' with unsent input held on the first look and waiting_input once it stands still, never idle.",
+  "source": "#773",
+  "redactedFrom": "real capture, redacted by corpus-redact from a Claude Code 2.1.358 session on a scratch multiplexer server (80x24), started with a made-up 11-column name, twenty rows typed into the box",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "unknown" },
+    { "afterSeconds": 60, "young": false, "want": "waiting_input" }
+  ]
+}
