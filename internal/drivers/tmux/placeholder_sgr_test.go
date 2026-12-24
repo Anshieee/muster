@@ -193,12 +193,14 @@ func TestADraftUnderTheCursorIsStillUnsent(t *testing.T) {
 // with muted text after it.
 func TestOnlyTheCursorsOwnLetterIsExcused(t *testing.T) {
 	for name, frag := range map[string]string{
-		"reverse video is over":     "\x1b[7mS\x1b[27mend\x1b[2m later",
-		"a second letter is normal": "\x1b[7mS\x1b[0me\x1b[2mnd a message",
-		"first letter, no reverse":  "S\x1b[2mend a message",
-		"reverse video, not first":  "\x1b[2mSend \x1b[0;7ma\x1b[0;2m message",
-		"one reversed letter":       "\x1b[7mx\x1b[0m ",
-		"reverse ended before it":   "\x1b[7m\x1b[27mS\x1b[2mend a message",
+		"reverse video is over":     "\u00a0\x1b[7mS\x1b[27mend\x1b[2m later",
+		"a second letter is normal": "\u00a0\x1b[7mS\x1b[0me\x1b[2mnd a message",
+		"first letter, no reverse":  "\u00a0S\x1b[2mend a message",
+		"reverse video, not first":  "\u00a0\x1b[2mSend \x1b[0;7ma\x1b[0;2m message",
+		"one reversed letter":       "\u00a0\x1b[7mx\x1b[0m ",
+		"reverse ended before it":   "\u00a0\x1b[7m\x1b[27mS\x1b[2mend a message",
+		// The agent view's own box, behind an ordinary space.
+		"an ordinary space after the marker": " \x1b[7md\x1b[0m\x1b[38;5;248mescribe a task for a new session\x1b[39m",
 	} {
 		if emptyBoxHint(frag) {
 			t.Errorf("%s: %q reads as the hint", name, frag)
@@ -213,5 +215,29 @@ func TestAFeedbackCardOverTheHintUnderTheCursorIsAnswerable(t *testing.T) {
 	c, ok := liveFeedbackCard(newScreen(strings.Join(rows, "\n")))
 	if !ok || !c.rowEmpty || !c.answerable() {
 		t.Errorf("card found=%v rowText=%q rowEmpty=%v, want an answerable card over an empty row", ok, c.rowText, c.rowEmpty)
+	}
+}
+
+// The runtime's agent view, opened by Left on an empty box, as 2.1.358 painted
+// its own input box. Enter there starts another session, so it is not this
+// session's empty box.
+const agentViewScreen = "  \x1b[1mWorking\x1b[0m\n" +
+	"  \x1b[38;5;248mSessions at work, even after you exit.\x1b[39m\n\n" +
+	"\x1b[2m────────────────────────────────────────────────────────────────────────────────\n" +
+	"\x1b[0m\x1b[38;5;248m❯\x1b[39m \x1b[7md\x1b[0m\x1b[38;5;248mescribe a task for a new session\x1b[39m\n" +
+	"\x1b[2m────────────────────────────────────────────────────────────────────────────────\n" +
+	"\x1b[0m  \x1b[38;5;220m⏵⏵ auto mode\x1b[38;5;248m · enter to return · space to reply · ctrl+x to remove\x1b[39m\n"
+
+func TestASendToTheAgentViewIsRefused(t *testing.T) {
+	if text, scan := composerText(newScreen(agentViewScreen)); scan != composerFound || text == "" {
+		t.Fatalf("composerText = %q, %v, want the view's box read as not empty", text, scan)
+	}
+	got, f, _ := sendCardSession(t, agentViewScreen, "do the thing")
+	if got.Outcome != fleet.OutcomeRefused || !strings.Contains(got.Reason, "unsent input") {
+		t.Errorf("outcome %q (%s), want a refusal", got.Outcome, got.Reason)
+	}
+	nothingWritten(t, f)
+	if text, _ := composerText(newScreen(RedactCapture(agentViewScreen))); text == "" {
+		t.Errorf("redaction turned the view's box into an empty one")
 	}
 }

@@ -103,10 +103,12 @@ func titleRow(s screen, i, prompt, closing int) fenceVerdict {
 //
 // It is recognised by where it stands, not by its paint (the box's colour, or
 // none at all): the last row of the screen, ending in a space and one rule rune,
-// under the key-hint row of a dialog, with at most blank rows between (the
-// review screen of a many-question dialog keeps some). Measured on 2.1.358 at
-// 44, 50 and 80 columns, on permission dialogs, question cards and the review
-// screen. A short title leaves the row a rule, and is dropped the same way.
+// under the key hint of a dialog, with at most blank rows between (the review
+// screen of a many-question dialog keeps some). A narrow pane wraps the hint,
+// so its last two rows are also read as one. Measured on 2.1.358: permission
+// dialogs at 28, 44 and 80 columns, the plan approval at 28, 44, 50 and 80,
+// question cards at 44 and 80, the review screen at 80. A short title leaves the
+// row a rule, and is dropped the same way.
 
 // dialogTitleRow reports whether the last of lines is that row.
 func dialogTitleRow(lines []string) bool {
@@ -123,16 +125,32 @@ func dialogTitleRow(lines []string) bool {
 	if above < 0 {
 		return false
 	}
-	return dialogKeyHint(lines[above]) || reviewScreenEnd(lines, above)
+	return dialogKeyHint(lines[above]) || wrappedKeyHint(lines, above) || reviewScreenEnd(lines, above)
 }
+
+// wrappedKeyHint reports whether row i ends a key hint the pane wrapped: it and
+// the row directly above it, read as one. Two rows are enough: a hint can take
+// three at 28 columns, but the words it is known by end it.
+func wrappedKeyHint(lines []string, i int) bool {
+	if i < 1 || strings.TrimSpace(lines[i-1]) == "" {
+		return false
+	}
+	return dialogKeyHint(joinedRows(lines[i-1], lines[i]))
+}
+
+// joinedRows is two rows a word wrap made of one.
+func joinedRows(a, b string) string { return strings.TrimSpace(a) + " " + strings.TrimSpace(b) }
 
 // dialogKeyHint reports whether a row is the key hint a dialog ends with: one of
 // the menu footers, or a list of keys that closes with the way out. The second
-// form is the multi-select question's, "space to toggle · esc to cancel", which
-// carries none of the footers.
+// form is the multi-select question's and the plan approval's, "… · esc to
+// cancel", which carry none of the footers.
 func dialogKeyHint(line string) bool {
-	return hasMenuFooter(line) || strings.HasSuffix(strings.ToLower(line), "· esc to cancel")
+	return hasMenuFooter(line) || strings.HasSuffix(strings.ToLower(line), keyHintEnding)
 }
+
+// keyHintEnding is how a dialog's key hint without a menu footer closes.
+const keyHintEnding = "· esc to cancel"
 
 // reviewScreenEnd reports whether row i is the last option of a many-question
 // dialog's review screen, which some builds draw with no key hint under it.

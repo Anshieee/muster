@@ -79,8 +79,12 @@ func RedactCapture(raw string) string {
 	titles, closings := titleRows(splitScreen(raw))
 	// A title under a dialog (muster#799) is dropped from the screen above, so
 	// it is asked for by itself, whether or not it is still a rule.
+	wrappedHint := -1 // the first row of a hint a narrow pane wrapped
 	if last >= 0 && dialogTitleRow(stripped[:last+1]) {
 		titles[last] = true
+		if above := firstNonBlankAbove(stripped, last); !dialogKeyHint(stripped[above]) && wrappedKeyHint(stripped, above) {
+			wrappedHint = above - 1
+		}
 	}
 	afterRule := false
 	var cardRows []string
@@ -112,7 +116,24 @@ func RedactCapture(raw string) string {
 			afterRule = isRule(stripped[i])
 		}
 	}
+	// What tells the title row under a dialog is the hint above it, so a second
+	// pass must still find the hint (muster#799).
+	if i := wrappedHint; i >= 0 && !dialogKeyHint(out[i+1]) && !dialogKeyHint(joinedRows(out[i], out[i+1])) {
+		out[i], out[i+1] = redactWrappedHint(stripped[i], stripped[i+1])
+	}
 	return strings.Join(out, "\n")
+}
+
+// redactWrappedHint redacts a key hint wrapped over two rows, keeping the words
+// it is known by and nothing else: a plan approval's hint names a file.
+func redactWrappedHint(a, b string) (string, string) {
+	redactedA := leadingSpaces(a) + placeholderToken
+	tail := strings.TrimSpace(b)
+	// The break fell inside the closing words: each row keeps its own part.
+	if n := len(keyHintEnding) - len(tail) - 1; n > 0 && strings.HasSuffix(keyHintEnding, strings.ToLower(tail)) {
+		return redactedA + " " + keyHintEnding[:n], b
+	}
+	return redactedA, leadingSpaces(b) + placeholderToken + " " + keyHintEnding
 }
 
 // titleRows finds the title rows on a screen and, for each, the closing rule of
@@ -352,6 +373,11 @@ func redactRow(raw string, afterRule bool) string {
 	// any of these strings varies with what a session was doing.
 	if isKnownFooter(content) {
 		return stripped
+	}
+	// A key hint that is none of those, such as the plan approval's, which names
+	// a file: only its closing words are kept (muster#799).
+	if strings.HasSuffix(strings.ToLower(content), keyHintEnding) {
+		return leading + placeholderToken + " " + content[len(content)-len(keyHintEnding):]
 	}
 
 	// The overflow notice a dialog paints under its options (muster#544) is

@@ -5909,9 +5909,13 @@ letter in reverse video (SGR 7), at normal intensity, so one letter was not
 muted and the box "held unsent input": every input was refused on a session that
 had typed nothing. Measured on 2.1.358 in five themes; the rest of the hint is
 dim in the dark ones and grey in the light ones. The one letter is excused only
-when it is first, in reverse video, and followed by muted text. A draft with the
-cursor on its first letter is painted normally after it, and a one-letter draft
-has nothing after it.
+when it is first, in reverse video, followed by muted text, and on the session's
+own input row, whose marker is followed by a no-break space: the runtime's agent
+view paints its box the same way behind an ordinary space, and Enter there starts
+another session. A draft with the cursor on its first letter is painted normally
+after it, and a one-letter draft has nothing after it. A typed letter with a
+muted suggestion after it would read as empty; the runtime could not be made to
+draw one.
 
 **F68 · A dialog read the session's title as its own.** The title row of F66 is
 drawn under question and permission dialogs too, as the pane's last row, where it
@@ -5921,9 +5925,11 @@ session draws no row there, so the row is dropped where a screen is built and no
 reader of a dialog sees it. It is recognised by position: the last row, ending in
 a space and one rule rune, under the dialog's key hint with at most blank rows
 between (measured: the review screen keeps two), or under the review screen's two
-options on a build that draws no hint there. The multi-select hint, "space to
-toggle · esc to cancel", carries none of the menu footers, so the hint is also
-known by the way it ends.
+options on a build that draws no hint there. The multi-select hint and the plan
+approval's carry none of the menu footers, so the hint is also known by the way
+it ends, "· esc to cancel". A narrow pane wraps a hint over two or three rows, so
+the last two are also read as one; measured down to 28 columns. Redaction keeps
+those closing words and drops the rest of such a hint, which can name a file.
 
 ### The pattern worth naming
 

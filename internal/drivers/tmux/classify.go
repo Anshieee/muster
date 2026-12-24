@@ -445,14 +445,26 @@ func allDim(raw string) bool {
 //	ESC[7mSESC[0mESC[38;5;240mend a message to try again     light themes
 //
 // The excuse is for that one rune, first and in reverse video, with muted text
-// after it. A person's draft with the cursor on its first letter is painted
-// normally after that letter, and a one-letter draft under the cursor has
-// nothing after it, so both still read as typed. Measured on 2.1.358, with typed
-// text, a pasted block, a command with its muted argument hint and a highlighted
-// keyword: each is normal or coloured after the cursor, never muted alone.
+// after it, and only on the session's own input row, whose marker is followed
+// by a no-break space. The runtime's agent view (Left on an empty box) paints
+// its own box the same way behind an ordinary space,
+//
+//	ESC[38;5;248m❯ESC[39m ESC[7mdESC[0mESC[38;5;248mescribe a task for a new session
+//
+// and Enter there starts another session, so that row must stay unsent input
+// and refuse a send (measured on 2.1.358). A person's draft with the cursor on
+// its first letter is painted normally after that letter, and a one-letter draft
+// under the cursor has nothing after it, so both still read as typed. Measured
+// on 2.1.358, with typed text, a pasted block, a command with its muted argument
+// hint and a highlighted keyword: each is normal or coloured after the cursor,
+// never muted alone.
+//
+// One case the paint cannot tell apart: a typed letter under the cursor with a
+// muted suggestion after it on the same row would read as empty. The runtime
+// could not be made to draw that.
 func emptyBoxHint(frag string) bool {
 	cells := shownCells(frag)
-	if len(cells) > 0 && cells[0].reverse {
+	if len(cells) > 0 && cells[0].reverse && strings.HasPrefix(stripEscapes(frag), "\u00a0") {
 		cells = cells[1:]
 	}
 	return len(cells) > 0 && allMuted(cells)

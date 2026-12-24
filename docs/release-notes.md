@@ -21,8 +21,8 @@ every entry sits under the release that actually carries it.
   dialog too. A long title could be taken for an option or hide the whole prompt
   (the session then did not read as waiting on anything), and a title's words
   could name a footer or a countdown. The dialog now reads as it does for an
-  untitled session: the same prompt, options, kind and nonce. **What to do:**
-  nothing.
+  untitled session: the same prompt, options, kind and nonce, a narrow pane that
+  wraps the dialog's key hint included. **What to do:** nothing.
 
 - **A pre-approved opencode 2.x session now reads the project's `AGENTS.md`**
   (muster #778): such a session is started with the project's configuration

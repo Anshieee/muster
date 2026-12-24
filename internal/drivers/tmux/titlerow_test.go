@@ -508,3 +508,133 @@ func TestRedactionKeepsATitleUnderADialogOutOfTheDialog(t *testing.T) {
 		}
 	}
 }
+
+// Dialogs at widths that wrap their key hint, as 2.1.358 painted them; the
+// plan's file name and the working directory are replaced. Each is the screen
+// from the dialog's opening rows to the row above the title.
+const planApproval50 = "  \x1b[38;5;153m──────────────────────────────────────────────\x1b[39m\n" +
+	"   Would you like to proceed?\n" +
+	"\n" +
+	"   \x1b[38;5;153m❯\x1b[39m \x1b[38;5;248m1. \x1b[38;5;153mYes, and use auto mode\x1b[39m\n" +
+	"     \x1b[38;5;248m2. \x1b[39mYes, manually approve edits\n" +
+	"     \x1b[38;5;248m3. Tell Claude what to change\x1b[39m\n" +
+	"        \x1b[38;5;248mshift+tab to approve with this feedback\x1b[39m\n" +
+	"\n" +
+	"   \x1b[38;5;248mctrl+g to edit in Vim · …a-plan.md · esc \x1b[39m\n" +
+	"   \x1b[38;5;248mto cancel\x1b[39m\n"
+
+const planApproval44 = "  \x1b[38;5;153m────────────────────────────────────────\x1b[39m\n" +
+	"   Would you like to proceed?\n" +
+	"\n" +
+	"   \x1b[38;5;153m❯\x1b[39m \x1b[38;5;248m1. \x1b[38;5;153mYes, and use auto mode\x1b[39m\n" +
+	"     \x1b[38;5;248m2. \x1b[39mYes, manually approve edits\n" +
+	"     \x1b[38;5;248m3. Tell Claude what to change\x1b[39m\n" +
+	"        \x1b[38;5;248mshift+tab to approve with this \x1b[39m\n" +
+	"        \x1b[38;5;248mfeedback\x1b[39m\n" +
+	"\n" +
+	"   \x1b[38;5;248mctrl+g to edit in Vim · …a-plan.md ·\x1b[39m\n" +
+	"   \x1b[38;5;248mesc to cancel\x1b[39m\n"
+
+const planApproval28 = "  \x1b[38;5;153m────────────────────────\x1b[39m\n" +
+	"   Would you like to\n" +
+	"   proceed?\n" +
+	"\n" +
+	"   \x1b[38;5;153m❯\x1b[39m \x1b[38;5;248m1. \x1b[38;5;153mYes, and use auto\x1b[39m\n" +
+	"        \x1b[38;5;153mmode\x1b[39m\n" +
+	"     \x1b[38;5;248m2. \x1b[39mYes, manually\n" +
+	"        approve edits\n" +
+	"     \x1b[38;5;248m3. Tell Claude what \x1b[39m\n" +
+	"        \x1b[38;5;248mto change\x1b[39m\n" +
+	"        \x1b[38;5;248mshift+tab to \x1b[39m\n" +
+	"        \x1b[38;5;248mapprove with this\x1b[39m\n" +
+	"        \x1b[38;5;248mfeedback\x1b[39m\n" +
+	"\n" +
+	"   \x1b[38;5;248mctrl+g to edit in Vim \x1b[39m\n" +
+	"   \x1b[38;5;248m· …a-plan.md · esc \x1b[39m\n" +
+	"   \x1b[38;5;248mto cancel\x1b[39m\n"
+
+const bashPermission28 = "\x1b[38;5;153m────────────────────────────\n" +
+	"\x1b[39m \x1b[1m\x1b[38;5;153mBash command\x1b[0m\n" +
+	" \x1b[38;5;248mCreate a sample file\x1b[39m\n" +
+	"\n" +
+	"\x1b[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n" +
+	"\x1b[39m touch made-up-marker.txt\n" +
+	"\x1b[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n" +
+	"\n" +
+	"\x1b[39m Do you want to proceed?\n" +
+	" \x1b[38;5;153m❯\x1b[39m \x1b[38;5;248m1. \x1b[38;5;153mYes\x1b[39m\n" +
+	"   \x1b[38;5;248m2. \x1b[39mYes, and always allow\n" +
+	"      access to \x1b[1m/tmp/made-up-\x1b[0m\n" +
+	"      \x1b[1msample-dir/w\x1b[0m from\n" +
+	"      this project\n" +
+	"   \x1b[38;5;248m3. \x1b[39mYes, and switch to\n" +
+	"      auto mode\x1b[38;5;248m · auto mode\x1b[39m\n" +
+	"      \x1b[38;5;248mhandles these \x1b[39m\n" +
+	"      \x1b[38;5;248mprompts for you\x1b[39m\n" +
+	"   \x1b[38;5;248m4. \x1b[39mNo\n" +
+	"\n" +
+	" \x1b[38;5;248mtab to amend · esc to \x1b[39m\n" +
+	" \x1b[38;5;248mcancel\x1b[39m\n"
+
+const hookFlaggedWrite44 = "\x1b[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n" +
+	"\n" +
+	"\x1b[39m Do you want to create \x1b[1msample.txt\x1b[0m?\n" +
+	" \x1b[38;5;153m❯\x1b[39m \x1b[38;5;248m1. \x1b[38;5;153mYes\x1b[39m\n" +
+	"   \x1b[38;5;248m2. \x1b[39mYes, and switch to \x1b[1maccept edits \x1b[0m\n" +
+	"      \x1b[1m(auto-approve file edits and common \x1b[0m\n" +
+	"      \x1b[1mfile commands)\x1b[0m for this session\n" +
+	"      \x1b[1m(shift+tab)\x1b[0m\n" +
+	"   \x1b[38;5;248m3. \x1b[39mNo\n" +
+	"\x1b[38;5;220m ↑ 92 more lines\x1b[38;5;248m · \x1b[38;5;220mflagged by a hook \x1b[39m\n" +
+	" \x1b[38;5;248mtab to amend · esc to cancel\x1b[39m\n"
+
+// The longer hint a hook-flagged write shows while background agents run (the
+// corpus holds it on one row), wrapped by hand at two places a narrow pane can
+// break it: this part is not a recording.
+func hookFlaggedLongHint(firstRow, secondRow string) string {
+	return hookFlaggedWrite44[:strings.LastIndex(hookFlaggedWrite44, " \x1b[38;5;248mtab to amend")] +
+		" " + firstRow + "\n " + secondRow + "\n"
+}
+
+// A narrow pane wraps the key hint, and the title row still sits under it
+// (muster#799).
+func TestATitleUnderAWrappedKeyHintIsNotPartOfTheDialog(t *testing.T) {
+	for dialog, body := range map[string]string{
+		"plan approval, 50 columns": planApproval50, "plan approval, 44": planApproval44,
+		"plan approval, 28": planApproval28, "bash permission, 28": bashPermission28,
+		"hook-flagged write, 44": hookFlaggedWrite44,
+		"long hint, broken in its last words": hookFlaggedLongHint(
+			"Tab to amend · ctrl+x ctrl+k twice to stop background agents · Esc to", "cancel"),
+		"long hint, broken before them": hookFlaggedLongHint(
+			"Tab to amend · ctrl+x ctrl+k twice to stop", "background agents · Esc to cancel"),
+	} {
+		want, wantShape := readPrompt(newScreen(body))
+		if want == nil {
+			t.Errorf("%s: the untitled dialog is not read as a prompt", dialog)
+			continue
+		}
+		wantState := classify(body, true)
+		redacted, _ := readPrompt(newScreen(RedactCapture(body)))
+		for name, title := range titlesUnderADialog {
+			raw := body + title + "\n"
+			got, shape := readPrompt(newScreen(raw))
+			if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(shape, wantShape) {
+				t.Errorf("%s, title %s: prompt = %+v, want %+v", dialog, name, got, want)
+			}
+			if st := classify(raw, true); st.Status != wantState.Status || st.Evidence != wantState.Evidence {
+				t.Errorf("%s, title %s: state = %s (%s), want %s (%s)",
+					dialog, name, st.Status, st.Evidence, wantState.Status, wantState.Evidence)
+			}
+			red := RedactCapture(raw)
+			if strings.Contains(red, "made up title") || strings.Contains(red, "a-plan.md") {
+				t.Errorf("%s, title %s: the title's words or the file's name survived:\n%s", dialog, name, red)
+			}
+			if again := RedactCapture(red); again != red {
+				t.Errorf("%s, title %s: redaction is not a fixed point:\n%s\n---\n%s", dialog, name, red, again)
+			}
+			if p, _ := readPrompt(newScreen(red)); !reflect.DeepEqual(p, redacted) {
+				t.Errorf("%s, title %s: redacted prompt = %+v, want %+v\n%s", dialog, name, p, redacted, red)
+			}
+		}
+	}
+}
