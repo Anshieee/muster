@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A send is no longer delivered unlabelled when `from.session` does not
+  print** (muster #787): a session holding a code point this build's Unicode
+  tables do not assign left a sender that is not a human relay with no
+  `[from: …]` line. The session is now dropped from the label, and `agent` is
+  kept when it prints, else reads `unidentified`. This includes a session acting
+  with its own credential whose id holds such a code point. **What to do:**
+  nothing.
+
 - **A session change made with the single shared token is now in the service
   log** (muster #784): with no principal table, a create, send, close,
   interrupt, rename, respond or any other change wrote no `audit:` line, allowed
