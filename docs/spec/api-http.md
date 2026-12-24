@@ -178,6 +178,8 @@ GET /v1/health
         "listSnapshot": { "served": 0, "built": 0, "bypassed": 0 },   ← §3.2, counted since start
         "needsRecreation": { "<runtime>": { "leftAtStart": 3,   ← only when a runtime's last start left sessions
                                             "stillWaiting": 2 } },  waiting for their callers' environment (#510)
+        "stateBehind": { "labels": {                  ← only while a state document could not be saved (#776)
+                           "since": "..." } },
         "modules": { "enabled": ["relay-a", "relay-b"],   ← only when a delivery module is configured (#414)
                      "loaded": ["relay-a"],
                      "skipped": [ { "name": "relay-b",
@@ -769,6 +771,24 @@ reads the key vanish cannot tell that from a machine that never had any. The nex
 resets both: it counts what *it* left, and a session revived in the meantime is left again
 (the environment is never kept). A build that predates #510 has no key, and a reader treats
 that as "unknown", not as "none".
+
+**`stateBehind` on `GET /v1/health` says which state documents could not be saved**
+(muster #776). The service keeps session labels and the session history in memory and writes
+each to a document in its state directory; a restart reads the documents. A save that fails
+(a full disk, a permission change, a value that will not encode) does not fail the request
+that caused it, so what the document lacks is in force until the process ends and then lost.
+The key is a map from document name, `labels` or `session-history`, to:
+
+- `since` — when the first save of the current run of failures happened. It does not move
+  while saves keep failing.
+
+An entry goes away with the next save of that document that succeeds. The service retries
+nothing by itself for this: a document is saved again when what it holds changes (the
+history also at a listing, five minutes after the last try), so an entry can outlast the
+fault. **The key is absent while neither document is behind**, and on a service with no
+state directory, which saves nothing. It carries no error text; the service log has that,
+one line when a document's saves start failing and one when they succeed again. A build that
+predates #776 has no key, and a reader treats that as "unknown", not as "up to date".
 
 **`quotaResume` on `GET /v1/health` says whether this service resumes cut-off
 sessions itself** (muster #623, §3.6): `{mode, runs}`. `mode` is `off` or `on`,

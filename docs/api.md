@@ -213,6 +213,22 @@ bring it back. **The key is absent when the last start left nothing**, and for a
 keeps no sessions across a restart. A build that predates #510 has no key either, so absence
 means "none left" only once `build` says the service carries it.
 
+**`stateBehind` is a state document that could not be saved** (#776). The service writes
+session labels and the session history to its state directory, and reads them back at a
+start. When a save fails, the request that caused it still succeeds, so this is where the
+failure shows. The key is a map from document name (`labels`, `session-history`) to when
+its saves began to fail:
+
+```json
+"stateBehind": { "session-history": { "since": "2026-05-04T11:20:07.5+09:00" } }
+```
+
+**Do not restart the service while the key is there** if you want what it holds: a restart
+reads the last document that was written. Fix what the service log names (it says why, once,
+when the failures start). The entry goes with the next save that succeeds, which happens
+when what the document holds changes (the history also at a listing, five minutes after the
+last try). The key is absent while nothing is behind.
+
 **`build.version` is the release the running code descends from** — the output
 of `git describe --tags` at the built commit, stamped at link time by
 `scripts/deploy.sh` (#161). It is what a client checks to enforce a minimum

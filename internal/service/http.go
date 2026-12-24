@@ -881,6 +881,12 @@ func handleHealth(svc *Service) http.HandlerFunc {
 		if left := svc.recreationSnapshot(); left != nil {
 			body["needsRecreation"] = left
 		}
+		// muster #776: the state documents whose last save failed, and since when.
+		// Present only while one is behind; what it lacks is lost at a restart. No
+		// error text: that names paths, and it is in the log.
+		if behind := svc.stateBehind(); behind != nil {
+			body["stateBehind"] = behind
+		}
 		// muster #694: the closer's mode and, in a dry run, what it would close.
 		if rep := svc.closerReport(); rep != nil {
 			body["closer"] = rep

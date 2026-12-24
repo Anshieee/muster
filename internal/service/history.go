@@ -210,8 +210,11 @@ type historyStore struct {
 	scanned   int64
 	retention time.Duration
 	st        *state.Store
-	savedAt   time.Time
-	now       func() time.Time
+	// savedAt is when a save was last tried, whether or not it succeeded; saved
+	// says which it was.
+	savedAt time.Time
+	saved   saveStanding
+	now     func() time.Time
 }
 
 // pendingFinal is one driver-kept figure waiting for its tombstone, and when it
@@ -411,7 +414,8 @@ func (h *historyStore) pruneLocked(now time.Time) bool {
 
 // saveLocked prunes and writes the whole document. A failed write is not
 // fatal to the request that caused it — the record is in force for this
-// process, and the next successful write carries it.
+// process, and the next successful write carries it. Until then saved says the
+// document is behind (#776).
 func (h *historyStore) saveLocked(now time.Time) {
 	h.pruneLocked(now)
 	h.savedAt = now
@@ -455,7 +459,7 @@ func (h *historyStore) saveLocked(now time.Time) {
 		}
 		return doc.Seen[i].ID < doc.Seen[j].ID
 	})
-	_ = h.st.Save(historyStateName, doc)
+	h.saved.note(historyStateName, now, h.st.Save(historyStateName, doc))
 }
 
 func knownConversation(c *fleet.ConversationRef) *fleet.ConversationRef {
