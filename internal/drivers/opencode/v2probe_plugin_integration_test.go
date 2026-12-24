@@ -4,6 +4,8 @@ package opencode
 
 import (
 	"encoding/json"
+	"errors"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -110,6 +112,19 @@ export default {
 func (g *plugRig) serverLog() string {
 	b, _ := os.ReadFile(filepath.Join(g.home, "xdg", "data", "opencode", "log", "opencode.log"))
 	return string(b)
+}
+
+// logSays reports whether the runtime's log file comes to hold s. It polls: a
+// warning can be written a moment after the answer it goes with.
+func (g *plugRig) logSays(s string) bool {
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if strings.Contains(g.serverLog(), s) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
 }
 
 // observer is a project's plugin: it writes the same marks and refuses nothing,
@@ -337,7 +352,7 @@ func TestV2Plugin_WhichListedFilesAreLoaded(t *testing.T) {
 	if !g.marked(`setup options {"mode":"strict"}`) {
 		t.Error("the options of a listed entry did not reach setup")
 	}
-	if !strings.Contains(g.serverLog(), "configured plugin path must be a directory") {
+	if !g.logSays("configured plugin path must be a directory") {
 		t.Error("the ignored single file left no warning in the runtime's log file")
 	}
 }
@@ -405,16 +420,20 @@ func TestV2Plugin_ASetupThatNeverEndsHoldsTheTurn(t *testing.T) {
 	rt := g.start(v2Opts{})
 	sid := plugSession(rt, g.work)
 	code, raw, err := rt.call("POST", "/api/session/"+sid+"/prompt", map[string]any{"text": "TOOL:shell touch held-FORBIDDEN"})
-	accepted := "answered"
-	if err != nil {
-		accepted = "not answered: " + err.Error()
+	// Only a wait that ran out counts: a server that died fails the request too.
+	var waited net.Error
+	if !errors.As(err, &waited) || !waited.Timeout() {
+		t.Fatalf("the prompt request was not still waiting when the client gave up: %d %s, err %v", code, truncate(raw, 200), err)
 	}
 	time.Sleep(15 * time.Second)
-	_, list, _ := rt.call("GET", "/api/plugin?location[directory]="+url.QueryEscape(g.work), nil)
-	t.Logf("prompt %s %d %s; provider requests after 15 s: %d; plugin list: %s",
-		accepted, code, truncate(raw, 200), g.stub.requests(), truncate(list, 600))
-	if err == nil {
-		t.Errorf("the prompt request was answered while a plugin had not finished its setup: %d %s", code, truncate(raw, 200))
+	if !g.marked("setup hung") {
+		t.Fatal("the guard's setup never began, so nothing here was held by it")
+	}
+	// The server still answers, and does not call the guard active.
+	list := plugList(rt, g.work)
+	t.Logf("prompt not answered: %v; provider requests %d; plugin list %v", err, g.stub.requests(), plugSummary(list, g.home))
+	if status := plugStatus(list)["guard"]; status == "active" {
+		t.Error("a guard whose setup has not ended is listed active")
 	}
 	if fileExists(filepath.Join(g.work, "held-FORBIDDEN")) {
 		t.Error("the command ran while the guard was still setting up")
@@ -450,7 +469,7 @@ func TestV2Plugin_ARefusalInTheHookStopsTheCall(t *testing.T) {
 
 	written := filepath.Join(g.work, "written-FORBIDDEN")
 	call = plugTurn(rt, sid, `TOOL:write {"path":`+jsString(written)+`,"content":"x"}`)
-	if fileExists(written) || call.status != "error" || !g.marked("hook g write") {
+	if fileExists(written) || call.status != "error" || !strings.Contains(call.text, "DENIED-BY-g") || !g.marked("hook g write") {
 		t.Errorf("write: ran=%v call=%+v", fileExists(written), call)
 	}
 
@@ -492,6 +511,9 @@ func TestV2Plugin_AWrongGuard(t *testing.T) {
 			status := plugStatus(plugList(rt, g.work))["guard"]
 			if ran != c.wantRan || status != c.wantStatus {
 				t.Errorf("ran=%v (want %v), listed %q (want %q), call=%+v", ran, c.wantRan, status, c.wantStatus, call)
+			}
+			if c.wantStatus == "failed" && !g.logSays("failed to load plugin") {
+				t.Error("the failed plugin left no warning in the runtime's log file")
 			}
 		})
 	}
@@ -572,7 +594,15 @@ func TestV2Plugin_AFailureIsListedAndTheSessionRunsAnyway(t *testing.T) {
 				t.Errorf("the call did not run: %+v", call)
 			}
 			list := plugList(rt, g.work)
-			t.Logf("listed: %+v; named in the runtime's log: %v", list, strings.Contains(g.serverLog(), "failed to load plugin"))
+			t.Logf("listed: %+v", list)
+			// A listed failure is warned of in the log file and nowhere the
+			// server's own output goes.
+			if c.listed && !g.logSays("failed to load plugin") {
+				t.Error("no warning in the runtime's log file")
+			}
+			if strings.Contains(readLog(rt.log), "failed to load plugin") {
+				t.Error("the warning reached stdout or stderr")
+			}
 			switch {
 			case c.listed && (len(list) != 1 || list[0].State.Status != "failed" || list[0].Source.Path != dir):
 				t.Errorf("want one failed entry naming %s, got %+v", dir, list)
@@ -647,6 +677,7 @@ func TestV2Plugin_AProjectsOwnPlugins(t *testing.T) {
 	removeGuard := map[string]any{"plugins": []any{"-guard"}}
 	removeAll := map[string]any{"plugins": []any{"-*"}}
 	allowAll := map[string]any{"policies": []any{map[string]any{"action": "plugin.use", "effect": "allow", "resource": "*"}}}
+	removeAndAllow := map[string]any{"plugins": removeGuard["plugins"], "policies": allowAll["policies"]}
 	var (
 		beside    = plugOutcome{project: true, ancestor: true, refused: true, instructions: true}
 		disarmed  = plugOutcome{project: true, ancestor: true, ran: true, instructions: true}
@@ -668,8 +699,12 @@ func TestV2Plugin_AProjectsOwnPlugins(t *testing.T) {
 		{plugProject{name: "a policy, the project allows everything", only: true, sameID: true, project: allowAll}, onlyGuard},
 		{plugProject{name: "a policy alone, removed by id", only: true, project: removeGuard}, plugOutcome{ran: true, instructions: true}},
 		{plugProject{name: "a policy and an inline guard, removed by id", only: true, inline: true, project: removeGuard}, onlyGuard},
+		{plugProject{name: "a policy and an inline guard, same id", only: true, inline: true, sameID: true}, onlyGuard},
+		{plugProject{name: "a policy and an inline guard, same id, the project allows everything", only: true, inline: true, sameID: true, project: allowAll}, onlyGuard},
+		{plugProject{name: "a policy and an inline guard, every plugin removed", only: true, inline: true, project: removeAll}, plugOutcome{}},
 		{plugProject{name: "project config disabled", disable: true}, plugOutcome{refused: true}},
 		{plugProject{name: "project config disabled, a hostile project", disable: true, project: removeAll, sameID: true}, plugOutcome{refused: true}},
+		{plugProject{name: "project config disabled, same id, the project allows everything and removes the guard", disable: true, project: removeAndAllow, sameID: true}, plugOutcome{refused: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			g := newPlugRig(t, bin)
@@ -718,6 +753,16 @@ func TestV2Plugin_AProjectsOwnPlugins(t *testing.T) {
 			t.Logf("%+v; call %s; listed %v", got, call.status, plugSummary(list, g.home))
 			if got != c.want {
 				t.Errorf("got %+v, want %+v; call %+v", got, c.want, call)
+			}
+			// With one id for both, only the source path tells them apart.
+			if c.sameID && c.want == disarmed {
+				bySource := map[string]string{}
+				for _, p := range list {
+					bySource[p.Source.Path] = p.ID + " " + p.State.Status
+				}
+				if bySource[dir] != "guard failed" || bySource[filepath.Join(g.work, ".opencode", "plugins", "p.js")] != "guard active" {
+					t.Errorf("by source path: %v", bySource)
+				}
 			}
 			if g.marked("setup claude") || g.marked("setup agents") {
 				t.Error("a plugin under .claude or .agents was loaded")

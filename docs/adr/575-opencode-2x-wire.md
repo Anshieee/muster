@@ -500,7 +500,7 @@ object with no import. The tests are `TestV2Plugin_*` in
 | Question | Result | Test (`TestV2Plugin_…`) |
 |---|---|---|
 | **1. Is a plugin named in the configuration loaded, from which paths, which file types?** | Yes, from the `plugins` list (1.x's `plugin` key is read too and joined to it), when the entry is a **directory**: an absolute path, a `file://` URL, a path relative to the configuration file, or `{package, options}` (the options reach `setup`). The entry file may be `index.js`, `.ts` or `.mjs`, or what `package.json` `exports` names. Also loaded with no listing: `.js` and `.ts` files and directories under `plugin/` or `plugins/` of a configuration directory (a lone `.mjs` there is not). **A listed single file, as a path or a `file://` URL, is ignored**: not listed, only a warning in the runtime's log. The module is `export default {id, setup}`; `@opencode/plugin` is supplied by the runtime, with nothing to install. | `WhichListedFilesAreLoaded` |
-| **2. Is it loaded before the first prompt is accepted?** | Yes. A prompt is held until every plugin's `setup` has ended, and so is the first prompt in each further folder: with a 4 s `setup`, 4 of 4 fresh servers refused the first call, and 4 of 4 second folders. A `setup` that never ends leaves the prompt request unanswered and no provider request is made. `GET /api/plugin` does not wait: it names a plugin once its `setup` has ended, with or without a prompt. | `TheFirstPromptWaitsForASlowPlugin`, `ASetupThatNeverEndsHoldsTheTurn`, `TheListNamesAPluginWithoutAPrompt` |
+| **2. Is it loaded before the first prompt is accepted?** | Yes. A prompt is held until every plugin's `setup` has ended, and so is the first prompt in each further folder: with a 4 s `setup`, 4 of 4 fresh servers refused the first call, and 4 of 4 second folders. A `setup` that never ends left the prompt request unanswered, with no provider request, for the 60 s it was watched. `GET /api/plugin` does not wait: it names a plugin once its `setup` has ended, with or without a prompt. | `TheFirstPromptWaitsForASlowPlugin`, `ASetupThatNeverEndsHoldsTheTurn`, `TheListNamesAPluginWithoutAPrompt` |
 | **3. Does its hook before a tool call run, and does a refusal stop the call?** | Yes. `ctx.tool.hook("execute.before", …)`; a throw or a rejection fails that call alone, the model is told why, and the turn goes on. It held for `shell` (1.x's `bash` never matches), `write`, a subagent's own calls and the calls a Code Mode script makes; a bug in the hook refuses too. **It is not asked about** an HTTP `fetch` from inside a Code Mode script, nor the shell command an automation runs later (only the `automation_create` call is). | `ARefusalInTheHookStopsTheCall`, `AWrongGuard`, `WhatTheHookIsAskedAbout` |
 | **4. Is a plugin that fails to load reported, or silently ignored?** | Reported, mostly. `GET /api/plugin?location[directory]=` lists it `failed` with a reason, and the runtime's log warns, for: a syntax error, a `setup` that throws, the 1.x shape, a missing import, a directory that is not there, an unknown hook name. Nothing goes to stdout or stderr. A directory with no entry file is not listed at all. **In every case the session starts and its calls run unguarded.** | `AFailureIsListedAndTheSessionRunsAnyway`, `AWrongGuard` |
 | **5. The same under the sandbox, with the plugin copied into the session's own folder?** | Yes, under the driver's own Linux profile: the copy loads and refuses with the network open, and loads with it closed (no package is fetched; a closed Linux profile allows no outbound connection, so no turn was run there). A listed directory outside the grants is left out with **no** entry. The session's shell can overwrite the copy: the folder already loaded keeps the old one, while a folder first used afterwards, and a restarted server, take the new one. | `UnderTheSandbox`, `ARunningSessionAndARewrittenGuard` |
@@ -516,7 +516,7 @@ that removes the guard, one that takes its id, and one whose own policy allows e
   the id. A project's `"-*"` still removes the built-in tools and instructions, which leaves
   a session that can do nothing rather than one that is unguarded.
 - `OPENCODE_DISABLE_PROJECT_CONFIG=1`. Simpler, and it also keeps the project's
-  `AGENTS.md` from the model.
+  `AGENTS.md` from the model (muster #778).
 
 **Verdict: plugins can be offered on 2.x, and must stay refused until the driver does more
 than lift the refusal.** The loader the driver writes today (a single file, listed under
@@ -527,6 +527,8 @@ them needs all of:
    does not load and has to be rewritten: another export shape, hook name and tool name.
 2. A start that waits, with a limit, until `GET /api/plugin` lists every named plugin
    `active`, and refuses otherwise. Nothing else stops a start whose guard did not load.
+   Match each by its **source path**, not its id: when a project's plugin takes the id,
+   the list shows the project's as `active` under it and the operator's as `failed`.
 3. The project kept away from it, one of the two ways above. With the inline listing the
    driver has to own `OPENCODE_CONFIG_CONTENT`, which a session's environment entry can
    supply today.

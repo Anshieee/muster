@@ -25,6 +25,9 @@ func TestV2Plugin_UnderTheSandbox(t *testing.T) {
 	// boxed is a rig whose home stands for the session's own directory, with the
 	// plugin copied into it and the operator's file outside every grant.
 	boxed := func(t *testing.T, network fleet.SandboxNetwork) (g *plugRig, copied, operator string, start func() *v2Runtime) {
+		// The sandbox plan takes this process's TMPDIR, and the confined server
+		// unpacks files there: a test folder, not the machine's shared one.
+		t.Setenv("TMPDIR", t.TempDir())
 		d, _ := linuxSandboxDriver(t, WithBinary(bin))
 		g = newPlugRig(t, bin)
 		g.work = t.TempDir()
