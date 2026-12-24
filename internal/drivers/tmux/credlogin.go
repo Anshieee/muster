@@ -136,9 +136,16 @@ type signInManager struct {
 	// refresh that started before an attempt would cache its older answer for
 	// five minutes over the newer one (muster #617 rework 1, item 4).
 	attemptGen uint64
-	// swept is set once the leftover sessions of a previous instance have been
-	// cleared.
-	swept bool
+	// adding is the one live add of an account (muster #794), if any: a slot of
+	// its own, so an add never answers for the machine's own sign-in.
+	adding *signInAttempt
+	// staged names the folders live adds are signing in to, which the sweep of
+	// leftovers passes over.
+	staged map[string]bool
+	// sweepMu is held through the sweep of leftover sessions, so no session is
+	// started while it runs; swept is set once it has, and it guards it.
+	sweepMu sync.Mutex
+	swept   bool
 }
 
 // signInAttempt is one pending sign-in: its scratch session and everything
@@ -153,6 +160,10 @@ type signInAttempt struct {
 	// terminal state as the watcher resolves.
 	login   fleet.CredentialLogin
 	settled bool
+	// folder is the staging folder an add signs in to, "" for the machine's own
+	// sign-in; added is told the account's digest once an add has listed it.
+	folder string
+	added  func(digest string)
 }
 
 // signIn returns this driver's sign-in manager, allocating it on first use.
@@ -345,12 +356,17 @@ func (d *Driver) SubmitLoginCode(provider, id string, code []byte) (fleet.Creden
 	if provider != signInProvider {
 		return fleet.CredentialLogin{}, d.errInvalidProvider(provider)
 	}
+	return d.submitCode(id, code, func(m *signInManager) *signInAttempt { return m.attempt })
+}
+
+// submitCode hands code to the attempt slot names, if it carries id.
+func (d *Driver) submitCode(id string, code []byte, slot func(*signInManager) *signInAttempt) (fleet.CredentialLogin, error) {
 	if err := validateSignInCode(code); err != nil {
 		return fleet.CredentialLogin{}, err
 	}
 	m := d.signIn()
 	m.mu.Lock()
-	a := m.attempt
+	a := slot(m)
 	switch {
 	case a == nil || a.id != id:
 		m.mu.Unlock()
@@ -626,6 +642,10 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 				d.resolveFailed(ctx, att, "the CLI did not accept the sign-in; start again for a new address")
 				return
 			}
+			if att.folder != "" {
+				d.resolveAdd(ctx, att)
+				return
+			}
 			d.resolveApproved(ctx, att)
 			return
 		}
@@ -676,10 +696,20 @@ func (d *Driver) resolveApproved(ctx context.Context, att *signInAttempt) {
 	m.mu.Unlock()
 }
 
+// endSignInSession kills an attempt's session and, for an add, removes what it
+// signed in to. Both come before the outcome is visible, so a caller that reads
+// a failed add finds nothing left of it.
+func (d *Driver) endSignInSession(ctx context.Context, att *signInAttempt) {
+	d.killSignInSession(ctx, att.name)
+	if att.folder != "" {
+		d.discardStaged(att.folder)
+	}
+}
+
 // resolveFailed settles an attempt as failed with a fixed reason, killing the
 // session.
 func (d *Driver) resolveFailed(ctx context.Context, att *signInAttempt, reason string) {
-	d.killSignInSession(ctx, att.name)
+	d.endSignInSession(ctx, att)
 	m := d.signIn()
 	m.mu.Lock()
 	if !att.settled {
@@ -688,16 +718,19 @@ func (d *Driver) resolveFailed(ctx context.Context, att *signInAttempt, reason s
 		att.login.Reason = reason
 		att.login.NeedsCode = false
 		att.login.URL = ""
-		// The attempt stays as m.attempt so a poll by id learns `failed`.
-		m.hasCurrent = false
-		m.attemptGen++
+		// The attempt stays in its slot so a poll by id learns `failed`. An add
+		// changes nothing the machine's own sign-in reports.
+		if att.folder == "" {
+			m.hasCurrent = false
+			m.attemptGen++
+		}
 	}
 	m.mu.Unlock()
 }
 
 // resolveExpired settles an attempt the person never finished in time.
 func (d *Driver) resolveExpired(ctx context.Context, att *signInAttempt) {
-	d.killSignInSession(ctx, att.name)
+	d.endSignInSession(ctx, att)
 	m := d.signIn()
 	m.mu.Lock()
 	if !att.settled {
@@ -706,9 +739,11 @@ func (d *Driver) resolveExpired(ctx context.Context, att *signInAttempt) {
 		att.login.Reason = "nobody approved the sign-in in time; start again for a new address"
 		att.login.NeedsCode = false
 		att.login.URL = ""
-		// The attempt stays as m.attempt so a poll by id learns `expired`.
-		m.hasCurrent = false
-		m.attemptGen++
+		// The attempt stays in its slot so a poll by id learns `expired`.
+		if att.folder == "" {
+			m.hasCurrent = false
+			m.attemptGen++
+		}
 	}
 	m.mu.Unlock()
 }
@@ -885,13 +920,12 @@ func (d *Driver) killSignInSession(ctx context.Context, name string) {
 // left behind, once per process. Their state is gone with the previous
 // manager, so nothing can finish them.
 func (d *Driver) sweepSignInSessions(ctx context.Context, m *signInManager) {
-	m.mu.Lock()
-	done := m.swept
-	m.swept = true
-	m.mu.Unlock()
-	if done {
+	m.sweepMu.Lock()
+	defer m.sweepMu.Unlock()
+	if m.swept {
 		return
 	}
+	m.swept = true
 	out, err := d.run(ctx, d.bin, "list-sessions", "-F", "#{session_name}")
 	if err != nil {
 		return

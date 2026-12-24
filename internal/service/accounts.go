@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,10 +13,19 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 )
 
-// The accounts of a runtime (muster #792):
+// The accounts of a runtime (muster #792, #794):
 //
-//	GET /v1/runtimes/{runtime}/accounts          (read)
-//	PUT /v1/runtimes/{runtime}/accounts/default  (credentials)
+//	GET  /v1/runtimes/{runtime}/accounts             (read)
+//	PUT  /v1/runtimes/{runtime}/accounts/default     (credentials)
+//	POST /v1/runtimes/{runtime}/accounts/login       (credentials)
+//	GET  /v1/runtimes/{runtime}/accounts/login/{id}  (credentials)
+//	PUT  /v1/runtimes/{runtime}/accounts/login/{id}  (credentials)
+//
+// The login routes add an account through the runtime's own sign-in. They are
+// routes of their own, not an option on the credentials sign-in: a service
+// without them answers no such route, and never signs in over the machine's own
+// account. Reading an attempt needs the grant, as there: it carries the address
+// that approves it.
 //
 // The list is the one place an account is named: it carries the address the
 // runtime reports, so it is an authenticated read, and no log line or event of
@@ -33,6 +43,118 @@ func isAccountsPath(path string) bool {
 	}
 	_, after, ok := strings.Cut(rest, "/")
 	return ok && (after == "accounts" || strings.HasPrefix(after, "accounts/"))
+}
+
+// accountLoginAction names what a request on the add-account routes does, for
+// the audit line, or "" for any other path.
+func accountLoginAction(r *http.Request) string {
+	if !isAccountLoginPath(r.URL.Path) {
+		return ""
+	}
+	switch r.Method {
+	case http.MethodPost:
+		return "account-login-start"
+	case http.MethodPut:
+		return "account-login-code"
+	}
+	return "account-login-status"
+}
+
+// isAccountLoginPath reports whether path is under the add-account routes.
+func isAccountLoginPath(path string) bool {
+	if !isAccountsPath(path) {
+		return false
+	}
+	_, after, _ := strings.Cut(strings.TrimPrefix(path, "/v1/runtimes/"), "/")
+	return after == "accounts/login" || strings.HasPrefix(after, "accounts/login/")
+}
+
+// accountAdder resolves the runtime named in the path to a driver that can add
+// an account, or writes the refusal.
+func accountAdder(svc *Service, w http.ResponseWriter, r *http.Request) (driver.AccountAdder, bool) {
+	if refusedOtherMachine(svc, w, r) {
+		return nil, false
+	}
+	d, derr := svc.localDriverFor(fleet.RuntimeId(r.PathValue("runtime")))
+	if derr != nil {
+		writeError(w, derr)
+		return nil, false
+	}
+	a, ok := d.(driver.AccountAdder)
+	if !ok {
+		writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: svc.Self(),
+			Message: "the \"" + clipID(r.PathValue("runtime")) + "\" runtime adds no account through this service"})
+		return nil, false
+	}
+	return a, true
+}
+
+// handleAccountLoginStart answers POST …/accounts/login with the attempt to
+// show a person: a new one, or the one already waiting.
+func handleAccountLoginStart(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a, ok := accountAdder(svc, w, r)
+		if !ok {
+			return
+		}
+		// The account is listed after this request has been answered, so who
+		// asked is taken now. The gate has already required a principal.
+		p, _ := principalOf(r)
+		who, route := auditActor(actorOf(p, r)), routeOf(r)
+		target := string(svc.Self()) + "/" + clipID(r.PathValue("runtime"))
+		out, err := a.StartAccountLogin(func(digest string) {
+			logAccountAdded(who, route, target, digest)
+		})
+		if err != nil {
+			writeCredentialError(svc, w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+// logAccountAdded writes the one line of an account added or renewed: who asked,
+// and which account by its digest. The line's time is the log's own.
+func logAccountAdded(who, route, target, digest string) {
+	log.Print("audit: actor=" + strconv.Quote(who) + " verb=" + string(GrantCredentials) +
+		" route=" + route + " target=" + target + " account=" + digest + " action=add-account outcome=performed")
+}
+
+// handleAccountLoginStatus answers GET …/accounts/login/{id}.
+func handleAccountLoginStatus(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a, ok := accountAdder(svc, w, r)
+		if !ok {
+			return
+		}
+		out, err := a.AccountLoginStatus(r.PathValue("id"))
+		if err != nil {
+			writeCredentialError(svc, w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+// handleAccountLoginCode answers PUT …/accounts/login/{id}.
+func handleAccountLoginCode(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		a, ok := accountAdder(svc, w, r)
+		if !ok {
+			return
+		}
+		code, ok := readCodeBody(svc, w, r)
+		if !ok {
+			return
+		}
+		defer zero(code)
+		out, err := a.SubmitAccountLoginCode(r.PathValue("id"), code)
+		if err != nil {
+			writeCredentialError(svc, w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
 }
 
 // refusedOtherMachine writes the refusal for a request that names another

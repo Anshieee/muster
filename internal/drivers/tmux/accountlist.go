@@ -272,6 +272,13 @@ func (d *Driver) refusalGeneration(credential string) *fleet.Timestamp {
 			return nil
 		}
 		t := info.ModTime()
+		// Elsewhere the sign-in file counts too: an add that renews an account
+		// replaces only that file (muster #794).
+		if !d.signInInFile {
+			if renewed, err := os.Lstat(accountfolder.SignInFileIn(a.folder)); err == nil && renewed.ModTime().After(t) {
+				t = renewed.ModTime()
+			}
+		}
 		return &t
 	}
 	return d.credentialGeneration()

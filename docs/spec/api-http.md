@@ -1195,14 +1195,17 @@ attempt id.
 
 #### The accounts of a runtime
 
-A machine can hold more than one account of one person for a runtime (muster #792). Two
-routes list them and name the default one. The shape is the same for every runtime and names
-nothing of any one.
+A machine can hold more than one account of one person for a runtime (muster #792). The
+routes below list them, name the default one and add one. The shape is the same for every
+runtime and names nothing of any one.
 
 | Method | Path | Grant | Does |
 |---|---|---|---|
 | `GET` | `/v1/runtimes/{runtime}/accounts` | `read` | The accounts this machine holds for the runtime |
 | `PUT` | `/v1/runtimes/{runtime}/accounts/default` | `credentials` | Name the default account |
+| `POST` | `/v1/runtimes/{runtime}/accounts/login` | `credentials` | Start adding an account, or answer the add already waiting (muster #794) |
+| `GET` | `/v1/runtimes/{runtime}/accounts/login/{id}` | `credentials` | Where an add stands |
+| `PUT` | `/v1/runtimes/{runtime}/accounts/login/{id}` | `credentials` | Hand the sign-in page's code to an add |
 
 ```
 RuntimeAccounts {
@@ -1272,6 +1275,50 @@ AccountDefault {
   address.
 
 The `credentials` rows of `GET /v1/runtimes` are unchanged.
+
+**Adding an account** (muster #794) is the runtime's own sign-in, run for a new account in the
+sessions' context. Nothing of the machine's own sign-in is read or written by it.
+
+```
+POST …/accounts/login  →  200     (no body)
+{ "id": "…", "state": "pending", "needsCode": true, "url": "https://…", "expiresAt": "…" }
+
+PUT  …/accounts/login/{id}  →  200   {"code": "…"}
+
+GET  …/accounts/login/{id}  →  200
+{ "id": "…", "state": "pending" | "proving" | "approved" | "expired" | "failed",
+  "needsCode"?, "url"?, "expiresAt"?, "account"?: {"email": "…", "plan"?}, "reason"?,
+  "proof"?: {"state": "passed" | "failed", "reason"?, "at"?},
+  "accountId"?: "…" }              // only on approved: the id in the account list
+```
+
+The attempt behaves as the runtime's sign-in of §3.1.3 does: the same code rules, the same
+`400`, `404` and `409` on the `PUT`, one attempt pending at a time (a second `POST` returns
+it), `expired` after 15 minutes. It is a separate attempt: the credentials routes neither
+answer for it nor are changed by it. It differs in this:
+
+- **An account is listed only once it is proved.** It is in the list after `approved`, never
+  before: not while the attempt is pending or proving, and not after a restart, which forgets
+  the attempt (`404 not_found`) and removes what it left.
+- **An abandoned or failed add leaves nothing** — no account, no folder, no session. `reason`
+  says why, and names no address.
+- **An address the machine already holds renews that account.** `accountId` is its existing id;
+  its default mark and the sessions on it stay, and no session is moved. Two organisations
+  under one address are one account.
+- **The machine's own address is refused** (`failed`): renewing the machine's own sign-in is
+  the credentials sign-in's job.
+- **`POST` is refused before it starts anything**: `409 conflict` for a variable or a setting
+  that would shadow a subscription sign-in, as in §3.1.3; `501 unsupported` for a runtime
+  that adds no account, and, on macOS, when the sign-in would run outside the Background
+  context (`reason: "unsafe_server_context"`), where it could be stored in the system's
+  keychain. The operator's override of that guard does not apply to an add. A context or a
+  status that cannot be read is a retryable `unreachable`.
+- **Local only**, as above.
+- **The audit lines.** Each request writes
+  `… account=- action=account-login-start|account-login-status|account-login-code outcome=…`,
+  with no attempt id, code or address. An account added or renewed writes one line more,
+  naming who started the add:
+  `audit: actor=… verb=credentials route=POST /v1/runtimes/{runtime}/accounts/login target=<machine>/<runtime> account=<digest> action=add-account outcome=performed`.
 
 ### 3.1.4 The metrics endpoint
 

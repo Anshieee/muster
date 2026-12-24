@@ -217,9 +217,150 @@ func TestAccounts_GrantForVerb(t *testing.T) {
 		{"GET", "/v1/runtimes/rt/accounts", GrantRead},
 		{"PUT", "/v1/runtimes/rt/accounts/default", GrantCredentials},
 		{"DELETE", "/v1/runtimes/rt/accounts/a1", GrantCredentials},
+		{"POST", "/v1/runtimes/rt/accounts/login", GrantCredentials},
+		// The read of an attempt carries the address that approves it.
+		{"GET", "/v1/runtimes/rt/accounts/login/n1", GrantCredentials},
+		{"PUT", "/v1/runtimes/rt/accounts/login/n1", GrantCredentials},
 	} {
 		if g := grantForVerb(httptest.NewRequest(c.method, c.path, nil)); g != c.want {
 			t.Errorf("%s %s needs %q, want %q", c.method, c.path, g, c.want)
 		}
+	}
+}
+
+// adderDriver is an accountDriver that can add an account (muster #794). The
+// account is listed when the code arrives, as the real one is listed after the
+// request that started it has been answered.
+type adderDriver struct {
+	accountDriver
+	added  func(string)
+	starts int
+}
+
+const addAttempt, addCode = "attempt-0123", "ABCD#WXYZ"
+
+func (d *adderDriver) StartAccountLogin(added func(string)) (fleet.CredentialLogin, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.starts++
+	d.added = added
+	return fleet.CredentialLogin{ID: addAttempt, State: fleet.LoginPending, NeedsCode: true,
+		URL: "https://example.com/authorize?n=1", Account: &fleet.RuntimeCredentialAccount{Email: accountAddress}}, nil
+}
+
+func (d *adderDriver) AccountLoginStatus(id string) (fleet.CredentialLogin, error) {
+	if id != addAttempt {
+		return fleet.CredentialLogin{}, &fleet.Error{Kind: fleet.ErrorNotFound, Message: "no such attempt"}
+	}
+	return fleet.CredentialLogin{ID: id, State: fleet.LoginApproved, AccountID: "a-1"}, nil
+}
+
+func (d *adderDriver) SubmitAccountLoginCode(id string, code []byte) (fleet.CredentialLogin, error) {
+	if string(code) != addCode {
+		return fleet.CredentialLogin{}, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "bad code"}
+	}
+	d.added("c-0123456789ab")
+	return fleet.CredentialLogin{ID: id, State: fleet.LoginPending}, nil
+}
+
+var _ driver.AccountAdder = (*adderDriver)(nil)
+
+func addServer(t *testing.T, cfg Config) (*httptest.Server, *adderDriver) {
+	t.Helper()
+	svc := New("testbox")
+	ad := &adderDriver{accountDriver: accountDriver{Driver: stub.Driver{DeadlineMs: 1000}}}
+	for rt, d := range map[fleet.RuntimeId]driver.Driver{"rt": ad, "one": &signInDriver{Driver: stub.Driver{DeadlineMs: 1000}}} {
+		if err := svc.RegisterLocalDriver(rt, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := httptest.NewServer(NewMux(svc, cfg))
+	t.Cleanup(srv.Close)
+	return srv, ad
+}
+
+func TestAccounts_AddRoutesReachTheDriverAndAuditTheAddOnce(t *testing.T) {
+	logged := captureCredLog(t)
+	srv, ad := addServer(t, Config{Principals: []Principal{credHolder, credReadOnly, credEverythingElse}})
+	routes := []struct{ method, path, body string }{
+		{"POST", "/v1/runtimes/rt/accounts/login", ""},
+		{"GET", "/v1/runtimes/rt/accounts/login/" + addAttempt, ""},
+		{"PUT", "/v1/runtimes/rt/accounts/login/" + addAttempt, `{"code":"` + addCode + `"}`},
+	}
+	for _, c := range routes {
+		for _, who := range []string{"tok-read", "tok-other"} {
+			if code, body := credDo(t, srv, who, c.method, c.path, c.body); code != http.StatusUnauthorized {
+				t.Errorf("%s %s %s: %d %s", who, c.method, c.path, code, body)
+			}
+		}
+		if code, body := credDo(t, srv, "tok-cred", c.method, c.path+"?machine=peer", c.body); code != http.StatusNotImplemented {
+			t.Errorf("another machine, %s %s: %d %s", c.method, c.path, code, body)
+		}
+	}
+	if ad.starts != 0 {
+		t.Fatalf("a refused request started %d add(s)", ad.starts)
+	}
+
+	for _, c := range routes {
+		if code, body := credDo(t, srv, "tok-cred", c.method, c.path, c.body); code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", c.method, c.path, code, body)
+		}
+	}
+	if code, body := credDo(t, srv, "tok-cred", "GET", "/v1/runtimes/rt/accounts/login/"+addAttempt, ""); code != http.StatusOK ||
+		!strings.Contains(string(body), `"accountId":"a-1"`) {
+		t.Errorf("approved: %d %s", code, body)
+	}
+	if code, _ := credDo(t, srv, "tok-cred", "GET", "/v1/runtimes/rt/accounts/login/zz", ""); code != http.StatusNotFound {
+		t.Errorf("unknown attempt: %d", code)
+	}
+	for _, bad := range []string{``, `{}`, `{"code":1}`, `{"code":"a#b","x":1}`} {
+		if code, body := credDo(t, srv, "tok-cred", "PUT", "/v1/runtimes/rt/accounts/login/"+addAttempt, bad); code != http.StatusBadRequest {
+			t.Errorf("body %q: %d %s", bad, code, body)
+		}
+	}
+	for _, c := range routes {
+		path := strings.Replace(c.path, "/rt/", "/one/", 1)
+		if code, body := credDo(t, srv, "tok-cred", c.method, path, c.body); code != http.StatusNotImplemented {
+			t.Errorf("a runtime that adds none, %s: %d %s", c.method, code, body)
+		}
+	}
+
+	out := logged()
+	for _, secret := range []string{accountAddress, addCode, addAttempt, "example.com/authorize"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("%q reached the log:\n%s", secret, out)
+		}
+	}
+	added := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "action=add-account") {
+			added++
+			for _, want := range []string{`actor="` + credHolder.Name, "verb=credentials", "route=POST /v1/runtimes/{runtime}/accounts/login ",
+				"target=testbox/rt", "account=c-0123456789ab", "outcome=performed"} {
+				if !strings.Contains(line, want) {
+					t.Errorf("no %q in %s", want, line)
+				}
+			}
+		}
+	}
+	if added != 1 {
+		t.Errorf("%d add-account lines:\n%s", added, out)
+	}
+	for _, want := range []string{
+		"account=- action=account-login-start outcome=performed",
+		"account=- action=account-login-code outcome=performed",
+		"account=- action=account-login-status outcome=performed",
+		"account=- action=account-login-start outcome=DENIED",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no audit line %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestAccounts_NoPrincipalTableAddsNothing(t *testing.T) {
+	srv, ad := addServer(t, Config{Token: "legacy", AllowLocalMutations: true})
+	if code, body := credDo(t, srv, "legacy", "POST", "/v1/runtimes/rt/accounts/login", ""); code != http.StatusUnauthorized || ad.starts != 0 {
+		t.Errorf("start: %d %s (%d)", code, body, ad.starts)
 	}
 }

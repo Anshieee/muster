@@ -438,12 +438,12 @@ func TestSignInArgvNeverSignsOut(t *testing.T) {
 	}
 }
 
-// The source scan: no string literal in credlogin.go or credmanage.go is the
+// The source scan: no string literal in the sign-in lane's files is the
 // sign-out subcommand. The doc comments are allowed to mention it — they must,
 // to say what the lane refuses to do — so this parses the files rather than
 // grepping them.
 func TestNoStringLiteralInTheSignInLaneSpellsSignOut(t *testing.T) {
-	for _, file := range []string{"credlogin.go", "credmanage.go"} {
+	for _, file := range []string{"credlogin.go", "credmanage.go", "accountadd.go"} {
 		fset := token.NewFileSet()
 		src, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {

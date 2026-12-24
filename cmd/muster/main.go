@@ -1641,10 +1641,12 @@ func runTrustSeedLoop(d *tmux.Driver, interval time.Duration) {
 }
 
 // runAccountAnswersLoop keeps the one-time answers of the account folders in
-// step on the same interval as the trust seed (muster #790). With no account
-// folder a pass reads nothing.
+// step on the same interval as the trust seed (muster #790), and removes what an
+// unfinished add left among them, at start and on each pass (muster #794). With
+// no account folder a pass reads nothing.
 func runAccountAnswersLoop(d *tmux.Driver, interval time.Duration) {
 	for {
+		d.SweepAccountLogins()
 		got, err := d.SyncAccountAnswers()
 		if err != nil {
 			log.Printf("muster: account answers: %v", err)

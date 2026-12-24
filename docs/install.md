@@ -917,10 +917,29 @@ To start a session on one, set `CLAUDE_CONFIG_DIR` to that directory in the crea
 {"cwd": "/path/to/work", "name": "example", "env": {"CLAUDE_CONFIG_DIR": "/path/to/state/accounts/second"}}
 ```
 
-The service creates and prepares the folder, so it need not exist. **It does not sign in**: a folder
-nobody has signed in to starts a session that says so. Sign in once, on this machine, as the service's
-user, with the agent CLI run with `CLAUDE_CONFIG_DIR` set to the folder. Nothing about the default
-account changes, and its sign-in file is never read, written, linked or copied.
+The service creates and prepares the folder, so it need not exist. A create signs nobody in: a folder
+nobody has signed in to starts a session that says so.
+
+**Add an account through the service** (muster #794), so the sign-in runs where the sessions run:
+
+```sh
+# 1. start: answers {"id": …, "url": …}; open the address and approve
+curl -H @auth -X POST  "$MUSTER_URL/v1/runtimes/claude-code-tmux/accounts/login"
+# 2. hand back the code the page shows
+curl -H @auth -X PUT   "$MUSTER_URL/v1/runtimes/claude-code-tmux/accounts/login/<id>" -d '{"code":"<code>"}'
+# 3. poll until "approved" (the account's id is accountId) or "failed"
+curl -H @auth          "$MUSTER_URL/v1/runtimes/claude-code-tmux/accounts/login/<id>"
+```
+
+The principal needs the `credentials` grant. The account is listed only after a throwaway session has
+answered on it; an add that is abandoned or fails leaves nothing. Signing in an address the machine
+already holds renews that account. On macOS the service and its session server must be in the
+Background context, or the add is refused: from a desktop context the sign-in can be stored in the
+login Keychain. Signing in by hand, with the agent CLI run with `CLAUDE_CONFIG_DIR` set to a folder,
+still works.
+
+Either way nothing about the default account changes, and its sign-in file is never read, written,
+linked or copied.
 
 What the folder holds:
 

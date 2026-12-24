@@ -7,6 +7,15 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **An account can be added through the service** (muster #794):
+  `POST /v1/runtimes/{runtime}/accounts/login`, then the code with
+  `PUT …/accounts/login/{id}` (`credentials` grant for all three, the read
+  included). The sign-in runs for a new account folder in the sessions' context,
+  and the account is listed only once a throwaway session has answered on it.
+  The same address again renews that account; the machine's own address is
+  refused. **What to do:** nothing. On macOS, adding needs the service and its
+  session server in the Background context.
+
 - **The accounts of a machine can be listed** (muster #792):
   `GET /v1/runtimes/{runtime}/accounts` (`read`) gives each account's address
   and plan, its state (`ok`, `limited`, `sign-in-required`, `unknown`), how many
