@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A terminal session on Linux is read with the bullet it draws** (muster #827):
+  the runtime there draws `●` where the driver knew only `⏺` (measured on
+  2.1.358). Such a session could read `quota_blocked` from an old notice it had
+  already worked past, or from an answer that only mentioned a usage limit, and
+  `Turns` returned no text above an open question. **What to do:** nothing;
+  upgrade the machines that run sessions on Linux. Their `status` for those
+  screens changes to `idle`.
+
 - **A session change made with the single shared token is now in the service
   log** (muster #784): with no principal table, a create, send, close,
   interrupt, rename, respond or any other change wrote no `audit:` line, allowed

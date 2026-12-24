@@ -2,7 +2,7 @@
   "name": "usage-limit-under-earlier-answer",
   "for": "A refusal with the agent's earlier answer still a few rows above it (#826). The scan for the notice read upward, met the answer's response bullet after it had found the notice, and threw the notice away, so a refused session read idle. The bullet ends the scan and keeps the notice the runtime drew under its result gutter. The answer's own wrapped row also talks of a limit (redacted here to the notice template, without the gutter), which is why the gutter row is what the block stands on.",
   "source": "#826",
-  "redactedFrom": "captured from runtime 2.1.358 run against a local stand-in API that refused the second turn. That build draws the response bullet as a filled circle this driver does not read; it was replaced by the bullet the driver does read before redaction, and runs of blank rows were cut to one. Nothing else was changed by hand.",
+  "redactedFrom": "captured from runtime 2.1.358 run against a local stand-in API that refused the second turn. That build draws the response bullet as a filled circle this driver did not read at the time (#827); it was replaced by the bullet the driver did read before redaction, and runs of blank rows were cut to one. Nothing else was changed by hand.",
   "alive": true,
   "observations": [
     { "afterSeconds": 0, "young": false, "want": "quota_blocked" }

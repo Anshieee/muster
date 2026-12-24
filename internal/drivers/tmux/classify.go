@@ -148,8 +148,32 @@ const (
 	// responseBullet marks a line the AGENT produced. Chrome does not carry
 	// it, which makes it the divider between "the runtime said this just now"
 	// and "the agent has since carried on".
-	responseBullet = "⏺"
+	//
+	// It is one of two glyphs: ⏺ as recorded on macOS, ● on Linux (muster#827,
+	// measured on 2.1.358). Read a row through cutResponseBullet rather than by
+	// matching either one.
+	responseBullet      = "⏺"
+	linuxResponseBullet = "●"
 )
+
+// cutResponseBullet reports whether a screen row opens with the response bullet,
+// and returns the bullet and what follows it. It takes the row as painted, with
+// its indent.
+//
+// ⏺ counts at any indent. ● counts only in the first column, where the
+// transcript draws it, because the runtime also uses that glyph in chrome: the
+// effort indicator `● high · /effort` sits right-aligned just above the
+// composer, between a usage-limit notice and the bottom of the screen, and
+// reading it as agent output would report a refused session as idle.
+func cutResponseBullet(row string) (bullet, rest string, ok bool) {
+	if rest, ok = strings.CutPrefix(strings.TrimSpace(row), responseBullet); ok {
+		return responseBullet, rest, true
+	}
+	if rest, ok = strings.CutPrefix(row, linuxResponseBullet); ok {
+		return linuxResponseBullet, rest, true
+	}
+	return "", "", false
+}
 
 // menuFooterNeedles are the menu footers folded once, for hasMenuFooter.
 //
@@ -2520,7 +2544,7 @@ func usageLimit(s screen) (resetHint string, blocked bool) {
 		}
 		// The runtime's response bullet means the agent produced output after
 		// whatever is above it — so anything from here up is history.
-		if strings.HasPrefix(line, responseBullet) {
+		if _, _, ok := cutResponseBullet(s.lines[i]); ok {
 			if refused && !running {
 				return refusedHint, true
 			}

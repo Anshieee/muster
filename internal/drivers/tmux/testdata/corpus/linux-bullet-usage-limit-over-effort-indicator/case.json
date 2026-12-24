@@ -1,0 +1,14 @@
+{
+  "name": "linux-bullet-usage-limit-over-effort-indicator",
+  "for": "A live refusal with the effort indicator drawn right-aligned between the notice and the composer. The indicator carries the same filled circle as the bullet (redacted here with its words) but is not in the first column, so it is not agent output. The unredacted row is pinned in TestLinuxBulletCountsOnlyInTheFirstColumn (#827).",
+  "source": "#827",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "quota_blocked"
+    }
+  ]
+}
