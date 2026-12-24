@@ -594,10 +594,20 @@ PlanWindow {
   it reports (`plan` is always present and null when it names none; a bare `max` means the engine
   named no rate-limit tier) — and carries only that account's
   `planLimits`. The row of the sign-in that is current is always present, with
-  `{available: false, reason}` when it has no figures of its own. For each window the newest
-  reporting session's reading for that account wins, a window whose `resetsAt` has passed is
-  left out, and `fetchedAt` is the newest reading used — so a client tells which rows have
-  current figures by comparing each `fetchedAt` against now. With nothing to report a row says
+  `{available: false, reason}` when it has no figures of its own. The engine's status line
+  carries the figures of a session's last answer and is redrawn without a new one, so **a redraw
+  is not a reading** (muster #772): a session's figures are taken only from a redraw that shows a
+  new answer — the engine's API time counter (`cost.total_api_duration_ms`) grew since the last
+  redraw of the same conversation under the same signed-in account. A session therefore adds no
+  figure until its first answer after it starts, after a conversation is cleared or after a login
+  switch; the first answer seen together with a switch is skipped, so it can take until the
+  second. Each window carries the time it was last read that way, and for each window the latest
+  such reading for that account wins, not the latest redraw and not the highest percent (a window
+  may be reset before its `resetsAt`). Figures saved by a build before this rule have no read
+  time: they rank below any figure that has one and show only when there is nothing else. A window
+  whose `resetsAt` has passed is left out, and `fetchedAt` is the newest read time used — so a
+  client tells which rows have current figures by comparing each `fetchedAt` against now. With
+  nothing to report a row says
   `{available: false, reason}`: the reason names the opt-in when
   nobody has opted in, says nothing was reported yet when somebody has, and says so when only
   sessions on credentials of their own did. The listing reads files the relay left in the
@@ -1898,7 +1908,9 @@ person's own status line keeps working: the relay passes the CLI's document on t
 the CLI would otherwise have run, found in the managed settings, the working directory's local and project
 settings and the user's (a session started with `isolateConfiguration` reads the managed and project layers
 only), and prints what it prints. A status line command's `padding` is not carried. The relay records only
-window names, percentages and reset times, owner-only, and never fails the line for a reason of its own.
+window names, percentages, reset and read times, the signed-in account's email and plan, and the
+conversation id and API time counter that tell a new answer from a redraw (§3.2), owner-only, and never
+fails the line for a reason of its own.
 The CLI applies one `--settings`, so the create's `settings` and the relay are written to one file and that
 is the only `--settings` the session gets; `settings` that name `statusLine` are `invalid` when the
 opt-in is on. A driver that cannot relay answers an explicit `true` `unsupported` (a machine default it

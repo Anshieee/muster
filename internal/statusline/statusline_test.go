@@ -3,6 +3,7 @@ package statusline
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,73 @@ import (
 )
 
 var now = time.Unix(1785760000, 0)
+
+// engine is one session's status line, redrawn the way the CLI redraws it: the
+// same session_id and API time counter until an answer arrives.
+type engine struct {
+	t       *testing.T
+	dir     string
+	id      string
+	counter float64
+	account Account
+}
+
+// startEngine is a session that has redrawn once and had no answer yet: counter 0
+// and no windows, which is what the CLI's first document carries.
+func startEngine(t *testing.T, account Account) *engine {
+	t.Helper()
+	e := &engine{t: t, dir: filepath.Join(t.TempDir(), "s"), id: "c-1", account: account}
+	e.redraw(now.Add(-time.Hour))
+	return e
+}
+
+// redraw is a redraw with no new answer: the document still carries windows.
+func (e *engine) redraw(at time.Time, windows ...Window) {
+	e.t.Helper()
+	n := e.counter
+	if err := Write(e.dir, "default", e.account, Redraw{SessionID: e.id, APIDurationMS: &n, Windows: windows}, at); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// answer is the redraw after an answer: the counter has grown.
+func (e *engine) answer(at time.Time, windows ...Window) {
+	e.t.Helper()
+	e.counter += 1000
+	e.redraw(at, windows...)
+}
+
+func (e *engine) file() Figures {
+	e.t.Helper()
+	f, err := ReadFile(filepath.Join(e.dir, FileName))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return f
+}
+
+// merged is what the service reports for account over these sessions.
+func merged(t *testing.T, account Account, at time.Time, sessions ...*engine) (map[string]float64, time.Time) {
+	t.Helper()
+	var readings []AccountReading
+	for _, e := range sessions {
+		for _, r := range e.file().Accounts {
+			if sameAccount(r.Account, account) {
+				readings = append(readings, r)
+			}
+		}
+	}
+	windows, fetchedAt, _ := Merge(readings, at)
+	got := map[string]float64{}
+	for _, w := range windows {
+		got[w.Window] = w.UsedPercent
+	}
+	return got, fetchedAt
+}
+
+func win(name string, used float64, resets time.Time) Window {
+	return Window{Window: name, UsedPercent: used, ResetsAt: resets}
+}
 
 // needsSh skips a test whose subject is a status line command run through sh.
 func needsSh(t *testing.T) {
@@ -69,124 +137,232 @@ func TestParseFigures(t *testing.T) {
 }
 
 func TestWriteKeepsOnlyFiguresAndMergesAndIsOwnerOnly(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "s-1")
+	e := startEngine(t, Account{})
 	soon, later := now.Add(time.Hour), now.Add(48*time.Hour)
-	if err := Write(dir, "default", Account{}, []Window{{"weekly", 10, later}}, now); err != nil {
-		t.Fatal(err)
-	}
-	// A redraw that carries only 5h keeps the weekly reading; one with nothing changes nothing.
-	if err := Write(dir, "default", Account{}, []Window{{"5h", 20, soon}}, now.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	if err := Write(dir, "default", Account{}, nil, now.Add(2*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	f, err := ReadFile(filepath.Join(dir, FileName))
-	if err != nil {
-		t.Fatal(err)
-	}
+	e.answer(now, win("weekly", 10, later))
+	// An answer that carries only 5h keeps the weekly reading; one with no window changes no reading.
+	e.answer(now.Add(time.Minute), win("5h", 20, soon))
+	e.answer(now.Add(2 * time.Minute))
+	f := e.file()
 	if len(f.Accounts) != 1 || f.Credential != "default" || !f.Accounts[0].FetchedAt.Equal(now.Add(time.Minute)) {
 		t.Errorf("figures = %+v", f)
 	}
 	if ws := f.Accounts[0].Windows; len(ws) != 2 {
 		t.Errorf("windows = %+v, want both merged into one reading", ws)
 	}
-	if info, _ := os.Stat(filepath.Join(dir, FileName)); info.Mode().Perm() != 0o600 {
+	if f.Baseline == nil || f.Baseline.APIDurationMS != 3000 || f.Baseline.SessionID != "c-1" {
+		t.Errorf("baseline = %+v, want the last redraw's", f.Baseline)
+	}
+	if info, _ := os.Stat(filepath.Join(e.dir, FileName)); info.Mode().Perm() != 0o600 {
 		t.Errorf("mode = %v, want owner-only", info.Mode())
 	}
-	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o700 {
+	if info, _ := os.Stat(e.dir); info.Mode().Perm() != 0o700 {
 		t.Errorf("dir mode = %v, want owner-only", info.Mode())
 	}
 	// A window past its reset is dropped by the next write rather than carried.
-	if err := Write(dir, "default", Account{}, []Window{{"weekly", 11, later}}, soon.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	f, _ = ReadFile(filepath.Join(dir, FileName))
+	e.answer(soon.Add(time.Minute), win("weekly", 11, later))
+	f = e.file()
 	if len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 1 || f.Accounts[0].Windows[0].Window != "weekly" {
 		t.Errorf("figures = %+v, want the 5h window dropped after its reset", f)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+	if entries, _ := os.ReadDir(e.dir); len(entries) != 1 {
 		t.Errorf("the directory holds %v, want only the figures file", entries)
 	}
 }
 
-// TestWriteKeepsOneReadingPerAccount: a redraw stamped with a different account
-// than the file's is a login switch, and the two accounts keep separate readings
-// rather than one erasing the other (muster #632).
-func TestWriteKeepsOneReadingPerAccount(t *testing.T) {
-	later := now.Add(48 * time.Hour)
-	a := Account{Email: "a@example.com", Plan: "max"}
-	b := Account{Email: "b@example.com", Plan: "pro"}
+func TestParseRedraw(t *testing.T) {
+	// The fields as the CLI (2.1.357) sends them.
+	doc := `{"session_id":"c68145c1","cost":{"total_cost_usd":0.000128,"total_api_duration_ms":1035},` +
+		`"rate_limits":{"seven_day":{"used_percentage":3,"resets_at":1798383600}}}`
+	r := ParseRedraw([]byte(doc))
+	if r.SessionID != "c68145c1" || r.APIDurationMS == nil || *r.APIDurationMS != 1035 || len(r.Windows) != 1 {
+		t.Errorf("redraw = %+v", r)
+	}
+	if r := ParseRedraw([]byte(`{"session_id":"x","cost":{"total_api_duration_ms":0}}`)); r.APIDurationMS == nil || *r.APIDurationMS != 0 {
+		t.Errorf("a counter of 0 is a counter, got %+v", r)
+	}
+	for _, none := range []string{``, `not json`, `{}`, `{"cost":{}}`, `{"cost":null}`, `{"cost":{"total_api_duration_ms":"9"}}`} {
+		if r := ParseRedraw([]byte(none)); r.APIDurationMS != nil || r.SessionID != "" {
+			t.Errorf("ParseRedraw(%q) = %+v, want neither field", none, r)
+		}
+	}
+}
 
-	dir := filepath.Join(t.TempDir(), "s-1")
-	if err := Write(dir, "default", a, []Window{{"weekly", 10, later}}, now); err != nil {
-		t.Fatal(err)
+// muster #772: an idle session's redraw must not beat another session's newer value.
+func TestAnIdleRedrawOfAnOldValueDoesNotBeatANewerReading(t *testing.T) {
+	a := Account{Email: "a@example.com"}
+	week := now.Add(48 * time.Hour)
+	idle, busy := startEngine(t, a), startEngine(t, a)
+	idle.answer(now, win("weekly", 77, week))
+	busy.answer(now.Add(time.Minute), win("weekly", 100, week))
+	idle.redraw(now.Add(2*time.Minute), win("weekly", 77, week))
+	got, at := merged(t, a, now.Add(3*time.Minute), idle, busy)
+	if got["weekly"] != 100 || !at.Equal(now.Add(time.Minute)) {
+		t.Errorf("weekly = %v as of %v, want 100 as of the answer that read it", got["weekly"], at)
 	}
-	// The same account merges: a redraw with only 5h keeps the weekly reading.
-	if err := Write(dir, "default", a, []Window{{"5h", 20, later}}, now.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	f, _ := ReadFile(filepath.Join(dir, FileName))
-	if len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 2 {
-		t.Fatalf("same account merged to %+v, want one reading with both windows", f.Accounts)
-	}
-	// A different account is a second reading: the first account's windows stay
-	// with it, and the new account gets its own.
-	if err := Write(dir, "default", b, []Window{{"5h", 40, later}}, now.Add(2*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	f, _ = ReadFile(filepath.Join(dir, FileName))
-	if len(f.Accounts) != 2 {
-		t.Fatalf("accounts = %+v, want one reading per account", f.Accounts)
-	}
-	if f.Accounts[0].Account.Email != "a@example.com" || len(f.Accounts[0].Windows) != 2 {
-		t.Errorf("account a = %+v, want its two windows kept", f.Accounts[0])
-	}
-	if f.Accounts[1].Account.Email != "b@example.com" || f.Accounts[1].Account.Plan != "pro" {
-		t.Errorf("account b = %+v", f.Accounts[1])
-	}
-	if ws := f.Accounts[1].Windows; len(ws) != 1 || ws[0].Window != "5h" || ws[0].UsedPercent != 40 {
-		t.Errorf("account b windows = %+v, want its own 5h", ws)
-	}
-	// Each reading keeps its own fetchedAt.
-	if !f.Accounts[0].FetchedAt.Equal(now.Add(time.Minute)) || !f.Accounts[1].FetchedAt.Equal(now.Add(2*time.Minute)) {
-		t.Errorf("fetchedAt = %v, %v, want each account's own", f.Accounts[0].FetchedAt, f.Accounts[1].FetchedAt)
-	}
+}
 
-	// A window identical to one another account holds is an echo, not a reading:
-	// a redraw under b that carries a's exact window is not recorded for b.
-	dir2 := filepath.Join(t.TempDir(), "s-2")
-	if err := Write(dir2, "default", a, []Window{{"weekly", 10, later}}, now); err != nil {
-		t.Fatal(err)
+// A real reset in the middle of a window (same reset time) must show: the higher
+// percent does not win, the later answer does.
+func TestARealResetToZeroWithTheSameResetTimeShows(t *testing.T) {
+	a := Account{Email: "a@example.com"}
+	week := now.Add(48 * time.Hour)
+	one, two := startEngine(t, a), startEngine(t, a)
+	one.answer(now, win("weekly", 97, week))
+	two.answer(now.Add(time.Minute), win("weekly", 97, week))
+	one.answer(now.Add(2*time.Minute), win("weekly", 0, week))
+	if got, _ := merged(t, a, now.Add(3*time.Minute), one, two); got["weekly"] != 0 {
+		t.Errorf("weekly = %v, want the reset to 0", got["weekly"])
 	}
-	if err := Write(dir2, "default", b, []Window{{"weekly", 10, later}}, now.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	f2, _ := ReadFile(filepath.Join(dir2, FileName))
-	if len(f2.Accounts) != 1 || f2.Accounts[0].Account.Email != "a@example.com" {
-		t.Errorf("an echoed window was recorded for the new account: %+v", f2.Accounts)
-	}
-	// A genuinely new window under b is recorded, with the echo left out.
-	if err := Write(dir2, "default", b, []Window{{"weekly", 10, later}, {"5h", 40, later}}, now.Add(2*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	f2, _ = ReadFile(filepath.Join(dir2, FileName))
-	if len(f2.Accounts) != 2 || f2.Accounts[1].Account.Email != "b@example.com" ||
-		len(f2.Accounts[1].Windows) != 1 || f2.Accounts[1].Windows[0].Window != "5h" {
-		t.Errorf("accounts = %+v, want b's own new window only", f2.Accounts)
-	}
+}
 
-	// Two unnamed redraws are one account, as a build whose metadata could not be
-	// read still keeps one reading.
-	dir3 := filepath.Join(t.TempDir(), "s-3")
-	if err := Write(dir3, "default", Account{}, []Window{{"weekly", 10, later}}, now); err != nil {
-		t.Fatal(err)
+func TestARedrawAfterALoginSwitchDoesNotReachTheNewAccount(t *testing.T) {
+	a, b := Account{Email: "a@example.com", Plan: "max"}, Account{Email: "b@example.com", Plan: "pro"}
+	week := now.Add(48 * time.Hour)
+	// One session that had saved figures under a, and one that had saved none.
+	saved, unsaved := startEngine(t, a), startEngine(t, a)
+	saved.answer(now, win("weekly", 77, week))
+	for name, e := range map[string]*engine{"with saved figures": saved, "with none": unsaved} {
+		forB := func() int {
+			got, _ := merged(t, b, now.Add(time.Hour), e)
+			return len(got)
+		}
+		e.account = b
+		// An idle redraw under b, with a's figures, also a percent a never saved here.
+		e.redraw(now.Add(time.Minute), win("weekly", 77, week))
+		e.redraw(now.Add(2*time.Minute), win("weekly", 83, week))
+		if forB() != 0 {
+			t.Errorf("%s: a redraw reached the new account: %+v", name, e.file().Accounts)
+		}
+		// The next real answer does.
+		e.answer(now.Add(3*time.Minute), win("weekly", 5, week))
+		if got, _ := merged(t, b, now.Add(time.Hour), e); got["weekly"] != 5 {
+			t.Errorf("%s: after an answer under b: %v, want 5", name, got)
+		}
 	}
-	if err := Write(dir3, "default", Account{}, []Window{{"5h", 20, later}}, now.Add(time.Minute)); err != nil {
-		t.Fatal(err)
+	// The first account keeps its own reading.
+	if got, _ := merged(t, a, now.Add(time.Hour), saved); got["weekly"] != 77 {
+		t.Errorf("account a = %v, want its 77 kept", got)
 	}
-	if f, _ := ReadFile(filepath.Join(dir3, FileName)); len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 2 {
-		t.Errorf("an unnamed account did not merge into one reading: %+v", f.Accounts)
+}
+
+// The first answer seen together with the account change may have been asked
+// under the old account, so it is not recorded; the one after it is.
+func TestTheFirstAnswerSeenWithALoginSwitchIsNotRecorded(t *testing.T) {
+	a, b := Account{Email: "a@example.com"}, Account{Email: "b@example.com"}
+	week := now.Add(48 * time.Hour)
+	e := startEngine(t, a)
+	e.account = b
+	e.answer(now, win("weekly", 77, week))
+	if f := e.file(); len(f.Accounts) != 0 {
+		t.Errorf("accounts = %+v, want nothing recorded", f.Accounts)
+	}
+	e.answer(now.Add(time.Minute), win("weekly", 5, week))
+	if got, _ := merged(t, b, now.Add(time.Hour), e); got["weekly"] != 5 {
+		t.Errorf("account b = %v, want 5", got)
+	}
+}
+
+// /clear sends the counter back to 0 with the old figures still in the document.
+func TestAClearSavesNothingUntilTheNextAnswer(t *testing.T) {
+	for name, newID := range map[string]string{"the same session_id": "c-1", "a new session_id": "c-2"} {
+		a := Account{Email: "a@example.com"}
+		week := now.Add(48 * time.Hour)
+		e, other := startEngine(t, a), startEngine(t, a)
+		e.answer(now, win("weekly", 40, week))
+		e.answer(now, win("weekly", 40, week))
+		other.answer(now.Add(time.Minute), win("weekly", 90, week))
+
+		e.id, e.counter = newID, 0
+		e.redraw(now.Add(2*time.Minute), win("weekly", 40, week))
+		e.redraw(now.Add(3*time.Minute), win("weekly", 40, week))
+		if got, _ := merged(t, a, now.Add(time.Hour), e, other); got["weekly"] != 90 {
+			t.Errorf("%s: weekly = %v, want the figures after /clear not saved", name, got["weekly"])
+		}
+		// The counter starts over, below where it was, and the next answer is saved.
+		e.counter = 0
+		e.counter += 493
+		e.redraw(now.Add(4*time.Minute), win("weekly", 92, week))
+		if got, _ := merged(t, a, now.Add(time.Hour), e, other); got["weekly"] != 92 {
+			t.Errorf("%s: weekly = %v, want the answer after /clear", name, got["weekly"])
+		}
+	}
+}
+
+// A counter belongs to its conversation: one the CLI switched to may already hold
+// more API time than the last one, and that is not a new answer.
+func TestAnotherConversationIsNotComparedWithTheLastOne(t *testing.T) {
+	a := Account{Email: "a@example.com"}
+	week := now.Add(48 * time.Hour)
+	e := startEngine(t, a)
+	e.answer(now, win("weekly", 40, week))
+	e.id, e.counter = "c-2", 9000
+	e.redraw(now.Add(time.Minute), win("weekly", 12, week))
+	if got, _ := merged(t, a, now.Add(time.Hour), e); got["weekly"] != 40 {
+		t.Errorf("weekly = %v, want the other conversation's first redraw not saved", got["weekly"])
+	}
+	e.answer(now.Add(2*time.Minute), win("weekly", 41, week))
+	if got, _ := merged(t, a, now.Add(time.Hour), e); got["weekly"] != 41 {
+		t.Errorf("weekly = %v, want its next answer saved", got["weekly"])
+	}
+}
+
+func TestAWindowMissingFromAProvenDocumentKeepsItsReadTime(t *testing.T) {
+	a := Account{Email: "a@example.com"}
+	soon, week := now.Add(3*time.Hour), now.Add(48*time.Hour)
+	one, two := startEngine(t, a), startEngine(t, a)
+	one.answer(now, win("5h", 10, soon), win("weekly", 20, week))
+	two.answer(now.Add(time.Minute), win("5h", 15, soon))
+	one.answer(now.Add(2*time.Minute), win("weekly", 21, week))
+	got, at := merged(t, a, now.Add(time.Hour), one, two)
+	if got["5h"] != 15 || got["weekly"] != 21 || !at.Equal(now.Add(2*time.Minute)) {
+		t.Errorf("merged = %v as of %v, want two's 5h: one's was not read again", got, at)
+	}
+	for _, w := range one.file().Accounts[0].Windows {
+		want := now
+		if w.Window == "weekly" {
+			want = now.Add(2 * time.Minute)
+		}
+		if !w.ReadAt.Equal(want) {
+			t.Errorf("%s readAt = %v, want %v", w.Window, w.ReadAt, want)
+		}
+	}
+}
+
+// A file a build before muster #772 left holds no read time, and its fetchedAt was
+// stamped by any redraw: it loses to a proven reading however late that stamp is,
+// and still shows when there is nothing better.
+func TestAnOlderBuildsReadingRanksBelowAProvenOne(t *testing.T) {
+	week := now.Add(48 * time.Hour)
+	stamp := now.Add(time.Hour).UTC().Format(time.RFC3339)
+	windows := `"windows":[{"window":"weekly","usedPercent":77,"resetsAt":"2030-01-01T00:00:00Z"},` +
+		`{"window":"5h","usedPercent":8,"resetsAt":"2030-01-01T00:00:00Z"}]`
+	account := `"account":{"email":"a@example.com"}`
+	for name, body := range map[string]string{
+		"single account": `{"credential":"default",` + account + `,` + windows + `,"fetchedAt":"` + stamp + `"}`,
+		"per account":    `{"credential":"default","accounts":[{` + account + `,` + windows + `,"fetchedAt":"` + stamp + `"}]}`,
+	} {
+		p := filepath.Join(t.TempDir(), FileName)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old, err := ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := startEngine(t, Account{Email: "a@example.com"})
+		e.answer(now, win("weekly", 100, week))
+		readings := append(e.file().Accounts, old.Accounts...)
+		got, at, ok := Merge(readings, now.Add(2*time.Hour-time.Minute))
+		if !ok || len(got) != 2 || got[0].UsedPercent != 8 || got[1].UsedPercent != 100 {
+			t.Errorf("%s: merged = %+v, want the proven weekly and the older build's 5h", name, got)
+		}
+		if !at.Equal(now) {
+			t.Errorf("%s: fetchedAt = %v, want the proven read time, not the older build's stamp", name, at)
+		}
+		if _, at, ok := Merge(old.Accounts, now); !ok || at.UTC().Format(time.RFC3339) != stamp {
+			t.Errorf("%s: alone: ok=%v at=%v, want it still shown with its own stamp", name, ok, at)
+		}
 	}
 }
 
@@ -222,9 +398,9 @@ func TestReadFileReadsTheLegacySingleAccountShape(t *testing.T) {
 	}
 	// The next write reads the legacy file and merges into its account.
 	a := Account{Email: "a@example.com", Plan: "max"}
-	if err := Write(dir, "default", a, []Window{{"5h", 20, now.Add(time.Hour)}}, now); err != nil {
-		t.Fatal(err)
-	}
+	e := &engine{t: t, dir: dir, id: "c-1", account: a}
+	e.redraw(now)
+	e.answer(now, win("5h", 20, now.Add(time.Hour)))
 	f, _ = ReadFile(p)
 	if len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 2 {
 		t.Errorf("a write over a legacy file = %+v, want one reading with both windows", f.Accounts)
@@ -401,8 +577,8 @@ func TestMaxTier(t *testing.T) {
 
 func TestMerge(t *testing.T) {
 	soon, later := now.Add(time.Hour), now.Add(48*time.Hour)
-	old := AccountReading{FetchedAt: now.Add(-time.Hour), Windows: []Window{{"5h", 1, soon}, {"weekly", 2, later}, {"gone", 3, now.Add(-time.Second)}}}
-	newer := AccountReading{FetchedAt: now, Windows: []Window{{"5h", 9, soon}}}
+	old := AccountReading{FetchedAt: now.Add(-time.Hour), Windows: []Window{win("5h", 1, soon), win("weekly", 2, later), win("gone", 3, now.Add(-time.Second))}}
+	newer := AccountReading{FetchedAt: now, Windows: []Window{win("5h", 9, soon)}}
 	got, at, ok := Merge([]AccountReading{old, newer}, now)
 	if !ok || len(got) != 2 || got[0].Window != "5h" || got[0].UsedPercent != 9 || got[1].Window != "weekly" {
 		t.Errorf("merge = %+v %v %v", got, at, ok)
@@ -485,11 +661,11 @@ func TestRelayRecordsTheFiguresAndThePersonsOwnStatusLineStillRenders(t *testing
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "s-1")
-	doc := `{"cwd":` + strconv.Quote(project) + `,"rate_limits":{"seven_day":{"used_percentage":94,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}}`
+	week := `"rate_limits":{"seven_day":{"used_percentage":94,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}`
+	o := Options{Dir: dir, Credential: "default", Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now }}
+	relayBaseline(t, project, o)
 	var out bytes.Buffer
-	err := Relay(context.Background(), strings.NewReader(doc), &out, Options{
-		Dir: dir, Credential: "default", Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now },
-	})
+	err := Relay(context.Background(), strings.NewReader(statusDoc(project, 1000, week)), &out, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,11 +687,12 @@ func TestRelayRecordsTheFiguresAndThePersonsOwnStatusLineStillRenders(t *testing
 func TestRelayWithNoStatusLineOfItsOwnPrintsNothingAndStillRecords(t *testing.T) {
 	home := t.TempDir()
 	dir := filepath.Join(t.TempDir(), "s-1")
-	doc := `{"cwd":` + strconv.Quote(t.TempDir()) + `,"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}}`
+	cwd := t.TempDir()
+	fiveHour := `"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}`
+	o := Options{Dir: dir, Credential: "c-1", Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now }}
+	relayBaseline(t, cwd, o)
 	var out bytes.Buffer
-	if err := Relay(context.Background(), strings.NewReader(doc), &out, Options{
-		Dir: dir, Credential: "c-1", Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now },
-	}); err != nil {
+	if err := Relay(context.Background(), strings.NewReader(statusDoc(cwd, 1000, fiveHour)), &out, o); err != nil {
 		t.Fatal(err)
 	}
 	if out.Len() != 0 {
@@ -537,11 +714,12 @@ func TestRelayStampsTheAccountAndPrintsNone(t *testing.T) {
 	if err := os.WriteFile(acct, []byte(`{"oauthAccount":{"emailAddress":"a@example.com","subscriptionType":"max"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	doc := `{"cwd":` + strconv.Quote(t.TempDir()) + `,"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}}`
+	cwd := t.TempDir()
+	fiveHour := `"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}`
+	o := Options{Dir: dir, Credential: "default", AccountPath: acct, Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now }}
+	relayBaseline(t, cwd, o)
 	var out bytes.Buffer
-	if err := Relay(context.Background(), strings.NewReader(doc), &out, Options{
-		Dir: dir, Credential: "default", AccountPath: acct, Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now },
-	}); err != nil {
+	if err := Relay(context.Background(), strings.NewReader(statusDoc(cwd, 1000, fiveHour)), &out, o); err != nil {
 		t.Fatal(err)
 	}
 	if out.Len() != 0 {
@@ -580,6 +758,57 @@ func TestRelayNeverFailsTheLineForItsOwnReasons(t *testing.T) {
 	}
 	if out.String() != "partial\n" {
 		t.Errorf("out = %q, want only what the person's command printed", out.String())
+	}
+}
+
+// A document with no counter proves nothing: no figures are saved, and the
+// person's own status line still prints (muster #772).
+func TestADocumentWithNoCounterSavesNoFiguresAndTheOwnLineStillPrints(t *testing.T) {
+	needsSh(t)
+	home, project := t.TempDir(), t.TempDir()
+	ownLine(t, filepath.Join(home, ".claude", "settings.json"), "mine")
+	dir := filepath.Join(t.TempDir(), "s-1")
+	o := Options{Dir: dir, Credential: "default", Home: home, ConfigDir: filepath.Join(home, ".claude"), Now: func() time.Time { return now }}
+	limits := `"rate_limits":{"seven_day":{"used_percentage":94,"resets_at":` + itoa(now.Add(time.Hour).Unix()) + `}}`
+	cwd := `"cwd":` + strconv.Quote(project)
+	for name, doc := range map[string]string{
+		"no counter":    `{` + cwd + `,"session_id":"c-1",` + limits + `}`,
+		"no session_id": `{` + cwd + `,"cost":{"total_api_duration_ms":1000},` + limits + `}`,
+	} {
+		relayBaseline(t, project, o)
+		before, err := os.ReadFile(filepath.Join(dir, FileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := Relay(context.Background(), strings.NewReader(doc), &out, o); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != "mine" {
+			t.Errorf("%s: the person's own status line printed %q", name, out.String())
+		}
+		after, err := os.ReadFile(filepath.Join(dir, FileName))
+		if err != nil || !bytes.Equal(before, after) {
+			t.Errorf("%s: the figures file changed: %s -> %s (%v)", name, before, after, err)
+		}
+	}
+}
+
+// statusDoc is a status line document for a conversation at a counter; extra is
+// further members of it.
+func statusDoc(cwd string, counter int, extra string) string {
+	doc := `{"cwd":` + strconv.Quote(cwd) + `,"session_id":"c-1","cost":{"total_api_duration_ms":` + strconv.Itoa(counter) + `}`
+	if extra != "" {
+		doc += `,` + extra
+	}
+	return doc + `}`
+}
+
+// relayBaseline is the CLI's first redraw: counter 0, no windows.
+func relayBaseline(t *testing.T, cwd string, o Options) {
+	t.Helper()
+	if err := Relay(context.Background(), strings.NewReader(statusDoc(cwd, 0, "")), io.Discard, o); err != nil {
+		t.Fatal(err)
 	}
 }
 

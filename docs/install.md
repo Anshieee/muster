@@ -1570,8 +1570,10 @@ about the CLI's status line and the row says so.
 ```
 
 With it `true`, every session this machine starts that does not say otherwise runs
-`muster statusline-relay` as its status line. The relay records the plan's windows (percentages and reset
-times, nothing else) under the state directory and then runs the status line command the person had, over
+`muster statusline-relay` as its status line. The relay records the plan's windows (percentages, reset and
+read times), the signed-in account's email and plan, and the conversation id and API time counter that
+tell a new answer from a redraw (#772) — nothing else — under the state directory, in owner-only files,
+and then runs the status line command the person had, over
 the managed, local, project and user settings the session reads, with the same input, and prints what that
 prints, so their line keeps working. A create can decide for itself either way with its own
 `statusLinePlanLimits`. The setting is read at start: an edit that changes it is refused by a reload until
