@@ -262,6 +262,39 @@ func TestIntegration_AnAutoSessionAsksNothingAndItsGuardStillDenies(t *testing.T
 	}
 }
 
+// muster #656: a plugin that loads but registers no hook before a tool call checks
+// nothing, so it does not stand in for the asking: auto is refused with it alone,
+// and an ordinary session still takes it.
+func TestIntegration_AnEventOnlyPluginIsNoGuardForAuto(t *testing.T) {
+	v1, _ := integrationRuntimes(t)
+	if v1 == "" {
+		t.Skip("no 1.x binary")
+	}
+	const eventOnly = "export default async () => ({ event: async () => {} })\n"
+	d, root := integrationDriver(t, v1, withGuard(t, pluginFile(t, "guard.js", eventOnly)), WithDeadline(180_000))
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	stub, _ := v2RecordingStub(t)
+	spec := func(mode string) fleet.SessionSpec {
+		return fleet.SessionSpec{
+			Cwd: fleet.AbsolutePath(t.TempDir()), Model: "stub/m", Env: v2StubEnv(t, stub, false), PermissionMode: mode,
+			AgentSpec: &fleet.AgentSpec{Name: "guarded", Plugins: []string{"guard"}},
+		}
+	}
+	_, err := d.Create(ctx, testReq, "k-event-auto", spec(permissionModeAuto))
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), "tool.execute.before") {
+		t.Fatalf("Create = %v, want an unsupported refusal naming the missing hook", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
+		t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
+	}
+	sess, err := d.Create(ctx, testReq, "k-event-ordinary", spec(""))
+	if err != nil {
+		t.Fatalf("an ordinary session with the same plugin: %v", err)
+	}
+	_, _ = d.Close(ctx, testReq, sess.SessionRef)
+}
+
 func TestIntegration_APluginThatDoesNotLoadRefusesTheCreate(t *testing.T) {
 	v1, _ := integrationRuntimes(t)
 	if v1 == "" {

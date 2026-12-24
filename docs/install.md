@@ -1281,11 +1281,12 @@ none.
   a closed network, and a file that is missing or unreadable.
 - **`permissionMode: "auto"` is a session that asks nothing and has a guard** (#656). It gets the
   same permission block as `bypass` and needs the `send` grant as `bypass` does, is started without
-  `--pure`, and must have an `agentSpec.plugins` naming at least one plugin listed here. Without one
-  it is refused; it is never started as `bypass`. A relaunch is held to the same rule. `/v1/runtimes`
+  `--pure`, and must have an `agentSpec.plugins` naming at least one plugin listed here that returns
+  a `tool.execute.before` hook. Without one it is refused; it is never started as `bypass`. A relaunch is held to the same rule. `/v1/runtimes`
   lists `auto` for this runtime only while this machine has a plugin configured and the runtime line
-  can load one. **The service cannot tell a guard from any other plugin**: every plugin a definition
-  names counts, so what an `auto` session is checked by is what you list here. Without a sandbox,
+  can load one. **The service checks that the hook is there, not what it decides**: a plugin whose
+  hook allows everything satisfies it, so what an `auto` session is checked by is what you list
+  here. Without a sandbox,
   nothing but that plugin stands between an `auto` session and the machine, the operator's plugin
   files included: keep them unwritable by the service user, or require a sandbox with `createPolicy`.
 - **The package registry must be reachable on a session's first start**: the runtime fetches the

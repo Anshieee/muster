@@ -1424,7 +1424,8 @@ overwrite.
 read `createPermissionModes` from `/v1/runtimes` to see which a runtime accepts
 and grey out the rest. On the `opencode` runtime `auto` (#656) asks nothing, as `bypass` does,
 and a guard plugin checks every tool call: send it with an `agentSpec` whose `plugins` names one
-the machine's operator configured, and no `access`. It is refused without one. Show a refusal to
+the machine's operator configured, and no `access`. It is refused without one, and where none of
+the named plugins checks tool calls. Show a refusal to
 the person; do not retry it as `bypass`, which would run the session without the guard. `acceptEdits`, `auto` and `bypass` need the `send` grant
 like a consent does: a session in those modes acts with less asking than a plain
 create, which is a larger authority than starting one; `default`, `plan` and `dontAsk` need

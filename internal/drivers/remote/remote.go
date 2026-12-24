@@ -2346,7 +2346,7 @@ var _ driver.LabelRelayer = (*Driver)(nil)
 // Revive asks the peer to bring a session its restart left unknown back, with the
 // environment its caller supplies again (POST …/revive, muster #427).
 //
-// The peer applies its own grant (create, and send for a bypass session, from ITS
+// The peer applies its own grant (create, and send for a bypass or `auto` session, from ITS
 // table) and its own checks, so a refusal arrives as the peer's own typed error and
 // is adopted as it is, 409 `not-revivable` included. `MayBypass` is not carried:
 // it is the serving machine's answer about its own principal table, which this

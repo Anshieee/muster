@@ -39,8 +39,8 @@ import (
 //   - An environment that does not name exactly the variables the create named. Fewer
 //     is the session relaunched with less than it had; more is a different session.
 //     Values cannot be checked, and are the caller's word as they were at create.
-//   - A bypass-posture session, for a caller without the `send` grant that a create
-//     asking for that posture needs: a create-only caller must not be able to start
+//   - A bypass-posture or `auto` session, for a caller without the `send` grant that
+//     a create asking for that posture needs: a create-only caller must not be able to start
 //     what only a sender could have created.
 //
 // # Concurrency

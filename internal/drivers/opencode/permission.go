@@ -53,9 +53,10 @@ import (
 // would keep that plugin out, and it is otherwise the command line of an ordinary
 // session. It is refused, never started as bypass, where no guard can be attached:
 // no definition naming a plugin, none configured on this machine, the 2.x line,
-// or shared mode. A relaunch is judged the same way again (launch.go). Which
-// plugin is a guard is the operator's choice of what to list: the driver cannot
-// read one, and only checks that each named one loaded.
+// or shared mode. It is also refused where every named plugin loaded and none has
+// a hook that runs before a tool call (operatorplugins.go): such a session would
+// be checked by nothing. A relaunch and a revive are judged the same way again.
+// Whether a hook's rules are any good is the operator's choice of what to list.
 //
 // # A path outside the working directory (muster #298)
 //

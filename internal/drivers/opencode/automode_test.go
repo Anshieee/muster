@@ -19,6 +19,13 @@ import (
 // muster #656: `permissionMode: "auto"` — bypass's posture with a guard plugin
 // attached, and nothing without one.
 
+// hookedSource has the hook an auto session requires; guardSource (a plugin that
+// loads and returns no hook) and eventOnlySource do not.
+const (
+	hookedSource    = "export default async () => ({ \"tool.execute.before\": async () => {} })\n"
+	eventOnlySource = "export default async () => ({ event: async () => {} })\n"
+)
+
 func autoSpec() fleet.SessionSpec {
 	return fleet.SessionSpec{PermissionMode: permissionModeAuto, AgentSpec: guarded()}
 }
@@ -116,7 +123,7 @@ func TestAutoMode_IsRefusedInSharedMode(t *testing.T) {
 
 func TestAutoMode_AsksNothingAndKeepsItsPlugin(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
-	d, _ := newIsolatedDriver(t, withGuard(t, pluginFile(t, "g.js", guardSource)))
+	d, _ := newIsolatedDriver(t, withGuard(t, pluginFile(t, "g.js", hookedSource)))
 	auto := mustCreate(t, d, "k-auto", autoSpec())
 	bypass := mustCreate(t, d, "k-bypass", fleet.SessionSpec{PermissionMode: fleet.PermissionModeBypass})
 
@@ -140,12 +147,12 @@ func TestAutoMode_AsksNothingAndKeepsItsPlugin(t *testing.T) {
 }
 
 // An auto record is relaunched as auto, and is never run with its tools approved
-// and no guard: not when the stored definition lost the plugin, and not when the
-// operator took it away.
+// and no guard: not when the operator took the plugin away or its file lost the
+// hook, and not when the stored definition lost the name.
 func TestAutoMode_ARelaunchNeedsTheGuardAgain(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
 	state := t.TempDir()
-	source := pluginFile(t, "g.js", guardSource)
+	source := pluginFile(t, "g.js", hookedSource)
 	first := newStateDriver(t, state, withGuard(t, source))
 	spec := autoSpec()
 	spec.Prompt = "go"
@@ -173,6 +180,29 @@ func TestAutoMode_ARelaunchNeedsTheGuardAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	refused := func(label, want string, opts ...Option) {
+		t.Helper()
+		d := newStateDriver(t, state, opts...)
+		got, ok := listed(t, d)[sess.ID]
+		if !ok || got.State.Status != fleet.StatusUnknown || !strings.Contains(got.State.Evidence, want) {
+			t.Fatalf("%s: state = %+v (listed %v), want unknown saying %q", label, got.State, ok, want)
+		}
+		if len(d.live) != 0 {
+			t.Errorf("%s: a refused relaunch left a server running", label)
+		}
+		if err := d.Shutdown(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused("the operator removed the plugin", "has not configured")
+	if err := os.WriteFile(source, []byte(eventOnlySource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused("the plugin's file lost the hook", guardHook, withGuard(t, source))
+	if err := os.WriteFile(source, []byte(hookedSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// The session can write its own directory: the stored definition is rewritten
 	// here without the plugin, as such a session could.
 	stored, err := loadAgentSpecDefinition(dir)
@@ -191,15 +221,7 @@ func TestAutoMode_ARelaunchNeedsTheGuardAgain(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, agentSpecDefinitionFile), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	third := newStateDriver(t, state, withGuard(t, source))
-	t.Cleanup(func() { _ = third.Shutdown() })
-	got, ok = listed(t, third)[sess.ID]
-	if !ok || got.State.Status != fleet.StatusUnknown || !strings.Contains(got.State.Evidence, "no guard") {
-		t.Fatalf("state = %+v (listed %v), want unknown saying there is no guard", got.State, ok)
-	}
-	if len(third.live) != 0 {
-		t.Error("a server was started for an auto session with no guard")
-	}
+	refused("the stored definition lost the name", "no guard", withGuard(t, source))
 }
 
 // Reviving an auto session starts a session that asks nothing, so it needs the
@@ -207,7 +229,7 @@ func TestAutoMode_ARelaunchNeedsTheGuardAgain(t *testing.T) {
 func TestAutoMode_ARevivedSessionNeedsMayBypass(t *testing.T) {
 	skipOnWindows(t, "starts the stand-in runtime as a real child process")
 	state := t.TempDir()
-	source := pluginFile(t, "g.js", guardSource)
+	source := pluginFile(t, "g.js", hookedSource)
 	first := newStateDriver(t, state, withGuard(t, source))
 	spec := autoSpec()
 	spec.Env = map[string]string{"MODEL_KEY": "v"}
@@ -223,6 +245,21 @@ func TestAutoMode_ARevivedSessionNeedsMayBypass(t *testing.T) {
 	}
 	if k, _ := second.wasSeen(sess.ID); k.srv != nil {
 		t.Error("a server was started for a caller who may not send")
+	}
+	// The send grant is not a guard: the plugin is judged again here too.
+	if err := os.WriteFile(source, []byte(eventOnlySource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = second.Revive(context.Background(), testReq, sess.SessionRef,
+		driver.ReviveSpec{Env: spec.Env, MayBypass: true})
+	if kindOfErr(err) != fleet.ErrorUnsupported || !strings.Contains(err.Error(), guardHook) {
+		t.Fatalf("a revive whose plugin lost the hook: %v; want unsupported naming the hook", err)
+	}
+	if k, _ := second.wasSeen(sess.ID); k.srv != nil || len(second.live) != 0 {
+		t.Error("a server was left for an auto session with no guard")
+	}
+	if err := os.WriteFile(source, []byte(hookedSource), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	revived, err := second.Revive(context.Background(), testReq, sess.SessionRef,
 		driver.ReviveSpec{Env: spec.Env, MayBypass: true})
@@ -252,5 +289,49 @@ func TestAutoMode_AToolServerSelectorReadsItAsBypass(t *testing.T) {
 		if got := s.Matches(rt, spec); got != c.want {
 			t.Errorf("permissionModes %v: matches = %v, want %v", c.modes, got, c.want)
 		}
+	}
+}
+
+// A plugin that loads and has no hook before a tool call checks nothing: it is
+// no guard on its own, and remains a plugin an ordinary session may take.
+func TestAutoMode_APluginWithoutTheHookIsNoGuard(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	plugins := WithOperatorPlugins(mustParsePlugins(t, map[string]string{
+		"watcher": pluginFile(t, "w.js", eventOnlySource),
+		"guard":   pluginFile(t, "g.js", hookedSource),
+	}))
+	named := func(mode string, names ...string) fleet.SessionSpec {
+		return fleet.SessionSpec{PermissionMode: mode, AgentSpec: &fleet.AgentSpec{Name: "r", Plugins: names}}
+	}
+	d, root := newIsolatedDriver(t, plugins)
+	assertAutoRefused(t, refusedCreate(t, d, named(permissionModeAuto, "watcher")), guardHook)
+	if entries, _ := os.ReadDir(root); len(entries) != 0 || len(d.live) != 0 {
+		t.Errorf("a refused create left %v and %d servers", entries, len(d.live))
+	}
+	mustCreate(t, d, "k-ordinary", named("", "watcher"))
+	// One plugin with the hook is enough, whatever order they are named in.
+	mustCreate(t, d, "k-both", named(permissionModeAuto, "watcher", "guard"))
+	mustCreate(t, d, "k-other-order", named(permissionModeAuto, "guard", "watcher"))
+}
+
+// A session left parked across a restart starts nothing, and still says which
+// mode it will wake in.
+func TestAutoMode_AParkedSessionReadsAutoAfterARestart(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	guard := withGuard(t, pluginFile(t, "g.js", hookedSource))
+	d, clock, _, state := newParkDriver(t, guard)
+	sess := mustCreate(t, d, "k-park", autoSpec())
+	parkSession(t, d, clock, sess.ID)
+	if err := d.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	again, _ := restartWith(t, state, parkBound, guard)
+	known, ok := again.wasSeen(sess.ID)
+	if !ok || known.srv == nil || again.phaseOf(known.srv) != phaseParked {
+		t.Fatalf("after the restart the session is not parked%s", whyNotRunning(known))
+	}
+	if st := parkState(t, again, sess.SessionRef); st.PermissionMode != fleet.PermissionModeAuto {
+		t.Errorf("PermissionMode = %q, want auto", st.PermissionMode)
 	}
 }

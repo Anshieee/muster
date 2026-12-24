@@ -350,6 +350,10 @@ func (d *Driver) startServerIn(ctx context.Context, spec fleet.SessionSpec, exis
 		if len(pluginURLs) > 0 {
 			configOpts = append(configOpts, withPlugins(pluginURLs))
 		}
+		// muster #656: afterStart then holds an auto session to having a guard.
+		if pluginsLoaded != nil {
+			pluginsLoaded.needsGuard = spec.PermissionMode == permissionModeAuto
+		}
 		if k := agentDef.def.Knowledge; k != nil {
 			configOpts = append(configOpts, withReadRoots(string(k.Home)))
 		}

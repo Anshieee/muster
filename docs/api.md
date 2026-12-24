@@ -1535,7 +1535,8 @@ unrecognised value is a `400`; one the runtime does not list is refused
 `plan` and `dontAsk` (which denies whatever no rule has already allowed) need
 `create` alone. On the `opencode` runtime `auto` (#656) asks nothing and is given
 only to a create whose `agentSpec.plugins` names a plugin the machine's operator
-configured; a create without one is refused `unsupported`.
+configured, at least one of them with a `tool.execute.before` hook; a create
+without one is refused `unsupported`.
 
 `201` with the session. Five fields — `trustCwd`, `consents`, `permissionMode`,
 `mcpConfig`, `settings` — additionally require the `send` grant on top of `create`, because
