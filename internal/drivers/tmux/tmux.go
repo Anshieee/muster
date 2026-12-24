@@ -3485,6 +3485,17 @@ func clippedComposerReason(s screen) string {
 		clippedComposerRemedy
 }
 
+// noBaselineReceipt is the refusal of a send whose read of the composer just
+// before the paste saw no box (muster#806).
+func noBaselineReceipt(why string) fleet.DeliveryReceipt {
+	return fleet.DeliveryReceipt{
+		Outcome: fleet.OutcomeRefused,
+		Reason: "the composer could not be read just before the paste (" + why + "), so text " +
+			"already in it could not be told from this delivery's own. Nothing was pasted; " +
+			"send again",
+	}
+}
+
 // deliverViaPane is the built-in tmux delivery module's mechanism (#180):
 // terminal path v2 — a bracketed, sanitised paste into the session's
 // composer, a composer-region landed check, the wake-key submit, and
@@ -4107,15 +4118,6 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		}
 	}
 
-	// The composer's marker state, read immediately before this delivery's
-	// own paste — not reused from screenNow above, which was captured before
-	// the pending-composer gate and can be stale by however long that check
-	// took. Everything confirmLandedV2 and confirmSubmittedV2 attribute to
-	// THIS delivery is a CHANGE relative to this snapshot; see markerCounts
-	// for why the presence of a marker was never enough on its own.
-	// Nothing of a lost first paste ever reached the runtime, so its link ends.
-	d.dropLink(repasted)
-
 	// #180 H2: the pane's foreground process must be the runtime before
 	// anything is pasted — a shell under a composer frame the runtime left
 	// behind reads as an empty composer, and would receive the text.
@@ -4126,10 +4128,30 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		}, nil
 	}
 
-	before := map[pasteKey]int{}
-	if sc, ok := d.captureForClassify(ctx, target.paneID); ok {
-		before = composerMarkers(sc)
+	// The composer's marker state, read immediately before this delivery's
+	// own paste — not reused from screenNow above, which was captured before
+	// the pending-composer gate and can be stale by however long that check
+	// took. Everything confirmLandedV2 and confirmSubmittedV2 attribute to
+	// THIS delivery is a CHANGE relative to this snapshot; see markerCounts
+	// for why the presence of a marker was never enough on its own.
+	//
+	// muster#806: a read that failed, or cannot say which rows are the box, is
+	// not a snapshot of nothing. Taken as one, a block a person pasted since
+	// the gate above would count as this delivery's own and Enter would submit
+	// it. A box taller than the pane still has rows, and is read as far as it
+	// shows.
+	sc, captured := d.captureForClassify(ctx, target.paneID)
+	if !captured {
+		return noBaselineReceipt("the session's screen could not be captured"), nil
 	}
+	if rows, scan := composerRegion(sc); len(rows) == 0 {
+		why := "no composer could be identified on the session's screen"
+		if scan == composerClipped {
+			why = "session's composer " + composerClippedCause(sc)
+		}
+		return noBaselineReceipt(why), nil
+	}
+	before := composerMarkers(sc)
 
 	// Terminal path v2 / D2+D3: bracketed, literal-newline delivery
 	// (pasteBracketed, terminalpath2.go) replaces the plain, CR-converting
@@ -4145,6 +4167,10 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 		}
 		return fleet.DeliveryReceipt{}, err
 	}
+	// Nothing of a lost first paste ever reached the runtime, so its link ends
+	// once its text has been written again — not before: a refusal above leaves
+	// the record, and its link, for the next retry.
+	d.dropLink(repasted)
 
 	// muster #111: this is the single write site for a delivery mark —
 	// the moment "a delivery was made into this composer" becomes true.

@@ -13,7 +13,18 @@ every entry sits under the release that actually carries it.
   sessions run on it and which is the default;
   `PUT …/accounts/default` (`credentials`) names another. **A create does not
   use the default yet** (muster #795). The `credentials` rows of
-  `GET /v1/runtimes` are unchanged. **What to do:** nothing.
+  `GET /v1/runtimes` are unchanged. A refused sign-in of an account folder now
+  clears on a new sign-in in that folder, not on a change to the machine's own
+  state file. **What to do:** nothing.
+
+- **A send is refused when the composer cannot be read just before the paste**
+  (muster #806): on the terminal runtime, when the screen cannot be captured,
+  shows no composer, or cuts the composer off so that none of its rows can be
+  told, the receipt is `refused`, nothing is pasted and no submit key is
+  pressed. Before, the send went on, and a block a person pasted in that gap
+  could be submitted as the service's own. A composer taller than the pane is
+  still read as far as it shows. **What to do:** send again; the reason names
+  what could not be read.
 
 - **A refused session no longer reads `idle` when its earlier output is still on
   screen** (muster #826): on the terminal runtime, a usage-limit refusal with an
