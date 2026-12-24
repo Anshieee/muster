@@ -46,6 +46,15 @@ type (
 		// sandboxed. X2 reads it to confirm a posture actually narrowed the
 		// session rather than only being accepted.
 		Sandbox *SandboxState `json:"sandbox"`
+		// LastTurn says how the last turn ended, only when it did not simply
+		// work: D1 reads `interrupted`.
+		LastTurn *TurnEnd `json:"lastTurn"`
+	}
+
+	// TurnEnd is how a turn ended.
+	TurnEnd struct {
+		Outcome string `json:"outcome"`
+		Reason  string `json:"reason"`
 	}
 
 	// Conversation is what the driver knows about the session's conversation.
@@ -85,6 +94,10 @@ type (
 	SessionList struct {
 		Items []Session `json:"items"`
 		Next  string    `json:"next"`
+		// Sources says which machines answered, and Complete whether all did:
+		// an incomplete list cannot say which sessions are not there.
+		Sources  []SourceStatus `json:"sources"`
+		Complete bool           `json:"complete"`
 	}
 
 	// Turn is one assistant turn.
@@ -251,6 +264,12 @@ type Sessions struct {
 	// plan's limit; a third create is an error, not a wait.
 	MaxPerMachine int
 
+	// ReconcileWait is how long a change refused because the service is still
+	// reconciling after its start is retried (zero means DefaultRestartWait),
+	// and ReconcilePoll the pause between tries (zero means 5s).
+	ReconcileWait time.Duration
+	ReconcilePoll time.Duration
+
 	created map[string]struct{}
 	open    map[string]MachineID
 }
@@ -379,7 +398,7 @@ func (s *Sessions) Create(ctx context.Context, opts CreateOpts) (*Session, error
 	if key == "" {
 		key = s.IdempotencyKey(opts.Case, opts.Attempt)
 	}
-	resp, err := s.Client.Do(ctx, "POST", sessionsPath(opts.Cell.Target),
+	resp, err := s.change(ctx, "POST", sessionsPath(opts.Cell.Target),
 		body, map[string]string{"Idempotency-Key": key})
 	if err != nil {
 		return nil, err
@@ -462,7 +481,7 @@ func (s *Sessions) WaitState(ctx context.Context, machine MachineID, id string, 
 
 // Send delivers text and returns the receipt.
 func (s *Sessions) Send(ctx context.Context, machine MachineID, id, text string) (*Receipt, error) {
-	resp, err := s.Client.Post(ctx, sessionPath(machine, id)+"/input", map[string]any{"text": text})
+	resp, err := s.change(ctx, "POST", sessionPath(machine, id)+"/input", map[string]any{"text": text}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -539,7 +558,7 @@ func (s *Sessions) GetEnvironment(ctx context.Context, machine MachineID, id str
 // Close deletes a session. A 404 is success: it is already gone. A confirmed
 // close removes it from the teardown registry.
 func (s *Sessions) Close(ctx context.Context, machine MachineID, id string) error {
-	resp, err := s.Client.Delete(ctx, sessionPath(machine, id))
+	resp, err := s.change(ctx, "DELETE", sessionPath(machine, id), nil, nil)
 	if err != nil {
 		return err
 	}
@@ -554,6 +573,93 @@ func (s *Sessions) Close(ctx context.Context, machine MachineID, id string) erro
 		return err
 	}
 	return nil
+}
+
+// change sends a call that changes a session. A service that has just started
+// answers it 504 with reason `reconciling` until it has compared its records
+// with the machine; nothing was done, so it is sent again, the idempotency key
+// included. Every other answer is returned as it is.
+func (s *Sessions) change(ctx context.Context, method, path string, body any, headers map[string]string) (*Response, error) {
+	wait, poll := s.ReconcileWait, s.ReconcilePoll
+	if wait <= 0 {
+		wait = DefaultRestartWait
+	}
+	if poll <= 0 {
+		poll = 5 * time.Second
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		resp, err := s.Client.Do(ctx, method, path, body, headers)
+		if err != nil || resp.Status != 504 || ErrorReasonCode(resp.Body) != reasonReconciling ||
+			time.Now().After(deadline) {
+			return resp, err
+		}
+		select {
+		case <-ctx.Done():
+			return resp, nil
+		case <-time.After(poll):
+		}
+	}
+}
+
+// reasonReconciling is the service's error reason for that window.
+const reasonReconciling = "reconciling"
+
+// Revive brings back a session a restart left `unknown`, with the environment
+// its create carried. A refusal is returned as a *StatusError so the caller can
+// read the status and the reason code.
+func (s *Sessions) Revive(ctx context.Context, machine MachineID, id string, env map[string]string) (*Session, error) {
+	resp, err := s.change(ctx, "POST", sessionPath(machine, id)+"/revive", map[string]any{"env": env}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != 200 {
+		return nil, &StatusError{Status: resp.Status, Body: resp.Body, Want: []int{200}}
+	}
+	var sess Session
+	if err := resp.Decode(&sess); err != nil {
+		return nil, err
+	}
+	return &sess, nil
+}
+
+// ListLocal reads the sessions of the client's own machine.
+func (s *Sessions) ListLocal(ctx context.Context) (*SessionList, error) {
+	var list SessionList
+	if err := s.getJSON(ctx, "/v1/sessions?scope=local", &list); err != nil {
+		return nil, err
+	}
+	return &list, nil
+}
+
+// ClosedSince returns the ids the client's own machine lists as closed since an
+// instant.
+func (s *Sessions) ClosedSince(ctx context.Context, since time.Time) (map[string]bool, error) {
+	var list struct {
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	q := "/v1/sessions/closed?scope=local&since=" + url.QueryEscape(since.UTC().Format(time.RFC3339))
+	if err := s.getJSON(ctx, q, &list); err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(list.Items))
+	for _, it := range list.Items {
+		out[it.ID] = true
+	}
+	return out, nil
+}
+
+func (s *Sessions) getJSON(ctx context.Context, path string, into any) error {
+	resp, err := s.Client.Get(ctx, path)
+	if err != nil {
+		return err
+	}
+	if err := resp.Expect(200); err != nil {
+		return err
+	}
+	return resp.Decode(into)
 }
 
 // SweepResult counts teardown's work.

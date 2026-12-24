@@ -202,3 +202,67 @@ func TestExpandHome(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestLoadConfigDisruptiveNeedsTheFlag(t *testing.T) {
+	base := []string{"MUSTER_E2E_URL=http://127.0.0.1:8787", "MUSTER_E2E_TIER=disruptive"}
+	for _, bad := range []string{"", "0", "yes", "Shared"} {
+		env := append(append([]string(nil), base...), "MUSTER_E2E_DISRUPTIVE="+bad)
+		if _, err := LoadConfig(env, cfgNow); err == nil {
+			t.Errorf("flag %q: no configuration error", bad)
+		}
+	}
+	for _, good := range []string{DisruptiveOnly, DisruptiveShared} {
+		env := append(append([]string(nil), base...), "MUSTER_E2E_DISRUPTIVE="+good)
+		cfg, err := LoadConfig(env, cfgNow)
+		if err != nil {
+			t.Fatalf("flag %q: %v", good, err)
+		}
+		if cfg.Disruptive != good || cfg.RestartWait != DefaultRestartWait {
+			t.Errorf("flag %q: disruptive = %q, wait = %s", good, cfg.Disruptive, cfg.RestartWait)
+		}
+	}
+	// Another tier ignores the flag and the restart settings entirely.
+	cfg, err := LoadConfig([]string{
+		"MUSTER_E2E_URL=http://127.0.0.1:8787", "MUSTER_E2E_DISRUPTIVE=shared",
+		"MUSTER_E2E_RESTART_WAIT=nonsense", "MUSTER_E2E_ALPHA_RESTART=pkill muster",
+	}, cfgNow)
+	if err != nil {
+		t.Fatalf("smoke with disruptive settings: %v", err)
+	}
+	if cfg.Disruptive != "" {
+		t.Errorf("smoke tier carries disruptive = %q", cfg.Disruptive)
+	}
+}
+
+func TestLoadConfigReadsRestartKeys(t *testing.T) {
+	env := []string{
+		"MUSTER_E2E_URL=http://127.0.0.1:8787", "MUSTER_E2E_TIER=disruptive",
+		"MUSTER_E2E_DISRUPTIVE=1", "MUSTER_E2E_RESTART_WAIT=8m",
+		"MUSTER_E2E_ALPHA_RESTART=systemctl --user restart muster.service",
+	}
+	cfg, err := LoadConfig(env, cfgNow)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := cfg.Machine("alpha").Restart; got != "systemctl --user restart muster.service" {
+		t.Errorf("restart command = %q", got)
+	}
+	if cfg.RestartWait != 8*time.Minute {
+		t.Errorf("wait = %s", cfg.RestartWait)
+	}
+	found := false
+	for _, s := range cfg.SensitiveStrings() {
+		found = found || s == cfg.Machine("alpha").Restart
+	}
+	if !found {
+		t.Errorf("the restart command is not scrubbed from the report")
+	}
+	if _, err := LoadConfig(append(env, "MUSTER_E2E_BETA_RESTART=tmux kill-server"), cfgNow); err == nil {
+		t.Errorf("a command reaching the multiplexer was accepted")
+	}
+	for _, bad := range []string{"soon", "-1m"} {
+		if _, err := LoadConfig(append(env, "MUSTER_E2E_RESTART_WAIT="+bad), cfgNow); err == nil {
+			t.Errorf("wait %q accepted", bad)
+		}
+	}
+}
