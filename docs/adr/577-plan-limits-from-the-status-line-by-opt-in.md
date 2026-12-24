@@ -78,5 +78,34 @@ status line must keep working with it on.
 - **Accepted limits.** After an upgrade or a login switch a session reports again from its second
   redraw with a new answer at the latest. Two requests in flight across a login switch can still put
   one figure under the new account, until its next answer. Whether a request the engine makes on its
-  own, which grows the counter, also refreshes `rate_limits` has not been measured. Nor has whether a
-  refused request grows the counter: if it does not, figures carried only by the refusal are not saved.
+  own, which grows the counter, also refreshes `rate_limits` has not been measured. Whether a refused
+  request grows the counter was left open here and is answered under #777.
+
+## Amended by #777
+
+- **Measured on 2.1.358**, the engine's own terminal interface against a stand-in API on the same
+  machine. The refusal was a `429` with the `anthropic-ratelimit-unified-*` headers (status
+  `rejected`, 5h utilization 1.0), so what is measured is what the engine does with such an answer,
+  not what a provider sends.
+  - A refused request leaves `cost.total_api_duration_ms` **unchanged**, and the status line is
+    redrawn with the refusing window's figure raised (40 to 100) under that same counter. The same
+    holds when no request had been answered (counter 0) and right after a `/clear`.
+  - `/clear` starts a **new `session_id`** as well as setting the counter to 0.
+  - An idle redraw repeats the counter and the figures.
+- **At an unchanged counter, a window that moved up is a new reading.** Moved up means a window the
+  redraws had not carried, a higher percentage or a later reset time, on a window whose reset time
+  has not passed. Only that window is saved. An idle redraw carries what the one before did, so it
+  saves nothing. For this the baseline keeps what the redraws carried; a file from an older build has
+  none, and its first redraw only records it.
+- **Not between a login switch and the first answer after it.** The refused request may still have
+  been signed in as the old account, and saving it would show the new account as blocked. So a new
+  account that is refused before any answer gets no figure from that session.
+- **Inside a conversation the counter never moves back, except to 0.** Two relays of one session can
+  overlap; whether the engine can finish them out of order is not known. A lower, non-zero counter is
+  a relay that finished late and changes nothing. The baseline also remembers the conversation and
+  counter a `/clear` moved away from, so a relay from before it cannot take the baseline back.
+- **Accepted limits.** A counter that fell to a lower non-zero value inside one conversation would
+  read as late until it passed the old value; no such fall has been seen. A redraw at exactly the
+  counter a conversation was left at is passed over, so going back to that conversation can skip one
+  answer, or a refusal made before it. The relay reads and writes its file without a lock, so two
+  running in the same instant can still keep the older one's write.
