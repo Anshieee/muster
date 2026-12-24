@@ -24,7 +24,7 @@ type (
 	// Health is `GET /v1/health`.
 	Health struct {
 		Epoch       string `json:"epoch"`
-		Cursor      string `json:"cursor"`
+		Cursor      int64  `json:"cursor"`
 		StartedAt   string `json:"startedAt"`
 		Build       Build  `json:"build"`
 		MaxInput    int    `json:"maxInputBytes"`
@@ -151,6 +151,10 @@ type (
 		// decoder that expected {abi,need} read every real value as an
 		// object with no fields.
 		SandboxUnavailable string `json:"sandboxUnavailable"`
+		// Revives says whether `POST …/revive` can bring back a session a
+		// restart left `unknown`. A pointer: absent is "not declared", which D2
+		// reads as a skip.
+		Revives *bool `json:"revives,omitempty"`
 	}
 
 	// Models is the catalogue a create may name from.
