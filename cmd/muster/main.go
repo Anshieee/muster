@@ -756,6 +756,13 @@ func main() {
 			// root it dropped must not be reported as configured (muster #469).
 			log.Print(trustSeedStartLine(len(trustRoots), trustseed.ActiveRoots(home, trustRoots)))
 		}
+		// muster #790: one configuration folder per account, under the state
+		// directory. Nothing happens until a create points the runtime at one.
+		accountOpts := tmux.AccountFolderOptions{}
+		if p := os.Getenv("FLEET_TRUST_STATE_PATH"); p != "" {
+			accountOpts.StateFile = p
+		}
+		opts = append(opts, tmux.WithAccountFolders(accountOpts))
 		// muster issue #94: this machine's declared session identity,
 		// parsed and validated above the runtime switch.
 		if len(sessionEnvEntries) > 0 {
@@ -1340,6 +1347,7 @@ func main() {
 	// answering within the bound the rest of startup keeps (#508).
 	if seedDriver != nil {
 		go runTrustSeedStart(seedDriver, trustSeedRoots)
+		go runAccountAnswersLoop(seedDriver, trustSeedInterval())
 	}
 
 	// Pick up edits to the principal and peer tables without a restart (#347).
@@ -1629,6 +1637,22 @@ func runTrustSeedLoop(d *tmux.Driver, interval time.Duration) {
 		if got.Granted > 0 || got.ImportsGranted > 0 || len(got.RootsMissing) > 0 || got.LostRace {
 			log.Printf("muster: trust-seed: %s", got)
 		}
+	}
+}
+
+// runAccountAnswersLoop keeps the one-time answers of the account folders in
+// step on the same interval as the trust seed (muster #790). With no account
+// folder a pass reads nothing.
+func runAccountAnswersLoop(d *tmux.Driver, interval time.Duration) {
+	for {
+		got, err := d.SyncAccountAnswers()
+		if err != nil {
+			log.Printf("muster: account answers: %v", err)
+		}
+		if got.Files > 0 || got.LostRace > 0 {
+			log.Printf("muster: account answers: files=%d lost_race=%d", got.Files, got.LostRace)
+		}
+		time.Sleep(interval)
 	}
 }
 

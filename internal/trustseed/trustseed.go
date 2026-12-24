@@ -872,7 +872,7 @@ func (s *Seeder) ensureKeys(targets []string) (granted grants, err error) {
 		return grants{}, errLostRace
 	}
 
-	if err := writeFileAtomic(s.statePath, out, before.Mode()); err != nil {
+	if err := WriteFileAtomic(s.statePath, out, before.Mode()); err != nil {
 		return grants{}, fmt.Errorf("trustseed: writing %s: %w", s.statePath, err)
 	}
 	return granted, nil
@@ -913,12 +913,13 @@ func lookupKeys(path string) []string {
 	return keys
 }
 
-// writeFileAtomic mirrors internal/state.Store.Save's write discipline (temp
+// WriteFileAtomic mirrors internal/state.Store.Save's write discipline (temp
 // file in the same directory, fsynced, then renamed over the target) against
 // an arbitrary path rather than one inside a state directory this service
 // owns outright — this file is the RUNTIME's, so its existing permission
 // bits are preserved explicitly rather than left to os.CreateTemp's default.
-func writeFileAtomic(path string, data []byte, mode fs.FileMode) error {
+// internal/accountfolder writes the other state files the same way (#790).
+func WriteFileAtomic(path string, data []byte, mode fs.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".trustseed-*.tmp")
 	if err != nil {

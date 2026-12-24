@@ -902,6 +902,46 @@ Three places say what is actually in force:
   changed. A folder the service declined to seed (outside every root, or one that
   resolves to home) is logged as a `trust-seed` refusal, as before.
 
+### Account folders: a second account for the terminal runtime
+
+A session of the terminal runtime runs on one account for as long as it lives. A second account is a
+second configuration folder, and the service keeps such folders under `<FLEET_STATE_DIR>/accounts/`,
+one directory per account. Without a state directory there are none.
+
+To start a session on one, set `CLAUDE_CONFIG_DIR` to that directory in the create's `env` (or in
+this machine's `sessionEnv`):
+
+```json
+{"cwd": "/path/to/work", "name": "example", "env": {"CLAUDE_CONFIG_DIR": "/path/to/state/accounts/second"}}
+```
+
+The service creates and prepares the folder, so it need not exist. **It does not sign in**: a folder
+nobody has signed in to starts a session that says so. Sign in once, on this machine, as the service's
+user, with the agent CLI run with `CLAUDE_CONFIG_DIR` set to the folder. Nothing about the default
+account changes, and its sign-in file is never read, written, linked or copied.
+
+What the folder holds:
+
+| Entry | How |
+|---|---|
+| `projects`, `sessions` (transcripts and per-process records) | links to the default folder, required: a folder that already has its own, non-empty, is refused |
+| `settings.json`, `settings.local.json`, `CLAUDE.md` and the files it imports by relative path, `agents`, `commands`, `skills`, `rules`, `plugins`, `hooks` | links to the default folder; an entry the account folder already has is kept, and logged |
+| `.claude.json` (state file) | copied once from the default one without its identity and caches, then the runtime's own |
+| `.credentials.json` (sign-in) | the account's own; never linked or copied |
+
+Answers a person gave once travel between the folders at each create and on the same interval as the
+trust seed (`FLEET_TRUST_SEED_INTERVAL`): folder trust, external imports, one-time notices,
+tool-server and API-key approvals. Answers are only ever added. A tool server you add to the default
+account reaches the others; removing it there does not remove it from them.
+`muster`'s health counters report it under `account_folder.*`.
+
+A session with `sandbox` may read its own folder and the shared entries, not another account's folder,
+and like a sandboxed session on the default account it cannot write its sign-in, so a folder used only
+by sandboxed sessions cannot renew its token.
+
+**Where the sign-in is kept.** On Linux the agent CLI writes it to `.credentials.json` (mode 0600)
+inside the configuration folder.
+
 ### Which opencode runtime version to install
 
 The supported runtimes are **opencode 1.19.6** and **opencode 2.6.6**, one per

@@ -7,6 +7,20 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session can run on a second account** (muster #790): on the terminal
+  runtime, a create whose `CLAUDE_CONFIG_DIR` names a directory under
+  `<state dir>/accounts/` now gets that folder prepared before it starts (shared
+  entries linked, state file copied without the account's identity), answers such
+  as folder trust carried between the folders, and a sandbox that grants that
+  folder and no other account's. A path under `accounts/` that is not such a
+  folder is refused `invalid`. Signing in to the folder is still a manual step
+  ([install.md](install.md#account-folders-a-second-account-for-the-terminal-runtime)).
+  Also new on the terminal runtime: a `sandbox` grant or working directory that
+  contains `<state dir>/accounts`, or lies in another account's folder there, is
+  refused `invalid`. **What to do:** nothing, unless you already pointed
+  `CLAUDE_CONFIG_DIR` inside that directory, or grant sandboxed sessions the
+  whole state directory or a folder above it.
+
 - **A panic while a session's messages are read no longer ends the service**
   (muster #808): on the opencode runtime, the event feed's `session.record` read
   and the shared read of a session's message list run where nothing recovered

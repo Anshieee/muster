@@ -270,6 +270,22 @@ directory's project level, because an agent defined only at user level is not lo
 runtime refuses to start rather than substitute another. Engine-neutral callers spell it
 `posture.configuration: "given"` (api-http.md §3.3).
 
+**An account folder is a configuration folder for a second account** (muster #790). On the terminal
+runtime a create whose `env` (or the machine's `sessionEnv`) sets `CLAUDE_CONFIG_DIR` to a direct
+child of the service's account root (`<state dir>/accounts/<name>`; a name starts with a letter or
+digit and holds only letters, digits, `.`, `_` and `-`) starts a session on that folder's account.
+Before the session starts the service prepares the folder: the runtime's transcripts and per-process
+records, and the user's configuration (settings, instructions and what they import, agents, commands,
+skills, rules, plugins, hooks), are linked to the default folder; the state file is copied once,
+without the default account's identity or caches; the sign-in is never linked or copied. Answers a
+person gave once (folder trust, imports, one-time questions, tool-server and API-key approvals) are
+then carried between the folders, adding only: an answer is never turned into its opposite. A folder
+that cannot be prepared, or a path under the account root that is not such a folder, is refused
+`invalid` before any side effect. Any other `CLAUDE_CONFIG_DIR` is passed on as before and nothing is
+written to it. Under `sandbox` the session is granted its own folder's entries and never another
+account's: a grant or working directory that covers the account root, or lies in another account's
+folder, is refused `invalid`, on the default account too. A session keeps the account it started on.
+
 **`sandbox` is a requirement, and it is refused rather than degraded** (muster #281). Environment
 isolation decides what a session is *handed*; it does not decide what the session can *reach*. A
 process started with a clean environment still reads the service user's home directory (git and
