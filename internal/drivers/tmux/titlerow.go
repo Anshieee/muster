@@ -89,6 +89,84 @@ func titleRow(s screen, i, prompt, closing int) fenceVerdict {
 	return fenceNo
 }
 
+// The runtime draws the same title row under a question or permission dialog,
+// as the last row of the pane (muster#799):
+//
+//	 tab to amend · esc to cancel
+//	 4. a made up title that is cut… ─
+//
+// There it tops nothing, and its words were read as the dialog's: a title
+// opening "❯ 1." became the highlighted option, one opening "3." became a third
+// option, and one quoting a footer named the dialog's kind. An untitled session
+// draws no row there at all, so the row is dropped and the dialog reads as it
+// would without a name.
+//
+// It is recognised by where it stands, not by its paint (the box's colour, or
+// none at all): the last row of the screen, ending in a space and one rule rune,
+// under the key hint of a dialog, with at most blank rows between (the review
+// screen of a many-question dialog keeps some). A narrow pane wraps the hint,
+// so its last two rows are also read as one. Measured on 2.1.358: permission
+// dialogs at 28, 44 and 80 columns, the plan approval at 28, 44, 50 and 80,
+// question cards at 44 and 80, the review screen at 80. A short title leaves the
+// row a rule, and is dropped the same way.
+
+// dialogTitleRow reports whether the last of lines is that row.
+func dialogTitleRow(lines []string) bool {
+	n := len(lines)
+	if n < 2 {
+		return false
+	}
+	row := lines[n-1]
+	if !strings.HasSuffix(row, " "+string(ruleRune)) ||
+		!(strings.HasPrefix(row, " ") || strings.HasPrefix(row, string(ruleRune))) {
+		return false
+	}
+	above := firstNonBlankAbove(lines, n-1)
+	if above < 0 {
+		return false
+	}
+	return dialogKeyHint(lines[above]) || wrappedKeyHint(lines, above) || reviewScreenEnd(lines, above)
+}
+
+// wrappedKeyHint reports whether row i ends a key hint the pane wrapped: it and
+// the row directly above it, read as one. Two rows are enough: a hint can take
+// three at 28 columns, but the words it is known by end it.
+func wrappedKeyHint(lines []string, i int) bool {
+	if i < 1 || strings.TrimSpace(lines[i-1]) == "" {
+		return false
+	}
+	return dialogKeyHint(joinedRows(lines[i-1], lines[i]))
+}
+
+// joinedRows is two rows a word wrap made of one.
+func joinedRows(a, b string) string { return strings.TrimSpace(a) + " " + strings.TrimSpace(b) }
+
+// dialogKeyHint reports whether a row is the key hint a dialog ends with: one of
+// the menu footers, or a list of keys that closes with the way out. The second
+// form is the multi-select question's and the plan approval's, "… · esc to
+// cancel", which carry none of the footers.
+func dialogKeyHint(line string) bool {
+	return hasMenuFooter(line) || strings.HasSuffix(strings.ToLower(line), keyHintEnding)
+}
+
+// keyHintEnding is how a dialog's key hint without a menu footer closes.
+const keyHintEnding = "· esc to cancel"
+
+// reviewScreenEnd reports whether row i is the last option of a many-question
+// dialog's review screen, which some builds draw with no key hint under it.
+func reviewScreenEnd(lines []string, i int) bool {
+	above := firstNonBlankAbove(lines, i)
+	if above < 0 {
+		return false
+	}
+	option := func(line string, n int) bool {
+		body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), composerRuneMarker))
+		got, text, ok := numberedOption(body)
+		return ok && got == n && text == reviewOptions[n-1]
+	}
+	return option(lines[above], 1) && option(lines[i], 2)
+}
+
 // isTitleRow reports whether row i is the top edge, carrying a title, of the
 // input box whose prompt row is the next one. The readers of the transcript
 // above the composer skip it: a title is a person's words, often a copy of a

@@ -186,7 +186,7 @@ func renderInComposer(capture, pasted string) (string, bool) {
 		return "", false
 	}
 	var existing []string
-	if !allDim(afterMarker(lines[prompt])) {
+	if !emptyBoxHint(afterMarker(lines[prompt])) {
 		if first := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(stripEscapes(lines[prompt])), composerRuneMarker)); first != "" {
 			existing = append(existing, first)
 		}

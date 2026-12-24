@@ -311,9 +311,19 @@ func splitScreen(raw string) screen {
 		out = append(out, strings.TrimRight(stripEscapes(l), " \t\r"))
 	}
 	// Drop trailing blank lines: capture-pane pads to the pane height.
-	for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
-		out = out[:len(out)-1]
-		raws = raws[:len(raws)-1]
+	dropTrailingBlanks := func() {
+		for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+			out = out[:len(out)-1]
+			raws = raws[:len(raws)-1]
+		}
+	}
+	dropTrailingBlanks()
+	// The session title the runtime draws under a dialog is not part of the
+	// dialog (muster#799). Dropped here, the one place a screen is built, so no
+	// reader of the dialog can take a title's words for its own.
+	if dialogTitleRow(out) {
+		out, raws = out[:len(out)-1], raws[:len(raws)-1]
+		dropTrailingBlanks()
 	}
 	// The trailing newline of a capture ends its last row; it is not a row.
 	dropped := len(all) - len(out)
@@ -422,7 +432,60 @@ func oscEnd(s string, from int) (int, bool) {
 // looks like. A runtime with colour switched off paints the hint with no
 // sequence at all, which this cannot tell from typed text.
 func allDim(raw string) bool {
-	var visible, muted int
+	cells := shownCells(raw)
+	return len(cells) > 0 && allMuted(cells)
+}
+
+// emptyBoxHint reports whether what follows a prompt marker is the runtime's
+// hint over an empty box. It is allDim with one rune excused: the runtime draws
+// its cursor over the hint's first letter, in reverse video (SGR 7) and not
+// muted, on the hint it shows after a failed turn (muster#788):
+//
+//	ESC[7mSESC[0;2mend a message to try againESC[0m          dark themes
+//	ESC[7mSESC[0mESC[38;5;240mend a message to try again     light themes
+//
+// The excuse is for that one rune, first and in reverse video, with muted text
+// after it, and only on the session's own input row, whose marker is followed
+// by a no-break space. The runtime's agent view (Left on an empty box) paints
+// its own box the same way behind an ordinary space,
+//
+//	ESC[38;5;248m❯ESC[39m ESC[7mdESC[0mESC[38;5;248mescribe a task for a new session
+//
+// and Enter there starts another session, so that row must stay unsent input
+// and refuse a send (measured on 2.1.358). A person's draft with the cursor on
+// its first letter is painted normally after that letter, and a one-letter draft
+// under the cursor has nothing after it, so both still read as typed. Measured
+// on 2.1.358, with typed text, a pasted block, a command with its muted argument
+// hint and a highlighted keyword: each is normal or coloured after the cursor,
+// never muted alone.
+//
+// One case the paint cannot tell apart: a typed letter under the cursor with a
+// muted suggestion after it on the same row would read as empty. The runtime
+// could not be made to draw that.
+func emptyBoxHint(frag string) bool {
+	cells := shownCells(frag)
+	if len(cells) > 0 && cells[0].reverse && strings.HasPrefix(stripEscapes(frag), "\u00a0") {
+		cells = cells[1:]
+	}
+	return len(cells) > 0 && allMuted(cells)
+}
+
+// shownCell is the style of one visible rune, as far as telling a hint from
+// typed text goes.
+type shownCell struct{ muted, reverse bool }
+
+func allMuted(cells []shownCell) bool {
+	for _, c := range cells {
+		if !c.muted {
+			return false
+		}
+	}
+	return true
+}
+
+// shownCells is the style of every visible, non-blank rune of a raw fragment.
+func shownCells(raw string) []shownCell {
+	var cells []shownCell
 	var st sgrState
 	rs := []rune(raw)
 	for i := 0; i < len(rs); {
@@ -449,24 +512,23 @@ func allDim(raw string) bool {
 			}
 		}
 		if !unicode.IsSpace(rs[i]) {
-			visible++
-			if st.dim || st.grey {
-				muted++
-			}
+			cells = append(cells, shownCell{muted: st.dim || st.grey, reverse: st.reverse})
 		}
 		i++
 	}
-	return visible > 0 && muted == visible
+	return cells
 }
 
-// sgrState is the part of the text style allDim cares about.
+// sgrState is the part of the text style allDim and emptyBoxHint care about.
 type sgrState struct {
-	dim  bool // SGR 2 is in force
-	grey bool // the foreground is an explicit grey
+	dim     bool // SGR 2 is in force
+	grey    bool // the foreground is an explicit grey
+	reverse bool // SGR 7 is in force
 }
 
 // apply folds one SGR sequence's parameter list into the state: 0 and an empty
-// list reset, 2 sets dim and 22 clears it, 39 and every other foreground
+// list reset, 2 sets dim and 22 clears it, 7 sets reverse video and 27 clears
+// it, 39 and every other foreground
 // colour replace the foreground, and the arguments of an extended colour
 // (38/48/58 ; 5 ; n or ; 2 ; r ; g ; b) are consumed, because the 2 in a
 // truecolour value is not intensity.
@@ -500,6 +562,10 @@ func (st *sgrState) apply(params string) {
 			st.dim = true
 		case n == 22:
 			st.dim = false
+		case n == 7:
+			st.reverse = true
+		case n == 27:
+			st.reverse = false
 		case n == 39 || (n >= 30 && n <= 37) || (n >= 91 && n <= 97):
 			st.grey = false
 		case n == 90:
@@ -1042,7 +1108,7 @@ func composerText(s screen) (string, composerScan) {
 	// human typed. Treating it as pending input refuses every send to a
 	// FRESH session, forever — a session the supervisor can never speak to,
 	// stuck for text nobody wrote. Observed live on a newly created session.
-	if prompt < len(s.raw) && allDim(afterMarker(s.raw[prompt])) {
+	if prompt < len(s.raw) && emptyBoxHint(afterMarker(s.raw[prompt])) {
 		return "", composerFound
 	}
 

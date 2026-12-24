@@ -536,7 +536,7 @@ func liveFeedbackCard(s screen) (feedbackCard, bool) {
 		return c, true
 	}
 	c.promptIsLast = c.prompt == len(s.lines)-1
-	if c.prompt < len(s.raw) && allDim(afterMarker(s.raw[c.prompt])) {
+	if c.prompt < len(s.raw) && emptyBoxHint(afterMarker(s.raw[c.prompt])) {
 		c.rowEmpty = true
 	} else {
 		c.rowText = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s.lines[c.prompt]), composerRuneMarker))
