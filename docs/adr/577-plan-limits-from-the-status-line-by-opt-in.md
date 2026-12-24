@@ -29,7 +29,8 @@ status line must keep working with it on.
 - **The row is the machine's own sign-in.** The figures belong to an account; a session handed a
   credential of its own (`credentialVars`) runs on another, so its figures are not used for the
   row. Per window the latest reading wins, by the time it was read (amended by #772; it was the
-  newest reporting session); a window past its reset is left out, not shown as used.
+  newest reporting session); a window past its reset is left out, not shown as used. (Amended by
+  #793: an account folder's sign-in is one of the machine's, see ADR 793.)
 
 ## Consequences
 
