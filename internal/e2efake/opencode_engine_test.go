@@ -628,7 +628,10 @@ func (b *ocBackend) Driver(t *testing.T) (driver.Driver, func()) {
 }
 
 func (b *ocBackend) Release(name string) {
-	_ = os.WriteFile(filepath.Join(b.dir, ocBarrierPref+name), nil, 0o600)
+	// A release that did not happen would read as a turn that hangs.
+	if err := os.WriteFile(filepath.Join(b.dir, ocBarrierPref+name), nil, 0o600); err != nil {
+		panic(err)
+	}
 }
 
 func (b *ocBackend) Writes(t *testing.T) []string {

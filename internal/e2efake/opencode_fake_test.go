@@ -45,7 +45,10 @@ func (oc1x) Handler(e *ocEngine) http.Handler {
 	})
 	mux.HandleFunc("POST /session", func(w http.ResponseWriter, r *http.Request) {
 		extra := map[string]json.RawMessage{}
-		_ = json.NewDecoder(r.Body).Decode(&extra)
+		if err := json.NewDecoder(r.Body).Decode(&extra); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		reply(w, oc1xSession(e.Create(r.URL.Query().Get("directory"), extra)))
 	})
 	mux.HandleFunc("GET /session/status", func(w http.ResponseWriter, r *http.Request) {
