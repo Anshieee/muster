@@ -1,0 +1,19 @@
+{
+  "name": "linux-reduced-motion-waiting-on-first-reply",
+  "for": "A turn waiting on its first reply with reduced motion on: the status line is a filled circle and one verb, no meter, and the screen holds still. Unread it was unknown at first sight and idle on the second, so the session was sent work mid-turn (#832).",
+  "source": "#832",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux with reduced motion on, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

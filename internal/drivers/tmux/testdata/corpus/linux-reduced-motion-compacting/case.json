@@ -1,0 +1,19 @@
+{
+  "name": "linux-reduced-motion-compacting",
+  "for": "Compaction with reduced motion on, the one built-in status of more than one word: it carries the elapsed time from its first second (#832).",
+  "source": "#832",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux with reduced motion on, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}
