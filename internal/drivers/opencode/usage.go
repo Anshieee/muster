@@ -307,6 +307,31 @@ func (d *Driver) usageSnapshot(id string, idle bool) *fleet.Usage {
 	return m.stamp(m.snapshot(idle), d.credentialOf(id))
 }
 
+// observedModel is "provider/model" of the newest answer the usage memory holds
+// for a session, when that answer is this session's own: dated, and not before
+// startedAt (muster #611). "" otherwise. It makes no request.
+func (d *Driver) observedModel(id string, startedAt time.Time) string {
+	d.usageMu.Lock()
+	m := d.usageMemos[id]
+	d.usageMu.Unlock()
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := len(m.msgs) - 1; i >= 0; i-- {
+		u := m.msgs[i]
+		if !u.assistant || u.provider == "" || u.model == "" {
+			continue
+		}
+		if u.at.IsZero() || u.at.Before(startedAt) {
+			return ""
+		}
+		return u.provider + "/" + u.model
+	}
+	return ""
+}
+
 // stamp names the account a snapshot's figures were spent on (muster #458). The
 // memory holds figures only; which credential the session runs on is a fact of its
 // server, so it is added where the block leaves the driver, and only when the newest

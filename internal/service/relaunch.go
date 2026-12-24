@@ -111,11 +111,15 @@ type relaunchRow struct {
 	Agent        fleet.AgentId      `json:"agent,omitempty"`
 	StartedAt    *fleet.Timestamp   `json:"startedAt,omitempty"`
 	Conversation string             `json:"conversation,omitempty"`
-	// Model and Effort are what the listing reports: a confirmed switch, which
-	// wins over what the create asked.
+	// Model and Effort are the session's last confirmed switch, which wins over
+	// what the create asked.
 	Model  string            `json:"model,omitempty"`
 	Effort string            `json:"effort,omitempty"`
 	Labels map[string]string `json:"labels,omitempty"`
+	// OpenedBy and Parent are the closed session's, for the one that replaces it
+	// (muster #612). Saved with the run: the close deletes the seen record.
+	OpenedBy *fleet.Opener        `json:"openedBy,omitempty"`
+	Parent   *fleet.ParentSession `json:"parent,omitempty"`
 	// Recipe is how the session was launched; nil when nothing was recorded.
 	Recipe *launchRecipe `json:"recipe,omitempty"`
 	// EnvNames are the names of the caller environment given to the run.
@@ -766,16 +770,22 @@ func (s *Service) recordRow(rt fleet.RuntimeId, row *relaunchRow, sess fleet.Ses
 		row.Name = sess.ID
 	}
 	row.StartedAt = sess.StartedAt
-	row.Model, row.Effort = sess.Model, sess.Effort
 	row.Marker = sess.Marker
 	row.Sandboxed = row.Sandboxed || sess.State.Sandbox != nil
 	row.Labels = fleet.CopyLabels(s.labels.get(rt, sess.ID, sess.StartedAt))
 	if c := conversationID(sess); c != "" {
 		row.Conversation = c
 	}
-	if rec, ok := s.history.seenRecipe(rt, sess.ID); ok && rec.Launch != nil &&
-		rec.Launch.Recipe != nil && !isMismatchedStart(rec.StartedAt, sess.StartedAt) {
-		row.Recipe = rec.Launch.Recipe
+	// muster #611: a confirmed switch is on the service's record of this run,
+	// not on the runtime's listing.
+	if rec, ok := s.history.seenRecipe(rt, sess.ID); ok && sameRun(&rec, sess.StartedAt, time.Time{}) {
+		row.Model, row.Effort = rec.SetModel, rec.SetEffort
+		// muster #612: the relaunched session was opened by whoever opened this
+		// one, not by the run.
+		row.OpenedBy, row.Parent = rec.OpenedBy, rec.Parent
+		if rec.Launch != nil && rec.Launch.Recipe != nil {
+			row.Recipe = rec.Launch.Recipe
+		}
 	}
 }
 
@@ -1251,6 +1261,7 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 	r, launch, ferr := s.prepareRelaunch(cctx, run, d, i, body)
 	var sess fleet.Session
 	var err error
+	var made createOrigin
 	if ferr == nil {
 		// The machine's configuration may have changed since the close.
 		if reason, errText := s.confinementLost(d, row, body); reason != "" {
@@ -1262,6 +1273,7 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 	if ferr != nil {
 		err = ferr
 	} else {
+		made = createOrigin{at: s.history.now(), openedBy: row.OpenedBy, parent: row.Parent}
 		sess, err = d.Create(cctx, s.relaunchCaller(run), row.CreateKey, spec)
 		s.lists.invalidate()
 		s.auditRelaunch(run, GrantCreate, row.ID, err)
@@ -1277,7 +1289,7 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		}
 		return
 	}
-	s.completeCreate(cctx, r, d, &sess, spec, run.Runtime, true, launch)
+	s.completeCreate(cctx, r, d, &sess, spec, run.Runtime, true, launch, made)
 	rr.update(func() { row.NewID, row.Progress, row.Error = sess.ID, rr.now(), "" })
 	if sess.ID != row.ID {
 		s.endRow(run, i, fleet.RelaunchRowFailed, fleet.RelaunchNameTaken,
@@ -1312,7 +1324,9 @@ func (s *Service) adoptRow(ctx context.Context, run *relaunchRun, d driver.Drive
 	if ferr != nil {
 		log.Printf("muster: relaunch %s: adopted session %q keeps no launch record: %s (#714)", run.ID, sess.ID, ferr.Message)
 	}
-	s.completeCreate(cctx, r, d, &sess, driverSpec(s.self, run.Rows[i], body), run.Runtime, true, launch)
+	// The run started this session after it closed the old one (muster #611).
+	made := createOrigin{at: run.Rows[i].ClosedAt, openedBy: run.Rows[i].OpenedBy, parent: run.Rows[i].Parent}
+	s.completeCreate(cctx, r, d, &sess, driverSpec(s.self, run.Rows[i], body), run.Runtime, true, launch, made)
 	rr.update(func() {
 		row := run.Rows[i]
 		row.State, row.NewID, row.Progress, row.Error = fleet.RelaunchRowSettling, sess.ID, rr.now(), ""

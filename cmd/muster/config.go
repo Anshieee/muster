@@ -57,6 +57,10 @@ type fileConfig struct {
 		// is unlabelled. The principal must hold acting-person, or no entry can
 		// match (`muster doctor` says so). Absent is today's behaviour.
 		HumanRelayFor []string `json:"humanRelayFor,omitempty"`
+		// Kind says what this principal is, "service" or "channel", which is
+		// what a session it creates reports as openedBy when it names nobody
+		// (muster #612). Absent reads unknown. It grants nothing.
+		Kind string `json:"kind,omitempty"`
 	} `json:"principals"`
 
 	// Peers are machines this one may call, each with the credential THIS
@@ -481,6 +485,9 @@ func parseConfig(path string, raw []byte) (*fileConfig, error) {
 		if err := validPrincipalScope(p.Scope); err != nil {
 			return nil, fmt.Errorf("%s: principal %q: %w", path, p.Name, err)
 		}
+		if err := validPrincipalKind(p.Kind); err != nil {
+			return nil, fmt.Errorf("%s: principal %q: %w", path, p.Name, err)
+		}
 	}
 	for i, p := range c.Peers {
 		switch p.Auth {
@@ -540,6 +547,15 @@ func validPrincipalScope(s string) error {
 	return fmt.Errorf("scope %q is not %q or %q", s, service.ScopeLocal, service.ScopeFleet)
 }
 
+// validPrincipalKind refuses a kind that is not service or channel (muster
+// #612), so a typo is not read as "unknown" and "person" cannot be configured.
+func validPrincipalKind(k string) error {
+	if service.ValidPrincipalKind(k) {
+		return nil
+	}
+	return fmt.Errorf("kind %q is not %q or %q", k, service.PrincipalService, service.PrincipalChannel)
+}
+
 func (c *fileConfig) principals() ([]service.Principal, error) {
 	out := make([]service.Principal, 0, len(c.Principals))
 	for _, p := range c.Principals {
@@ -554,12 +570,15 @@ func (c *fileConfig) principals() ([]service.Principal, error) {
 		if err := validPrincipalScope(p.Scope); err != nil {
 			return nil, fmt.Errorf("principal %q: %w", p.Name, err)
 		}
+		if err := validPrincipalKind(p.Kind); err != nil {
+			return nil, fmt.Errorf("principal %q: %w", p.Name, err)
+		}
 		for _, ref := range p.HumanRelayFor {
 			if reason := service.PersonRefMalformed(ref); reason != "" {
 				return nil, fmt.Errorf("principal %q: humanRelayFor entry %q: %s", p.Name, ref, reason)
 			}
 		}
-		pr := service.Principal{Name: p.Name, Token: p.Token, Grants: grants, Scope: service.Scope(p.Scope), HumanRelayFor: p.HumanRelayFor}
+		pr := service.Principal{Name: p.Name, Token: p.Token, Grants: grants, Scope: service.Scope(p.Scope), HumanRelayFor: p.HumanRelayFor, Kind: p.Kind}
 		if p.PublicKey != "" {
 			k, err := peerkey.ParsePublicKey(p.PublicKey)
 			if err != nil {

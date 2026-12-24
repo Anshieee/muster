@@ -455,7 +455,7 @@ func TestDone_AReleasedHoldClearsIt(t *testing.T) {
 	}
 	// `done` arrives while the hold waits — the #609 gap: the release, not the
 	// arrival, is the accepted input.
-	svc.labels.setIfAbsent("stub", "s1", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"})
+	svc.labels.setIfAbsent("stub", "s1", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"}, time.Time{})
 	before := eventCount(svc, fleet.EventSessionLabels)
 
 	d.setUnsent(false)
@@ -511,7 +511,7 @@ func TestDone_AHoldThatEndsWithoutAcceptingLeavesIt(t *testing.T) {
 		if r.Outcome != fleet.OutcomeDeferred {
 			t.Fatalf("send = %+v, want deferred", r)
 		}
-		svc.labels.setIfAbsent("stub", "s1", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"})
+		svc.labels.setIfAbsent("stub", "s1", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"}, time.Time{})
 		return svc, srv, d, r
 	}
 	doneLeft := func(t *testing.T, svc *Service) {

@@ -123,7 +123,7 @@ func TestRelaunch_AMarkerScopedSandboxSurvivesARename(t *testing.T) {
 	}
 	r.d.reset()
 	r.renameIn("work+", "plain")
-	r.svc.history.renamed(rlKind, "work+", "plain")
+	r.svc.history.renamed(rlKind, "work+", "plain", r.svc.history.now())
 	run := r.finish(r.start(`{}`).ID)
 	if row := rowOf(t, run, "plain"); row.State != fleet.RelaunchRowResumed {
 		t.Fatalf("row = %+v", row)
@@ -200,7 +200,7 @@ func TestRelaunch_AMarkerScopedEnvironmentIsNotLost(t *testing.T) {
 			id := "work+"
 			if renamed {
 				r.renameIn("work+", "plain")
-				r.svc.history.renamed(rlKind, "work+", "plain")
+				r.svc.history.renamed(rlKind, "work+", "plain", r.svc.history.now())
 				id = "plain"
 			}
 			run := r.finish(r.start(`{}`).ID)

@@ -485,8 +485,10 @@ type RemoteControlSetter interface {
 // The receipt carries the usual outcome: submitted when the runtime's own
 // record confirmed the command, unknown when nothing confirmed it in time,
 // refused (with a reason) when the session was busy or a prompt was showing.
-// Once confirmed, the driver reports the applied setting on the session
-// (Session.Model, Session.Effort).
+// A confirmed switch carries DeliveryReceipt.SwitchedRun, the start time of the
+// session it was confirmed on; the service records the value against that run
+// and reports it (Session.Model, Session.Effort; muster #611). A driver keeps
+// no memory of it.
 type Switcher interface {
 	SwitchModel(ctx context.Context, req fleet.Request, ref fleet.SessionRef, model string) (fleet.DeliveryReceipt, error)
 	SwitchEffort(ctx context.Context, req fleet.Request, ref fleet.SessionRef, effort string) (fleet.DeliveryReceipt, error)
@@ -556,6 +558,10 @@ type RecreationReporter interface {
 type CapturedExit struct {
 	ID   string
 	Exit fleet.SessionExit
+	// StartedAt is the start time of the session that exited, from the row the
+	// driver reaped (muster #611): an id is reused, and an exit ends only the
+	// record of its own run. Nil when the driver did not know it.
+	StartedAt *fleet.Timestamp
 }
 
 // ExitReporter is an OPTIONAL capability: a LOCAL driver that can capture

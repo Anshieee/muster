@@ -90,6 +90,10 @@ var specFieldTypes = map[string]any{
 	"IdentityAssertion":  IdentityAssertion{},
 	"PeerStanding":       PeerStanding{},
 
+	// #612: who opened a session, and the session it was opened from.
+	"Opener":        Opener{},
+	"ParentSession": ParentSession{},
+
 	// #509: the portable agent definition a create carries.
 	"AgentSpec":      AgentSpec{},
 	"AgentKnowledge": AgentKnowledge{},

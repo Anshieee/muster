@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -31,8 +32,39 @@ func TestSwitchModelIsConfirmedByTheTranscriptAndRemembered(t *testing.T) {
 	if got.Outcome != fleet.OutcomeQueued || !strings.Contains(got.Reason, transcriptRecordedText) {
 		t.Fatalf("receipt = %s (%s), want the command recorded by the transcript", got.Outcome, got.Reason)
 	}
-	if m, e := d.switchedFor(ref.ID); m != "sonnet" || e != "" {
-		t.Fatalf("switchedFor = %q, %q, want sonnet and no effort", m, e)
+	// muster #611: the receipt names the run the value was confirmed on; the
+	// service keeps the value, the driver does not.
+	if got.SwitchedRun == nil || got.SwitchedRun.Unix() != 1785600000 {
+		t.Fatalf("SwitchedRun = %v, want alpha's own start", got.SwitchedRun)
+	}
+}
+
+// muster #611: a session replaced under the same name while the command ran
+// confirms nothing, so no service records the value against either run.
+func TestSwitch_RunChangedMeanwhileIsNotConfirmed(t *testing.T) {
+	d, f, ref, recordOnSubmit := transcriptSession(t)
+	d.buildsClaudeArgv = true
+	recordOnSubmit(localCommandEcho("model", "sonnet"))
+	run := d.run
+	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		out, err := run(ctx, name, args...)
+		if isSubmitKeystroke(args) {
+			f.mu.Lock()
+			f.sessions[0].created = 1785699999
+			f.mu.Unlock()
+		}
+		return out, err
+	}
+
+	got, err := d.SwitchModel(switchCtx(t), testCaller, ref, "sonnet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.Reason, transcriptRecordedText) {
+		t.Fatalf("receipt = %s (%s), want the command recorded: the run change is what is under test", got.Outcome, got.Reason)
+	}
+	if got.SwitchedRun != nil {
+		t.Fatalf("SwitchedRun = %v for a session replaced while the command ran", got.SwitchedRun)
 	}
 }
 
@@ -58,8 +90,8 @@ func TestSwitchEffortNeedsADeclaredSetAndIsRemembered(t *testing.T) {
 	if !strings.Contains(got.Reason, transcriptRecordedText) {
 		t.Fatalf("receipt = %s (%s), want confirmed", got.Outcome, got.Reason)
 	}
-	if _, e := d.switchedFor(ref.ID); e != "high" {
-		t.Fatalf("effort = %q, want high", e)
+	if got.SwitchedRun == nil {
+		t.Fatal("a confirmed effort switch names no run")
 	}
 }
 
@@ -113,8 +145,8 @@ func TestSwitchRefusesASessionThatIsNotIdle(t *testing.T) {
 	if n := pastesIn(f.callsSnapshot()); n != 0 {
 		t.Fatalf("a refused switch pasted %d time(s)", n)
 	}
-	if m, _ := d.switchedFor("beta"); m != "" {
-		t.Fatalf("a refused switch was remembered: %q", m)
+	if got.SwitchedRun != nil {
+		t.Fatalf("a refused switch names a run: %v", got.SwitchedRun)
 	}
 }
 
@@ -170,5 +202,52 @@ func TestSwitchSupportListsOnlyPlainTokenValues(t *testing.T) {
 	}
 	if got := strings.Join(sup.Effort.Values, ","); got != "low" {
 		t.Errorf("effort values = %q", got)
+	}
+}
+
+// muster #611: the observed model is this run's own answer, or nothing. A
+// resumed or relaunched conversation already names the model an earlier session
+// ran on.
+func TestList_ObservedModelIgnoresAnEarlierRun(t *testing.T) {
+	d, _, ref, _ := transcriptSession(t)
+	conv := filepath.Join(d.conversations.root, recordDirFor("/work/alpha"), "conv-1.jsonl")
+	// The listed session started at 1785600000.
+	started := time.Unix(1785600000, 0).UTC()
+	answer := func(id, model string, at time.Time) {
+		appendLine(t, conv, jsonLine(t, map[string]any{
+			"type": "assistant", "timestamp": at.Format(time.RFC3339Nano), "sessionId": "conv-1",
+			"message": map[string]any{"id": id, "role": "assistant", "model": model,
+				"content": []map[string]any{textBlock("x")},
+				"usage":   map[string]any{"input_tokens": 1, "output_tokens": 1}},
+		}))
+	}
+	listed := func() string {
+		col, err := d.List(t.Context(), testCaller, driver.ListFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range col.Items() {
+			if s.ID == ref.ID {
+				if s.Model != "" {
+					t.Errorf("the driver set Model = %q", s.Model)
+				}
+				return s.ModelObserved
+			}
+		}
+		t.Fatal("alpha is not listed")
+		return ""
+	}
+
+	answer("m1", "vendor/earlier", started.Add(-time.Hour))
+	if got := listed(); got != "" {
+		t.Errorf("an earlier session's answer: observed %q", got)
+	}
+	answer("m2", "vendor/same-second", started.Add(900*time.Millisecond))
+	if got := listed(); got != "" {
+		t.Errorf("an answer in the start's own second: observed %q", got)
+	}
+	answer("m3", "vendor/ran", started.Add(2*time.Second))
+	if got := listed(); got != "vendor/ran" {
+		t.Errorf("its own answer: observed %q, want vendor/ran", got)
 	}
 }

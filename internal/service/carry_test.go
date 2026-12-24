@@ -407,10 +407,10 @@ func TestLaunchRecordSurvivesRestartAndTheSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc.history.created("stub", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}}, &launchFacts{
-		Mode: fleet.PermissionModeBypass, Settings: json.RawMessage(`{"a":1}`), SendAuth: true, Conversation: convBypass})
+	svc.history.created("stub", fleet.Session{SessionRef: fleet.SessionRef{ID: "s1"}}, createdFacts{launch: &launchFacts{
+		Mode: fleet.PermissionModeBypass, Settings: json.RawMessage(`{"a":1}`), SendAuth: true, Conversation: convBypass}})
 	// Closing the session ends the seen record, never the launch record.
-	svc.history.closedByRequest("stub", "s1")
+	svc.history.closedByRequest("stub", "s1", time.Now())
 
 	st2, err := state.Open(dir)
 	if err != nil {
