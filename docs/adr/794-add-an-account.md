@@ -16,6 +16,11 @@ runtime can put a sign-in in the system's keychain instead of the account's fold
   keeps sessions out of it; and listing it is one rename.
 - **Listed only once proved**: the runtime reports the subscription and an address, the sign-in file
   is in the folder, a throwaway run answers, and the folder's state file names that address.
+- **The sign-in's folder is on its command line**, not only in the staged environment file. That
+  file is removed after 20 s, and a login shell slower than that would otherwise start the sign-in
+  in the machine's own folder.
+- **Where the sign-in belongs is read again after the proof.** The proof can take 90 s, and a
+  sign-in by hand can land in that time.
 - **The same address renews in place.** Only the sign-in file moves over the existing one. The id,
   the digest, the default mark and every session binding stay, and the state file, which running
   sessions rewrite, is not touched.
@@ -23,6 +28,9 @@ runtime can put a sign-in in the system's keychain instead of the account's fold
   folder for it would be a second account of one person.
 - **A duplicate that cannot be ruled out fails the add**: a state file that cannot be read is not
   one that names nobody.
+- **One pending attempt for every holder of the grant.** Whoever with `credentials` posts while one
+  waits gets that attempt and can finish it. The `add-account` line names who started it; each code
+  handed over writes its own line naming who sent it.
 - **The keychain is kept out by where the sign-in runs**, not by looking in it. On macOS the session
   server (or the service, when there is none) must be in the Background context, where a second
   folder's sign-in was measured to go to a file (#719); the operator's override does not apply. On
@@ -45,6 +53,10 @@ runtime can put a sign-in in the system's keychain instead of the account's fold
   keychain entry appears.
 - Should the runtime use the keychain despite the context, the add fails and lists nothing, but an
   entry may remain.
+- The proof needs an answer from the model, so an account at its usage limit is expected to fail
+  it (not measured): it can be neither added nor renewed until the limit lifts.
+- On macOS a keychain entry left by an earlier sign-in by hand in an account's folder may outrank
+  the renewed sign-in file (not measured).
 - A session renewing its token at the instant of the replacement can write its own back over the new
   sign-in. The account stays one account, signed in.
 - One address in two organisations is one account: the second sign-in replaces the first.

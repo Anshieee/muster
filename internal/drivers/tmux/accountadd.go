@@ -128,6 +128,9 @@ func (d *Driver) StartAccountLogin(added func(digest string)) (fleet.CredentialL
 				", which would shadow a subscription sign-in"})
 	}
 	if err := d.startSignInSession(ctx, att, addEnv); err != nil {
+		// The multiplexer may have made the session and still answered an error,
+		// and the sweep of leftover sessions runs once per process.
+		d.killSignInSession(ctx, att.name)
 		return abandon(err)
 	}
 	go d.watchSignIn(att)
@@ -332,16 +335,9 @@ func (d *Driver) proveAndList(ctx context.Context, staged string) (fleet.Credent
 	if address == "" {
 		return failed("the runtime named no address for the sign-in, so it cannot be told from the accounts already held")
 	}
-	own, err := d.ownAddress()
-	if err != nil {
-		return failed("the address of this machine's own sign-in could not be read, so a second copy of it cannot be ruled out")
-	}
-	if strings.EqualFold(own, address) {
-		return failed("this is the account the machine is already signed in to; renew it with the subscription sign-in instead")
-	}
-	existing, err := d.folderWithAddress(address)
-	if err != nil {
-		return failed("an account folder could not be read, so a second copy of this account cannot be ruled out")
+	// Refused here, it costs no proof run.
+	if _, refusal := d.placeFor(address); refusal != "" {
+		return failed(refusal)
 	}
 	if !accountfolder.SignInStored(staged) {
 		return failed("the sign-in was not stored in the account's folder, so no account was added; " +
@@ -349,13 +345,20 @@ func (d *Driver) proveAndList(ctx context.Context, staged string) (fleet.Credent
 	}
 	out := d.proveStatus(ctx, status, env)
 	if out.State != fleet.LoginApproved {
+		out.Reason = out.Proof.Reason + ", so no account was added or changed; " +
+			"an account at its usage limit may not answer until the limit lifts"
 		return out, ""
 	}
 	// The list reads the address from the folder, not from the status read.
 	if named, err := folderAddress(accountfolder.StateFileIn(staged), false); err != nil || !strings.EqualFold(named, address) {
 		return failed("the account's folder does not name the address the sign-in reported")
 	}
-	folder := existing
+	// The proof can take 90 s, and a sign-in by hand can land in that time, so
+	// where this one belongs is read again just before it is put there.
+	folder, refusal := d.placeFor(address)
+	if refusal != "" {
+		return failed(refusal)
+	}
 	if folder != "" {
 		err = d.accounts.ReplaceSignIn(staged, folder)
 	} else {
@@ -368,6 +371,23 @@ func (d *Driver) proveAndList(ctx context.Context, staged string) (fleet.Credent
 	}
 	out.AccountID = filepath.Base(folder)
 	return out, credentialIdentity(map[string]string{configDirVar: folder})
+}
+
+// placeFor is where a sign-in of address belongs now: the account folder it
+// renews, or "" for a new account. refusal is why it may be put nowhere.
+func (d *Driver) placeFor(address string) (folder, refusal string) {
+	own, err := d.ownAddress()
+	if err != nil {
+		return "", "the address of this machine's own sign-in could not be read, so a second copy of it cannot be ruled out"
+	}
+	if strings.EqualFold(own, address) {
+		return "", "this is the account the machine is already signed in to; renew it with the subscription sign-in instead"
+	}
+	folder, err = d.folderWithAddress(address)
+	if err != nil {
+		return "", "an account folder could not be read, so a second copy of this account cannot be ruled out"
+	}
+	return folder, ""
 }
 
 // bareCause is the innermost cause of err, without the paths a filesystem error

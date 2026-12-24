@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // A new account is signed in to in a folder that is not yet an account
@@ -90,6 +91,12 @@ func (f *Folders) ReplaceSignIn(staged, account string) error {
 		return err
 	case !info.Mode().IsRegular():
 		return errors.New("the account's sign-in is a link or not a plain file")
+	}
+	// The file's time is what says the account was signed in again, so it is
+	// when the sign-in was put in place, not when the CLI wrote it.
+	now := time.Now()
+	if err := os.Chtimes(SignInFileIn(staged), now, now); err != nil {
+		return err
 	}
 	return os.Rename(SignInFileIn(staged), to)
 }

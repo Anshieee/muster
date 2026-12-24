@@ -1318,7 +1318,8 @@ answer for it nor are changed by it. It differs in this:
   before: not while the attempt is pending or proving, and not after a restart, which forgets
   the attempt (`404 not_found`) and removes what it left.
 - **An abandoned or failed add leaves nothing** — no account, no folder, no session. `reason`
-  says why, and names no address.
+  says why, and names no address. The proof needs an answer from the model, so an account at its
+  usage limit is expected to fail it.
 - **An address the machine already holds renews that account.** `accountId` is its existing id;
   its default mark and the sessions on it stay, and no session is moved. Two organisations
   under one address are one account.

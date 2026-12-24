@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 // muster #794: the folder a new account is signed in to before it is one.
@@ -110,6 +111,56 @@ func TestPublishNeverReplaces(t *testing.T) {
 	}
 	if got, _ := f.Existing(); len(got) != 2 || path != filepath.Join(f.Root(), "fresh") {
 		t.Errorf("published %q, accounts %v", path, got)
+	}
+}
+
+// Only an account folder takes a new sign-in: not a staging folder, not a folder
+// elsewhere, and not a link that carries an account's name.
+func TestReplaceSignInRefusesWhatIsNotAnAccountFolder(t *testing.T) {
+	f, cfg := stagingFolders(t)
+	staged, other := stage(t, f, "n1"), stage(t, f, "n2")
+	put(t, SignInFileIn(staged), "new")
+	elsewhere := filepath.Join(cfg, "elsewhere")
+	if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(f.Root(), "linked")
+	if err := os.Symlink(elsewhere, linked); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{other, elsewhere, linked} {
+		if err := f.ReplaceSignIn(staged, target); err == nil {
+			t.Errorf("%s took a sign-in", filepath.Base(target))
+		}
+		if _, err := os.Lstat(SignInFileIn(target)); err == nil {
+			t.Errorf("%s holds a sign-in", filepath.Base(target))
+		}
+	}
+	if !SignInStored(staged) {
+		t.Error("the staged sign-in is gone")
+	}
+}
+
+// The renewed file's time is when it was put there: that is what says the account
+// was signed in again.
+func TestReplaceSignInDatesTheSignInWhenItIsPutThere(t *testing.T) {
+	f, _ := stagingFolders(t)
+	account := filepath.Join(f.Root(), "work")
+	if err := os.MkdirAll(account, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staged := stage(t, f, "n1")
+	put(t, SignInFileIn(staged), "new")
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(SignInFileIn(staged), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.ReplaceSignIn(staged, account); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(SignInFileIn(account))
+	if err != nil || time.Since(info.ModTime()) > time.Minute {
+		t.Errorf("dated %v, %v", info.ModTime(), err)
 	}
 }
 

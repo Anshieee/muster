@@ -563,7 +563,14 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 		return &fleet.Error{Kind: fleet.ErrorUnreachable, Machine: d.machine, Message: "the sign-in environment could not be staged"}
 	}
 	cwd := d.signInDir()
-	argv := loginWrap(d.loginShell(), "", envPath, cwd, d.signInArgv())
+	command := d.signInArgv()
+	if att.folder != "" {
+		// The staged file is removed after envCaptureWindow, and a login shell
+		// slower than that starts the CLI without it. An add's folder goes on the
+		// command itself, so its sign-in never lands in the machine's own.
+		command = append([]string{"/usr/bin/env", "BROWSER=true", configDirVar + "=" + att.folder}, command...)
+	}
+	argv := loginWrap(d.loginShell(), "", envPath, cwd, command)
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", att.name, "-c", cwd, "--"}, argv...)
 	args = append(args, ";", "set-option", "-t", att.name, "remain-on-exit", "on")
 	if _, err := d.newSession(ctx, att.name, args); err != nil {

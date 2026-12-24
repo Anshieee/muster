@@ -240,8 +240,9 @@ func (d *Driver) storedSignIn(stateFile string, follow bool, configDir string) (
 }
 
 // signedOut is the generation of an account folder whose sign-in file is not
-// there. It is a time, so that signing in is a change from it, and it is never
-// itself a change: an account just signed out has not signed in again.
+// there. It is a time before any file's, so that signing in is later than it,
+// and it is never later than what was recorded: an account just signed out has
+// not signed in again.
 var signedOut = time.Unix(0, 0)
 
 // refusalGeneration is what a refused block on credential measures a new sign-in

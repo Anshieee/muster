@@ -1,11 +1,14 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +52,13 @@ type playedCLI struct {
 	proofHold  chan struct{}
 	proving    chan struct{}
 	signedInAs int
+
+	method     string // the auth method of a signed-in folder, "" for claude.ai
+	startFails bool   // the sign-in session is made and still answered an error
+	// envLostTo, when set, is the login whose shell came too late for the staged
+	// environment file: only its command says where it signs in, and without that
+	// it is this folder, the machine's own.
+	envLostTo string
 }
 
 func (c *playedCLI) live() []string {
@@ -86,7 +96,13 @@ func (c *playedCLI) statusOf(folder string) string {
 	if err != nil {
 		return empty
 	}
-	return `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"` + string(address) + `","subscriptionType":"max"}`
+	c.mu.Lock()
+	method := c.method
+	c.mu.Unlock()
+	if method == "" {
+		method = "claude.ai"
+	}
+	return `{"loggedIn":true,"authMethod":"` + method + `","apiProvider":"firstParty","email":"` + string(address) + `","subscriptionType":"max"}`
 }
 
 // signInFolder is what the CLI stores when the sign-in succeeds.
@@ -118,10 +134,24 @@ func (c *playedCLI) run(ctx context.Context, args []string) ([]byte, error, bool
 			return nil, nil, false
 		}
 		s := &scratch{folder: envOf(args)[configDirVar]}
+		out, rc := signInRunPaths(args)
 		c.mu.Lock()
+		login := out == ""
+		if login && c.envLostTo != "" {
+			s.folder = c.envLostTo
+		}
+		for _, arg := range args {
+			if folder, ok := strings.CutPrefix(arg, configDirVar+"="); ok {
+				s.folder = folder
+			}
+		}
 		c.sessions[name] = s
+		fails := login && c.startFails
 		c.mu.Unlock()
-		if out, rc := signInRunPaths(args); out != "" {
+		if fails {
+			return nil, errors.New("exit status 1"), true
+		}
+		if !login {
 			body, code := c.runProgram(args, s.folder)
 			_ = os.WriteFile(out, []byte(body), 0o600)
 			_ = os.WriteFile(rc, []byte(code), 0o600)
@@ -429,7 +459,24 @@ func TestAccountAddLeavesNothing(t *testing.T) {
 			}
 		}},
 		{name: "the proof does not answer", set: func(a *addEnv) { a.cli.proofFails = true },
-			run: failed("proof session did not answer")},
+			run: func(t *testing.T, a *addEnv) {
+				failed("proof session did not answer")(t, a)
+				m := a.d.signIn()
+				m.mu.Lock()
+				r := m.adding.login.Reason
+				m.mu.Unlock()
+				if strings.Contains(r, "stored") || !strings.Contains(r, "usage limit") {
+					t.Errorf("reason = %q", r)
+				}
+			}},
+		{name: "the sign-in is not a subscription", set: func(a *addEnv) { a.cli.method = "console" },
+			run: failed("other than a Claude subscription")},
+		{name: "the session is made and the start fails", set: func(a *addEnv) { a.cli.startFails = true },
+			run: func(t *testing.T, a *addEnv) {
+				if _, err := a.d.StartAccountLogin(a.added); !isKind(err, fleet.ErrorUnreachable) {
+					t.Errorf("start: %v", err)
+				}
+			}},
 		{name: "the sign-in is kept elsewhere", set: func(a *addEnv) { a.cli.storeNone = true },
 			run: failed("not stored in the account's folder")},
 		{name: "the folder names nobody", set: func(a *addEnv) { a.cli.noIdentity = true },
@@ -494,6 +541,163 @@ func TestAccountAddRefusesTheMachinesOwnAddress(t *testing.T) {
 	a.wantNothingLeft(t)
 	if readBytes(t, a.signIns) != before || readBytes(t, a.state) != beforeState {
 		t.Error("the default account's files changed")
+	}
+}
+
+// A login shell slower than the staged environment's life starts the CLI without
+// it. The folder is on the command, so the machine's own sign-in is not touched.
+func TestAccountAddSignsInToTheStagedFolderWithoutTheStagedEnvironment(t *testing.T) {
+	a := newAddEnv(t)
+	a.cli.envLostTo = a.cfg
+	if err := os.WriteFile(a.signIns, []byte("the machine's own"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := a.add(t, goodCode)
+	if readBytes(t, a.signIns) != "the machine's own" {
+		t.Error("the machine's own sign-in was replaced")
+	}
+	if got.State != fleet.LoginApproved {
+		t.Errorf("outcome = %+v", got)
+	}
+}
+
+// The proof takes long enough for a sign-in by hand: where the new one belongs is
+// read again after it.
+func TestAccountAddReadsWhereItBelongsAgainAfterTheProof(t *testing.T) {
+	// held starts an add, runs change while its proof waits, and answers the end.
+	held := func(t *testing.T, a *addEnv, change func()) fleet.CredentialLogin {
+		t.Helper()
+		a.cli.proofHold, a.cli.proving = make(chan struct{}), make(chan struct{})
+		start := a.start(t)
+		if _, err := a.d.SubmitAccountLoginCode(start.ID, []byte(goodCode)); err != nil {
+			t.Fatal(err)
+		}
+		<-a.cli.proving
+		change()
+		close(a.cli.proofHold)
+		return a.wait(t, start.ID)
+	}
+	byHand := func(t *testing.T, a *addEnv, name, address, stored string) string {
+		t.Helper()
+		folder := filepath.Join(a.d.accounts.Root(), name)
+		mkdirs(t, folder)
+		signIn(t, filepath.Join(folder, ".claude.json"), address, "max")
+		if err := os.WriteFile(filepath.Join(folder, ".credentials.json"), []byte(stored), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return folder
+	}
+
+	t.Run("the matched folder is now somebody else's", func(t *testing.T) {
+		a := newAddEnv(t)
+		byHand(t, a, "work", addedAddress, "second, old")
+		var folder string
+		got := held(t, a, func() { folder = byHand(t, a, "work", "third@example.com", "third") })
+		if body := readBytes(t, filepath.Join(folder, ".credentials.json")); body != "third" {
+			t.Errorf("another account's sign-in was replaced: %q", body)
+		}
+		if got.State != fleet.LoginApproved || got.AccountID == "work" {
+			t.Errorf("outcome = %+v", got)
+		}
+	})
+	t.Run("a folder now holds the address", func(t *testing.T) {
+		a := newAddEnv(t)
+		got := held(t, a, func() { byHand(t, a, "work", addedAddress, "by hand") })
+		if got.State != fleet.LoginApproved || got.AccountID != "work" {
+			t.Errorf("outcome = %+v", got)
+		}
+		if list := listAccounts(t, a.sandboxEnv); len(list) != 2 {
+			t.Errorf("one address is now %d accounts", len(list))
+		}
+	})
+	t.Run("the machine is now signed in to the address", func(t *testing.T) {
+		a := newAddEnv(t)
+		got := held(t, a, func() { signIn(t, a.state, addedAddress, "max") })
+		if got.State != fleet.LoginFailed || !strings.Contains(got.Reason, "already signed in to") {
+			t.Errorf("outcome = %+v", got)
+		}
+		a.wantNothingLeft(t)
+	})
+}
+
+// What the service's session environment says never moves an add off its own
+// folder, and a token or key in it is refused before anything is started.
+func TestAccountAddAndTheSessionEnvironment(t *testing.T) {
+	declare := func(t *testing.T, a *addEnv, name, value string) {
+		t.Helper()
+		file := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(file, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		WithSessionEnv([]SessionEnvEntry{{Name: name, FromFile: file}})(a.d)
+	}
+	t.Run("a configuration folder of its own", func(t *testing.T) {
+		a := newAddEnv(t)
+		other := t.TempDir()
+		declare(t, a, configDirVar, other)
+		if got := a.add(t, goodCode); got.State != fleet.LoginApproved {
+			t.Errorf("outcome = %+v", got)
+		}
+		if left, _ := os.ReadDir(other); len(left) != 0 {
+			t.Errorf("signed in to the declared folder: %v", left)
+		}
+	})
+	for _, name := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+		t.Run(name, func(t *testing.T) {
+			a := newAddEnv(t)
+			declare(t, a, name, "not-a-real-value")
+			if _, err := a.d.StartAccountLogin(a.added); !isKind(err, fleet.ErrorConflict) {
+				t.Fatalf("start: %v", err)
+			}
+			a.wantNothingLeft(t)
+		})
+	}
+}
+
+// A folder that cannot be read may hold this very address.
+func TestAccountAddFailsBesideAnAccountItCannotRead(t *testing.T) {
+	a := newAddEnv(t)
+	broken := filepath.Join(a.d.accounts.Root(), "broken")
+	mkdirs(t, filepath.Join(broken, ".claude.json"))
+	got := a.add(t, goodCode)
+	if got.State != fleet.LoginFailed || !strings.Contains(got.Reason, "account folder could not be read") {
+		t.Errorf("outcome = %+v", got)
+	}
+	if accounts, staged := a.folders(t); len(accounts) != 1 || len(staged) != 0 {
+		t.Errorf("folders = %v, staged %v", accounts, staged)
+	}
+}
+
+// A filesystem error names paths; the log keeps only its cause.
+func TestAccountAddLogsNoPath(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("a folder cannot be made unwritable here")
+	}
+	a := newAddEnv(t)
+	root := a.d.accounts.Root()
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+	defer func() { _ = os.Chmod(root, 0o700) }()
+	a.cli.proofHold, a.cli.proving = make(chan struct{}), make(chan struct{})
+	start := a.start(t)
+	if _, err := a.d.SubmitAccountLoginCode(start.ID, []byte(goodCode)); err != nil {
+		t.Fatal(err)
+	}
+	<-a.cli.proving
+	if err := os.Chmod(root, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	close(a.cli.proofHold)
+	got := a.wait(t, start.ID)
+	log.SetOutput(previous)
+	if got.State != fleet.LoginFailed || !strings.Contains(got.Reason, "could not be put in place") {
+		t.Fatalf("outcome = %+v", got)
+	}
+	if line := logged.String(); !strings.Contains(line, "could not be put in place: permission denied") ||
+		strings.Contains(line, root) {
+		t.Errorf("log = %q", line)
 	}
 }
 

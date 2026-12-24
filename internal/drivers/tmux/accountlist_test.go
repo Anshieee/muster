@@ -367,6 +367,39 @@ func TestARefusedAccountFolderClearsOnItsOwnSignIn(t *testing.T) {
 	}
 }
 
+// A sign-in file newer than the state file, then removed, leaves an older time
+// behind. That is no new sign-in (muster #794).
+func TestARefusedAccountFolderStaysRefusedWhenItsSignInFileGoes(t *testing.T) {
+	for name, inFile := range folderSignInLayouts {
+		t.Run(name, func(t *testing.T) {
+			e, _, other := accountListEnv(t)
+			e.d.signInInFile = inFile
+			r := &refusedFolder{e: e, inFile: inFile, machine: filepath.Join(e.home, ".claude.json"),
+				far: filepath.Join(other, ".claude.json")}
+			file := filepath.Join(other, ".credentials.json")
+			if err := os.WriteFile(file, []byte(`{}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			r.touch(t, r.far, 0)
+			r.touch(t, r.machine, 0)
+			r.touch(t, file, time.Hour)
+			env := map[string]string{configDirVar: other}
+			startOn(t, e, "on-screen", env)
+			startOn(t, e, "beside", env)
+			e.f.setCapture("%on-screen", fixtureSignInRequired)
+			if got := r.read(t, idleFixtureFor("beside")); got != fleet.AccountSignInRequired {
+				t.Fatalf("refused account reads %s", got)
+			}
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.read(t, workingFixture); got != fleet.AccountSignInRequired {
+				t.Errorf("its sign-in file removed, it reads %s", got)
+			}
+		})
+	}
+}
+
 // An add that renews an account replaces only its sign-in file (muster #794),
 // so that ends the refusal on both layouts, once a session is served.
 func TestARefusedAccountFolderClearsOnARenewedSignInFile(t *testing.T) {

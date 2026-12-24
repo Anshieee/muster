@@ -155,6 +155,34 @@ func TestCredentialLoginLiveAccountAddListsOnlyOnceProved(t *testing.T) {
 	assertNothingLeft(t, r.signInRig)
 }
 
+// The login shell removes the staged environment file before the sign-in reads
+// it, as the service does once a shell is slower than the file's life.
+func TestCredentialLoginLiveAccountAddWithoutItsStagedEnvironment(t *testing.T) {
+	r := newAccountAddRig(t)
+	shell := filepath.Join(t.TempDir(), "lateshell")
+	script := "#!/bin/sh\n" +
+		"# $5 is the staged environment file of the wrapped command\n" +
+		"case \" $* \" in *\" auth login \"*) rm -f \"$5\" ;; esac\n" +
+		"FIXTURE_ROOT='" + r.root + "'; FIXTURE_CONTEXT=service; export FIXTURE_ROOT FIXTURE_CONTEXT\n" +
+		"exec /bin/sh \"$@\"\n"
+	if err := os.WriteFile(shell, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.d.shell = shell
+
+	start := r.start(t, func(string) {})
+	if _, err := r.d.SubmitAccountLoginCode(start.ID, []byte("ABCD-1234#WXYZ-5678")); err != nil {
+		t.Fatal(err)
+	}
+	got := r.wait(t, start.ID)
+	if r.exists(r.marker("signed-in")) {
+		t.Error("the sign-in landed in the default folder")
+	}
+	if got.State != fleet.LoginApproved {
+		t.Errorf("outcome = %+v", got)
+	}
+}
+
 func TestCredentialLoginLiveAccountAddThatIsAbandonedLeavesNothing(t *testing.T) {
 	r := newAccountAddRig(t)
 	start := r.start(t, func(string) { t.Error("added was called") })
