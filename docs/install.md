@@ -865,6 +865,38 @@ to it.
   naming the file it started with and the machine list it loaded, so a restart
   clears a refusal the restart resolved; a reload after that moves it on.
 
+### Trusting the key list of a sign-in service: `muster human-proof`
+
+A machine believes a signed human proof only when the key that signed it is in a
+file named in `humanProof.trust` (`docs/api.md`, *Signed human proof*). Add that
+file with the command, not by editing the config (muster #742):
+
+```sh
+muster human-proof trust /etc/muster/human-proof-keys.json --config=$cfg
+muster human-proof list --config=$cfg
+muster human-proof untrust /etc/muster/human-proof-keys.json --config=$cfg
+```
+
+`--config` may be left out where `FLEET_CONFIG` is set.
+
+- `trust` reads the file first and refuses a relative path, or a file that is
+  missing, cannot be read, is not a regular file, is over 1 MiB or holds no
+  usable key. Nothing is written when it refuses. A path that is already listed
+  changes nothing and exits 0.
+- A change is written atomically after a dated backup beside the config, like
+  `muster principal grant`. It changes `humanProof.trust` only: `humanRelay`,
+  every principal's grants and `humanProof.people` stay as they are.
+- `untrust` of the last file removes the `humanProof` block. It refuses instead
+  when the block also names a `people` file, or `humanRelay` is `"proof-only"`.
+  Untrusting a path that is not listed changes nothing and exits 0.
+- **Restart the service to apply it.** Which files are listed is read at start,
+  so until the restart a running service keeps its old list, and refuses the
+  config file as a whole: principal and peer edits wait for the restart too.
+  The command prints the restart to run. It says that no restart is needed only
+  when the service's reload record (`FLEET_STATE_DIR`, as the service has it)
+  shows the file as applied.
+- `muster doctor` then has one row per file (`humanProof.<n>`).
+
 ### Trust roots: which folders a session's first questions are answered under
 
 The terminal runtime asks two questions the first time it is pointed at a
