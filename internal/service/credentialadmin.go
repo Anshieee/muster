@@ -192,7 +192,11 @@ func logCredentials(p Principal, target fleet.MachineId, r *http.Request, status
 		if account == "" {
 			account = "-"
 		}
-		what = " account=" + account + " action=default-account"
+		action := accountLoginAction(r)
+		if action == "" {
+			action = "default-account"
+		}
+		what = " account=" + account + " action=" + action
 	}
 	line := "audit: actor=" + strconv.Quote(auditActor(actorOf(p, r))) + " verb=" + string(GrantCredentials) +
 		" route=" + routeOf(r) + " target=" + string(target) + "/" + clipID(r.PathValue("runtime")) +

@@ -506,6 +506,10 @@ func grantForVerb(r *http.Request) Grant {
 		// here so every route a principal needs a grant for answers the same question in
 		// one place (muster #498).
 		return GrantCredentials
+	case isAccountLoginPath(path):
+		// Adding an account (muster #794), checked by credentialsGate, the read of
+		// an attempt included: it carries the address that approves the sign-in.
+		return GrantCredentials
 	case r.Method != http.MethodGet && r.Method != http.MethodHead && isAccountsPath(path):
 		// Naming the default account (muster #792), checked by credentialsGate.
 		// Reading the list is a read.

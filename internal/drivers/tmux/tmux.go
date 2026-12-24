@@ -8185,6 +8185,12 @@ func (d *Driver) noteRefusal(credential string, refused, working []string, serve
 		}
 		gen := d.refusalGeneration(credential)
 		changed := gen != nil && !a.generation.IsZero() && !gen.Equal(a.generation) && !gen.Equal(signedOut)
+		// An account folder read from its state file is measured on the newer of
+		// two files (muster #794), and removing one must not read as a new
+		// sign-in: there the time has to be later, not only different.
+		if !d.signInInFile && credential != credentialDefault {
+			changed = changed && gen.After(a.generation)
+		}
 		if retried || (changed && served) {
 			a.block = nil
 			a.sinceObserved = false

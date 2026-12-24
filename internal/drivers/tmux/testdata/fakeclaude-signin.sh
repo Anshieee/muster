@@ -8,6 +8,11 @@
 # FIXTURE_CONTEXT) reads a different context and is signed out — the shape the
 # Keychain/login-context split has on a real machine.
 #
+# muster #794: a configuration folder of its own (CLAUDE_CONFIG_DIR) is a
+# sign-in of its own. A successful login writes the sign-in file and a state
+# file naming the address in $root/next-address into that folder, and status and
+# the proof read them back. While $root/hold-proof exists the proof run waits.
+#
 # The fixture never opens a browser and never turns bracketed paste on. Every
 # run of `auth logout` writes a tripwire file; the tests assert it never exists.
 
@@ -25,6 +30,14 @@ if [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ] || [ -n
 else
 	shadowed=0
 fi
+
+folder="${CLAUDE_CONFIG_DIR:-}"
+signed_in() {
+	if [ -n "$folder" ]; then [ -f "$folder/.fixture-address" ]; else [ -f "$d/signed-in" ]; fi
+}
+address() {
+	if [ -n "$folder" ]; then cat "$folder/.fixture-address"; else printf 'person@example.invalid'; fi
+}
 
 case "${1:-}" in
 auth)
@@ -46,7 +59,15 @@ auth)
 		esac
 		if [ "$code" = "ABCD-1234#WXYZ-5678" ]; then
 			printf '\nSigned in.\n'
-			: > "$d/signed-in"
+			if [ -z "$folder" ]; then
+				: > "$d/signed-in"
+				exit 0
+			fi
+			umask 077
+			who="$(cat "$root/next-address" 2>/dev/null || printf 'second@example.invalid')"
+			printf '%s' "$who" > "$folder/.fixture-address"
+			printf '{"signIn":"%s"}\n' "$$" > "$folder/.credentials.json"
+			printf '{"oauthAccount":{"emailAddress":"%s","subscriptionType":"max"}}\n' "$who" > "$folder/.claude.json"
 			exit 0
 		fi
 		printf '\nThat code was not accepted.\n'
@@ -57,8 +78,8 @@ auth)
 			printf '{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}\n'
 			exit 0
 		fi
-		if [ -f "$d/signed-in" ]; then
-			printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"person@example.invalid","subscriptionType":"max"}\n'
+		if signed_in; then
+			printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"%s","subscriptionType":"max"}\n' "$(address)"
 			exit 0
 		fi
 		printf '{"loggedIn":false,"authMethod":"","apiProvider":""}\n'
@@ -77,11 +98,12 @@ auth)
 	;;
 -p)
 	: > "$d/proof-ran"
+	while [ -f "$root/hold-proof" ]; do sleep 0.1; done
 	if [ "${FIXTURE_PROOF:-}" = "fail" ]; then
 		printf 'I could not answer.\n'
 		exit 1
 	fi
-	if [ "$shadowed" = 0 ] && [ -f "$d/signed-in" ]; then
+	if [ "$shadowed" = 0 ] && signed_in; then
 		printf 'ok\n'
 		exit 0
 	fi
