@@ -77,5 +77,5 @@ jobs:
       # above; a skip cannot pass here, since these skip only on Windows.
       - name: account folders (links, state file, sandbox grant)
         run: |
-          go test ./internal/accountfolder -count=1 -v
-          go test ./internal/drivers/tmux -run '^(TestCreateOnAnAccountFolder|TestProcessRecordWrittenThroughAnAccountFolder|TestCreateRefusesAnUnusableAccountFolder|TestCreateGivesOneAccountOnePath|TestCreateCarriesTheAnswers|TestSandbox(GrantCannotReachAnotherAccount|DefaultAccountOwnsNoAccountFolder|NarrowsItsOwnGrant|GrantsNoAccountFolder|DoesNotFollowALink)|TestAConfigurationFolderOutsideTheAccountFolders)' -count=1 -v
+          go test ./internal/accountfolder ./internal/trustseed -count=1 -v
+          go test ./internal/drivers/tmux -run '^(TestCreateOnAnAccountFolder|TestProcessRecordWrittenThroughAnAccountFolder|TestCreateRefusesAnUnusableAccountFolder|TestCreateGivesOneAccountOnePath|TestCreateCarriesTheAnswers|TestSandbox(GrantCannotReachAnotherAccount|DefaultAccountOwnsNoAccountFolder|NarrowsItsOwnGrant|NarrowedGrant|GrantsLessWhere|ChecksTheFinishedPlan|GrantsNoAccountFolder|DoesNotFollowALink)|TestAConfigurationFolderOutsideTheAccountFolders)' -count=1 -v
