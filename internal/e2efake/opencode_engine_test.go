@@ -106,6 +106,10 @@ type ocAsk struct {
 	Tool    string   `json:"tool,omitempty"`
 	Title   string   `json:"title,omitempty"`
 	Options []string `json:"options,omitempty"`
+	// MessageID and CallID name the tool call the ask is about, when the turn
+	// has one running.
+	MessageID string `json:"messageID,omitempty"`
+	CallID    string `json:"callID,omitempty"`
 }
 
 type ocTurnState struct {
@@ -331,6 +335,14 @@ func (e *ocEngine) advance(s *ocTurnState) {
 				}
 				s.Ask = &ocAsk{ID: e.newID(prefix), Session: s.ID, Kind: step.Ask, Tool: step.Tool,
 					Title: step.Text, Options: step.Options}
+				if s.Open != 0 {
+					m := s.Messages[s.Open-1]
+					for _, p := range m.Parts {
+						if p.Kind == "tool" && p.Status == "running" {
+							s.Ask.MessageID, s.Ask.CallID = m.ID, p.CallID
+						}
+					}
+				}
 			}
 			return // Answer takes the step off
 		case stepBarrier:
@@ -434,6 +446,33 @@ func (e *ocEngine) Interrupt(id string) bool {
 	s.Rest, s.Ask = nil, nil
 	e.save()
 	return true
+}
+
+// TestOpencodeEngineBarrier: a turn waits at a barrier until the test releases
+// it, which no case of the list does yet.
+func TestOpencodeEngineBarrier(t *testing.T) {
+	dir := t.TempDir()
+	e, err := newOcEngine(filepath.Join(dir, "data"), stamp{Dir: dir,
+		Scenario: turns(turn(echo(), barrier("go"), says("after"), idle()))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := e.Create(dir, nil).ID
+	if _, ok := e.Prompt(id, json.RawMessage(`{"messageID":"msg_named"}`)); !ok {
+		t.Fatal("the prompt was not taken")
+	}
+	if got := e.Messages(id); !e.Busy(id) || len(got) != 1 || got[0].ID != "msg_named" {
+		t.Fatalf("at the barrier: busy %v, messages %+v", e.Busy(id), got)
+	}
+	(&ocBackend{dir: dir}).Release("go")
+	for deadline := time.Now().Add(waitLimit); e.Busy(id); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the released turn never ended")
+		}
+	}
+	if got := e.Messages(id); len(got) != 2 {
+		t.Fatalf("after the barrier: %+v", got)
+	}
 }
 
 func appendLine(path, line string) {

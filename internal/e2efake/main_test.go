@@ -29,6 +29,19 @@ type stamp struct {
 // stampSuffix names the stamp beside a fake's program.
 const stampSuffix = ".stamp"
 
+// requireEnv set to 1 turns every skip into a failure, for a job that must not
+// go green by running nothing.
+const requireEnv = "MUSTER_E2EFAKE_REQUIRE"
+
+// skip is how every part of this package skips.
+func skip(t *testing.T, reason string) {
+	t.Helper()
+	if os.Getenv(requireEnv) == "1" {
+		t.Fatalf("%s=1 and this would be skipped: %s", requireEnv, reason)
+	}
+	t.Skip(reason)
+}
+
 // fakes are the fake programs, by name. A runtime's file registers its own in
 // init, so adding one edits no shared file.
 var fakes = map[string]func(st stamp, args []string) int{}

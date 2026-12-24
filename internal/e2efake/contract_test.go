@@ -255,7 +255,7 @@ func TestRuntimeContract(t *testing.T) {
 	clear(skipped)
 	contractRan = true
 	if len(runtimes) == 0 {
-		t.Skip("no runtime is registered on this platform")
+		skip(t, "no runtime is registered on this platform")
 	}
 	for _, rt := range runtimes {
 		t.Run(rt.Name(), func(t *testing.T) {
