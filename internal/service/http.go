@@ -2612,6 +2612,8 @@ func (svc *Service) replyAccepted(r *http.Request, machine fleet.MachineId, requ
 // the request is made on behalf of). With no principal table the request has no
 // authenticated identity at all, and the label is the machine alone; if even
 // that is empty the agent reads "unidentified" rather than sending nothing.
+// Beyond that, only a part that would stop the line from printing is changed
+// (driver.Labelable).
 //
 // The result is a pure function of the request, so a resumeIfStranded retry
 // carrying the same body is labelled identically and still matches the record
@@ -2637,9 +2639,9 @@ func (svc *Service) labelledSender(r *http.Request, from *fleet.MessageFrom) *fl
 			out.Agent = p.Name
 		}
 	}
-	if driver.PrintedSender(&out) == "" {
-		out.Agent = "unidentified"
-	}
+	// muster #787: any part of from can be what stops the line, the session
+	// included, so the whole sender is made printable and not the agent alone.
+	out = driver.Labelable(out)
 	return &out
 }
 

@@ -2913,8 +2913,14 @@ counted under `route.refused.lane_unresolved`.
   caller that does not name itself is labelled with the one fact the service
   holds — the authenticated principal (on a trusted relay, the principal the
   request was made on behalf of), then the machine where the request entered. A
-  caller's own `agent` and `session` are never replaced. This holds for an
-  explicit `terminal` and for a module route as well (since #257 they are
+  caller's own `agent` and `session` are never replaced while the label prints.
+  **When they would leave no label line (muster #787)**, for example when one
+  holds a code point the service's Unicode tables do not assign, they are
+  changed as far as the line needs: a `session` that does not print is dropped,
+  an `agent` that does not print reads `unidentified`, and a part that does
+  print stays. The machine is dropped only if the line still does not print.
+  The changed values are what is delivered and what crosses to a peer. This
+  holds for an explicit `terminal` and for a module route as well (since #257 they are
   labelled, not refused): an agent's send is never recorded as human-typed
   input, which is what #180 M8 guaranteed.
 - **The human-relay fact is never inferred from anything a caller sets** — not a
@@ -2990,8 +2996,8 @@ the receiving session as follows:
   `[from: …]`, added after the runtime-syntax guard has judged the caller's own
   text. The name in it is normalised to a single printable line with no bracket
   other than round ones (muster #638); a name that normalises to nothing adds no
-  line at all. A message that records a request reads `[from #<number>: …]`
-  (§3.4). A lane and the `opencode` runtime carry the same first line.
+  line at all, which only a human relay's `from` can be (`route`, above). A
+  message that records a request reads `[from #<number>: …]` (§3.4). A lane and the `opencode` runtime carry the same first line.
 - **The name on that line is at most 64 code points (muster #760).** A longer
   `agent · session · machine` is not cut from the end. `agent` is cut first,
   then `session`, each to no less than 16 code points, and `machine` only when

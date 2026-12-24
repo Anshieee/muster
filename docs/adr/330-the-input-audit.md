@@ -51,7 +51,10 @@ record of that finding.
      compaction. The next begin or query compacts at once, then at most once a
      minute while the log stays closed. A compaction replaces the file, so it
      cannot bury a fragment; if its rename fails, it opens the old file again
-     only if that was open when it began (#331).
+     only if that was open when it began (#331). The rewrite that stands in for a
+     drop line which cannot be written (decision 7) waits the same way (#782).
+     After close nothing rewrites the file: the next process may have it open,
+     and would go on writing to the file that was replaced.
    - A log with replaced or removed lines at start is compacted by the first
      begin or query. Records that have only expired do not count, as retention is
      not yet known at load: in a log with no such lines they wait for that run's
@@ -103,7 +106,10 @@ record of that finding.
    just the service) dies before the next synced append, the dropped record is
    read back as `unknown` with no session, which is how a create that died in the
    driver reads. If the line cannot be written at all, the file is rewritten
-   without the record. So a create
+   without the record; while the log stays closed that rewrite waits (decision
+   2), and after close there is none. If no rewrite happens before the process
+   ends, the dropped record is again read back as `unknown` with no session
+   (#782). So a create
    that failed or timed out after possible delivery keeps its record, with its
    text hash and its own judged proof, outcome `error` or `unknown`, and no
    session id, also when a retry later replays the session. That is all the

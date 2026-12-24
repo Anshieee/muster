@@ -141,3 +141,53 @@ func TestRouteTerminalLabelsAFromThatPrintsAsNothing(t *testing.T) {
 		})
 	}
 }
+
+// muster #787: a sender that is not a human relay is never delivered without a
+// label line, whatever `from` holds. U+0378 is assigned by no Unicode table of
+// this build, so a part holding it does not print. Only the part that does not
+// print is taken out or replaced.
+func TestAnUnprintablePartOfFromStillLeavesALabelLine(t *testing.T) {
+	const bad = "x\u0378"
+	for _, tc := range []struct {
+		name string
+		from map[string]any
+		want string
+	}{
+		{"session alone", map[string]any{"session": bad}, "[from: unidentified · owner]"},
+		{"session beside a printable agent", map[string]any{"agent": "worker", "session": bad}, "[from: worker · owner]"},
+		{"agent beside a printable session", map[string]any{"agent": bad, "session": "s-9"}, "[from: unidentified · s-9 · owner]"},
+		{"agent and session together", map[string]any{"agent": bad, "session": bad}, "[from: unidentified · owner]"},
+	} {
+		for _, route := range []string{"auto", "terminal"} {
+			t.Run(tc.name+"/"+route, func(t *testing.T) {
+				d, srv := relayOwner(t)
+				resp := postInput(t, srv, "agent-token", nil,
+					map[string]any{"text": "hello", "route": route, "from": tc.from})
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200", resp.StatusCode)
+				}
+				got := d.opts[len(d.opts)-1]
+				if line := driver.FromLine(got.From, 0); line != tc.want {
+					t.Errorf("label line = %q, want %q (from = %+v)", line, tc.want, got.From)
+				}
+			})
+		}
+	}
+}
+
+// muster #787: a session acting with its own credential has its id stamped into
+// from.session, and a session name may hold such a character.
+func TestASessionWithAnUnprintableIDIsStillLabelled(t *testing.T) {
+	d := &sendCapturingDriver{Driver: stub.Driver{DeadlineMs: 500}}
+	_, srv, store := sessionCredServer(t, d)
+	token := mintBare(t, store, "s\u0378")
+
+	resp := postInputTo(t, srv, "test-machine", token, nil, map[string]any{"text": "hello"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	got := d.opts[len(d.opts)-1]
+	if line, want := driver.FromLine(got.From, 0), "[from: unidentified · test-machine]"; line != want {
+		t.Errorf("label line = %q, want %q (from = %+v)", line, want, got.From)
+	}
+}

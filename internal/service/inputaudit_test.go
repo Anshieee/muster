@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -959,9 +960,100 @@ func TestInputAudit_NothingOpensTheLogAfterClose(t *testing.T) {
 	if renames != 0 {
 		t.Errorf("%d compactions after close, want none", renames)
 	}
-	replayedCreate(a, "k") // its drop line cannot be written, so it rewrites
+	replayedCreate(a, "k") // its drop line cannot be written; no rewrite stands in
+	if renames != 0 {
+		t.Errorf("%d rewrites after close, want none", renames)
+	}
 	if a.f != nil {
 		t.Error("the log was opened again after close")
+	}
+}
+
+// A replayed create cannot write its drop line while the log cannot be opened.
+// The rewrite that stands in for it waits like any other (#782).
+func TestInputAudit_AReplayedCreateDoesNotRewritePerCallWhileTheLogCannotBeOpened(t *testing.T) {
+	// The log closes before the create is claimed, so a compaction makes the
+	// first rewrite; or while the driver has it, so the dropped record does.
+	for name, closedBeforeTheClaim := range map[string]bool{"closed before the claim": true, "closed under the driver": false} {
+		t.Run(name, func(t *testing.T) {
+			a, _ := durableAuditStore(t)
+			now := time.Now()
+			a.now = func() time.Time { return now }
+			rewrites := 0
+			a.renameFile = func(oldpath, newpath string) error {
+				rewrites++
+				return os.Rename(oldpath, newpath)
+			}
+			a.openFile = func(string) (auditLogFile, error) { return nil, errors.New("too many open files") }
+			shut := func() {
+				a.f.Close()
+				a.f = nil
+			}
+			if closedBeforeTheClaim {
+				shut()
+			}
+			c := a.claimCreate("owner", "k0", textSHA256("t"), "", time.Time{}, InputRecord{SHA256: textSHA256("t")},
+				func() proofDecision { return proofDecision{} })
+			if !closedBeforeTheClaim {
+				shut()
+			}
+			a.settleCreate(c, "s", inputOutcomePending, true)
+			for _, key := range []string{"k1", "k2", "k3", "k4"} {
+				replayedCreate(a, key)
+			}
+			if rewrites != 1 {
+				t.Errorf("%d rewrites for five replayed creates, want 1", rewrites)
+			}
+			now = now.Add(inputAuditReopenWait - time.Second)
+			replayedCreate(a, "k5")
+			if rewrites != 1 {
+				t.Errorf("%d rewrites within the wait, want 1", rewrites)
+			}
+			now = now.Add(time.Second)
+			replayedCreate(a, "k6")
+			replayedCreate(a, "k7")
+			if rewrites != 2 {
+				t.Errorf("%d rewrites after the wait, want 2", rewrites)
+			}
+		})
+	}
+}
+
+// A create that settles after close leaves the file as it is: the next process
+// may have it open, and a replaced file would take its records with it (#782).
+func TestInputAudit_ACreateSettledAfterCloseLeavesTheFileAlone(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	c := a.claimCreate("owner", "k", textSHA256("t"), "", time.Time{}, InputRecord{SHA256: textSHA256("t")},
+		func() proofDecision { return proofDecision{} })
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	next := reloaded(t, dir, maxInputAuditRecords)
+	path := filepath.Join(dir, inputAuditFile)
+	info := logInfo(t, dir)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a.settleCreate(c, "s", inputOutcomePending, true)
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(info, logInfo(t, dir)) || !bytes.Equal(before, after) {
+		t.Error("the closed store changed the log")
+	}
+	next.begin(InputRecord{SHA256: textSHA256("later")})
+	got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{})
+	if len(got.Records) != 2 {
+		t.Fatalf("after a restart %+v, want the create and the next process's input", got.Records)
+	}
+	for _, r := range got.Records {
+		if r.SHA256 == textSHA256("t") && (r.Outcome != inputOutcomeUnknown || r.Session != "") {
+			t.Errorf("the create reads %q with session %q, want unknown with none", r.Outcome, r.Session)
+		}
 	}
 }
 
