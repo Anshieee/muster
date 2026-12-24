@@ -16,6 +16,17 @@ every entry sits under the release that actually carries it.
   question is `refused` instead of only ticking it. **What to do:** nothing;
   upgrade the machines.
 
+- **An opencode session reports `state.since`** (muster #733): every state of
+  that runtime came without one, so a client could not tell how long a session
+  had been idle and had to treat it as not measured. It is the time the status
+  was first observed: it moves when the status changes, a failed status read
+  leaves it, and after a service restart it starts at the first read (a session
+  left parked keeps the time it was stopped, and its evidence says so). Where a
+  turn ran between two reads, it may be taken from the runtime's record of when
+  that turn ended, which the evidence also says. On the 2.x line a listing now
+  reports a parent as `working` while its sub-task runs, as a single read
+  already did. **What to do:** nothing; upgrade the machines.
+
 - **An account can be added through the service** (muster #794):
   `POST /v1/runtimes/{runtime}/accounts/login`, then the code with
   `PUT …/accounts/login/{id}` (`credentials` grant for all three, the read

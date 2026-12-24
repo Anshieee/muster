@@ -3913,6 +3913,13 @@ lasts, the `unknown` it reports has its own `since`, the first failed read, and
 that does not move on each further failed read. Otherwise one failed capture
 would make every idle session read as active a moment ago (#278).
 
+**A time the driver did not observe itself is named in `evidence`** (#733). A
+driver may take `since` from a durable record — one it wrote before a restart,
+or the runtime's own, such as when the newest turn ended, which also dates an
+idle stretch a turn interrupted between two reads. It never claims an earlier
+time than the record or its own observation supports: without either, `since`
+starts again at the first read.
+
 **Duration is the passive discriminator for a class of stall that otherwise
 requires touching the session.** A pane holding unsent input looks identical
 whether a human is mid-sentence or the pane has stopped accepting input
