@@ -16,6 +16,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +27,7 @@ import (
 	"github.com/futurelastic/muster/internal/privfs"
 )
 
-// `muster service install | status | uninstall`: the single-machine setup of
+// `muster service install | status | restore | uninstall`: the single-machine setup of
 // docs/install.md as one command, for the two service managers a per-user
 // install can use — launchd's Background domain on macOS, `systemd --user` on
 // Linux.
@@ -217,6 +218,10 @@ func runService(args []string, stdout, stderr io.Writer) (handled bool, code int
 	return true, runServiceWith(context.Background(), env, args[1:])
 }
 
+// svcSubcommands is what `muster service` accepts. The dispatcher and the
+// top-level usage both read it, so `muster -h` cannot fall behind (muster #785).
+var svcSubcommands = []string{"install", "status", "restore", "uninstall"}
+
 func runServiceWith(ctx context.Context, env svcEnv, args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(env.Err, usageService())
@@ -226,8 +231,8 @@ func runServiceWith(ctx context.Context, env svcEnv, args []string) int {
 	case "-h", "--help", "help":
 		fmt.Fprintln(env.Out, usageService())
 		return 0
-	case "install", "status", "restore", "uninstall":
-	default:
+	}
+	if !slices.Contains(svcSubcommands, args[0]) {
 		fmt.Fprintf(env.Err, "muster service: unknown command %q\n%s\n", args[0], usageService())
 		return 2
 	}
