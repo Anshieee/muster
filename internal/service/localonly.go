@@ -68,8 +68,8 @@ func (s *Service) localOnlyGate(p Principal, r *http.Request) *fleet.Error {
 	if !fleetWide && (target == "" || target == s.Self()) {
 		return nil
 	}
-	log.Printf("audit: actor=%q verb=%s route=%s target=%s/%s outcome=DENIED reason=%s",
-		actorOf(p, r), grantForVerb(r), routeOf(r), target, r.PathValue("id"), fleet.ReasonLocalOnly)
+	log.Printf("audit: actor=%q verb=%s route=%s target=%s outcome=DENIED reason=%s",
+		auditActor(actorOf(p, r)), grantForVerb(r), routeOf(r), auditTarget(target, r.PathValue("id")), fleet.ReasonLocalOnly)
 	return &fleet.Error{
 		Kind:   fleet.ErrorUnauthorized,
 		Reason: fleet.ReasonLocalOnly,

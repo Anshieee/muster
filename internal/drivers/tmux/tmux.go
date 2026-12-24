@@ -7162,7 +7162,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		// could be read as a second delivery.
 		d.counters.incr(counterInitialPromptLaneUnconfirmed)
 		log.Printf("tmux: initial prompt written to delivery module %q's lane and not confirmed session=%s machine=%s",
-			module, ref.ID, d.machine)
+			module, logSessionID(ref.ID), d.machine)
 		d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown, receipt.Reason)
 		return true, readinessCheck{}
 	}
@@ -7194,7 +7194,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	// unannounced, which this closes.
 	d.counters.incr(counterInitialPromptStranded)
 	log.Printf("tmux: initial prompt still unsent after one retry session=%s machine=%s",
-		ref.ID, d.machine)
+		logSessionID(ref.ID), d.machine)
 	// #86: resolved as unknown — the text reached the composer and could
 	// not be confirmed submitted after one retry; it is sitting there
 	// unsent, exactly as the log line above and d.stranded already record,

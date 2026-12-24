@@ -20,6 +20,7 @@ import (
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/state"
 )
 
@@ -587,7 +588,8 @@ func (s *Service) endRow(run *relaunchRun, i int, st fleet.RelaunchRowState, rea
 			run.Stop = true
 		}
 	})
-	log.Printf("muster: relaunch %s: session %q ended %s %s %s (#714)", run.ID, row.ID, st, reason, errText)
+	log.Printf("muster: relaunch %s: session %q ended %s %s %s (#714)",
+		run.ID, row.ID, st, reason, logtext.Text(errText, auditErrorMax))
 }
 
 // finishRun closes a run whose rows have all ended.
@@ -1285,7 +1287,8 @@ func (s *Service) createRow(ctx context.Context, run *relaunchRun, d driver.Driv
 		if row.Tries >= relaunchCreateTries {
 			// The last attempt may still have started it; the next pass looks
 			// before it gives up.
-			log.Printf("muster: relaunch %s: session %q could not be created: %v (#714)", run.ID, row.ID, err)
+			log.Printf("muster: relaunch %s: session %q could not be created: %s (#714)",
+				run.ID, row.ID, logtext.Text(err.Error(), auditErrorMax))
 		}
 		return
 	}
@@ -1322,7 +1325,8 @@ func (s *Service) adoptRow(ctx context.Context, run *relaunchRun, d driver.Drive
 	body := s.relaunchBody(run, i)
 	r, launch, ferr := s.prepareRelaunch(cctx, run, d, i, body)
 	if ferr != nil {
-		log.Printf("muster: relaunch %s: adopted session %q keeps no launch record: %s (#714)", run.ID, sess.ID, ferr.Message)
+		log.Printf("muster: relaunch %s: adopted session %q keeps no launch record: %s (#714)",
+			run.ID, sess.ID, logtext.Text(ferr.Message, auditErrorMax))
 	}
 	// The run started this session after it closed the old one (muster #611).
 	made := createOrigin{at: run.Rows[i].ClosedAt, openedBy: run.Rows[i].OpenedBy, parent: run.Rows[i].Parent}
@@ -1465,7 +1469,8 @@ func (s *Service) settleRow(ctx context.Context, run *relaunchRun, d driver.Driv
 			rr.update(func() { row.Answers, row.AnsweredAt, row.Progress = row.Answers+1, now, now })
 			receipt, err := d.Respond(cctx, s.relaunchCaller(run), ref, fleet.Response{Choice: choice, Nonce: p.Nonce})
 			if err != nil {
-				log.Printf("muster: relaunch %s: answering the startup menu of %q: %v (#714)", run.ID, row.NewID, err)
+				log.Printf("muster: relaunch %s: answering the startup menu of %q: %s (#714)",
+					run.ID, row.NewID, logtext.Text(err.Error(), auditErrorMax))
 			} else {
 				log.Printf("muster: relaunch %s: answered the startup menu of %q: %s (#714)", run.ID, row.NewID, receipt.Outcome)
 			}
@@ -1523,5 +1528,6 @@ func (s *Service) auditRelaunch(run *relaunchRun, g Grant, id string, err error)
 	if actor == "" {
 		actor = "local"
 	}
-	log.Printf("audit: actor=%q verb=%s route=relaunch/%s target=%s/%s outcome=%s", actor, g, run.ID, s.self, id, outcome)
+	log.Printf("audit: actor=%q verb=%s route=relaunch/%s target=%s outcome=%s",
+		auditActor(actor), g, run.ID, auditTarget(s.self, id), outcome)
 }

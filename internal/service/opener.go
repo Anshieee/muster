@@ -72,7 +72,7 @@ func (svc *Service) createCallerOf(r *http.Request) createCaller {
 	if session.Dropped != "" {
 		p, _ := principalOf(r)
 		log.Printf("audit: acting-session dropped actor=%q route=%s reason=%q",
-			callerFor(p, r).Principal, routeOf(r), session.Dropped)
+			auditActor(callerFor(p, r).Principal), routeOf(r), session.Dropped)
 	}
 	out := createCaller{acting: session.Session, sender: svc.callerFacts(r)}
 	if parent := session.Session; parent != nil {

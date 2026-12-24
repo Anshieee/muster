@@ -13,6 +13,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/state"
 )
@@ -209,7 +210,8 @@ func (svc *Service) authenticateSigned(cfg Config, r *http.Request, deferBody bo
 	p.extensions, p.failedExtensions = peerkey.CheckExtensions(h, r, string(svc.Self()), keys[matched])
 	if len(p.failedExtensions) > 0 {
 		log.Printf("peer %q: ignored %q on %s %q: its own signature is missing or does not verify",
-			p.Name, strings.Join(p.failedExtensions, ", "), r.Method, r.URL.Path)
+			p.Name, strings.Join(p.failedExtensions, ", "),
+			logtext.Clip(r.Method, auditWordMax), logtext.Clip(r.URL.Path, auditPathMax))
 	}
 	// A key past the first is a retired one still in its grace period. It may
 	// make requests, but may not rotate (handleRotatePeerKey).

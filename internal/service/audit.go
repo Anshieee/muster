@@ -7,10 +7,10 @@ import (
 	"net/http"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/logtext"
 )
 
 // §6 requirement 4: "Log every remote-originated mutation — actor, verb,
@@ -134,6 +134,38 @@ func noteError(w http.ResponseWriter, e *fleet.Error) {
 	}
 }
 
+// What an audit line keeps of a value the request supplied, in bytes of the
+// value before any quoting (muster #759). A line break or an escape character in
+// such a value is written escaped, and a longer value is cut with `...`, so one
+// request is one line of a bounded length.
+const (
+	// auditIDMax is the longest session id a send accepts, so an id the service
+	// acts on is always written whole.
+	auditIDMax = maxSessionIDBytes
+	// auditMachineMax is above any host name.
+	auditMachineMax = 256
+	// auditActorMax holds a principal's name, the one it relayed for and the
+	// acting person.
+	auditActorMax = 512
+	// auditPathMax holds a request path naming a machine and a session.
+	auditPathMax = 1024
+	// auditWordMax holds a method, an outcome or an error kind.
+	auditWordMax = 64
+	// auditErrorMax holds an error's text in a diagnostic line.
+	auditErrorMax = 512
+)
+
+// auditTarget renders the value of `target=`: `<machine>/<id>`, written as it
+// stands for every ordinary name and quoted as a whole when the pair holds a
+// space, a quote, a backslash or anything not printable.
+func auditTarget(machine fleet.MachineId, id string) string {
+	return logtext.Field(logtext.Clip(string(machine), auditMachineMax) + "/" + logtext.Clip(id, auditIDMax))
+}
+
+// auditActor cuts an actor to its cap. The caller prints it with %q. Both ends
+// are kept: the peer that vouched for a relayed caller is the last word.
+func auditActor(actor string) string { return logtext.ClipMiddle(actor, auditActorMax) }
+
 // auditReasonMax bounds the message an audit line carries, in bytes, before it
 // is quoted: a refusal's message can be as long as the caller made it, and a log
 // line is not the place that is allowed to grow with it (muster #416).
@@ -173,7 +205,7 @@ func (n *errorNote) fields() string {
 	if n == nil {
 		return ""
 	}
-	out := " kind=" + auditToken(string(n.kind))
+	out := " kind=" + auditToken(logtext.Clip(string(n.kind), auditWordMax))
 	if n.message != "" {
 		out += " reason=" + strconv.Quote(clipReason(n.message))
 	}
@@ -194,20 +226,8 @@ func auditToken(s string) string {
 	return s
 }
 
-// clipReason returns s unchanged when it fits in auditReasonMax bytes, else its
-// longest prefix that ends on a rune boundary, with `...` after it, the whole
-// being auditReasonMax bytes or fewer.
-func clipReason(s string) string {
-	if len(s) <= auditReasonMax {
-		return s
-	}
-	const mark = "..."
-	cut := auditReasonMax - len(mark)
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + mark
-}
+// clipReason cuts a message to auditReasonMax bytes, `...` included.
+func clipReason(s string) string { return logtext.Clip(s, auditReasonMax) }
 
 // outcomeOf names what happened in words an operator reads at speed.
 //
@@ -258,7 +278,9 @@ func routeOf(r *http.Request) string {
 	// Defensive only: r.Pattern is populated by ServeMux once it has
 	// matched, and every route this service logs is reached through NewMux.
 	// A coarser fact beats a silently empty field if that ever isn't true.
-	return r.Method + " " + r.URL.Path
+	// Unlike a pattern, both halves are the caller's own text (muster #759).
+	return logtext.Field(logtext.Clip(r.Method, auditWordMax)) + " " +
+		logtext.Field(logtext.Clip(r.URL.Path, auditPathMax))
 }
 
 // logActingDrop records an acting-person claim that was not honoured. A claim
@@ -270,7 +292,7 @@ func logActingDrop(p Principal, r *http.Request) {
 		return
 	}
 	log.Printf("audit: acting-person dropped actor=%q route=%s claimed=%q reason=%q",
-		callerFor(p, r).Principal, routeOf(r), a.Claimed, a.Dropped)
+		auditActor(callerFor(p, r).Principal), routeOf(r), a.Claimed, a.Dropped)
 }
 
 // requestTiming is what a request that wants its duration audited carries
@@ -343,8 +365,9 @@ func logMutation(p Principal, g Grant, target fleet.MachineId, r *http.Request, 
 		// (#551): §3.3 requires the 200, so the status is not the outcome.
 		outcome = aw.outcome
 	}
-	line := fmt.Sprintf("audit: actor=%q verb=%s route=%s target=%s/%s outcome=%s status=%d",
-		actorOf(p, r), g, routeOf(r), target, r.PathValue("id"), outcome, aw.status)
+	line := fmt.Sprintf("audit: actor=%q verb=%s route=%s target=%s outcome=%s status=%d",
+		auditActor(actorOf(p, r)), g, routeOf(r), auditTarget(target, r.PathValue("id")),
+		logtext.Field(logtext.Clip(outcome, auditWordMax)), aw.status)
 	if t, ok := timingOf(r); ok {
 		line += " took=" + strconv.FormatInt(driver.Millis(time.Since(t.start)), 10)
 		if f := t.phases.Fields(); f != "" {
@@ -358,8 +381,8 @@ func logMutation(p Principal, g Grant, target fleet.MachineId, r *http.Request, 
 // the error the caller is about to be sent: the denial already says which grant,
 // and now the line says so too (muster #416).
 func logDenied(p Principal, g Grant, target fleet.MachineId, r *http.Request, why *fleet.Error) {
-	log.Printf("audit: actor=%q verb=%s route=%s target=%s/%s outcome=DENIED%s",
-		actorOf(p, r), g, routeOf(r), target, r.PathValue("id"), noteOf(why).fields())
+	log.Printf("audit: actor=%q verb=%s route=%s target=%s outcome=DENIED%s",
+		auditActor(actorOf(p, r)), g, routeOf(r), auditTarget(target, r.PathValue("id")), noteOf(why).fields())
 }
 
 // contentRead is what a content-read audit line says about the read itself,
@@ -422,8 +445,8 @@ func logContentRead(r *http.Request, target fleet.MachineId, id string, entries 
 		// It is a decision, not a fault, and the line should say so.
 		outcome = "refused"
 	}
-	line := fmt.Sprintf("audit: content-read actor=%q route=%s target=%s/%s entries=%d outcome=%s status=%d",
-		actor, routeOf(r), target, id, entries, outcome, status)
+	line := fmt.Sprintf("audit: content-read actor=%q route=%s target=%s entries=%d outcome=%s status=%d",
+		auditActor(actor), routeOf(r), auditTarget(target, id), entries, outcome, status)
 	if t, ok := timingOf(r); ok {
 		line += " took=" + strconv.FormatInt(driver.Millis(time.Since(t.start)), 10)
 	}

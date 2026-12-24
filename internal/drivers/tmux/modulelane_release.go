@@ -156,7 +156,7 @@ func (d *Driver) releaseLaneHold(ctx context.Context, req fleet.Request, ref fle
 	d.dropUnconfirmed(ref.ID, key)
 	d.counters.incr(counterRouteGuardModuleReleased)
 	log.Printf("route: session %s: a write to module %q's lane from %s was never recorded in the session's transcript; its hold is released and a resend goes out",
-		ref.ID, e.Module, e.At.UTC().Format(time.RFC3339))
+		logSessionID(ref.ID), e.Module, e.At.UTC().Format(time.RFC3339))
 	return true
 }
 
