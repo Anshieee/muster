@@ -223,7 +223,7 @@ func signInAccounts(rows []fleet.RuntimeCredential, grants []fleet.RuntimeGrant)
 			continue
 		}
 		seen[row.Provider] = true
-		a := fleet.RuntimeAccount{ID: row.Provider, Provider: row.Provider, Account: row.Account}
+		a := fleet.RuntimeAccount{ID: row.Provider, Provider: row.Provider, Account: row.Account, PlanLimits: row.PlanLimits}
 		switch row.State {
 		case fleet.CredentialUsable:
 			a.State = fleet.AccountOK

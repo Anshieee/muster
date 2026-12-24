@@ -370,6 +370,12 @@ type RuntimeAccount struct {
 	// Sessions is how many live sessions this service started on the account.
 	// Absent when the runtime does not say, which is not zero.
 	Sessions *int `json:"sessions,omitempty"`
+	// PlanLimits is how much of the account's subscription plan is used, and when
+	// each window starts again (muster #793): the same value a credentials row
+	// carries. A row with no figure says available false and a reason, so a
+	// missing figure never reads as zero. Absent only on a row from a build that
+	// predates it.
+	PlanLimits *PlanLimits `json:"planLimits,omitempty"`
 }
 
 // RuntimeAccounts is the answer of GET /v1/runtimes/{runtime}/accounts.

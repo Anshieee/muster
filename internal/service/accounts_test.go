@@ -67,7 +67,8 @@ func accountsServer(t *testing.T, cfg Config) (*httptest.Server, *accountDriver)
 		rows: []fleet.RuntimeCredential{
 			{Provider: "p", Kind: fleet.CredentialAPIKey, State: fleet.CredentialUsable},
 			{Provider: "q", Kind: fleet.CredentialSubscription, State: fleet.CredentialUsable,
-				Account: &fleet.RuntimeCredentialAccount{Email: accountAddress}},
+				Account:    &fleet.RuntimeCredentialAccount{Email: accountAddress},
+				PlanLimits: &fleet.PlanLimits{Available: true, Windows: []fleet.PlanWindow{{Window: "weekly", UsedPercent: 54}}}},
 		},
 		grants: []fleet.RuntimeGrant{{Provider: "q", State: fleet.GrantOK,
 			Quota: &fleet.GrantQuota{State: fleet.QuotaLimited}}},
@@ -183,6 +184,10 @@ func TestAccounts_ARuntimeWithOneSignInListsIt(t *testing.T) {
 	if a := list.Accounts[0]; a.ID != "q" || !a.Default || a.State != fleet.AccountLimited || a.Sessions != nil ||
 		a.Account.Email != accountAddress || strings.Contains(string(body), `"sessions"`) {
 		t.Errorf("account = %+v: %s", a, body)
+	}
+	// The account carries the figures its credentials row does (muster #793).
+	if l := list.Accounts[0].PlanLimits; l == nil || len(l.Windows) != 1 || l.Windows[0].UsedPercent != 54 {
+		t.Errorf("planLimits = %+v: %s", l, body)
 	}
 	// Keys and no sign-in is none; saying nothing at all is not none.
 	if code, body := credDo(t, srv, "tok-read", "GET", "/v1/runtimes/keys/accounts", ""); code != http.StatusOK ||

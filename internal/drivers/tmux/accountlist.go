@@ -100,9 +100,10 @@ func (d *Driver) Accounts(ctx context.Context) ([]fleet.RuntimeAccount, error) {
 	if err != nil {
 		return nil, err
 	}
+	figures := d.readSessionFigures()
 	out := make([]fleet.RuntimeAccount, 0, len(held))
 	for _, a := range held {
-		row := d.describeAccount(a)
+		row := d.describeAccount(a, figures)
 		row.Default = a.id == def
 		n := counts[a.id]
 		row.Sessions = &n
@@ -172,7 +173,7 @@ func (d *Driver) sessionsPerAccount(ctx context.Context, held []heldAccount) (ma
 }
 
 // describeAccount is one account without its default mark or session count.
-func (d *Driver) describeAccount(a heldAccount) fleet.RuntimeAccount {
+func (d *Driver) describeAccount(a heldAccount, figures sessionFigures) fleet.RuntimeAccount {
 	stateFile, follow, configDir := d.credentialPath, true, d.accounts.ConfigDir()
 	if a.folder != "" {
 		stateFile, follow, configDir = accountfolder.StateFileIn(a.folder), false, a.folder
@@ -185,7 +186,8 @@ func (d *Driver) describeAccount(a heldAccount) fleet.RuntimeAccount {
 		state, reason = fleet.AccountUnknown, "no account is named here; a session may be signed in another way"
 	}
 	out := fleet.RuntimeAccount{ID: a.id, Provider: statusLineProvider,
-		Account: credentialAccount(account), State: state, Reason: reason}
+		Account: credentialAccount(account), State: state, Reason: reason,
+		PlanLimits: d.accountPlanLimits(a, account.Email, figures)}
 	if state == fleet.AccountSignInRequired {
 		return out
 	}
