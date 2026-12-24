@@ -17,6 +17,14 @@ every entry sits under the release that actually carries it.
   clears on a new sign-in in that folder, not on a change to the machine's own
   state file. **What to do:** nothing.
 
+- **A session change made with the single shared token is now in the service
+  log** (muster #784): with no principal table, a create, send, close,
+  interrupt, rename, respond or any other change wrote no `audit:` line, allowed
+  or refused. It now writes the line a principal's call writes, with
+  `actor="shared-token"` (never the token's value), and a call refused because
+  `FLEET_ALLOW_MUTATIONS` or `FLEET_ALLOW_RELAY` is off writes `outcome=DENIED`.
+  **What to do:** nothing; such an install writes more log lines than before.
+
 - **The runtime's second question card is read** (muster #822): a card opening
   `Ask · <header>`, with a `Type something else` row and no chat row (measured on
   runtime 2.1.352 to 2.1.358). Before this a single question offered no

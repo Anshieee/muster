@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/futurelastic/muster/internal/drivers/stub"
 )
 
 // routeOf's whole job is to name the route from something the service
@@ -100,4 +102,67 @@ func routeField(line string) string {
 		rest = rest[:j]
 	}
 	return rest
+}
+
+// muster#784: with the single shared token and no principal table, a session
+// change left no line at all, allowed or refused. It writes the same lines as a
+// principal's, naming the shared token and never its value.
+func TestSharedTokenMutationsAreAudited(t *testing.T) {
+	const token = "tok-shared-value"
+
+	for _, tc := range []struct {
+		name         string
+		local, relay bool
+		method, path string
+		want         []string
+	}{
+		{"allowed create", true, false, http.MethodPost, "/v1/machines/testbox/sessions",
+			[]string{"verb=create", "target=testbox/ ", "outcome=failed", "status=501", "took="}},
+		{"allowed close", true, false, http.MethodDelete, "/v1/machines/testbox/sessions/s1",
+			// The stub cannot close: the line says what happened, not what was allowed.
+			[]string{"verb=close", "target=testbox/s1 ", "outcome=failed", "status=501", "took="}},
+		{"allowed relay", false, true, http.MethodDelete, "/v1/machines/otherbox/sessions/s1",
+			[]string{"verb=relay", "target=otherbox/s1 ", "outcome=failed", "status=501"}},
+		{"mutations off", false, true, http.MethodDelete, "/v1/machines/testbox/sessions/s1",
+			[]string{"verb=close", "target=testbox/s1 ", "outcome=DENIED", "kind=unauthorized", "FLEET_ALLOW_MUTATIONS"}},
+		{"relay off", true, false, http.MethodDelete, "/v1/machines/otherbox/sessions/s1",
+			[]string{"verb=relay", "target=otherbox/s1 ", "outcome=DENIED", "kind=unauthorized", "FLEET_ALLOW_RELAY"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := New("testbox")
+			if err := svc.RegisterLocalDriver("stub", &stub.Driver{DeadlineMs: 1000}); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.RegisterPeerDriver("otherbox", &stub.Driver{DeadlineMs: 1000}); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(NewMux(svc, Config{
+				Token: token, AllowLocalMutations: tc.local, AllowPeerRelay: tc.relay,
+			}))
+			buf := captureLog(t)
+
+			call(t, srv, tc.method, tc.path, token)
+			// Close waits for the handler, and the line is written after the
+			// response.
+			srv.Close()
+
+			var lines []string
+			for _, line := range strings.Split(buf.String(), "\n") {
+				if strings.Contains(line, "audit: actor=") {
+					lines = append(lines, line)
+				}
+			}
+			if len(lines) != 1 {
+				t.Fatalf("want one audit line, got %d:\n%s", len(lines), buf.String())
+			}
+			for _, want := range append(tc.want, `actor="shared-token"`, "route="+tc.method+" /v1/machines/") {
+				if !strings.Contains(lines[0], want) {
+					t.Errorf("audit line lacks %q:\n%s", want, lines[0])
+				}
+			}
+			if strings.Contains(buf.String(), token) {
+				t.Errorf("the log carries the token's value:\n%s", buf.String())
+			}
+		})
+	}
 }
