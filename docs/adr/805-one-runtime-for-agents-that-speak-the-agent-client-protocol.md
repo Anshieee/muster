@@ -1,0 +1,502 @@
+# 805 — one runtime for agents that speak the Agent Client Protocol
+
+Status: **accepted, not built** (muster #805, first child of #817). No driver code
+exists. Every statement about what the runtime does is a decision to be built.
+Statements under *What was measured* are things an agent did.
+
+## Context
+
+The owner ruled that after the opencode runtime, further agents come in through one
+driver that speaks the Agent Client Protocol (ACP: JSON-RPC, one message a line, over
+the agent's standard input and output), not one driver per vendor, except where an
+agent's own interface is much richer. The design is proved on opencode's own ACP mode,
+beside the native opencode driver, before a new agent depends on it.
+
+ACP gives a way to start a session, send it a prompt, cancel it, and be asked for
+permission. It does not give a queue, a record that outlives the agent, a hook that can
+refuse a tool call, or summed token counts. Most of this record is what the service
+does about those four.
+
+## What was measured
+
+**opencode 1.19.6, `opencode acp`** (Linux x64, a throwaway ACP client, an
+OpenAI-compatible stub model on loopback, a scratch home; no credential, no spend).
+The 2.x line's ACP mode was not measured.
+
+| Subject | Measured |
+|---|---|
+| `initialize` | protocol version 1; `loadSession`; session capabilities `close`, `fork`, `list`, `resume`; MCP over `http` and `sse` (stdio is the protocol's baseline); prompt `image` and `embeddedContext`; one auth method, a terminal login |
+| `session/new` | a session id and two config options, `model` (the catalog) and `mode` (`build`, `plan`). `session/set_config_option` changes the model; an unknown id answers `-32602` |
+| A turn | `agent_message_chunk` token deltas, `tool_call`, `tool_call_update`, `usage_update`; the `session/prompt` answer comes when the turn ends, with a stop reason. A provider's `400` answers the prompt with a JSON-RPC error carrying the message |
+| `session/cancel` | the prompt settles `cancelled` in about 50 ms and the next one works |
+| Permission | the request carries the call id, title, kind and raw input, and three options (`allow_once`, `allow_always`, `reject_once`). `reject`, `cancelled`, an unknown option id and an error reply all left the call unrun |
+| Cancel with a permission request pending | the turn settles `cancelled`; if the client never answers the request, **the next prompt is never answered** (2 of 2). Answering it `cancelled` or `reject` keeps the session usable |
+| A second prompt while one is in flight | sent while a turn was streaming, on the same session (6 of 6) or on another session of the same process (3 of 3), it left the process **at full CPU and answering nothing further**. Sent once while a permission request was pending, it was answered `end_turn` and never reached the model. Sequential turns on two sessions were all answered |
+| Restart | after a hard kill a new process lists the session; `session/load` replays its history as updates and then answers; `session/resume` replays nothing; a pending permission request is not sent again |
+| One home, two processes | a second process resumed and prompted a session while the first still held it. **Nothing refuses it** |
+| Standard input closed | the process exits |
+| Its own HTTP server | ACP mode also serves opencode's HTTP API on loopback, **with no password**. With `OPENCODE_SERVER_PASSWORD` set it answers `401` without it, and ACP still works |
+| The tool shell | reads the process's whole environment, the server password and any provider key included |
+| A guard plugin (`tool.execute.before`) | a throw refuses the call, the update says `failed` and the reason reaches the model; a tool server passed by the client goes through it too. A hook that never returns leaves the call unrun and the turn open until cancel |
+| A guard that does not load | a syntax error or a throwing initialiser: **the session starts and runs everything, and nothing on the protocol says so**. `--pure` drops plugins the same way |
+| A load receipt | a file written by the plugin's initialiser exists when `session/new` has answered |
+| Usage | `usage_update` gives the newest request's size and the model's window; after a failed turn it says `used: 0`. The `usage` in the prompt answer is **the last request's only**, not the turn's: a turn of two requests of 1000 and 2000 input tokens reported 2000 |
+| Cost of a process | about 465 MB resident for one process; with a plugin, the first `session/new` in an empty home took 69 to 130 s while the runtime installed packages |
+
+**DeepSeek Harness 0.3.0-rc.5** (measured on #805 by its author, twice): `new`,
+`prompt`, `cancel`, `close`, `list`, `resume`, model switch and client-given tool
+servers work; no replay and no token deltas; a permission request carries a call id and
+two options, no text; a busy session refuses a second prompt with an error while a
+second session in the same process answers; its shipped hook bridge lets a call run when
+the hook crashes or hangs, while a plugin with a second, final check refused in every
+failure tried; a plugin that does not load gives one warning and the agent starts
+unguarded unless the ACP server's entry requires it; a second process may share a home
+and is refused a session in use; about 270 MB a process; context size only over ACP,
+token counts per step in session events a plugin can read; a tool runs model-written
+script with no further tool call.
+
+## The shape
+
+**One driver, one runtime row per agent the operator configures, and one profile per
+qualified agent.**
+
+- The driver (`acp`) knows the protocol and nothing about a vendor.
+- A **profile** is compiled into the driver, one per agent that has been measured: how
+  the guard attaches and is verified, the home and environment variables, the options
+  that must be set or never passed, the tools turned off, the version range measured,
+  and where usage can be read. The first is `opencode`.
+- The operator's configuration names each runtime, its profile, its binary, its guard
+  and its models' credentials. A create names the runtime and never a command.
+
+Capabilities are declared per runtime (§4.3), and agents differ, so each agent is its
+own runtime row.
+
+Rejected: **one `acp` runtime with the agent picked per session**, which would make
+every capability a per-session fact and overload `agent`, which names a persona.
+Rejected: **a configuration entry with a bare command and no profile**, which leaves
+nothing that can check a guard, so the agent would run unguarded. Rejected: **a command
+in the create**, which lets a caller who may only start sessions make the machine launch
+any process (the ruling of ADR 631 for tool servers). Rejected: **one driver per
+vendor**, the owner's ruling. A profile is a list of facts and a guard check, not a
+second driver; an agent that needs more than that is one of the "much richer" interfaces
+the ruling leaves to a driver of its own.
+
+## 1. Mapping
+
+### The eleven driver methods
+
+| Method | Answer | Limit |
+|---|---|---|
+| `Capabilities` | served | from the profile and the last probe; see below |
+| `Create` | served | the refusals below; the guard check of §6 before any prompt |
+| `Send` | served | one turn at a time (§5); `submit:false` unsupported, as there is no composer |
+| `State` | served | from the driver's own view of the protocol (§2), no round trip |
+| `Respond` | served with a stated limit | permission requests only; `choice` or `cancel` (§4) |
+| `Interrupt` | served | `session/cancel`, and every pending permission request answered `cancelled`. A turn that has not settled within the deadline: the process is stopped and the session resumed |
+| `Close` | served | `session/close` where declared, then the process group is stopped. It closes even when the agent cannot be asked, and the `Ack` says so (ADR 473) |
+| `Discard` | unsupported | no composer |
+| `Rename` | unsupported | as the native opencode driver |
+| `List` | served | the driver's own records; no call to any agent |
+| `Subscribe` | served | frames from the driver's record as it grows; nothing is polled from the agent |
+
+A create serves `cwd`, `name`, `marker`, `labels`, `prompt`, `model`, `effort` (where
+listed), `env`, `isolateEnvironment`, `sandbox` and `permissionMode`. It refuses
+`unsupported`, before anything is started: `agent`, `agentSpec`, `resume`,
+`conversationId`, `mcpConfig`, `settings`, `isolateConfiguration`, `remoteControl:
+true`, `statusLinePlanLimits: true`, and `contextRef` until the profile has a measured
+way to give the agent an instruction file. Sending the file's text as part of the first
+prompt is rejected: it would be read back as something a person said, which the native
+opencode driver avoids on purpose.
+
+Tool servers are the operator's, passed in `session/new`, as ADR 466 has it. The
+service's messaging tool is one more, on the terms of ADR 639: passed with the session's
+own credential where that is on, never a reason to refuse a start, reported in
+`state.messagingTool`, under the service's own message bound. The guard sees its calls
+like any other.
+
+### Optional interfaces
+
+| Interface | Answer |
+|---|---|
+| `RecordHolder`, `DeliveryLinker`, `EnvironmentReporter` (names only), `ReservedEnvReporter`, `ModelsReporter`, `RuntimeRefusalReporter`, `CredentialReporter`, `FinalUsageReporter` (only where a figure exists) | served |
+| `TurnReader`, `RecordReader` | served from the driver's record (§3); thoughts only where the agent sends them |
+| `Reviver`, `RecreationReporter` | served, as the opencode driver, where the agent can resume |
+| `Switcher` | model served where the agent lists a `model` option; effort only where it lists one of category `thought_level` |
+| `KeySender`, `ComposerReader`, `RemoteControlSetter`, `TitleSyncer`, `StrandFinisher` | unsupported: no screen, composer, control channel or title. A prompt is a request, so nothing is ever stranded |
+| `GrantReporter` | reports nothing: the runtime holds no provider sign-in |
+| `RecordMediaReader`, `CredentialManager`, `CredentialLoginCoder`, `CredentialLoginReader`, `AccountManager`, `AccountAdder`, `QuotaResumer` | unsupported in this design. ACP's `authenticate` is never driven, and it has no quota signal |
+| `SessionProber`, `ExitReporter`, `CounterReporter`, `AgentProgramReporter`, `MarkerEnvironment`, `ReservedEnvPrefixReporter` | not implemented: `RecordHolder`, the kept `dead` session and the start-up probe cover them |
+| `ClosedLister`, `LabelRelayer`, `HoldRelayer`, `BuildReporter`, `PeerDownReporter`, `MaxInputBytesReporter`, `PeerStandingReporter`, `AddressReporter`, `PeerRuntimesReporter`, `CapabilityRefresher` | a peer driver's; not applicable |
+
+### What is declared
+
+| Capability | Value |
+|---|---|
+| `observesState` | true |
+| `deliversRawKeys`, `observesControlChannel`, `observesStall`, `reportsRuntimeSurface`, `reportsAgent`, `reportsModelFacts` | false |
+| `createPermissionModes` | `default`, `auto`, `bypass` |
+| `observesPermissionMode` | true: the driver set it |
+| `permissionModeChange` | `{live: false}` |
+| `respond` | `{kinds: ["tool-permission"], unclassified: false}` |
+| `confirmsDelivery` | false (§5) |
+| `supportsResume` | true where the agent declares `loadSession` or `sessionCapabilities.resume` and the driver has a state directory |
+| `revives`, `relaunches` | `revives` as `supportsResume`; `relaunches` false: a close removes the home the conversation is in |
+| `supportsPin` | `model` and `effort` where the agent lists the option; `agent` false |
+| `validatesModel` | true where the agent lists models; checked against the list before the first prompt |
+| `switch` | from the same list; absent where there is none |
+| `supportsAgentSpec` | false; `agentSpecParts` not declared |
+| `readsTurns`, `readsRecord`, `recordFormat`, `reportsConversation` | true, true, the current format, true |
+| `reportsContext` | true where the agent sends `usage_update` |
+| `reportsUsage` | false unless the profile names a source that counts every request (§8) |
+| `reportsMemory` | true on Linux |
+| `isolatesEnvironment` | true |
+| `isolatesConfiguration` | false: a project's own configuration in the working directory still loads |
+| `sandbox` | as for opencode: declared only where the agent was measured to start under the policy (§4.3, muster #456) |
+
+`bypass` and `auto` start the same session here: nothing asks a person and the guard
+still judges every call. `bypass` is declared because an unattended posture lowers to it
+(a runtime without it cannot take one), and `auto` because it is the truthful name for
+a session something other than a person decides for. Rejected: declaring neither, which
+would refuse every unattended create. `default` leaves the agent's own rules in force,
+and what it asks surfaces as a prompt. `plan` is added per profile once measured.
+
+### How it changes per agent after `initialize`
+
+The profile states the most an agent may be declared to do, from measurement.
+`initialize` can only lower it; nothing is declared from an agent's name.
+
+| From `initialize` | Effect |
+|---|---|
+| `protocolVersion` other than 1 | the runtime is unavailable |
+| `agentInfo.version` outside the profile's measured range | refused, as `RuntimeRefusalReporter` |
+| neither `loadSession` nor `resume` | `supportsResume` and `revives` false; a session whose process is gone is `dead` |
+| no `sessionCapabilities.close` | close is the process stop alone |
+| `mcpCapabilities` | an operator tool server whose transport the agent does not take refuses the create |
+| `authMethods`, prompt capabilities, `fork`, `list` | unused |
+
+The model catalog, pins and switches come from the config options `session/new`
+returns, so the start-up probe opens one scratch session and records them. Until a probe
+has answered, the capabilities are `source: assumed`.
+
+## 2. State
+
+| Status | Observed as |
+|---|---|
+| `starting` | from the process start until `session/new` (or the resume) has answered and the guard check has passed |
+| `working` | a `session/prompt` is unanswered and no permission request is pending |
+| `waiting_input` | a permission request from the agent is unanswered |
+| `idle` | the session exists and no prompt is unanswered |
+| `dead` | the process exited, with its status; or it is gone and cannot be resumed |
+| `unknown` | after a restart before the record is reconciled, waiting on a caller's environment (revive), or a live process that does not answer the protocol within the deadline |
+
+Every one is `confidence: observed`: each is read from the protocol's own messages or
+the process's exit, never inferred from content. `quota_blocked` is never produced, as
+the protocol has no such signal, and `stalled` is not judged, as a long tool call sends
+nothing.
+
+A turn that ends `max_tokens`, `max_turn_requests`, `refusal`, or with a JSON-RPC error
+is `idle` with `lastTurn.outcome: "failed"` and the reason. A `cancelled` turn is the
+interrupted one. **A limit:** an agent may settle a prompt that a guard refused as a
+plain `end_turn` (measured on one), so a refusal is not visible in state; it is in the
+record where the agent reports the call as failed.
+
+Updates that arrive with no prompt in flight are recorded and do not change the status.
+A profile turns off an agent's scheduled or background turns; one that cannot does not
+qualify, because work would run while the session reads `idle`.
+
+## 3. The record, and a restart
+
+**A keeper process owns each agent's pipes, and its journal is the record.**
+
+The keeper is a subcommand of the service's own binary, one per session. It starts the
+agent (through the sandbox launcher where there is one), and copies lines both ways
+between the agent and a socket the service connects to. It writes every line, in both
+directions, to the session's journal before forwarding it, and writes the agent's exit
+status at the end. It reads nothing but line boundaries, so an update of the service
+does not need a new keeper. Its socket protocol is small, versioned and frozen; a
+service that finds a version it does not speak stops that keeper and resumes the
+session.
+
+This is needed because a restart is how every change reaches a machine. The native
+driver keeps turns running across one (adoption is on by default), and an agent on
+standard input and output exits when whoever holds the pipe does. The service's units
+already leave what it started running when it stops, so a keeper survives.
+
+- **Where:** in the session's directory under the service's state directory, owner-only,
+  outside every path the session may write. Not in the agent's home, and not the
+  service's input audit.
+- **What it holds:** everything received and sent, **except secret values**: the headers
+  and environment of tool servers in `session/new`, `load` and `resume` are written as
+  their names only, so the session's token never reaches disk this way. The service hands
+  the keeper the form to write with each such line. The record routes read it: the
+  service's own prompts as the user's turns (an agent need not echo them), messages
+  joined by `messageId`, thoughts, tool calls by `toolCallId` with their last state,
+  plans, usage and stop reasons. An agent that sends no token deltas yields whole
+  messages, with no difference to a reader.
+- **Bounds:** per line and per session; past the session bound the oldest turns are
+  dropped and a marker says so.
+- **Lifetime:** removed when the session is closed, after the closed-session figures are
+  taken.
+
+**Reconciliation after a restart of the service**, per session record:
+
+1. The keeper is alive (process id and start time both match) and answers: attach, read
+   the journal from the start, and rebuild state. A prompt without an answer is
+   `working`; an agent request without an answer is `waiting_input`, and can still be
+   answered. The session is **adopted**.
+2. No live keeper, and the agent can resume: start a new one on the same home, with the
+   guard checked again, and `session/resume` where declared, else `session/load`.
+   **Whatever arrives before a load's answer is replay and is not recorded again.** The
+   turn in flight when the process was lost is `lastTurn` interrupted, and its pending
+   permission request is gone. A caller-environment session is `unknown` until revived.
+3. No live keeper and no way to resume: `dead`, with evidence.
+
+A second process is never started on a session while the first is not confirmed gone:
+one lock per session record, held by its keeper, because the agent itself may not refuse
+(measured).
+
+Rejected: **the service holding the pipes itself.** It is the smaller build, and it ends
+every running turn at every update. It is what the first build does before the keeper
+exists, where a restart goes straight to step 2; that is a stated, temporary limit, not
+the design. Rejected: **relying on the agent to keep the record** — one of the two
+measured restores without replay, and `load` replay carries none of the service's own
+delivery facts. Rejected: **a keeper that speaks ACP**, which would be a second driver
+to keep in step across versions.
+
+## 4. Dialogs
+
+A `session/request_permission` becomes `state.prompt`:
+
+- `kind`: `tool-permission`. `question`: the call's title, kind and raw input, bounded.
+  Where the request carries only a call id, the driver joins it to the earlier
+  `tool_call` or `tool_call_update` with that `toolCallId` and shows that. Where there
+  is none, the question says that the agent described nothing about call `<id>`, and the
+  options are still offered.
+- `options`: the agent's option names, in its order. `selected` is absent: the protocol
+  has no highlight.
+- `nonce`: a digest of the process run, the request id, the call id and the options.
+- Several pending requests are shown one at a time, oldest first.
+
+`Respond`: `choice` answers `selected` with that option's id; `cancel` answers
+`cancelled`. A stale nonce is refused with nothing sent. `text` and `choices` are
+refused. A response with neither `choice` nor `cancel` is refused, as there is no
+highlighted option to accept. `allow_always` is offered as the agent offers it: it
+widens what the agent asks about, never what the guard judges.
+
+A request is never answered by the service on its own, except the `cancelled` of an
+interrupt or a close. An unanswered one blocks the call, which is the safe side. Any
+other request from the agent (files, terminals: the driver declares it offers neither)
+is answered with a JSON-RPC error at once and never left open.
+
+Rejected: **treating absent `choice` as reject**, a silent decision about someone
+else's session. Rejected: **answering from a rule of the service's own**, which would be
+a second permission system beside the guard.
+
+## 5. Delivery
+
+**The driver never writes a second `session/prompt` while one is unanswered**, whatever
+the agent would do with it. One measured agent refuses it; the other stops answering.
+
+| When a send arrives | Receipt |
+|---|---|
+| idle | written; `queued` |
+| a turn in flight, or a permission request pending | `refused`, clears by itself, so the service holds it and answers `deferred` with a `holdId` (ADR 588). It is written when the turn ends, in order |
+| starting | the retryable `session-not-ready` |
+| the process exits while the line is being written | `ended` |
+| the write fails with the process alive, or the outcome cannot be told | `unknown` |
+| a `dead` session | refused |
+| `route` naming a module, `submit:false`, `resumeIfStranded`, `replaceIfStranded` | refused or unsupported, nothing written |
+
+The hold queue is the whole answer to "one prompt at a time": no second queue in the
+driver, no queue assumed in the agent. `delivery.route` is absent: there is one path.
+A send during a pending permission request is held too, though the terminal runtime
+refuses a send at a dialog outright: here there is no screen the text could land on, it
+is not read as an answer, and holding it loses nothing.
+
+`confirmsDelivery` is false. The protocol answers a prompt only when the turn is over,
+and an agent that sends whole messages sends nothing until the first one is finished, so
+a confirm window would mostly run out. A later update of the turn and its end are on the
+event stream.
+
+The create's `prompt` is the first send, after the guard check; its `PromptDelivery`
+resolves the same way. The service's rules on leading command syntax, sender labels and
+person lines apply as on the other runtimes; the profile names which leading characters
+its agent reads as commands.
+
+Rejected: **interrupting the running turn to deliver**, and **appending to the agent's
+own busy queue**, which the protocol does not have.
+
+## 6. Where a guard attaches
+
+ACP has no hook of its own, and its permission request is not one: an agent asks only
+when it decides to (one only for its configured ask rules, the other only when its own
+sandbox must be widened).
+
+**The rule.** An agent qualifies only if **every tool call, from every source, can be
+refused before it runs, and a guard that does not answer means refusal.** A guard that
+the agent may skip on failure, load optionally or be started without is not one.
+Qualification is a property of a profile, measured, in code; an operator picks a profile
+and cannot assert it.
+
+**An agent whose hooks fail open does not qualify by its hooks.** Command hooks that let
+the call go on when the hook crashes or cannot be read are of this kind.
+
+**The guard is not optional.** There is no ACP session without one: a runtime with no
+guard configured refuses every create and `doctor` says so.
+
+**What the driver checks**, at create and at every later start of the same session,
+before any prompt is written:
+
+1. The profile is qualified and the agent's version is inside the measured range.
+2. The guard is written fresh into the session's directory, outside the working
+   directory and every write grant. A `cwd` or `writePaths` that contains the session's
+   guard or home is refused.
+3. **Proof that it loaded this time:** a receipt carrying this start's nonce, written by
+   the guard's own loader (ADR 631, ADR 656), present when the session has answered. An
+   agent with a setting that makes a guard required has it set and read back as well.
+4. Tools that act without a further tool call (running model-written script inside the
+   agent) are off.
+5. Flags that drop plugins are never passed.
+
+Any failure stops the process and refuses the create `unsupported`. It is never retried
+without the guard, and the refusal names nothing to leave out.
+
+**The two agents measured:**
+
+| | How it qualifies |
+|---|---|
+| opencode 1.19.6 | a plugin's `tool.execute.before`, proved by receipt; never `--pure` |
+| DeepSeek Harness 0.3.0-rc.5 | a guard plugin with a second, final check, **required** by the ACP server's entry; its script-running tool off; guard files and its home outside the writable folders. Not by its shipped hook bridge, which fails open |
+
+A hook that never answers leaves the call unrun, which is refusal in effect; the session
+reads `working` until it is interrupted. The driver puts no timer on a tool call, since
+it cannot tell a stuck guard from a long tool.
+
+**Limits.** As ADR 631 and ADR 656: whether a guard's rules are good is the operator's
+judgement, and a guard is not a boundary against a session set on defeating it. Without
+a sandbox a session with a shell can read its environment, call the agent's own local
+server to answer its own permission request, and write what the service user can. The
+guard hook holds inside the agent; the permission request is not a boundary.
+
+Rejected: **the permission request as the guard**; **trusting a clean start** (measured
+silent failure); **requiring the guard only for unattended sessions**, which leaves an
+attended session's unasked calls to nothing.
+
+## 7. Process, home and credentials
+
+- **One agent process and one home per session.** A guard, its receipt, an environment
+  and a key are per session, a crash costs one session, and one measured agent stops
+  answering with two turns in one process. Rejected: **one process serving many
+  sessions** — far cheaper for an agent that allows it (four more short sessions in one
+  process added about 2 MB, against 270 MB a process), but one environment, key, guard
+  and home for all of them.
+- **Environment built, never inherited**, as in isolated opencode mode (§4.3): system
+  `PATH` and allow-listed directories, `LANG`, `HOME`, `TMPDIR` and the `XDG_*`
+  directories inside the session's directory, the profile's own variables, this
+  machine's `sessionEnv` entries that apply, then the create's `env`, and the session's
+  own service credential where that is on (ADR 637), which sends between sessions need.
+  The profile's names are reserved.
+- **A key arrives through the session's environment**, from the operator or the caller.
+  It is never in argv and the driver never writes it to the home. The session's tools
+  can read it (measured), so give each lane a spend-capped key. ACP's login methods are
+  not used.
+- **A listener the agent opens must be authenticated** with a per-session secret
+  (opencode: `OPENCODE_SERVER_PASSWORD`). A profile whose agent listens and cannot be
+  given one does not qualify. The session's own tools can still read the secret.
+- **The sandbox** is the service's (§4.3), around the keeper's child, so the agent and
+  everything it starts. The home is inside the session's directory and writable by the
+  process; the guard and the journal are not writable by it. An agent's own sandbox may
+  be turned on as well by its profile; `state.sandbox` reports only the service's.
+- **Exclusivity and clean-up** are the service's: one lock per session, process-group
+  stops, the memory bound and the session slice as for other runtimes, and the home and
+  journal removed on close.
+
+A profile may need to seed the home: the first `session/new` of one measured agent in an
+empty home with a plugin installed packages for over a minute, which a create's
+deadline, and a closed network, have to allow for or avoid.
+
+## 8. Usage
+
+The protocol's `usage_update` gives the size of the context and, where the agent knows
+it, the window. That is what is reported:
+
+- `reportsContext` true; `usage.context` from the newest `usage_update`, `window` as the
+  agent states it. A `used` of 0 is read as "not said", never as an empty context.
+- `reportsUsage` false, and the `usage` block carries `context`, `source` and `asOf` with
+  **no sums**. Today `input`, `output`, `cacheRead` and `cacheWrite` are always written,
+  so the build makes the four optional on the wire: absent is "not reported", never zero,
+  the rule `reasoning` and `cost` already follow. A client must not read an absent sum as
+  nothing spent. Rejected: zeros, or one request's numbers, in the sums (a false count);
+  no `usage` at all until sums exist (throws away the one figure the protocol gives); a
+  second field outside `usage` for the same size.
+- Sums are added per profile from a source that sees every request: the guard plugin
+  reporting each step's counts, or the agent's session events.
+- Cost is what the agent says, once it is measured whether its figure is a sum. Never a
+  price table.
+
+Rejected: **the prompt answer's `usage`** (measured: the last request only). Rejected:
+**reading the agent's own store or HTTP API**, which is what the native driver already
+does and would make this a vendor driver.
+
+## 9. Proof
+
+Run the two runtimes on the same machine, the native `opencode` and an `acp` runtime
+with the `opencode` profile and the same model and guard. The native run is the control.
+
+**Live-suite cells the ACP runtime must pass** (`docs/live-suite.md`):
+
+| Cells | Note |
+|---|---|
+| `P1`–`P7` | preflight |
+| `L1`, `L2`, `L3`, `L4`, `L5b`, `L6`, `L7`, `L8`, `L10` | `L5a` and `L9` skip on both (no rename, no resume). `L6` runs on `acp` only: the native driver offers no switch, so it has no control |
+| `F1`–`F9` | through a peer, both directions |
+| `X2`–`X6` | unattended posture and session-to-session sends. `X1` skips (no agent spec yet), `X7` skips (no usage yet) |
+| `S1`–`S8`, `S10`–`S14` | `S9` skips (no package cache yet) |
+| `D1`, `D1t`, `D2`, `D3`, `D0` | `D1` and `D1t` need the keeper |
+
+The sandbox probe runs as a tool server of the session, so the suite needs a way to
+give this runtime one.
+
+**Cells to add**, because the live suite has none of them and each is a measured risk:
+
+1. A guard refuses a shell call and a tool-server call, and the command did not run.
+2. A guard that fails to load: the create is refused and no session is left.
+3. A guard that never answers: the call did not run; interrupt settles the turn; the
+   next send is answered.
+4. A permission request reads as `waiting_input` with a question, is answered through
+   `respond` both ways, and a stale nonce is refused.
+5. Two sends to a working session: the second is `deferred`, is written after the turn
+   and is answered. The process never holds two prompts.
+6. Interrupt with a permission request pending: the next send is answered.
+7. A killed agent process: the session is resumed with its history, or reads `dead`.
+
+## Build issues that follow
+
+Not filed. The epic's order holds: the open gaps of the opencode runtime come first.
+
+1. **The `acp` driver and the `opencode` profile:** runtime configuration and probe,
+   create with the guard check, environment and home, state, send and hold, interrupt,
+   close, list, subscribe, the journal held by the service, resume after a restart,
+   `doctor` rows, the messaging tool, and context size with the sums optional on the
+   wire. A session without a guard is never possible, so the guard is not a later step.
+2. **Permission requests** as `state.prompt` and `respond`.
+3. **The record routes** (`turns`, `record`) from the journal.
+4. **The sandbox** around ACP sessions, measured per profile.
+5. **The keeper:** turns and pending requests survive a restart.
+6. **The proof:** the new live-suite cells, the way to run the sandbox probe, and the
+   run beside the native driver. New agents wait for it.
+7. **The DeepSeek Harness profile** (#817).
+8. Later: summed usage, `agentSpec`, an instruction file for
+   `contextRef`, a package cache, `plan`.
+
+## Not verified
+
+- opencode 2.x's ACP mode. A profile for it needs its own measurement, and ADR 656's
+  reason for refusing a guard there (tools a hook on the shell does not see) stands.
+- That the guard reaches a sub-agent over ACP. ADR 656 measured it on the server mode.
+- A sandboxed ACP process, on either platform.
+- `session/request_permission` for tools other than the shell.
+- A tool server given over `http` with a header, and whether a project's own configuration
+  can redefine one the client passed. ADR 639 measured that for the server mode's
+  configuration, not for `session/new`.
+- The cause of the stall on a second prompt. The decision does not depend on it.
