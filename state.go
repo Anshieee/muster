@@ -303,10 +303,19 @@ const (
 // finish clean counts as one. Evidence from a session on another credential
 // proves nothing about this one and clears nothing.
 //
-// ResetHint is not used to clear it. It is scraped prose ("Aug 10 at 12am"),
-// the runtime is free to reword it, and a supervisor next door parsed the same
-// line into "Aug 10 at 12am (Asia/Tokyo)      /usage-" with the next widget
-// glued on. A hint is worth showing a human and is not worth acting on.
+// # The reset time, and what it is good for (muster #623)
+//
+// The reset time never CLEARS a block. It only says when asking again is
+// reasonable. A block still ends only on a recorded answer, as above.
+//
+// ResetsAt is parsed from the runtime's own record of the refusal, never from
+// the screen: a notice first seen hours late could mean the wrong day, and a
+// line scraped from a pane can have the next widget glued onto it. A text whose
+// time cannot be placed without guessing (no clock time, an unknown zone) gives
+// none. Once ResetsAt is a little in the past the block reads
+// State reset_due. It is still a block, and it is still reported; what changes
+// is that one session may now be asked, to find out whether the account serves
+// again. ResetHint stays prose for people to read.
 //
 // # A block is not a session's status (#622)
 //
@@ -325,9 +334,15 @@ const (
 //
 // `state.quota != null` alone is NOT the test, because a cut-off session keeps
 // the field with Lifted set once the account has recovered. The test for a block
-// in force is `state.quota != null && !state.quota.lifted`. A client must not
-// send while a block is in force, and must send to a session whose block is
-// lifted: that send is how the session's own cut-off resumes.
+// in force is `state.quota != null && !state.quota.lifted`. A client must send
+// to a session whose block is lifted: that send is how the session's own cut-off
+// resumes.
+//
+// Whether to hold a send is `state.quota != null && !state.quota.lifted &&
+// state.quota.state != "reset_due"` (muster #623). In reset_due a client may
+// send to ONE session on that credential, and waits for the block to clear
+// before sending to any other. A client that does not read `state` keeps holding,
+// which is safe.
 type QuotaBlock struct {
 	// Credential names the credential this block belongs to (muster #490): an
 	// opaque identity, comparable for equality and good for nothing else. It
@@ -339,7 +354,7 @@ type QuotaBlock struct {
 	// Since is when a limit notice was first seen on this credential.
 	Since Timestamp `json:"since"`
 	// ResetHint is the runtime's own words about when it lifts, when it said
-	// anything. Display it; do not parse it.
+	// anything. It is for people; a program reads ResetsAt.
 	//
 	// On a session's own `state.quota`, Since and ResetHint are the account
 	// block's while it is in force; a cut-off session's own words stand in only
@@ -353,6 +368,21 @@ type QuotaBlock struct {
 	// has a ResetHint, and it ends only when the credential is shown to work
 	// again (muster #614).
 	Cause QuotaCause `json:"cause,omitempty"`
+
+	// ResetsAt is when the runtime's record of the refusal says the limit
+	// lifts (muster #623). Absent when no record dates the refusal, when its
+	// words carry no time this service can place, on a lifted block and on a
+	// refused credential. It never ends the block: see "The reset time" above.
+	ResetsAt *Timestamp `json:"resetsAt,omitempty"`
+	// State is QuotaResetDue once ResetsAt is past by a short grace, and absent
+	// otherwise, which means the block is in force as before. It is computed on
+	// each read, never stored.
+	State QuotaBlockState `json:"state,omitempty"`
+	// LoginChanged is true when the runtime has said, in a session's own record,
+	// that the login changed after this block began (muster #623): the account
+	// it stops for may no longer be the one in use. Nothing here acts on it; a
+	// person may start a resume.
+	LoginChanged bool `json:"loginChanged,omitempty"`
 
 	// CutOffAt, when present, is when THIS SESSION was personally cut off by
 	// the runtime's refusal, as opposed to merely running on a credential that
@@ -372,6 +402,14 @@ type QuotaBlock struct {
 	// in force and nothing else.
 	Lifted bool `json:"lifted,omitempty"`
 }
+
+// QuotaBlockState is where a block is in its life. An open set: a caller treats
+// a value it does not know as "in force".
+type QuotaBlockState string
+
+// QuotaResetDue: the limit's reset time has passed, so one session may be asked
+// again. The block is still in force until a turn is recorded as answered.
+const QuotaResetDue QuotaBlockState = "reset_due"
 
 // QuotaCause is why one credential is listed as refusing work.
 type QuotaCause string
@@ -1050,15 +1088,17 @@ func samePrompt(a, b *SessionPrompt) bool {
 // runtime is free to reword (see QuotaBlock) and is not compared; the block
 // beginning or ending, the moment it began, whether this session's own cut-off
 // is being reported, and whether that cut-off is now lifted, are what a caller
-// acts on (#622).
+// acts on (#622), and so are its reset time, its reset_due state and a login
+// change (#623).
 func sameQuota(a, b *QuotaBlock) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.Credential != b.Credential || !a.Since.Equal(b.Since) || a.Lifted != b.Lifted {
+	if a.Credential != b.Credential || !a.Since.Equal(b.Since) || a.Lifted != b.Lifted ||
+		a.State != b.State || a.LoginChanged != b.LoginChanged {
 		return false
 	}
-	return sameCutOffTime(a.CutOffAt, b.CutOffAt)
+	return sameCutOffTime(a.CutOffAt, b.CutOffAt) && sameCutOffTime(a.ResetsAt, b.ResetsAt)
 }
 
 // sameCutOffTime compares two optional cut-off timestamps, treating nil as

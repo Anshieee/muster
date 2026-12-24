@@ -369,6 +369,12 @@ func restartOnly(running, next *fileConfig) []string {
 	check("closedRetentionDays", running.ClosedRetentionDays, next.ClosedRetentionDays)
 	check("inputAuditRetentionDays", running.InputAuditRetentionDays, next.InputAuditRetentionDays)
 	check("deferredExpiryHours", running.DeferredExpiryHours, next.DeferredExpiryHours)
+	// The resume settings (muster #623) are handed to the service once, at
+	// start. Compared by meaning: an absent object and an explicit "off" with
+	// the default text are the same.
+	runningMode, runningText := running.quotaResume()
+	nextMode, nextText := next.quotaResume()
+	check("quota", []string{string(runningMode), runningText}, []string{string(nextMode), nextText})
 	// The list of key files (#565) is handed to the service once, at start; the
 	// files themselves are re-read, but which files is not.
 	check("humanProof", running.HumanProof, next.HumanProof)

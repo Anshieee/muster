@@ -100,6 +100,9 @@ func finishStartup(ctx context.Context, svc *service.Service, localDriver driver
 	// muster #714: a paced relaunch the last process left unfinished goes on, now
 	// that the drivers are registered and what was found has been reconciled.
 	svc.ResumeRelaunches()
+	// muster #623: the usage-limit resume, after the reconcile for the same
+	// reason: it sends to sessions.
+	svc.ResumeQuota()
 
 	// Sessions that ended while this service was down are found missing by
 	// one complete local read, and get their closed-session record (#179).

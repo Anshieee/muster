@@ -1165,6 +1165,14 @@ func main() {
 		log.Printf("muster: deferred sends kept %d hours (#588)", cfgFile.DeferredExpiryHours)
 	}
 
+	// muster #623: resuming the sessions a usage limit cut off. Off by default;
+	// the manual call works either way.
+	quotaMode, quotaText := cfgFile.quotaResume()
+	svc.SetQuotaResume(quotaMode, quotaText)
+	if quotaMode == fleet.QuotaResumeOn {
+		log.Printf("muster: sessions a usage limit cut off are resumed after the reset (quota.resumeAfterReset, #623)")
+	}
+
 	// muster #694: the closer. On by default; it acts only on a session that carries
 	// `done` or `idle-close`, so a fleet that never sets either sees no change.
 	closerCfg, closerNotes := parseCloser(os.Getenv("FLEET_AUTO_CLOSE"), os.Getenv("FLEET_DONE_IDLE"))
@@ -1375,6 +1383,8 @@ func main() {
 	// muster #714: first of all, so a paced relaunch closes no further session
 	// while the rest is being taken down.
 	svc.StopRelaunches()
+	// muster #623: and sends nothing more to a session.
+	svc.StopQuotaResume()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	listeners.stop()

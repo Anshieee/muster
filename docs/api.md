@@ -186,6 +186,11 @@ distinguishable from "we are different vintages".
 `build` fields: `known`, `revision` (a commit sha), `modified`, `time`, `go`,
 and `version`.
 
+**`quotaResume` says whether this service resumes cut-off sessions itself** (#623):
+`{mode, runs}`, with `mode` `off` or `on` and `runs` the latest run per credential.
+Another scheduler on the machine reads it to stand aside. See
+[`POST …/quota/resume`](#post-v1runtimesruntimequotaresume-623).
+
 **`needsRecreation` is what the last start left waiting for its callers** (#510). A
 restart cannot relaunch a session whose create carried caller-supplied `env`, because the
 values are never kept: the session is listed `unknown` — "needs re-creation" — until its
@@ -1307,6 +1312,7 @@ One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "m
 | `model` | The model that wrote an assistant entry, when the record says. |
 | `media` | A reference for an `image`, read through `GET …/record/media/{ref}`; image bytes are never inline. Opaque. |
 | `error` | For a `system` entry that is the runtime's own refusal: its category, e.g. `rate_limit` or `authentication_failed`, with the runtime's text in `text`. Absent on every other entry. |
+| `resetsAt` | On a `rate_limit` refusal: when its words say the limit lifts (muster #623). Absent when they name no time the service can read. |
 | `truncated` | `true` when a field was cut at 64 KiB (for a tool call: its `input`, which then reads as a JSON string holding the leading part, or its `result`). |
 
 `format` is `1`. It changes only when a key is renamed or removed; new kinds do
@@ -2844,6 +2850,33 @@ memory only. The request fields, the run, the row states and reasons, the pacing
 and the restart rules are in [`docs/spec/api-http.md`](spec/api-http.md),
 *The paced relaunch*.
 
+### `POST /v1/runtimes/{runtime}/quota/resume` (#623)
+
+**Resumes the sessions a usage limit cut off: one first, the rest only after it
+has answered.** Call it once the limit has reset, or earlier if you have signed in
+again: being early costs one refused message.
+
+```bash
+curl -X POST "$BASE/v1/runtimes/$RUNTIME/quota/resume" -H "Authorization: Bearer $TOKEN"
+# 202 {"runs":[{"id":"qr_…","credential":"default","trigger":"manual","phase":"probing","eligible":12,"skipped":[…],"sessions":[],…}]}
+```
+
+Needs `send`. The body may be empty, or `{"credential":"…"}` to resume one
+credential's sessions. It covers this machine only and is never relayed. `200`
+means nothing could be sent to, and `skipped` says why; a second call while a run
+is going returns it with `joined: true`, and an automatic run joined this way
+becomes yours (`trigger: "manual"`). The service never sends to a session with
+a question on screen, unsent text, a held send or the `done` label, never twice
+for one refusal (a session resumed into the same conversation included), and never
+answers a dialog. Read each session's result in
+`GET /v1/health` (`quotaResume.runs[].sessions[].state`: `sent`, `resumed`,
+`refused`, `account_changed_dialog`), or follow `session.resumed` events.
+
+The machine can also do this by itself after the reset time
+(`quota.resumeAfterReset: "on"`, off by default; [`docs/install.md`](install.md)).
+The fields, reasons, pacing and restart rules are in
+[`docs/spec/api-http.md`](spec/api-http.md), *Resuming after a usage limit*.
+
 ### `POST …/{id}/interrupt` and `DELETE …/{id}`
 
 Both express intent and return `202`. Confirmation arrives on the event stream,
@@ -2878,7 +2911,7 @@ whose own record holds it, even when that runtime cannot be read.
     "waitingOn": "prompt",
     "ambiguity": "no-spinner-composer-empty",
     "composerDigest": "…", "screenDigest": "…",
-    "quota": { "credential": "…", "since": "…", "resetHint": "…" },
+    "quota": { "credential": "…", "since": "…", "resetHint": "…", "resetsAt": "…", "state": "reset_due" },
     "lastTurn": { "outcome": "failed", "reason": "…", "retryable": true },
     "stalled": { "since": "…", "reason": "…" },
     "controlChannel": { "state": "active", "bridgeId": "…" },
@@ -2938,9 +2971,15 @@ session's `quota_blocked` to mean "the account is blocked" must now read
 this session refused?* — and the two disagree the moment one account covers many
 sessions. `state.quota` is present on a cut-off session too (with
 `state.quota.cutOffAt` set), so the single test for "there is a block in force on
-this session's credential" is `state.quota != null && !state.quota.lifted`. **Do
-not send while `state.quota` is present and not `lifted`**: a `lifted` block means
+this session's credential, so do not send" is `state.quota != null &&
+!state.quota.lifted && state.quota.state != "reset_due"`. A `lifted` block means
 the account has recovered, and sending to the session is how its cut-off resumes.
+**`resetsAt`** (#623) is when the runtime's refusal says the limit lifts; two
+minutes after it the block reads **`state: "reset_due"`**: send to **one** session,
+and to more only once that one has answered. The reset time never clears a block.
+`resetsAt` is absent when the record names no time the service can read.
+`loginChanged: true` says the runtime recorded a login change after the refusal; it
+clears nothing by itself.
 A cut-off ends on evidence, never on a clock: a turn the
 account served after the refusal, recorded in this session, or a send the caller
 submits to it — a session merely seen working does not end it, because a spinner
@@ -3146,7 +3185,8 @@ and subscribes to no peer that nobody named.
 
 **Kinds:** `session.created`, `session.state`, `session.closed`,
 `session.renamed`, `session.labels`, `session.record`, `source.status`, `machine.quota`,
-`machine.account`, `control.resync`.
+`machine.account`, `session.resumed` (#623: a usage-limit resume sent to a session,
+never carrying the text), `control.resync`.
 
 **Cursor and epoch.** The epoch identifies a service's event *sequence*. A
 service that keeps state keeps its epoch across a restart and continues the

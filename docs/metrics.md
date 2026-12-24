@@ -70,6 +70,7 @@ The set of reasons is closed:
 | `create` | creating a session |
 | `reconcile` | the start-up reconcile |
 | `relaunch` | a paced relaunch run (muster #714): the listing that starts it, and every read, close and create it makes |
+| `resume` | a usage-limit resume run |
 | `other` | a reason this list does not have |
 
 The outermost caller names the pass: a state read made by the hold loop is `hold`,
