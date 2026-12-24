@@ -1301,7 +1301,7 @@ announced a change, a write has not been made, and the last read of the same cur
 gets the same answer from the machine that owns the record. The answer is the same page either
 way, so a client can tell no difference except in time (`record.driver-read` on `GET /v1/metrics`).
 
-One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "media"?, "error"?, "truncated"?}`:
+One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "media"?, "error"?, "truncated"?, "sender"?, "labelLine"?}`:
 
 | Key | |
 |---|---|
@@ -1316,6 +1316,43 @@ One message is `{"at", "kind", "role", "text"?, "tool"?, "parent"?, "model"?, "m
 | `error` | For a `system` entry that is the runtime's own refusal: its category, e.g. `rate_limit` or `authentication_failed`, with the runtime's text in `text`. Absent on every other entry. |
 | `resetsAt` | On a `rate_limit` refusal: when its words say the limit lifts (muster #623). Absent when they name no time the service can read. |
 | `truncated` | `true` when a field was cut at 64 KiB (for a tool call: its `input`, which then reads as a JSON string holding the leading part, or its `result`). |
+| `sender` | On a user `text` entry this service delivered: who sent it (muster #738). See *Who sent an entry*, below. |
+| `labelLine` | The label line this service wrote into `text`, as the line itself. To show the message without it, remove its first occurrence. Present only with `sender`, and only when a label was written. |
+
+**Who sent an entry** (muster #738;
+`docs/adr/738-a-delivered-entry-names-its-sender.md`). `sender` is
+`{"kind", "name"?, "machine"?, "session"?, "person"?, "claimsRelay"?}`:
+
+| `kind` | The call that delivered the message |
+|---|---|
+| `session` | A session, acting with its own credential. `session` is its id at delivery, `name` its recorded name. |
+| `channel` / `service` | A principal the operator configured with that `kind` (`install.md`, *Say what a principal is*). `name` is the principal's. The text this service writes itself after a usage limit resets (#623) is `service` with `name` `muster`, whoever started the run. |
+| `person` | A caller with a valid human proof, verified on the machine that owns the session. `name` is from that machine's people file. A session or a channel that carries a proof keeps its own `kind` and adds `person`. |
+| `unknown` | Delivered by this service, or possibly so, and it cannot say by whom. |
+
+`machine` is where the call entered the fleet. `claimsRelay` is the caller's own
+`from.relayOfHuman`, a statement and not a finding. Nothing here comes from the
+message's text or from `from`'s names: a typed `[from: …]` line changes nothing.
+
+- **No `sender` does not mean a person typed it.** It is also what an opening prompt,
+  a slash command, an entry older than the input audit, and an entry that could not
+  be tied to a delivery read as.
+- **The machine prefers no answer to a wrong one.** Identical texts delivered by two
+  senders at nearly the same time, a stuck text that someone else submitted, or a
+  message that no longer holds exactly what was delivered read `unknown` or nothing.
+- **A new entry can be a few seconds late on the terminal runtime.** The runtime can
+  record a message before the send that wrote it has checked which line it became. Until
+  that send finishes, a page of the record ends before the entry, for at most ten seconds
+  from the first read that meets it, and a `session.record` follows when it does. It holds
+  for every reader, so a cursor never passes an entry that would read differently a moment
+  later. Past the ten seconds the entry is served as the record then stands.
+- **It expires.** `sender` and `labelLine` live in the input audit
+  (`inputAuditRetentionDays`, default 14); after that an entry has neither.
+- **Sending your own credential is what gets a session named.** A session that sends
+  with its operator's or a shared token reads as that principal.
+- `turns`, live events and sub-task entries carry neither field. A runtime's own
+  record can be written by whatever runs in the session, so this is a fact about what
+  the service delivered and not a signature on the record.
 
 `format` is `1`. It changes only when a key is renamed or removed; new kinds do
 not change it. `next` is returned even when `messages` is empty, so a poller
@@ -1455,8 +1492,10 @@ cursor}` and **nothing else**: no entry, no text, no count.
   must not rely on a number.
 - **It is a hint.** The record can grow by something the reader leaves out, or by
   something not yet settled (`opencode` holds an unsettled part), and the pull is then
-  an empty page: a normal answer. `opencode` sends no event whose cursor equals the
-  last one it sent for that session.
+  an empty page: a normal answer. The terminal runtime's page also ends before an
+  entry whose send is still running (*Who sent an entry*), and a second event follows
+  when that send finishes. `opencode` sends no event whose cursor equals the last one
+  it sent for that session.
 - **A new conversation is an event too.** When a session's conversation is replaced (a
   `/clear`), your cursor is `409` against it; the event tells you to start again
   without `since`.

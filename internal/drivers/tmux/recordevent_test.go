@@ -46,18 +46,18 @@ type recordEventRig struct {
 
 const recordEventConv = "rec-alpha-444"
 
-func newRecordEventRig(t *testing.T) *recordEventRig {
+func newRecordEventRig(t *testing.T, more ...Option) *recordEventRig {
 	t.Helper()
 	rig := &recordEventRig{t: t, mux: twoSessions(), r: &ctlRegistry{}, root: t.TempDir()}
 	writeRecord(t, rig.root, "/work/alpha", recordEventConv, "alpha💬", sessionStart.Add(4*time.Second))
 	rig.path = filepath.Join(rig.root, recordDirFor("/work/alpha"), recordEventConv+".jsonl")
-	rig.d = New("testbox",
+	rig.d = New("testbox", append([]Option{
 		withExec(rig.mux.exec),
 		withCtlDialer(rig.r.dial),
 		withNonce(func() string { return testNonce }),
 		withClock(func() time.Time { return time.Unix(1785760000, 0) }),
 		WithRecordRoot(rig.root),
-	)
+	}, more...)...)
 	return rig
 }
 
@@ -303,7 +303,8 @@ func TestRecordMarkHoldsOnlyIdentifiersAndSizes(t *testing.T) {
 		fields = append(fields, typ.Field(i).Name+":"+typ.Field(i).Type.String())
 	}
 	sort.Strings(fields)
-	want := []string{"conv:string", "main:int64", "subs:string"}
+	// held is a count of ended holds (muster #738), not anything read.
+	want := []string{"conv:string", "held:uint64", "main:int64", "subs:string"}
 	if !reflect.DeepEqual(fields, want) {
 		t.Fatalf("recordMark fields = %v, want %v", fields, want)
 	}

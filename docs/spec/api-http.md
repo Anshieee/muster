@@ -1802,7 +1802,10 @@ landed starts its own turn — three attempts, three turns, one intended message
 So such a send is answered `200 { "outcome": "unknown" }` (the receipt's own
 rule, api.md §3.2) and a repeat of the same text from the same sender joins the
 first send rather than reaching the runtime again; a reply is a repeat only of a
-reply to the same request (§3.4). A runtime that **cannot be
+reply to the same request (§3.4). Two people are two senders: a send with a verified
+human proof is a repeat only of one with the same person's proof, whether or not a
+person line is printed (muster #738; the same holds for a held message and for the
+module lane below). A runtime that **cannot be
 connected to at all** — nothing was written — is still `unreachable` (504,
 `retryable: true`) here: nothing reached the runtime, so the caller's remedy
 really is to try again, and it carries the same `reason: "runtime-silent"` as
@@ -2557,7 +2560,9 @@ Unrelated to `SessionState.turns`, the liveness count.
 GET /v1/machines/{machine}/sessions/{id}/record?since=&before=&limit=&startedAt=&runtime=
 → 200 { "messages": [ { "at": "...", "kind": "text" | "reasoning" | "tool" | "image" | "summary",
                         "role": "user" | "assistant", "text": "..."?, "tool": {...}?, "parent": "..."?,
-                        "model": "..."?, "media": "..."?, "truncated": true? } ],   ← oldest first
+                        "model": "..."?, "media": "..."?, "truncated": true?,
+                        "sender": { "kind", "name"?, "machine"?, "session"?, "person"?, "claimsRelay"? }?,
+                        "labelLine": "..."? } ],   ← oldest first
         "next": "<opaque cursor>", "format": 1,
         "hasOlder": true | false?, "prev": "<opaque cursor>"? }
 → 200 { "messages": [], "next": "...", "format": 1 }   ← nothing (new): a normal answer to a poll
@@ -2579,8 +2584,17 @@ A session's record, oldest first (muster #441; session-abstraction.md §2.16 as
 settled by `docs/adr/441-a-sessions-full-record-is-read-under-its-own-grant.md`).
 It is a route of its own beside `turns`, with its own wire type, its own cursor
 and its own grant, and `turns` is unchanged. A message is `{at, kind, role, text?,
-tool?, parent?, model?, media?, truncated?}`; `format` is `1` and changes only when
+tool?, parent?, model?, media?, truncated?, sender?, labelLine?}`; `format` is `1` and changes only when
 a key is renamed or removed, so a client skips a `kind` it does not know.
+
+A user `text` entry that this service delivered carries `sender`, and `labelLine` when a label
+line was written into the text (muster #738; session-abstraction.md §2.16 has the rules). Both are
+read from the input audit of the machine that owns the session, so they end with its retention,
+and a relaying machine passes on what the owner answered. A peer built before them, as owner or as
+relay, leaves both out. While a send on the terminal runtime has not yet checked which line its
+message became, every page ends before that entry — forwards, backwards and the newest page — and
+`next` stays before it; the hold lasts at most ten seconds from the first read that meets the
+entry, and never past the send itself; a `session.record` says when it ends (§2.16).
 
 **What a runtime emits is the allow-list of its own reader**, held where the record
 is read and nowhere downstream. The terminal runtime emits (muster #442, ADR 442):
@@ -4569,7 +4583,9 @@ leaves it alone.
 
 **The session that comes back** has its name, folder, conversation and labels, and
 is launched the way it was first launched; a model or effort switched since then
-wins, and it is asked for the permission mode above (the rest of the resume carry,
+wins (and, the conversation being the same, a record entry reads the same `sender`
+and `labelLine` as before the run, muster #738; its `sender.session` stays the id at
+delivery), and it is asked for the permission mode above (the rest of the resume carry,
 §3.3, applies). One renamed without its marker comes back without the `marker`
 field. A runtime that gives it another id ends the row `failed` `name-taken`,
 naming the new one. If the conversation is already running as another session when
@@ -4810,8 +4826,10 @@ the next append. It is opaque and not comparable with another cursor.
   driver's own (one pass of the terminal runtime's stream; about 250 ms for `opencode`);
   a client must not rely on a number. A burst of appends is one event.
 - **A hint.** The record can grow by something the reader leaves out or has not yet
-  settled, and the pull is then an empty page, a normal answer (§2.16). `opencode` sends
-  no event whose cursor equals the last it sent for the session.
+  settled, and the pull is then an empty page, a normal answer (§2.16). The terminal
+  runtime's page also ends before an entry whose send is still running (§3.2, muster #738),
+  and a second event follows when that hold ends although the record did not grow.
+  `opencode` sends no event whose cursor equals the last it sent for the session.
 - **A replaced conversation is an event** with a cursor of the new one: a client's old
   cursor is a conflict against it (§2.16) and it starts again without `since`.
 - **Authority.** The feed is read under `read`, so the event is; the content stays under
@@ -5190,14 +5208,17 @@ the only one, which is why the list has no `since=`.
   (next bullet), each `v=<base64url of a JSON object>`:
   `Fleet-Acting-Session` (`{"machine", "id", "startedAt"?}`) and `Fleet-Sender`
   (`{"kind", "name"?, "machine"}`, what the entering machine verified its caller
-  to be). A caller sends `Fleet-Acting-Session` to say which session it acts
+  to be). A relayed send or reply carries `Fleet-Sender` too (muster #738), where `kind` may also be
+  `session`, with `"session"` naming the sending session's id on the entering machine. A caller sends `Fleet-Acting-Session` to say which session it acts
   from; it is honoured from a principal holding `acting-person`, with a machine
   of at most 128 bytes and an id of at most 512, both without control
   characters, and across a relay only under the acting-person rule. Otherwise it
   is dropped and the drop is logged. `Fleet-Sender` is read only on a relayed
   call, from a principal named after a configured peer, when its `machine` is
-  that peer and its `kind` is `service` or `channel`; from anyone else it is
-  ignored. A call is relayed when it carries `Fleet-On-Behalf-Of` **or** its
+  that peer and its `kind` is `service` or `channel` — or, on a send or a reply,
+  `session` with an id of at most 512 bytes; from anyone else it is
+  ignored. A sender leaves out a `name` over 128 bytes and omits the header
+  rather than refuse a send over it. A call is relayed when it carries `Fleet-On-Behalf-Of` **or** its
   principal is named after a configured peer. A peer built before these headers
   ignores them and accepts the create.
 - **A header that signs itself** (muster #638: `Fleet-Reply-Request`, and the

@@ -572,7 +572,9 @@ order of this page and the order of its output are the same.
    ```
 
    `kind` is `service` or `channel`; a person and a session are never declared
-   here, they are proven per request. Left out, the sessions it opens read
+   here, they are proven per request. It is also what a record entry says of a
+   message this principal delivered (`sender.kind`, muster #738; `api.md`, *Who
+   sent an entry*): left out, its messages read `unknown`. Left out, the sessions it opens read
    `openedBy.kind: "unknown"` unless the request names a person or a session
    (`api.md`, *Who opened a session*). It is applied within seconds, and across
    a peer the entering machine's configuration is the one that counts. A build

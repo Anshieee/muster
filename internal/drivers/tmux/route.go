@@ -62,6 +62,9 @@ type unconfirmedEntry struct {
 	// Partial is true when the write itself broke part-way, as opposed to a
 	// complete write nothing recorded.
 	Partial bool `json:"partial,omitempty"`
+	// LinkID is the write's delivery link (muster #738), ended when the write is
+	// shown never to have arrived.
+	LinkID string `json:"linkId,omitempty"`
 
 	// Module, LaneKey and SendID are set when the unconfirmed write went to an
 	// external delivery module's lane (#185): they are how the module is asked,
@@ -111,7 +114,13 @@ type unconfirmedEntry struct {
 // muster #638 folds the request a reply answers in after it, behind its own
 // marker bytes and only when there is one, for the same reason: every stored key
 // stays as it was. The same words answering two requests are two messages.
-func deliveryKey(text string, from *fleet.MessageFrom, person, request string) string {
+//
+// muster #738 folds the proven person's id in last, behind its own marker and
+// only when a proof verified, whether or not a person line prints: two proven
+// people's identical words are two messages, and a key without a proof is byte
+// for byte what it was. A send whose proof lapsed is stored apart (lapsedKey):
+// a valid proof never finds it, and a lapsed one looks under both.
+func deliveryKey(text string, from *fleet.MessageFrom, person, request, personID string) string {
 	h := sha256.New()
 	h.Write([]byte(text))
 	h.Write([]byte{0})
@@ -128,15 +137,25 @@ func deliveryKey(text string, from *fleet.MessageFrom, person, request string) s
 	} else {
 		h.Write([]byte{0})
 	}
-	if person != "" {
+	// muster #738: with a proven id the line's name says nothing the id does
+	// not, and a retry whose proof is spent prints no line.
+	if person != "" && personID == "" {
 		h.Write([]byte(driver.SenderName(person)))
 	}
 	if request != "" {
 		h.Write([]byte("\x00request\x00"))
 		h.Write([]byte(request))
 	}
+	if personID != "" {
+		h.Write([]byte("\x00person\x00"))
+		h.Write([]byte(personID))
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// lapsedKey is the key a send with a lapsed proof is stored under, so that the
+// person's own later send with a valid proof is not answered from it.
+func lapsedKey(key string) string { return key + "-lapsed" }
 
 // withoutMachine returns from with the machine the request entered through
 // removed, leaving what the caller said about itself. A copy: the caller's

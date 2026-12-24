@@ -111,26 +111,34 @@ type recScope struct {
 	// ref makes the media reference for an image block of a line; nil when the
 	// caller only wants to classify.
 	ref func(path string) string
+	// links names the user messages this service delivered (muster #738); nil
+	// when there are none, and for a sub-task's file.
+	links *recLinks
 }
 
 // recEnvelope is the part of a line every kind shares. Fields whose content this
 // reader never reads are decoded into types that do not keep it.
 type recEnvelope struct {
-	Type                      string          `json:"type"`
-	Timestamp                 string          `json:"timestamp"`
-	IsSidechain               bool            `json:"isSidechain"`
-	IsMeta                    bool            `json:"isMeta"`
-	IsCompactSummary          bool            `json:"isCompactSummary"`
-	IsVisibleInTranscriptOnly bool            `json:"isVisibleInTranscriptOnly"`
-	IsAPIErrorMessage         bool            `json:"isApiErrorMessage"`
-	Error                     string          `json:"error"`
-	AgentID                   string          `json:"agentId"`
-	SessionID                 string          `json:"sessionId"`
-	ToolUseResult             recPresent      `json:"toolUseResult"`
-	Attachment                recAttachment   `json:"attachment"`
-	Origin                    json.RawMessage `json:"origin"`
-	PromptSource              string          `json:"promptSource"`
-	Message                   struct {
+	Type                      string     `json:"type"`
+	Timestamp                 string     `json:"timestamp"`
+	IsSidechain               bool       `json:"isSidechain"`
+	IsMeta                    bool       `json:"isMeta"`
+	IsCompactSummary          bool       `json:"isCompactSummary"`
+	IsVisibleInTranscriptOnly bool       `json:"isVisibleInTranscriptOnly"`
+	IsAPIErrorMessage         bool       `json:"isApiErrorMessage"`
+	Error                     string     `json:"error"`
+	AgentID                   string     `json:"agentId"`
+	SessionID                 string     `json:"sessionId"`
+	ToolUseResult             recPresent `json:"toolUseResult"`
+	// UUID and SentAtMs are a line's own id and the time its message was sent,
+	// what a delivery link names it by (muster #738). Kept raw: a line that
+	// writes them in another shape is still read.
+	UUID         json.RawMessage `json:"uuid"`
+	SentAtMs     json.RawMessage `json:"sentAtMs"`
+	Attachment   recAttachment   `json:"attachment"`
+	Origin       json.RawMessage `json:"origin"`
+	PromptSource string          `json:"promptSource"`
+	Message      struct {
 		Role    string     `json:"role"`
 		Model   string     `json:"model"`
 		Content recContent `json:"content"`
@@ -204,6 +212,8 @@ type recAttachment struct {
 	// "peer"); originOK is false when the field was absent or had no kind.
 	origin      string
 	commandMode string
+	// timestamp is the attachment's own time: when its message was sent.
+	timestamp json.RawMessage
 }
 
 func (a *recAttachment) UnmarshalJSON(b []byte) error {
@@ -212,11 +222,12 @@ func (a *recAttachment) UnmarshalJSON(b []byte) error {
 		Prompt      json.RawMessage `json:"prompt"`
 		Origin      json.RawMessage `json:"origin"`
 		CommandMode json.RawMessage `json:"commandMode"`
+		Timestamp   json.RawMessage `json:"timestamp"`
 	}
 	if json.Unmarshal(b, &v) != nil {
 		return nil
 	}
-	a.typ, a.commandMode = rawString(v.Type), rawString(v.CommandMode)
+	a.typ, a.commandMode, a.timestamp = rawString(v.Type), rawString(v.CommandMode), v.Timestamp
 	a.promptOK = json.Unmarshal(v.Prompt, &a.prompt) == nil
 	var origin struct {
 		Kind string `json:"kind"`
@@ -370,6 +381,9 @@ func classifyRecordLineQ(line []byte, sc recScope) (entries []recEntry, at time.
 		entries = classifyUser(&e, ts, sc)
 	case "attachment":
 		entries = classifyQueued(&e, ts)
+	}
+	if sc.links != nil && sc.agent == "" {
+		sc.links.judge(&e, ts, entries)
 	}
 	return entries, ts, queued
 }

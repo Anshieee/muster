@@ -55,15 +55,16 @@ func (d *Driver) Record(ctx context.Context, req fleet.Request, ref fleet.Sessio
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	src, _, err := d.sessionRecordSource(ctx, req, ref)
+	src, target, err := d.sessionRecordSource(ctx, req, ref)
 	if err != nil {
 		return fleet.RecordPage{}, err
 	}
+	links := d.recordLinksOf(src.path, target) // muster #738
 	if q.Before != "" {
 		if q.Since != "" {
 			return fleet.RecordPage{}, errors.New("since and before are mutually exclusive")
 		}
-		return readRecordBeforeIdx(src.path, q.Before, limit, ref.ID, d.recIndex)
+		return readRecordBeforeIdx(src.path, q.Before, limit, ref.ID, d.recIndex, links)
 	}
-	return readRecordAtIdx(src.path, q.Since, limit, d.now(), ref.ID, d.recIndex)
+	return readRecordAtIdx(src.path, q.Since, limit, d.now(), ref.ID, d.recIndex, links)
 }

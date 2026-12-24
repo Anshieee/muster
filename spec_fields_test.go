@@ -142,6 +142,9 @@ var specFieldTypes = map[string]any{
 	"RecordPage":    RecordPage{},
 	"RecordMessage": RecordMessage{},
 	"RecordTool":    RecordTool{},
+
+	// #738: who sent the message behind a record entry.
+	"RecordSender": RecordSender{},
 }
 
 // specFieldExceptions records a Go field that a normative type block

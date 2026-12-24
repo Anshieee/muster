@@ -2408,15 +2408,15 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	// #604: a proven person's line, on a machine whose people file says more
 	// than one person holds sessions here. A labelled send keeps only its
 	// `from` line — the person is the one fact a `from` already implies — so
-	// this is computed only when the settled `from` renders no label. The id
-	// travels with it so a held send is matched to the person, not to the
-	// display name.
-	person, personID := "", ""
+	// this is computed only when the settled `from` renders no label.
+	person := ""
 	if driver.PrintedSender(from) == "" {
-		if line := svc.personLine(proof); line != "" {
-			person, personID = line, proof.Claims.Person
-		}
+		person = svc.personLine(proof)
 	}
+	// #738: the proven id travels whether or not a line prints, so a repeat is
+	// matched to the person and not to the text alone. A retry's proof is spent
+	// or expired by then, and still says whose retry it is.
+	repeatPerson := proof.repeatPerson()
 
 	req := requestFrom(r)
 	var (
@@ -2468,7 +2468,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		// A repeat while its hold is open is the same send: it gets that hold's
 		// receipt and nothing is queued twice.
 		current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
-		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, person, personID, replyTo, current); ok {
+		if dup, ok := svc.holds.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson, proof.repeatLapsed(), replyTo, current); ok {
 			clearDone()
 			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
 			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
@@ -2506,7 +2506,14 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		Route:      body.Route,
 		Direction:  svc.directionOf(r, machine),
 	}.withActing(actingOf(r)).withProof(proof)
+	// #738: who sent it, as this service established it. The record entry this
+	// call's text becomes reads it from here.
+	caller := svc.sendCallerFacts(r)
+	auditRec.Sender = svc.recordSender(caller, proof, from)
 	auditID := svc.inputAudit.begin(auditRec)
+	// begin takes the record by value, and a hold keeps this copy: its release
+	// writes into the session under the id of the call that was answered.
+	auditRec.ID = auditID
 	forwardProof := ""
 	if proof.Forward {
 		forwardProof = proof.Header
@@ -2515,7 +2522,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		h := svc.holds.add(holdRecord{
 			Runtime: resolvedRuntime, Session: id, Principal: holdPrincipal, Key: holdKey,
 			Text: body.Text, SHA256: auditRec.SHA256, Bytes: auditRec.Bytes,
-			From: from, Person: person,
+			From: from, Person: person, RepeatPerson: repeatPerson,
 			ReplyTo: replyTo, SenderHandle: senderHandle, TargetHandle: sr.target, Reply: sr.reply,
 			Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
 			RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
@@ -2533,7 +2540,7 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		// behind it even if the session could take it now.
 		receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
 	} else {
-		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
+		receipt, err = d.Send(ctx, req, fleet.SessionRef{Machine: machine, ID: id}, body.Text, driver.SendOptions{DeliveryID: auditID, Sender: &caller, PersonID: repeatPerson, PersonLapsed: proof.repeatLapsed(), ReplyNumber: sr.number, ReplyRequest: sr.forward, ReplyTo: replyTo, HumanProof: forwardProof, Submit: submit, ResumeIfStranded: body.ResumeIfStranded, ReplaceIfStranded: body.ReplaceIfStranded, ExpectComposerDigest: body.Expect, From: from, Person: person, Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson, RemoteControl: svc.remoteControl(r), LiveLaneOnly: true})
 		switch {
 		case deferrable && err == nil && receipt.Outcome == fleet.OutcomeRefused && receipt.ClearsByItself:
 			receipt = hold(receipt.Reason)

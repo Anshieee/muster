@@ -101,21 +101,46 @@ func quietStatus(s fleet.Status) bool {
 	return idleStatus(s) || s == fleet.StatusQuotaBlocked
 }
 
-// laneTranscript locates the session's transcript and its current size. ok=false
-// means it could not be established, never that there is none.
-func (d *Driver) laneTranscript(ctx context.Context, ref fleet.SessionRef) (transcriptSource, bool) {
+// laneLocation is where a lane write is going, read once: the session's pane and
+// its transcript's end. ok=false means the transcript could not be established,
+// never that there is none. linkSrc is the same for the delivery link, which can
+// also name a file the runtime has not written yet.
+type laneLocation struct {
+	target  *paneRow // nil when the pane cannot be read
+	src     transcriptSource
+	ok      bool
+	linkSrc transcriptSource
+	conv    string
+	existed bool
+}
+
+// laneLocate reads a laneLocation within laneSourceBound.
+func (d *Driver) laneLocate(ctx context.Context, ref fleet.SessionRef) (l laneLocation) {
 	ctx, cancel := context.WithTimeout(ctx, laneSourceBound)
 	defer cancel()
 	rows, err := d.enumerateRows(ctx, driver.PassLane)
 	if err != nil {
-		return transcriptSource{}, false
+		return l
 	}
 	for i := range rows {
-		if rows[i].session == ref.ID && !rows[i].dead {
-			return d.resolveTranscriptSource(ctx, ref, &rows[i])
+		if rows[i].session != ref.ID || rows[i].dead {
+			continue
 		}
+		l.target = &rows[i]
+		if l.src, l.ok = d.resolveTranscriptSource(ctx, ref, l.target); l.ok {
+			l.linkSrc, l.conv, l.existed = l.src, conversationOfPath(l.src.path), true
+		} else if d.links != nil {
+			l.linkSrc, l.conv, l.existed = d.unresolvedLinkSource(ctx, ref, l.target)
+		}
+		break
 	}
-	return transcriptSource{}, false
+	return l
+}
+
+// laneTranscript locates the session's transcript and its current size.
+func (d *Driver) laneTranscript(ctx context.Context, ref fleet.SessionRef) (transcriptSource, bool) {
+	l := d.laneLocate(ctx, ref)
+	return l.src, l.ok
 }
 
 // laneWriteNeverArrived reports whether the session's own records prove that an
@@ -154,6 +179,7 @@ func (d *Driver) releaseLaneHold(ctx context.Context, req fleet.Request, ref fle
 		return false
 	}
 	d.dropUnconfirmed(ref.ID, key)
+	d.dropLink(e.LinkID) // muster #738: it never arrived
 	d.counters.incr(counterRouteGuardModuleReleased)
 	log.Printf("route: session %s: a write to module %q's lane from %s was never recorded in the session's transcript; its hold is released and a resend goes out",
 		logSessionID(ref.ID), e.Module, e.At.UTC().Format(time.RFC3339))
