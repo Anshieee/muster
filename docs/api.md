@@ -214,6 +214,22 @@ bring it back. **The key is absent when the last start left nothing**, and for a
 keeps no sessions across a restart. A build that predates #510 has no key either, so absence
 means "none left" only once `build` says the service carries it.
 
+**`stateBehind` is a state document that could not be saved** (#776). The service writes
+session labels and the session history to its state directory, and reads them back at a
+start. When a save fails, the request that caused it still succeeds, so this is where the
+failure shows. The key is a map from document name (`labels`, `session-history`) to when
+its saves began to fail:
+
+```json
+"stateBehind": { "session-history": { "since": "2026-05-04T11:20:07.5+09:00" } }
+```
+
+**Do not restart the service while the key is there** if you want what it holds: a restart
+reads the last document that was written. Fix what the service log names (it says why, once,
+when the failures start). The entry goes with the next save that succeeds, which happens
+when what the document holds changes (the history also at a listing, five minutes after the
+last try). The key is absent while nothing is behind.
+
 **`build.version` is the release the running code descends from** — the output
 of `git describe --tags` at the built commit, stamped at link time by
 `scripts/deploy.sh` (#161). It is what a client checks to enforce a minimum
@@ -1086,7 +1102,9 @@ proof, outcome `error` or `unknown`, **no session id** — even when a retry lat
 returns the session it made. A replay says which session the key has, not which
 call's text reached it, and a missing session id is better than a session wrongly
 recorded as proven. A query by `session` does not find such a record; query by
-the text's `sha256`.
+the text's `sha256`. A repeat that asked the runtime for nothing (it answered
+`create-outcome-unknown` before any new start, or gave up waiting for the first
+call) leaves no record either, and does not use up the first create's decision.
 
 A proof is judged before the driver answers, so a valid one is spent even when
 the call turns out to be a replay. The exception to "a spent proof is refused" is
@@ -1718,6 +1736,13 @@ outlives the session: it is kept for the closed-session retention period.
   started there.
 - An `Idempotency-Key` replay returns the session the first call made; its
   `carried` is whatever that first call reported, not a fresh decision.
+
+A create whose start got no answer (terminal runtime, muster #757) is `504`
+`unreachable`, `reason: "create-outcome-unknown"`, `retryable: true`, and keeps
+its key. Repeat the same call: it adopts the session the first one started
+(never typing its `prompt`, so `promptDelivery` is `refused`), answers the same
+`504` with `Retry-After` while it is too early to say, or starts again once a
+look has found nothing. See [`spec/api-http.md`](spec/api-http.md) §3.3.
 
 Replaying a spent `Idempotency-Key` against a session that has since ended is
 `409` (`reason: "replay-of-ended-session"`), not `201` — muster #234. The

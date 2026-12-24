@@ -832,3 +832,49 @@ func TestClosed_LabelFilterIsValidated(t *testing.T) {
 		}
 	}
 }
+
+// muster #776: the same for the session history. A create and a close still
+// succeed while the document cannot be written.
+func TestClosed_AFailedSaveIsLoggedOnceAndShownOnHealth(t *testing.T) {
+	dir, _, srv := durableServer(t)
+	logs := captureLog(t)
+	createOne := func() string {
+		t.Helper()
+		code, raw := create(t, srv, testToken, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("create = %d %s", code, raw)
+		}
+		return decodeSession(t, raw).ID
+	}
+	const failed, again = "saving the session-history document failed", "the session-history document is saved again"
+	first := createOne()
+	if got := stateBehindSince(t, srv); got != nil {
+		t.Fatalf("stateBehind = %v before any save failed, want the key absent", got)
+	}
+
+	unblock := blockDocument(t, dir, historyStateName)
+	before := time.Now()
+	createOne()
+	got := stateBehindSince(t, srv)
+	since := got["session-history"]
+	if len(got) != 1 || since.Before(before) || since.After(time.Now()) {
+		t.Fatalf("stateBehind = %v, want only session-history, since a time after %s", got, before)
+	}
+	closeSession(t, srv, first)
+	createOne()
+	if got := stateBehindSince(t, srv)["session-history"]; !got.Equal(since) {
+		t.Errorf("since moved from %s to %s while the saves kept failing", since, got)
+	}
+	if n := strings.Count(logs.String(), failed); n != 1 {
+		t.Errorf("repeated failed saves logged %d time(s), want 1:\n%s", n, logs)
+	}
+
+	unblock()
+	createOne()
+	if got := stateBehindSince(t, srv); got != nil {
+		t.Errorf("stateBehind = %v after a save succeeded, want the key absent", got)
+	}
+	if n := strings.Count(logs.String(), again); n != 1 {
+		t.Errorf("the recovery logged %d time(s), want 1:\n%s", n, logs)
+	}
+}

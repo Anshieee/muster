@@ -161,6 +161,12 @@ starts a server and creates no scratch directory.
 
 ## Isolation — the HTTP runtime (`--opencode`)
 
+The candidate's own version chooses the wire, as it does for a session: a 1.x
+build is checked over the 1.x routes and a 2.x build over `/api/…`
+([ADR 575](adr/575-opencode-2x-wire.md)), under the same eight check IDs. A build
+the service does not yet run is judged too — certifying is not supporting, and the
+set of versions a machine may run is unchanged.
+
 The HTTP runtime is driven through its own server, started for that run alone and
 never the service's own:
 
@@ -188,7 +194,42 @@ wrote, and reads the serve command the driver would build for a bypass session �
 neither of which starts anything. A run restricted with `--only` to it never
 starts a server.
 
-### What an HTTP run does not claim
+### A 2.x candidate runs one turn, against a model the check serves
+
+2.x stores no user message unless a turn runs, so a 2.x run makes one. The model
+is a small server inside the check, on a loopback port: the session's
+configuration names it and disables every other provider, the runtime's hosted one
+included. No credential and no account is used and nothing is spent, so the
+report's `turns` stays `0`.
+
+The turn asks for one shell call (`echo`) from an agent that must ask first. The
+check therefore sees a real permission ask, answers it, sees the session listed as
+running while it is parked, and reads the finished messages and the turn's events.
+
+Each 2.x answer is judged twice: as the runtime sent it, so a change is named by
+its 2.x path (`data[0].action`), and as the driver's translation hands it on,
+against the 1.x shape the driver decodes.
+
+| Check | 1.x | 2.x |
+|---|---|---|
+| `O-SESSION` | `POST /session`, `GET /session/{id}` | `POST /api/session`, `GET /api/session/{id}`; a new session must hold no stored permission rules |
+| `O-STATUS` | `GET /session/status` (normally empty) | `GET /api/session/active`, with the parked session in it |
+| `O-MESSAGE` | a seeded user message and tool call | `GET /api/session/{id}/message`, after the turn |
+| `O-PERMISSION` | `GET /permission` (empty) | `GET /api/permission/request` with the ask, and the reply to it |
+| `O-AGENT` | `GET /agent` | `GET /api/agent`; every agent carries the configuration's marker rule |
+| `O-CONFIG` | `GET /config/providers`, `GET /config` | `GET /api/config`, `/api/provider`, `/api/model`, each naming the check's model |
+| `O-EVENT` | the first frame of `GET /event`, if any | the events of the turn on `GET /api/event` |
+| `O-SESSIONCONFIG` | the written configuration, argv, and a session that names a plugin | the written configuration, argv and environment |
+
+**Not checked on 2.x:** a plugin named by a definition (the service offers none on
+this line yet), a failed or interrupted message, attached files, reasoning, model
+variants, question forms, sub-agents, message paging, and the routes that set a
+session's agent, context and instructions. The candidate may refresh its public
+model list when it starts. A pre-release version string may not match the one its
+`/api/info` reports, and such a build reads "could not run", as it would for a
+session. Measured on Linux; not on macOS or Windows.
+
+### What an HTTP run does not claim on 1.x
 
 The message envelope is pinned on a real record: before the list is read, the
 probe asks the runtime to store a user message and a tool call — `POST
@@ -377,14 +418,14 @@ build.
 | `D2` | warn | The record's status moves off idle while a turn runs and back, with statusUpdatedAt advancing at each change. Nothing in this driver reads it yet, so this is warn-only: it is the record's own liveness signal. | `internal/drivers/tmux/terminalpath2_transcript.go#processSessionRecord` |
 | `H-RENAME` | warn | Whether, and after how long, a programmatic rename — the driver's own Rename followed by its own SyncTitle, delivered via the composer exactly as the service delivers it — is followed by a custom-title transcript entry naming the session's new id. SyncTitle already degrades honestly to pending when this has not happened within its own four-second window; this is warn-only because that degradation, not this finding, is what the driver relies on. It reads for far longer than that window so a runtime that is merely slow to write the entry is not reported the same as one that never does. | `internal/drivers/tmux/titlesync.go#transcriptTitleScan` |
 | `M-SEND-RO` | must | A send into a session delivers while a read-only client is attached to the multiplexer, as the service's own control clients are and as a person's read-only watch is. On tmux 3.7c a send that names no client of its own is refused with "client is read-only" whenever one is attached, which is every send to every session (#543). This judges the multiplexer, not the candidate, so run it against each multiplexer the service is deployed on, with `FLEET_TMUX_BIN` pointing at it. | `internal/drivers/tmux/cmdchannel.go#withoutTargetClient` |
-| `O-SESSION` | must | The candidate's session record still carries the fields this driver reads — id, directory, title, agent, parentID and the created and updated times — on the create response and on a read-back, so a session can be created and joined to its directory. | `internal/drivers/opencode/client.go#wireSession`, `internal/drivers/opencode/client.go#wireTime` |
-| `O-STATUS` | must | The candidate's session-status map still answers with the shape this driver reads — an object keyed by session id, each value a type string with the retry fields beside it — so a supervisor can tell a running turn from an idle one. | `internal/drivers/opencode/client.go#wireStatus`, `internal/drivers/opencode/client.go#statusMap` |
-| `O-MESSAGE` | must | The candidate's message list still answers with the {info, parts} envelope this driver reads — each info carrying id, role, times, an optional error, the provider and model, the agent, cost and tokens, and each part a type with optional cost and tokens — so delivery confirmation and usage can be read from the runtime's own record. | `internal/drivers/opencode/client.go#wireMessage`, `internal/drivers/opencode/client.go#wireMessageInfo`, `internal/drivers/opencode/client.go#wirePart` |
-| `O-PERMISSION` | must | The candidate's permission list still answers with the ask shape this driver reads — id, sessionID, permission and patterns — so a session parked on a tool ask can be told apart from one that is merely busy. | `internal/drivers/opencode/permission.go#wirePermissionAsk` |
-| `O-AGENT` | must | The candidate's agent list still answers with the entry shape this driver reads — a name, and a model pin of providerID and modelID when the agent carries one — so an agent pin can be judged before a session is created. | `internal/drivers/opencode/agents.go#wireAgent` |
-| `O-CONFIG` | must | The candidate's provider catalog and merged configuration still answer with the shapes this driver reads — a providers list of id and models with a per-provider default, and a configuration object that may name a model — so a create can be checked against what the runtime would accept. | `internal/drivers/opencode/catalog.go#wireProviders`, `internal/drivers/opencode/catalog.go#wireConfig` |
-| `O-EVENT` | warn | The candidate's event stream still frames each event as a type and a properties object, so the driver's subscription can read what the runtime emits. Warn-only: an event arrives only when something happens, and none may arrive within a check's window. | `internal/drivers/opencode/subscribe.go#busEvent` |
-| `O-SESSIONCONFIG` | must | The configuration this driver writes for a session is still accepted by the candidate: opencode.json under the session's own config directory carries the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers this driver writes, and a bypass session's serve command carries --pure and no --mdns. | `internal/drivers/opencode/permission.go#writeSessionConfig`, `internal/drivers/opencode/permission.go#bypassArgs` |
+| `O-SESSION` | must | The candidate's session record still carries the fields this driver reads — id, directory (`location.directory` on 2.x), title, agent, parentID and the created and updated times — on the create response and on a read-back, so a session can be created and joined to its directory. | `internal/drivers/opencode/client.go#wireSession`, `internal/drivers/opencode/client.go#wireTime`, `internal/drivers/opencode/wire2_session.go#wire2SessionToWire1` |
+| `O-STATUS` | must | The candidate still says which sessions are running in the shape this driver reads — on 1.x an object keyed by session id with a type string and the retry fields beside it, on 2.x the map of running sessions, observed with a session parked on an ask in it — so a supervisor can tell a running turn from an idle one. | `internal/drivers/opencode/client.go#wireStatus`, `internal/drivers/opencode/client.go#statusMap`, `internal/drivers/opencode/wire2_session.go#wire2ActiveToStatus` |
+| `O-MESSAGE` | must | The candidate's message list still answers in the shape this driver reads — on 1.x the {info, parts} envelope, on 2.x a list of entries told apart by type, which the driver turns into that envelope, checked on one real turn's user message and completed shell call — so delivery confirmation and usage can be read from the runtime's own record. | `internal/drivers/opencode/client.go#wireMessage`, `internal/drivers/opencode/client.go#wireMessageInfo`, `internal/drivers/opencode/client.go#wirePart`, `internal/drivers/opencode/wire2_message.go#wire2MessageToWire1` |
+| `O-PERMISSION` | must | The candidate's permission list still answers with the ask shape this driver reads — id, sessionID, and permission and patterns (`action` and `resources` on 2.x, observed on a real ask that is then answered) — so a session parked on a tool ask can be told apart from one that is merely busy. | `internal/drivers/opencode/permission.go#wirePermissionAsk`, `internal/drivers/opencode/wire2_ask.go#wire2PermissionListRoute`, `internal/drivers/opencode/wire2_ask.go#wire2PermissionReplyRequest` |
+| `O-AGENT` | must | The candidate's agent list still answers with the entry shape this driver reads — a name, a model pin of provider and model id when the agent carries one, and on 2.x the configuration's own rules on every agent — so an agent pin can be judged before a session is created. | `internal/drivers/opencode/agents.go#wireAgent`, `internal/drivers/opencode/wire2_create.go#wire2AgentListRoute`, `internal/drivers/opencode/wire2_create.go#wire2CarriesMarker` |
+| `O-CONFIG` | must | The candidate's provider catalog and merged configuration still answer with the shapes this driver reads — on 1.x a providers list with a per-provider default and a configuration object that may name a model, on 2.x the configuration's documents, the provider list and the model list — so a create can be checked against what the runtime would accept. | `internal/drivers/opencode/catalog.go#wireProviders`, `internal/drivers/opencode/catalog.go#wireConfig`, `internal/drivers/opencode/wire2_config.go#wire2ConfigRoute`, `internal/drivers/opencode/wire2_config.go#wire2ProviderSet`, `internal/drivers/opencode/wire2_config.go#wire2ModelList` |
+| `O-EVENT` | warn | The candidate's event stream still frames each event as this driver reads it — a type and a properties object on 1.x; a type and a data object on 2.x, where the events of one turn must arrive. Warn-only: on 1.x an event arrives only when something happens, and none may arrive within a check's window. | `internal/drivers/opencode/subscribe.go#busEvent`, `internal/drivers/opencode/wire2_event.go#wire2BusEvents` |
+| `O-SESSIONCONFIG` | must | The configuration this driver writes for a session still carries what it must: opencode.json under the session's own config directory has the schema, the permission block with the outside-directory rules, the agent definitions, the instructions and the tool servers; a bypass session's serve command carries no --mdns and, on 1.x, --pure, while on 2.x it takes neither --pure nor --print-logs and the environment disables the project's configuration; and on 1.x a session that names a plugin lists it. | `internal/drivers/opencode/permission.go#writeSessionConfig`, `internal/drivers/opencode/permission.go#bypassArgs`, `internal/drivers/opencode/permission.go#bypassSessionEnv`, `internal/drivers/opencode/operatorplugins.go#writePlugins` |
 <!-- compat:catalogue:end -->
 
 ## The external-imports question
@@ -545,7 +586,8 @@ The HTTP runtime is proved the same way, without a binary: the test suite stands
 server up and answers the routes the driver reads, then mutates one shape — a numeric field
 made a string, a key renamed — and requires the check that pins it to fail with that field
 named in its detail and exit `1`. `internal/drivers/opencode/compat_test.go` carries the
-pinned-shape pass and the changed-shape fail.
+pinned-shape pass and the changed-shape fail for 1.x, and `compat_wire2_test.go` the same
+for 2.x, on answers recorded from 2.6.6.
 
 ## Not checked
 
@@ -565,7 +607,8 @@ not needed. If one is ever needed it gets a new issue. Not built for the termina
 - local-command entries in general (**E-CMD**) — `/rename` itself is now measured (**H-RENAME**);
 - the umbrella comparison of every transcript entry type's key paths (**E-SCHEMA**), and replay of
   the committed classifier corpus against a candidate (**F-CORPUS**).
-The HTTP runtime's checks pin the shapes the driver decodes. `O-MESSAGE` is
+The HTTP runtime's checks pin the shapes the driver decodes. What follows is the
+1.x line; the 2.x line's list is [above](#a-2x-candidate-runs-one-turn-against-a-model-the-check-serves). `O-MESSAGE` is
 judged against a real record — the probe asks the runtime to store a user message
 and a tool call, neither of which runs a model turn — but that record carries no
 assistant summary and no `step-finish` part, so **summaries and `step-finish`

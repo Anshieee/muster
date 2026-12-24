@@ -1,0 +1,115 @@
+{
+ "data": [
+  {
+   "id": "msg_2a98ea4d2001EQSk8vgKtAVvM0",
+   "time": {
+    "created": 1798141027538
+   },
+   "type": "idle",
+   "outcome": "succeeded"
+  },
+  {
+   "id": "msg_2a98ea4ab001a7gSQv6YDa6Int",
+   "time": {
+    "created": 1798141027509,
+    "firstToken": 1798141027519,
+    "streamed": 1798141027529,
+    "completed": 1798141027531
+   },
+   "type": "assistant",
+   "agent": "probe",
+   "model": {
+    "id": "probe",
+    "providerID": "muster-compat"
+   },
+   "content": [
+    {
+     "type": "text",
+     "text": "done"
+    }
+   ],
+   "finish": "stop",
+   "rawFinish": "stop",
+   "cost": 0,
+   "tokens": {
+    "input": 10,
+    "output": 5,
+    "reasoning": 0,
+    "cache": {
+     "read": 0,
+     "write": 0
+    }
+   }
+  },
+  {
+   "id": "msg_2a98ea38d001pPDDM9gFj6hjvS",
+   "time": {
+    "created": 1798141027221,
+    "firstToken": 1798141027230,
+    "streamed": 1798141027240,
+    "completed": 1798141027476
+   },
+   "type": "assistant",
+   "agent": "probe",
+   "model": {
+    "id": "probe",
+    "providerID": "muster-compat"
+   },
+   "content": [
+    {
+     "type": "tool",
+     "id": "call_compat",
+     "name": "shell",
+     "executed": false,
+     "state": {
+      "status": "completed",
+      "input": {
+       "command": "echo muster-compat",
+       "description": "muster compat check"
+      },
+      "content": [
+       {
+        "type": "text",
+        "text": "muster-compat\n"
+       }
+      ],
+      "metadata": {
+       "status": "completed",
+       "truncated": false,
+       "exit": 0
+      }
+     },
+     "time": {
+      "created": 1798141027232,
+      "ran": 1798141027238,
+      "completed": 1798141027473
+     }
+    }
+   ],
+   "finish": "tool-calls",
+   "rawFinish": "tool_calls",
+   "cost": 0,
+   "tokens": {
+    "input": 10,
+    "output": 5,
+    "reasoning": 0,
+    "cache": {
+     "read": 0,
+     "write": 0
+    }
+   }
+  },
+  {
+   "id": "msg_2a98ea36d001XR47zhmzfJMUM2",
+   "time": {
+    "created": 1798141027203
+   },
+   "text": "Run the check's shell command.",
+   "type": "user"
+  }
+ ],
+ "cursor": {
+  "previous": "eyJpZCI6Im1zZ18yYTk4ZWE0ZDIwMDFFUVNrOHZnS3RBVnZNMCIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0",
+  "next": "eyJpZCI6Im1zZ18yYTk4ZWEzNmQwMDFYUjQ3emhtemZKTVVNMiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"
+ }
+}

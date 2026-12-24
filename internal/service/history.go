@@ -210,8 +210,11 @@ type historyStore struct {
 	scanned   int64
 	retention time.Duration
 	st        *state.Store
-	savedAt   time.Time
-	now       func() time.Time
+	// savedAt is when a save was last tried, whether or not it succeeded; saved
+	// says which it was.
+	savedAt time.Time
+	saved   saveStanding
+	now     func() time.Time
 }
 
 // pendingFinal is one driver-kept figure waiting for its tombstone, and when it
@@ -411,7 +414,8 @@ func (h *historyStore) pruneLocked(now time.Time) bool {
 
 // saveLocked prunes and writes the whole document. A failed write is not
 // fatal to the request that caused it — the record is in force for this
-// process, and the next successful write carries it.
+// process, and the next successful write carries it. Until then saved says the
+// document is behind (#776).
 func (h *historyStore) saveLocked(now time.Time) {
 	h.pruneLocked(now)
 	h.savedAt = now
@@ -455,7 +459,7 @@ func (h *historyStore) saveLocked(now time.Time) {
 		}
 		return doc.Seen[i].ID < doc.Seen[j].ID
 	})
-	_ = h.st.Save(historyStateName, doc)
+	h.saved.note(historyStateName, now, h.st.Save(historyStateName, doc))
 }
 
 func knownConversation(c *fleet.ConversationRef) *fleet.ConversationRef {
@@ -801,7 +805,8 @@ type createdFacts struct {
 // that belongs to an earlier run is closed as absent first, with its own values,
 // while one a listing wrote during this create is this session's and is kept. A
 // repeat changes nothing that is already stored; where nothing is, it stores its
-// launch marked as a repeat's (launchFacts.FromRepeat).
+// launch marked as a repeat's (launchFacts.FromRepeat). A repeat that adopted
+// its session (muster #757) first closes an earlier run's record the same way.
 func (h *historyStore) created(rt fleet.RuntimeId, s fleet.Session, c createdFacts) {
 	if s.ID == "" {
 		return
@@ -811,6 +816,16 @@ func (h *historyStore) created(rt fleet.RuntimeId, s fleet.Session, c createdFac
 	now := h.now()
 	k := labelKey{rt, s.ID}
 	if c.replayed {
+		// muster #757: an adopted session was never recorded by the create that
+		// started it, so a record under its id may be an earlier session's. It
+		// is closed before the sighting, so that nothing of it is read as this
+		// session's: not its model, its opener, its parent or its labels.
+		if a := s.Adopted; a != nil {
+			if r, ok := h.seen[k]; ok && (earlierRun(r, a.FirstAsked) || !sameRun(r, s.StartedAt, time.Time{})) {
+				delete(h.seen, k)
+				h.tombstoneLocked(r, now, fleet.ClosedByAbsent, "a new session was created under this id")
+			}
+		}
 		h.sightLocked(rt, s, now)
 		if r := h.seen[k]; r.Launch == nil && c.launch != nil {
 			launch := *c.launch

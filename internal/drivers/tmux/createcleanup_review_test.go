@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -284,8 +285,9 @@ func TestCreateWaitingOnItsKeyKeepsItsCallersDeadline(t *testing.T) {
 	defer cancel()
 	_, err := e.d.Create(ctx, testCaller, "one-key", e.spec("gamma"))
 	var fe *fleet.Error
-	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnreachable || !fe.Retryable {
-		t.Errorf("waiting create = %v, want a retryable unreachable", err)
+	// muster #757: a call that only waited asked the runtime for nothing.
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnreachable || !fe.Retryable || !fe.AskedNothing {
+		t.Errorf("waiting create = %v, want a retryable unreachable that asked nothing", err)
 	}
 	close(release)
 	if ferr := <-first; ferr != nil {
@@ -303,8 +305,11 @@ func TestCreateWaitingOnAKeyWhoseOutcomeWasLostFindsTheSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	inside, release := make(chan struct{}), make(chan struct{})
-	starts := 0
+	starts, command := 0, ""
 	e.setMux(func(_ context.Context, args []string) ([]byte, error, bool) {
+		if format := args[len(args)-1]; args[0] == "list-panes" && strings.Contains(format, "#{pane_start_command}") {
+			return []byte("gamma" + testNonce + "F1785760000" + testNonce + "F" + command + testNonce + "R\n"), nil, true
+		}
 		if args[0] != "new-session" {
 			return nil, nil, false
 		}
@@ -315,6 +320,8 @@ func TestCreateWaitingOnAKeyWhoseOutcomeWasLostFindsTheSession(t *testing.T) {
 		close(inside)
 		<-release
 		e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
+		// muster #757: a session is found by the mark in its start command.
+		command = strings.Join(args, " ")
 		cancel()
 		return nil, errors.New("signal: killed"), true
 	})
@@ -337,4 +344,12 @@ func TestCreateWaitingOnAKeyWhoseOutcomeWasLostFindsTheSession(t *testing.T) {
 	if err != nil || second.ID != "gamma" || !second.Replayed || starts != 1 {
 		t.Errorf("waiting create = %q replayed=%v, %v after %d starts; want the session already there", second.ID, second.Replayed, err, starts)
 	}
+}
+
+// keyAwaited is whether a call is waiting on a held key.
+func (d *Driver) keyAwaited(key string) bool {
+	d.keyMu.Lock()
+	defer d.keyMu.Unlock()
+	h := d.heldKeys[key]
+	return h != nil && h.waiting > 0
 }

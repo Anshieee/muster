@@ -730,6 +730,21 @@ func (d *Driver) dropSandbox(session string) {
 	}
 }
 
+// dropSandboxReport forgets what is recorded about how a session is confined and
+// leaves its private directory, which a running session may be using (muster
+// #757). The session then reads as not confined.
+func (d *Driver) dropSandboxReport(session string) {
+	if d.sandboxCfg == nil {
+		return
+	}
+	d.sandboxMu.Lock()
+	delete(d.sandboxStates, session)
+	d.sandboxMu.Unlock()
+	if root, why := d.sandboxRoot(); why == "" {
+		_ = os.Remove(newSandboxLayout(root, session).report)
+	}
+}
+
 // sandboxStateFor reports the profile a session runs under, or nil when it is
 // not sandboxed. The map is filled by Create; after a restart it is filled from
 // the report file, and a session with none is remembered as unsandboxed.

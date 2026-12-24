@@ -696,6 +696,11 @@ func writeDriverError(w http.ResponseWriter, machine fleet.MachineId, deadline t
 	// it should do is re-read and decide.
 	var relayed *fleet.Error
 	if errors.As(err, &relayed) && relayed.Kind != "" {
+		if relayed.RetryAfter > 0 {
+			// Rounded up: a caller that waits exactly this long must not be early.
+			seconds := int((relayed.RetryAfter + time.Second - 1) / time.Second)
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		}
 		writeError(w, relayed)
 		return
 	}
@@ -884,6 +889,12 @@ func handleHealth(svc *Service) http.HandlerFunc {
 		// health sees what an upgrade cost without the restart log or the doctor.
 		if left := svc.recreationSnapshot(); left != nil {
 			body["needsRecreation"] = left
+		}
+		// muster #776: the state documents whose last save failed, and since when.
+		// Present only while one is behind; what it lacks is lost at a restart. No
+		// error text: that names paths, and it is in the log.
+		if behind := svc.stateBehind(); behind != nil {
+			body["stateBehind"] = behind
 		}
 		// muster #694: the closer's mode and, in a dry run, what it would close.
 		if rep := svc.closerReport(); rep != nil {
@@ -1825,11 +1836,18 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			// an input would. A relayed create records nothing here — whether
 			// the peer delivered is the peer's to say, and it does.
 			if haveClaim {
-				// An ended session's replay is a refusal that handed nothing
-				// over; any other failure may have.
+				// An ended session's replay handed nothing over, and neither did
+				// a repeat that could not yet settle an earlier call (#757): that
+				// one leaves the key as it was, and the earlier call's record
+				// stays. Any other failure may have delivered.
 				var fe *fleet.Error
-				ended := errors.As(err, &fe) && fe.Reason == fleet.ReasonReplayOfEndedSession
-				svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, ended)
+				switch {
+				case errors.As(err, &fe) && fe.AskedNothing:
+					svc.inputAudit.dropClaim(ownClaim)
+				default:
+					ended := fe != nil && fe.Reason == fleet.ReasonReplayOfEndedSession
+					svc.inputAudit.settleCreate(ownClaim, "", inputOutcomeError, ended)
+				}
 			}
 			writeDriverError(w, machine, deadline, err)
 			return
@@ -1964,11 +1982,17 @@ func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.
 		// Labels before the history record (muster #613): created folds this
 		// session into its seen record, and a close that arrives before any listing
 		// must already have the labels to keep.
-		since := made.at
+		since, labels := made.at, spec.Labels
 		if sess.Replayed {
 			since = time.Time{} // a repeat: what is stored is this session's own
 		}
-		stored, added := s.labels.setIfAbsent(rt, sess.ID, sess.StartedAt, spec.Labels, since)
+		if a := sess.Adopted; a != nil {
+			// muster #757: nothing was stored when the session was started, so
+			// what is under its id from before the first create asked is an
+			// earlier session's. The labels are that create's, not this repeat's.
+			since, labels = a.FirstAsked, a.Labels
+		}
+		stored, added := s.labels.setIfAbsent(rt, sess.ID, sess.StartedAt, labels, since)
 		sess.Labels = stored
 		s.history.created(rt, *sess, createdFacts{launch: launch.facts, at: made.at, replayed: sess.Replayed, openedBy: made.openedBy, parent: made.parent})
 		// muster #611: after the record, so that a session which exited during
