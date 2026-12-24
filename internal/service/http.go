@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/delivery"
 	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/sessioncred"
 )
@@ -617,11 +619,27 @@ func writeErrorStatus(w http.ResponseWriter, status int, e *fleet.Error) {
 	_ = json.NewEncoder(w).Encode(fleet.ErrorEnvelope{Error: *e})
 }
 
+// writeJSON encodes v before it writes the status line: a value that will not
+// encode is then an error answer and a log line, never a success with no body
+// (muster #774).
+//
+// The error answer is "unreachable" — the caller knows nothing about what the
+// call did — and not retryable: the call may have been carried out already, so
+// repeating a delivery on this answer alone could repeat it.
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	var body bytes.Buffer
+	if err := json.NewEncoder(&body).Encode(v); err != nil {
+		log.Printf("muster: an answer with status %d could not be encoded: %s (#774)",
+			status, logtext.Text(err.Error(), auditErrorMax))
+		writeError(w, &fleet.Error{Kind: fleet.ErrorUnreachable, Message: "the call was handled but its answer " +
+			"could not be encoded, so its outcome is not reported here; read the session before repeating a " +
+			"change (a create repeated under the same Idempotency-Key answers for the same session) (#774)"})
+		return
+	}
 	w.Header().Set("Fleet-Clock", time.Now().Format(time.RFC3339Nano))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(body.Bytes())
 }
 
 // setResolutionHeaders makes resolveSessionDriver's choice visible on the
@@ -1922,10 +1940,11 @@ func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.
 	// State: most drivers do not read it back inside Create (a fresh session's
 	// state is knowable the moment it is asked for), so this is the ordinary path,
 	// not a fallback for a driver that forgot. A driver that DID resolve its own
-	// State inside Create (a relayed create adopting the peer's) is left alone.
-	if sess.State.Status == "" {
+	// State inside Create (a relayed create adopting the peer's) is left alone,
+	// unless it is only half filled and so could not be encoded (muster #774).
+	if halfFilled(sess.State) {
 		stateStart := time.Now()
-		sess.State, _ = d.State(ctx, requestFrom(r), sess.SessionRef)
+		sess.State = createState(ctx, r, d, sess.SessionRef)
 		driver.NotePhase(r.Context(), "state", stateStart)
 	}
 	// Labels (muster #153). A local session's are this service's to store; a
@@ -1952,6 +1971,33 @@ func (s *Service) completeCreate(ctx context.Context, r *http.Request, d driver.
 			s.publishLabels(s.Self(), *sess)
 		}
 	}
+}
+
+// halfFilled reports that a state lacks one of the two values it cannot be
+// encoded without: its status or its confidence.
+func halfFilled(st fleet.SessionState) bool {
+	return st.Status == "" || st.Confidence == ""
+}
+
+// createState reads the state a create answers with when the driver's Create
+// gave none, or a half-filled one (muster #774). The session exists whatever this read says, so a read
+// that fails, runs out of time or is half filled is `unknown` with the cause as
+// its evidence, never the zero value: the zero value does not encode, and the
+// caller would lose the id of a session that may well be running.
+func createState(ctx context.Context, r *http.Request, d driver.Driver, ref fleet.SessionRef) fleet.SessionState {
+	st, err := d.State(ctx, requestFrom(r), ref)
+	why := ""
+	switch {
+	case err != nil:
+		why = "the state could not be read during the create: " + logtext.Clip(err.Error(), auditErrorMax)
+	case halfFilled(st):
+		why = "the state read during the create named no status or no confidence"
+	default:
+		return st
+	}
+	log.Printf("muster: create: session %q is answered as unknown: %s (#774)",
+		ref.ID, logtext.Text(why, auditErrorMax))
+	return fleet.UnknownState(fleet.ConfidenceInferred, why)
 }
 
 // drainCreateExits settles the exits a driver captured while a create ran, the

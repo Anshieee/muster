@@ -51,6 +51,12 @@ served, and the federated ones have been exercised peer to peer.
 | `unsupported` | 501 | Driver lacks the capability (§4.3 of the model) — for a portable agent definition, `reason: "agent-spec-unsupported"`, and no reason when the definition names a plugin (§2.1 of the model); or a runtime this machine's operator enabled has no working driver and no retry under way (`reason: "runtime-unavailable"`, §3.1); or, on macOS, a create that would start the terminal runtime's session server from a context other than `Background` (`reason: "unsafe_server_context"`, `retryable: false`, §3.1); or a create whose `posture` the resolved runtime cannot enforce (`reason: "posture-unenforceable"`, `retryable: false`, §3.2); or a create on a machine whose operator REQUIRES a sandbox the resolved runtime cannot enforce (`reason: "sandbox-required"`, `retryable: false`, §3.2); or the record route on a machine whose operator refused it (`reason: "record-off"`, §3.2) — no grant would help; or a create whose runtime could not be started because its executable (or the sandbox launcher, or the directory it starts in) is missing or may not be run on this machine (`retryable: false`, §3.3) — nothing in the request was wrong, and it stays so until the machine is put right |
 | `unreachable` | 504 | **The machine did not answer.** Nothing is known. Also a call that would change one of this machine's own sessions, made while it is still reconciling what it found at start (`reason: "reconciling"`, `retryable: true`, with `Retry-After`; reads are answered); a runtime that is enabled and still being retried (`reason: "runtime-unavailable"`, `retryable: true`, §3.1); and a call that ran out of time — the request's deadline, a step's own budget (the message names it, §3.3), or a caller that hung up — with `retryable: true`, **never `invalid`**: running out of time refuses nothing the caller asked for. Likewise a runtime that **failed** on this machine without refusing anything: one that exited before it answered on every start attempt, that answered a request with a 5xx, or that could not be started at all for want of a process, memory, descriptor, port or sandbox prefix — `retryable: true`, never `invalid` (the machine could not do it now; a client that treats a 400 as final stops asking). The message names the status, the attempts or the step that failed, and never the runtime's own text, its path, a directory or an address |
 
+**An answer the service cannot encode is an `unreachable`, never a success with
+no body** (muster #774): the service logs the encoder's error and answers 504
+with `retryable: false`. The call may already have been carried out, so read the
+session before repeating one that changes it; a create repeated under the same
+`Idempotency-Key` answers for the same session.
+
 **`not_found` and `unreachable` must never be conflated.** One means the fleet
 knows the session does not exist; the other means the fleet knows nothing at
 all. This is §5.7 expressed at the wire, and it is the single most important
@@ -1876,6 +1882,14 @@ refuses more, and `muster doctor` still validates it. A caller with more to
 send than a briefing should write it somewhere the agent can read
 deliberately and pass only a short pointer here — the same workaround #112
 already adopted ad hoc.
+
+**`state` on a `201` always names a status** (muster #774). When the service
+cannot read the new session's state inside the create — the read fails, runs
+out of time or comes back incomplete, or the session's process ended at once —
+the create still answers `201` with the session's `id`, and `state` is `unknown`
+with `confidence: inferred` and the cause in `evidence`. `unknown` is not `dead`:
+read the session again to learn which it is; that read answers `not_found` for a
+session this machine never observed running.
 
 **The driver that served the create builds this response** (muster #84, #85,
 #86) — `agent` on it is what the runtime is actually using, when the driver can
