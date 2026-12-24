@@ -7,6 +7,15 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A send is refused when the composer cannot be read just before the paste**
+  (muster #806): on the terminal runtime, when the screen cannot be captured,
+  shows no composer, or cuts the composer off so that none of its rows can be
+  told, the receipt is `refused`, nothing is pasted and no submit key is
+  pressed. Before, the send went on, and a block a person pasted in that gap
+  could be submitted as the service's own. A composer taller than the pane is
+  still read as far as it shows. **What to do:** send again; the reason names
+  what could not be read.
+
 - **A refused session no longer reads `idle` when its earlier output is still on
   screen** (muster #826): on the terminal runtime, a usage-limit refusal with an
   earlier answer or a tool call a few rows above it now reads `quota_blocked`,
