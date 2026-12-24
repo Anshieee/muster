@@ -1,0 +1,11 @@
+{
+  "name": "long-title-unsent-draft",
+  "for": "The same session with text typed and not submitted. It must read as unsent input and never as empty, so a screen that stands still settles to waiting_input and never to idle; reading it as absent let the draft go unseen.",
+  "source": "#773",
+  "redactedFrom": "real capture, redacted by corpus-redact from a Claude Code 2.1.358 session on a scratch multiplexer server (80x24), started with a made-up 108-column name, a line typed into the box and not submitted",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "unknown" },
+    { "afterSeconds": 60, "young": false, "want": "waiting_input" }
+  ]
+}

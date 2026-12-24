@@ -9856,7 +9856,11 @@ func (d *Driver) confirmSubmitted(ctx context.Context, paneID string, key pasteK
 			}
 			// #180 L2: the marker is counted inside the composer only, from
 			// the same capture, in the shape the landed check counted it.
-			if atCount > 0 && composerMarkers(sc)[key] < atCount {
+			// A clipped screen with no rows to count in (muster#773) says
+			// nothing about the marker; it has not left.
+			rows, scan := composerRegion(sc)
+			unread := scan == composerClipped && rows == nil
+			if atCount > 0 && !unread && composerMarkers(sc)[key] < atCount {
 				d.recordConfirmed(counterSubmitConfirmedByMarkerCleared, d.now().Sub(start))
 				return true
 			}

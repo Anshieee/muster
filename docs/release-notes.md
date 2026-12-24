@@ -42,6 +42,20 @@ every entry sits under the release that actually carries it.
   loads unchanged. **What to do:** nothing to upgrade. **Before rolling back**,
   note that an older build ignores the new removal lines and reads the records
   they dropped (a replayed create's) back.
+- **A very long session title no longer hides the input box** (muster #773):
+  the runtime prints the title inside the rule above the box, so a title wider
+  than the pane left that rule unrecognised. The session read `unknown`
+  (`no-composer`), every input was refused, a draft in the box went unseen, and a
+  rename never reached the runtime's own title. A box holding more rows than it
+  shows was misread the same way under any session name. A screen where the box
+  is there but its top row cannot be identified now reads as clipped
+  ("cannot tell") rather than absent, and nothing on it can confirm a delivery;
+  the same now holds for a box whose closing rule the pane cut off, whose rows
+  above are no longer counted as the box's own. Above an input box, the words of
+  such a title are no longer read as a usage limit, a failed turn or a working
+  spinner; under a question or permission dialog they still can be (muster
+  #799). **What to do:** nothing; sessions stuck this way read correctly on the
+  next look.
 
 - **`model` and `effort` on a session now mean what was asked** (muster #611):
   the create's values, then each confirmed switch, kept across a restart, a

@@ -34,6 +34,9 @@ cmd/muster           the binary
 The root package deliberately holds nothing but types, so a third party writing
 a client never has to import a driver.
 
+This is the short list. Every package, what calls what at run time, the start-up
+order and what is kept on disk are in [`architecture.md`](architecture.md).
+
 
 ## Which agent-CLI versions this is tested against
 
@@ -266,9 +269,10 @@ Stated plainly so nobody rediscovers them the expensive way.
   supervisors claiming one piece of work. Measured, not theorised. See
   [`docs/adoption.md`](docs/adoption.md) §2 — it is the one thing that must be
   answered before a supervisor's *write* path is cut over.
-- **There are no metrics.** Subprocess spawn cost is known to degrade with host
-  load — 8× idle on a machine at load average 63 (F19) — and nothing measures
-  it in production.
+- **Spawn cost is not measured.** `GET /v1/metrics` reports per route, stream
+  and loop ([`metrics.md`](metrics.md)), but subprocess spawn cost — known to
+  degrade with host load, 8× idle on a machine at load average 63 (F19) — is
+  not among them.
 - **Deadline composition across a hop is unspecified.** Bounded in practice by
   §13.1's one-hop rule, so it is a correctness gap rather than a live hazard.
   See spec §14 D7.

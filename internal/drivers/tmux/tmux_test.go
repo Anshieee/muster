@@ -202,7 +202,10 @@ func renderInComposer(capture, pasted string) (string, bool) {
 		rows = append(existing, rows[1:]...)
 	}
 	out := append([]string{}, lines[:prompt]...)
-	out = append(out, composerRuneMarker+" "+rows[0])
+	// The runtime redraws its input row with the separator it had: a no-break
+	// space there is how the row is told from a menu option (muster#773).
+	sep := markerSeparator(stripEscapes(afterMarker(lines[prompt])))
+	out = append(out, composerRuneMarker+sep+rows[0])
 	out = append(out, rows[1:]...)
 	out = append(out, lines[last:]...)
 	return strings.Join(out, "\n"), true

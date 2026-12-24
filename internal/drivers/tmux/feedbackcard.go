@@ -461,8 +461,9 @@ func feedbackAnchor(s screen) (fence, prompt int, found, ok bool) {
 	if n < 4 {
 		return 0, 0, false, false
 	}
-	if p, _, scan := composerSpan(s); scan == composerFound {
-		fence, prompt, found = firstNonBlankAbove(s.lines, p), p, true
+	closing := -1
+	if p, last, scan := composerSpan(s); scan == composerFound {
+		fence, prompt, found, closing = firstNonBlankAbove(s.lines, p), p, true, last
 	} else {
 		// The composer's closing rule is missing: look for an unclosed ❯ row at
 		// the bottom of the screen, opened by a rule.
@@ -487,7 +488,7 @@ func feedbackAnchor(s screen) (fence, prompt int, found, ok bool) {
 			fence = firstNonBlankAbove(s.lines, prompt)
 		}
 	}
-	if fence < 0 || !isRule(s.lines[fence]) || fence < s.visibleTop || (prompt >= 0 && prompt < s.visibleTop) {
+	if fence < 0 || openingFence(s, fence, prompt, closing) == fenceNo || fence < s.visibleTop || (prompt >= 0 && prompt < s.visibleTop) {
 		return 0, 0, false, false
 	}
 	return fence, prompt, found, true
@@ -520,7 +521,13 @@ func liveFeedbackCard(s screen) (feedbackCard, bool) {
 		return feedbackCard{}, false
 	}
 	box, ok := feedbackCardBoxAt(s.lines, bottom)
-	if !ok || box.col != leadingBlanks(s.lines[c.fence]) || box.top < s.visibleTop {
+	// A title row opens with a space of its own, so the box's column is read off
+	// the prompt row under it (muster#773).
+	column := c.fence
+	if !isRule(s.lines[c.fence]) && !c.promptHidden {
+		column = c.prompt
+	}
+	if !ok || box.col != leadingBlanks(s.lines[column]) || box.top < s.visibleTop {
 		return feedbackCard{}, false
 	}
 	c.feedbackCardBox = box

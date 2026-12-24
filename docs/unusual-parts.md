@@ -64,21 +64,27 @@ flowchart TB
     A(["POST input — send a prompt"]) --> R{result}
     R -->|submitted| S["delivered — the agent has it"]
     R -->|queued| Q["accepted — submit registered"]
-    R -->|unknown| U["NOT sent — text stranded<br/>in the composer"]
+    R -->|unknown| U["not verified — on the terminal the text<br/>may be stranded in the composer"]
     U -. "retry: send resumes its own<br/>unconfirmed delivery, never a human's text" .-> A
 
     classDef bad stroke-width:2px,stroke-dasharray:6 4
     class U bad
 ```
 
-`unknown` means the text is sitting in the composer and was **not** submitted. A
-system that reports success here loses instructions silently, and you find out
-hours later when nothing happened. Retrying resubmits only text the service
-itself placed there — never text a human typed.
+`unknown` means the outcome could not be verified. On the terminal that usually
+means the text is sitting in the composer and was **not** submitted; on a
+delivery module's lane it may have arrived. A system that reports success here
+loses instructions silently, and you find out hours later when nothing happened.
+Retrying resubmits only text the service itself placed there — never text a
+human typed.
 
-There is a fourth outcome, `refused`, for when the driver actively protects the
-session from input that would corrupt it. A refusal is information to act on,
-not a fault to retry, so it arrives as an ordinary `200`.
+There are more outcomes than these three. `refused` is for when the driver
+actively protects the session from input that would corrupt it. A refusal is
+information to act on, not a fault to retry, so it arrives as an ordinary `200`.
+`deferred` means the session cannot take the text yet, so the service holds it
+and writes it itself, in order. `stalled` and `ended` mean nothing was written,
+because the session stopped drawing or its process exited. The full list is in
+[`api.md`](api.md).
 
 ### A session blocked on a dialog can be answered remotely
 
@@ -93,5 +99,5 @@ that makes `send` safe for messages makes it useless for control.
 There is no unauthenticated mode — not on loopback, not in development. A
 service with no token refuses to start. The default bind is loopback on an
 ephemeral port, and binding all interfaces logs a warning that names the risk.
-Callers are named principals with per-verb grants; every mutation is audited
-with an actor, not an address.
+Callers are named principals with per-verb grants; with a principal table,
+every mutation is audited with an actor, not an address.

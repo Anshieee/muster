@@ -3022,7 +3022,10 @@ screen (muster #169; ADR `169-a-composer-is-read-from-the-visible-pane`).
 So is one whose closing rule is cut off by the pane's bottom edge — its opening
 rule and prompt row are the last rows shown, as when a tall notice above the
 composer leaves a short pane no room below it (muster #216; ADR
-`216-a-composer-cut-off-by-the-pane-bottom-reads-clipped`). None of these refusals resolves by
+`216-a-composer-cut-off-by-the-pane-bottom-reads-clipped`). So is one whose box is
+on screen but whose top row the driver cannot identify: a long session title is
+printed in that row, and it is accepted as the top only by the marks of
+muster #773 (Appendix A, F66). None of these refusals resolves by
 retrying: no `expect`, no `force` and no wider read changes it, because nothing
 the driver can read proves the rows it cannot see hold nothing worth keeping
 (ADR `149-a-clipped-composer-has-no-in-driver-proof`). `input` and `keys` refuse

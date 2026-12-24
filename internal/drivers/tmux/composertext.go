@@ -163,19 +163,28 @@ func composerMatchesText(sc screen, text string, allowSuffix bool) bool {
 
 // composerRegion returns the rows a composer occupies on sc, fence to fence:
 // from the prompt row to the row above the closing rule when the composer is
-// found; when it is clipped, from the first VISIBLE row to the row above the
-// closing rule — everything between the visible top and that rule is
-// composer, or composerSpan would not have called it clipped. Nothing else
-// on a screen may confirm a delivery: transcript above the composer is
-// whatever the agent printed, and text below the closing rule belongs to
-// something else entirely — a shell drawing under a composer frame the
-// runtime left behind when it exited (#180 H2).
+// found; when its top is out of reach, from the first VISIBLE row to the row
+// above the closing rule — everything between the visible top and that rule is
+// composer. Nothing else on a screen may confirm a delivery: transcript above
+// the composer is whatever the agent printed, and text below the closing rule
+// belongs to something else entirely — a shell drawing under a composer frame
+// the runtime left behind when it exited (#180 H2).
+//
+// Two clipped screens have no such rows and get none: a row above the prompt
+// row that cannot be told from text (muster#773), where the transcript above
+// the box is on screen too, and a box whose closing rule the pane cut off
+// (muster#216), where the last rule is the box's TOP and all above it is
+// transcript. No rows with composerClipped means "could not read", never "the
+// box holds nothing"; a caller that infers from a row's absence must check.
 func composerRegion(sc screen) (rows []string, scan composerScan) {
-	prompt, last, scan := composerSpan(sc)
+	prompt, last, scan, unprovenTop := locateComposer(sc)
 	switch scan {
 	case composerFound:
 		return sc.lines[prompt:last], composerFound
 	case composerClipped:
+		if unprovenTop || bottomCutComposer(sc) {
+			return nil, composerClipped
+		}
 		closing := -1
 		for i := len(sc.lines) - 1; i >= 0; i-- {
 			if isRule(sc.lines[i]) {
