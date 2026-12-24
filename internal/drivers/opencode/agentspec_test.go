@@ -381,9 +381,12 @@ func TestAgentSpec_ADefinitionThatValidatesIsReadBackWhateverItsTextHolds(t *tes
 		fleet.AgentSpecMaxDescriptionBytes-fleet.AgentSpecMaxCommands]
 	everything.Model = strings.Repeat("<", fleet.AgentSpecMaxModelBytes)
 	everything.Access = fleet.AgentAccessSandboxed
-	home := "/" + strings.Repeat("&", 4000) // near the longest path a system opens
-	everything.Knowledge = &fleet.AgentKnowledge{
-		Home: fleet.AbsolutePath(home), Index: fleet.AbsolutePath(home + "/" + strings.Repeat("&", 90)), Write: true}
+	// No knowledge on Windows: this path is not absolute there, and one that is
+	// has a backslash, which a definition refuses.
+	if home := "/" + strings.Repeat("&", 4000); filepath.IsAbs(home) { // near the longest path a system opens
+		everything.Knowledge = &fleet.AgentKnowledge{
+			Home: fleet.AbsolutePath(home), Index: fleet.AbsolutePath(home + "/" + strings.Repeat("&", 90)), Write: true}
+	}
 	long := func(i int) string { return fmt.Sprintf("%064d", i) }
 	for i := range fleet.AgentSpecMaxCommands {
 		everything.Commands = append(everything.Commands, fleet.AgentCommand{Name: long(i), Prompt: "<"})
