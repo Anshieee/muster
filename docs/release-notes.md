@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session with reduced motion is read as working** (muster #832): with that
+  setting on, the runtime draws its running status line as `● Nucleating…`, which
+  the driver did not read, so a turn in progress showed `unknown` and then
+  `idle`, and could be sent more work (measured on 2.1.358 on Linux). **What to
+  do:** nothing; upgrade the machines. Their `status` for those screens changes
+  to `working`.
+
 - **A state document that cannot be saved now says so** (muster #776): a failed
   save of the session labels or the session history was discarded, and the next
   restart lost what had not been written. The service now logs it, once when the
