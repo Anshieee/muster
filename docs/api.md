@@ -1743,6 +1743,10 @@ its key. Repeat the same call: it adopts the session the first one started
 `504` with `Retry-After` while it is too early to say, or starts again once a
 look has found nothing. See [`spec/api-http.md`](spec/api-http.md) §3.3.
 
+A repeat of an `Idempotency-Key` with a **different** body is `409` (`reason:
+"idempotency-key-reused"`), with nothing started or delivered — muster #758. An
+exact repeat is still a replay. See [`spec/api-http.md`](spec/api-http.md) §3.3.
+
 Replaying a spent `Idempotency-Key` against a session that has since ended is
 `409` (`reason: "replay-of-ended-session"`), not `201` — muster #234. The
 key stays spent regardless; mint a new one rather than retrying this call.
