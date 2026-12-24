@@ -96,6 +96,17 @@ func (svc *Service) createCallerOf(r *http.Request) createCaller {
 	return out
 }
 
+// nameOf is the name this service last saw the session of runtime and id under,
+// "" when it holds no record of it.
+func (h *historyStore) nameOf(rt fleet.RuntimeId, id string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r, ok := h.seen[labelKey{rt, id}]; ok {
+		return r.Name
+	}
+	return ""
+}
+
 // startOf is the start time of the one live session this service holds a record
 // of under id, nil when there is none or more than one runtime has one.
 func (h *historyStore) startOf(id string) *fleet.Timestamp {

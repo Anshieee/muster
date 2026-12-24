@@ -567,6 +567,11 @@ func (s *Service) RegisterLocalDriver(runtime fleet.RuntimeId, d driver.Driver) 
 	if err := d.Capabilities().Validate(); err != nil {
 		return fmt.Errorf("service: registering local driver %q: %w", runtime, err)
 	}
+	// Before the driver can take a send: a driver that links its writes to its
+	// record entries keeps the links beside this service's input audit (#738).
+	if linker, ok := d.(driver.DeliveryLinker); ok {
+		linker.SetDeliveryLinks(s.inputAudit)
+	}
 	s.mu.Lock()
 	s.local[runtime] = d
 	delete(s.unavailable, runtime)

@@ -28,6 +28,14 @@ type (
 		Result string          `json:"result,omitempty"`
 		Status string          `json:"status,omitempty"`
 	}
+	normSender struct {
+		Kind        string `json:"kind"`
+		Name        string `json:"name,omitempty"`
+		Machine     string `json:"machine,omitempty"`
+		Session     string `json:"session,omitempty"`
+		Person      string `json:"person,omitempty"`
+		ClaimsRelay bool   `json:"claimsRelay,omitempty"`
+	}
 	normMessage struct {
 		At        string    `json:"at"`
 		Kind      string    `json:"kind"`
@@ -39,6 +47,9 @@ type (
 		Media     string    `json:"media,omitempty"`
 		Error     string    `json:"error,omitempty"`
 		Truncated bool      `json:"truncated,omitempty"`
+		// muster #738: who sent a delivered entry, and the label line in it.
+		Sender    *normSender `json:"sender,omitempty"`
+		LabelLine string      `json:"labelLine,omitempty"`
 	}
 	normRecord struct {
 		Messages []normMessage `json:"messages"`

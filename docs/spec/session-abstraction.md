@@ -2413,6 +2413,17 @@ RecordMessage {
   error?     : string          // for system: the runtime's own refusal category (muster #624), with the refusal's text in `text`
   resetsAt?  : Timestamp       // on a `rate_limit` refusal (muster #623): when its words say the limit lifts; absent when they name no time this service can read
   truncated? : boolean         // a field was cut at 64 KiB (for a tool: its input or its result)
+  sender?    : RecordSender    // who sent the message behind a user entry this service delivered (muster #738)
+  labelLine? : string          // the label line this service put into `text`, as the line itself; comes and goes with `sender`
+}
+
+RecordSender {
+  kind         : "session" | "channel" | "person" | "service" | "unknown"
+  name?        : string        // the session's recorded name, the principal's name, or a proven person's display name
+  machine?     : string        // where the call entered the fleet; absent when not established
+  session?     : string        // for "session": the sending session's id at delivery
+  person?      : string        // the id a human proof established, whatever `kind` is
+  claimsRelay? : boolean       // the caller's own `from.relayOfHuman`: a statement, not a finding
 }
 
 RecordTool {
@@ -2423,6 +2434,35 @@ RecordTool {
   status? : "running" | "completed" | "error"   // running: the record holds no result for the call yet; error: the runtime marked the result an error
 }
 ```
+
+**A delivered entry names its sender** (muster #738;
+`docs/adr/738-a-delivered-entry-names-its-sender.md`). A `text` entry of role `user`
+that this service delivered by a send or a reply carries `sender`.
+
+- **It comes from what the service verified at the call, never from the text.** A
+  label a caller typed, or a `from` naming someone else, changes nothing. A session
+  acting with its own credential is `session`; a principal the operator configured
+  as `service` or `channel` is that; a caller with a valid human proof, verified on
+  the machine that owns the session, is `person`, except that a session or a channel
+  keeps its kind and carries `person` beside it. Anything else is `unknown`. A
+  relayed call is judged by what the peer signed about its caller; without that it
+  is `unknown`.
+- **No sender is better than a wrong one.** An entry is tied to a delivery only by
+  evidence that no other write could have produced: the runtime's own identity for
+  the entry, or a message id this service chose. Where two deliveries from different
+  senders could both be the entry, where a text was submitted in a way that does not
+  show who submitted it, or where a message no longer holds exactly what was
+  delivered, it reads `unknown` or has no `sender`.
+- **Absent `sender` never means "a person typed it".** It means: not delivered by
+  this service, a session's opening prompt, a slash command, older than the input
+  audit keeps, or not linkable.
+- `sender` and `labelLine` are kept with the input audit and end with its retention.
+  A later read of the same entry then has neither. A client removes `labelLine` where
+  it first occurs in `text`; nothing else in `text` is the service's.
+- `turns`, live events and sub-task entries carry neither field.
+- This says who **this service** delivered for. A process that can write the
+  runtime's own record can write any entry there, including one that reads like a
+  delivered one.
 
 **A `tool` message is updated by id** (muster #442). A call is sent where it was
 recorded, with its own `at`. If the page also reads its result it goes out once,

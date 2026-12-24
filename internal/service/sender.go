@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/peerkey"
 )
 
@@ -24,17 +25,9 @@ func ValidPrincipalKind(k string) bool {
 }
 
 // senderFacts is what this service verified about the caller of a request
-// (muster #612). Its JSON is the Fleet-Sender header a relaying machine sends.
-type senderFacts struct {
-	// Kind is "service", "channel" or "unknown".
-	Kind fleet.OpenerKind `json:"kind"`
-	// Name is the principal's name, empty when Kind is unknown.
-	Name string `json:"name,omitempty"`
-	// Session is set only for a session's own send (#738); nothing sets it yet.
-	Session string `json:"session,omitempty"`
-	// Machine is where the call entered the fleet.
-	Machine fleet.MachineId `json:"machine,omitempty"`
-}
+// (muster #612, #738). Its JSON is the Fleet-Sender header a relaying machine
+// sends.
+type senderFacts = driver.SenderFacts
 
 var unknownSender = senderFacts{Kind: fleet.OpenerUnknown}
 
@@ -53,13 +46,44 @@ func (svc *Service) relayedCall(r *http.Request) bool {
 	return isPeer
 }
 
-// callerFacts says what the caller of a request is.
+// relayedSender reads the Fleet-Sender header of a relayed call. It is honoured
+// only from a principal named after a configured peer, with the header's
+// signature judged by relayExtension, and only speaking for that same peer.
+// What the header says about the caller is for the reader to accept or not.
+func (svc *Service) relayedSender(r *http.Request) (senderFacts, bool) {
+	p, ok := principalOf(r)
+	if !ok || p.isSession() {
+		return senderFacts{}, false
+	}
+	if _, isPeer := svc.peerDrivers()[fleet.MachineId(p.Name)]; !isPeer {
+		return senderFacts{}, false
+	}
+	raw, state := relayExtension(r, peerkey.SenderHeader)
+	if state != extensionHonoured {
+		return senderFacts{}, false
+	}
+	var said senderFacts
+	if json.Unmarshal([]byte(raw), &said) != nil || said.Machine != fleet.MachineId(p.Name) {
+		return senderFacts{}, false
+	}
+	return said, true
+}
+
+// relayedPrincipal accepts what a peer says of a service or a channel: a peer
+// can relay what its operator configured, and no more.
+func relayedPrincipal(said senderFacts) (senderFacts, bool) {
+	if (said.Kind != fleet.OpenerService && said.Kind != fleet.OpenerChannel) || !plainValue(said.Name, maxActingPartBytes) {
+		return senderFacts{}, false
+	}
+	return senderFacts{Kind: said.Kind, Name: said.Name, Machine: said.Machine}, true
+}
+
+// callerFacts says what the caller of a create request is.
 //
 // A call that entered here is judged by the calling principal's configured kind.
-// A relayed one is judged by the peer's Fleet-Sender header, honoured only from
-// a principal named after a configured peer, speaking for that machine, and only
-// for a service or a channel: a peer can relay what its operator configured, and
-// no more.
+// A relayed one is judged by the peer's Fleet-Sender header, and only for a
+// service or a channel. A session's own call reads unknown here: a create names
+// its parent separately.
 func (svc *Service) callerFacts(r *http.Request) senderFacts {
 	p, ok := principalOf(r)
 	if !ok || p.isSession() {
@@ -71,21 +95,84 @@ func (svc *Service) callerFacts(r *http.Request) senderFacts {
 		}
 		return senderFacts{Kind: fleet.OpenerKind(p.Kind), Name: p.Name, Machine: svc.self}
 	}
-	if _, isPeer := svc.peerDrivers()[fleet.MachineId(p.Name)]; !isPeer {
+	if said, ok := svc.relayedSender(r); ok {
+		if f, ok := relayedPrincipal(said); ok {
+			return f
+		}
+	}
+	return unknownSender
+}
+
+// sendCallerFacts says what the caller of a send or a reply is (muster #738),
+// before any human proof is weighed. It differs from callerFacts in that a
+// session is one: here with its own credential, or as a peer relays it.
+func (svc *Service) sendCallerFacts(r *http.Request) senderFacts {
+	p, ok := principalOf(r)
+	if ok && p.isSession() {
+		rt, id := p.sessionRuntimeAndID()
+		name := svc.history.nameOf(rt, id)
+		if name == "" {
+			name = id
+		}
+		return senderFacts{Kind: fleet.OpenerSession, Name: name, Session: id, Machine: svc.self}
+	}
+	if !svc.relayedCall(r) {
+		if f := svc.callerFacts(r); f.Kind != fleet.OpenerUnknown {
+			return f
+		}
+		return senderFacts{Kind: fleet.OpenerUnknown, Machine: svc.self}
+	}
+	said, ok := svc.relayedSender(r)
+	if !ok {
 		return unknownSender
 	}
-	raw, state := relayExtension(r, peerkey.SenderHeader)
-	if state != extensionHonoured {
-		return unknownSender
+	if said.Kind == fleet.OpenerSession && said.Session != "" && len(said.Session) <= maxSessionIDBytes &&
+		utf8.ValidString(said.Session) && !containsControl(said.Session) {
+		name := said.Name
+		if !plainValue(name, maxActingPartBytes) {
+			name = ""
+		}
+		return senderFacts{Kind: fleet.OpenerSession, Name: name, Session: said.Session, Machine: said.Machine}
 	}
-	var said senderFacts
-	if json.Unmarshal([]byte(raw), &said) != nil || said.Machine != fleet.MachineId(p.Name) {
-		return unknownSender
+	if f, ok := relayedPrincipal(said); ok {
+		return f
 	}
-	if (said.Kind != fleet.OpenerService && said.Kind != fleet.OpenerChannel) || !plainValue(said.Name, maxActingPartBytes) {
-		return unknownSender
+	return senderFacts{Kind: fleet.OpenerUnknown, Machine: said.Machine}
+}
+
+// recordSender is the sender a send's audit record keeps: the caller's facts,
+// with the human proof weighed. First match wins: a session, a channel, a proven
+// person, a service, else unknown. A proof that verified here names its person
+// whatever the kind; the human-relay grant and an acting-person claim never do.
+func (svc *Service) recordSender(caller senderFacts, proof proofDecision, from *fleet.MessageFrom) *fleet.RecordSender {
+	s := &fleet.RecordSender{
+		Kind:        fleet.SenderKind(caller.Kind),
+		Name:        caller.Name,
+		Session:     caller.Session,
+		Machine:     caller.Machine,
+		ClaimsRelay: from != nil && from.RelayOfHuman,
 	}
-	return senderFacts{Kind: said.Kind, Name: said.Name, Machine: said.Machine}
+	if proof.Valid {
+		s.Person = proof.Claims.Person
+		if caller.Kind != fleet.OpenerSession && caller.Kind != fleet.OpenerChannel {
+			s.Kind, s.Name = fleet.SenderPerson, svc.personDisplayName(proof.Claims.Person)
+		}
+	}
+	return s
+}
+
+// personDisplayName is the name this machine's people file gives an id, reduced
+// to one printable line, or "".
+func (svc *Service) personDisplayName(id string) string {
+	people := svc.peopleReader()
+	if people == nil {
+		return ""
+	}
+	_, name, found := people.Lookup(id)
+	if !found {
+		return ""
+	}
+	return driver.PersonName(name)
 }
 
 // plainValue reports whether a caller's value can be kept and shown: present,

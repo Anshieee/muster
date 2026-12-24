@@ -5,13 +5,19 @@
         "at": "present",
         "kind": "text",
         "role": "user",
-        "text": "hello there"
+        "text": "hello there",
+        "sender": {
+          "kind": "unknown"
+        }
       },
       {
         "at": "present",
         "kind": "text",
         "role": "user",
-        "text": "hello there"
+        "text": "hello there",
+        "sender": {
+          "kind": "unknown"
+        }
       },
       {
         "at": "present",

@@ -13,6 +13,31 @@ every entry sits under the release that actually carries it.
   carries `state.quota` and is counted as cut off, so the resume after the reset
   reaches it. **What to do:** nothing.
 
+- **A record entry names who sent it** (muster #738): a user `text` entry of
+  `GET …/record` that this service delivered now carries `sender`, and
+  `labelLine` when a label line was written into the text. Both fields are
+  additive and `format` stays `1`. They come from what the service verified at
+  the call, never from the text, and end with the input audit's retention.
+  **What to do:** to have a principal's messages named, give it a `kind` in the
+  config (`service` or `channel`); without one they read `unknown`. Upgrade both
+  machines of a fleet: a peer on an older build serves and relays entries without
+  the two fields, and its relayed sends read `unknown`. On the terminal runtime
+  a page of the record can end just before a new entry while the send that wrote
+  it is still checking which line it became, for at most ten seconds from the
+  first read that meets the entry; a `session.record` follows, so a client that
+  reads by cursor gets the entry with its sender.
+
+- **Two people's identical text is two messages** (muster #738): sends carrying
+  different human proofs are no longer folded into one held, unconfirmed or
+  still-posting message on a machine that prints no person line. A repeat by the
+  same person is answered as before, including a retry of the same request: a
+  proof refused only because it was already used or has expired still says whose
+  retry it is, and nothing else (the send is not that person's and names no
+  one). The person's own later send with a good proof is a message of its own:
+  it is never answered from the lapsed one. A proof refused for any other reason
+  matches no one, so on a machine that prints no person line a retry with such a
+  proof is a second message. **What to do:** nothing.
+
 - **A session can run on a second account** (muster #790): on the terminal
   runtime, a create whose `CLAUDE_CONFIG_DIR` names a directory under
   `<state dir>/accounts/` now gets that folder prepared before it starts (shared

@@ -615,7 +615,10 @@ func pinOutcomeFrom(agent, model, effort string, ev turnEvidence, unread string,
 // applies to this prompt alone) survives the move. The state is set under the same
 // session lock the caller already holds, so nothing writes between it and the
 // prompt. See wire2_prompt.go's applyPromptState.
-func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, system, effort string) error {
+//
+// messageID is the id the message is to have (muster #738), or empty to leave it
+// to the runtime: `messageID` on 1.x, `id` on 2.x.
+func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, system, effort, messageID string) error {
 	path := "/session/" + url.PathEscape(id) + "/prompt_async"
 	if srv.wire == wire2 {
 		// muster #670: the probe counts the PROMPT only. On 2.x the agent and
@@ -625,7 +628,11 @@ func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, s
 		if err := d.applyPromptState(probeFree(ctx), srv, id, agent, system); err != nil {
 			return err
 		}
-		return d.do(ctx, srv, "POST", path, map[string]any{"text": text}, nil)
+		prompt := map[string]any{"text": text}
+		if messageID != "" {
+			prompt["id"] = messageID
+		}
+		return d.do(ctx, srv, "POST", path, prompt, nil)
 	}
 	body := map[string]any{
 		"parts": []map[string]string{{"type": "text", "text": text}},
@@ -638,6 +645,9 @@ func (d *Driver) sendPrompt(ctx context.Context, srv *server, id, text, agent, s
 	}
 	if effort != "" {
 		body["variant"] = effort
+	}
+	if messageID != "" {
+		body["messageID"] = messageID
 	}
 	return d.do(ctx, srv, "POST", path, body, nil)
 }

@@ -5,7 +5,11 @@
         "at": "present",
         "kind": "text",
         "role": "user",
-        "text": "choose"
+        "text": "choose",
+        "sender": {
+          "kind": "unknown",
+          "machine": "owner"
+        }
       }
     ],
     "next": "<cursor1>",

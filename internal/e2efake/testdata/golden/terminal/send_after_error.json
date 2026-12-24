@@ -5,7 +5,11 @@
         "at": "present",
         "kind": "text",
         "role": "user",
-        "text": "first of all"
+        "text": "first of all",
+        "sender": {
+          "kind": "unknown",
+          "machine": "owner"
+        }
       },
       {
         "at": "present",
@@ -18,7 +22,11 @@
         "at": "present",
         "kind": "text",
         "role": "user",
-        "text": "and then"
+        "text": "and then",
+        "sender": {
+          "kind": "unknown",
+          "machine": "owner"
+        }
       },
       {
         "at": "present",

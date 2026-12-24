@@ -479,7 +479,7 @@ func TestModuleSend_LedgerLateConfirmAnswersQueued(t *testing.T) {
 	if r.sends() != 1 || r.pastes() != 0 {
 		t.Errorf("module sends = %d, pastes = %d", r.sends(), r.pastes())
 	}
-	if _, held := r.d.unconfirmedFor(id, deliveryKey("eventually arrives", agentFrom, "", "")); held {
+	if _, held := r.d.unconfirmedFor(id, deliveryKey("eventually arrives", agentFrom, "", "", "")); held {
 		t.Error("the ledger entry outlived the message's arrival")
 	}
 }
@@ -839,5 +839,110 @@ func TestModuleSend_ConfirmedResetsStallRun(t *testing.T) {
 	}
 	if n, deg := r.d.mods.noteStall(id); n != 1 || deg {
 		t.Fatalf("after a confirmed send the run restarted at n=%d degraded=%v, want 1/false", n, deg)
+	}
+}
+
+// muster #738: two proven people with no person line are two messages on the
+// lane too.
+func TestModuleSend_TheProvenIDIsPartOfTheLedgerKey(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	ctx, cancel := short(t)
+	defer cancel()
+	first := r.sendCtx(ctx, id, "deploy it", driver.SendOptions{HumanRelay: true, PersonID: "boss"})
+	if first.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("first = %+v", first)
+	}
+	other := r.send(id, "deploy it", driver.SendOptions{HumanRelay: true, PersonID: "other"})
+	if other.Outcome == fleet.OutcomeUnknown && other.ModuleOf() == modName && strings.Contains(other.Reason, "been sent again") {
+		t.Errorf("a second person's text was held as the first person's: %+v", other)
+	}
+}
+
+// muster #738: a retry's proof is spent, so it arrives with the person's id and
+// no person line. It is the same message: not written to the lane again.
+func TestModuleSend_ARetryWithNoPersonLineIsNotWrittenAgain(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	ctx, cancel := short(t)
+	defer cancel()
+	first := r.sendCtx(ctx, id, "deploy it", driver.SendOptions{HumanRelay: true, Person: "Ada", PersonID: "boss"})
+	if first.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("first = %+v", first)
+	}
+	again := r.send(id, "deploy it", driver.SendOptions{HumanRelay: true, PersonID: "boss"})
+	// Answered from the ledger as that same message. A key that no longer
+	// matches gets only the two-minute hold on an unresolved lane write, after
+	// which the retry is written a second time.
+	if again.Outcome != fleet.OutcomeUnknown || !strings.Contains(again.Reason, "this same text") {
+		t.Errorf("the retry is not recognised as the same message: %+v", again)
+	}
+}
+
+// muster #738: a send whose proof had lapsed went out as nobody's. The person's
+// own send of the same words, with a valid proof, is not answered from it: like
+// any other text it waits out the unresolved lane write, then goes. A further
+// lapsed retry is answered from the ledger, whichever send it follows.
+func TestModuleSend_ALapsedSendDoesNotStandForThePersons(t *testing.T) {
+	silent := modtest.JSON(map[string]any{"verdict": "silent", "enqueued": false, "elapsedMs": 5, "final": false})
+	r, id := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{
+		"confirm": {Results: []json.RawMessage{silent}, DelayMs: 60},
+	}})
+	// One client, relaying a person's words both times, so nothing but the
+	// proof's state differs between the two.
+	lapsed := driver.SendOptions{HumanRelay: true, PersonID: "boss", PersonLapsed: true}
+	valid := driver.SendOptions{HumanRelay: true, PersonID: "boss"}
+	sameText := func(got fleet.DeliveryReceipt) bool { return strings.Contains(got.Reason, "this same text") }
+	ctx, cancel := short(t)
+	defer cancel()
+	if got := r.sendCtx(ctx, id, "deploy it", lapsed); got.Outcome != fleet.OutcomeUnknown {
+		t.Fatalf("lapsed = %+v", got)
+	}
+	if got := r.send(id, "deploy it", lapsed); !sameText(got) {
+		t.Errorf("a lapsed retry = %+v, want it answered as the same text", got)
+	}
+	if got := r.send(id, "deploy it", valid); sameText(got) || !got.ClearsByItself {
+		t.Errorf("the person's send = %+v, want only the wait any other text gets", got)
+	}
+
+	later := time.Now().Add(laneUnresolvedHold + time.Second)
+	r.d.now = func() time.Time { return later }
+	written := r.sends() + r.pastes()
+	if got := r.send(id, "deploy it", valid); got.Outcome == fleet.OutcomeRefused || sameText(got) {
+		t.Errorf("the person's send after the wait = %+v, want it delivered", got)
+	}
+	if n := r.sends() + r.pastes(); n != written+1 {
+		t.Errorf("the person's send was written %d times, want once", n-written)
+	}
+	if got := r.send(id, "deploy it", lapsed); !sameText(got) || r.sends()+r.pastes() != written+1 {
+		t.Errorf("a lapsed retry after both = %+v, want it answered and nothing written", got)
+	}
+}
+
+// muster #738: a lane write is linked like a pasted one, and a write the runtime
+// rejected keeps no link.
+func TestDeliveryLink_ModuleLane(t *testing.T) {
+	r, id := liveRig(t, modtest.Behaviour{})
+	store := newMemLinks()
+	r.d.SetDeliveryLinks(store)
+	r.send(id, "hello lane", driver.SendOptions{DeliveryID: "a"})
+	if links := store.all(); len(links) != 1 || links[0].Delivery != "a" || !links[0].Labelled {
+		t.Errorf("links after an accepted lane write = %+v", links)
+	}
+
+	rej := modtest.JSON(map[string]any{"verdict": "rejected", "enqueued": false, "elapsedMs": 9, "final": true})
+	r2, id2 := liveRig(t, modtest.Behaviour{Ops: map[string]modtest.OpScript{"confirm": {Results: []json.RawMessage{rej}}}})
+	store2 := newMemLinks()
+	r2.d.SetDeliveryLinks(store2)
+	got := r2.send(id2, "hello lane", driver.SendOptions{DeliveryID: "a"})
+	if got.Outcome != fleet.OutcomeRefused {
+		t.Logf("receipt = %+v", got)
+	}
+	if links := store2.all(); got.Outcome == fleet.OutcomeRefused && len(links) != 0 {
+		t.Errorf("a rejected write kept links %+v", links)
 	}
 }

@@ -173,6 +173,17 @@ type rawClaims struct {
 // the id (Replay.Claim) in the same step, or two copies of one proof racing each
 // other would both pass.
 func Verify(proof string, keys KeyList, in Input, seen func(id string) bool) (Claims, string) {
+	c, code := judge(proof, keys, in, seen)
+	if code != "" {
+		return Claims{}, code
+	}
+	return c, ""
+}
+
+// judge is Verify, keeping the claims of a proof that fails only because it is
+// spent or expired: every check of its issuer, signature and binding has passed
+// by then.
+func judge(proof string, keys KeyList, in Input, seen func(id string) bool) (Claims, string) {
 	parts := strings.Split(proof, ".")
 	if len(parts) != 2 || !isB64URL(parts[0]) || !isB64URL(parts[1]) {
 		return Claims{}, CodeMalformed
@@ -206,6 +217,7 @@ func Verify(proof string, keys KeyList, in Input, seen func(id string) bool) (Cl
 	if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(pub, []byte(parts[0]), sig) {
 		return Claims{}, CodeSignatureInvalid
 	}
+	claims := Claims{Person: *c.Person, App: *c.App, Sid: *c.Sid, ID: *c.ID, Iss: *c.Iss, ExpMs: *c.Exp}
 	switch {
 	case *c.Aud != in.Aud:
 		return Claims{}, CodeAudienceMismatch
@@ -220,10 +232,10 @@ func Verify(proof string, keys KeyList, in Input, seen func(id string) bool) (Cl
 	case *c.Iat > in.NowMs+SkewMs:
 		return Claims{}, CodeNotYetValid
 	case in.NowMs >= *c.Exp+SkewMs:
-		return Claims{}, CodeExpired
+		return claims, CodeExpired
 	}
 	if seen != nil && seen(*c.ID) {
-		return Claims{}, CodeReplayed
+		return claims, CodeReplayed
 	}
-	return Claims{Person: *c.Person, App: *c.App, Sid: *c.Sid, ID: *c.ID, Iss: *c.Iss, ExpMs: *c.Exp}, ""
+	return claims, ""
 }

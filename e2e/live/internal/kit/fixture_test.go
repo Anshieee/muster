@@ -123,3 +123,21 @@ func decode(t *testing.T, raw []byte) any {
 	}
 	return v
 }
+
+// muster #738: a record entry's sender names who sent it; a fixture keeps only
+// its kind.
+func TestFixture_ASenderKeepsItsKindAndNoName(t *testing.T) {
+	out, err := NewFixture().NormalizeJSON([]byte(`{"messages":[{"kind":"text","labelLine":"[from: Ada · s-1 · box]",` +
+		`"sender":{"kind":"person","name":"Ada Lovelace","machine":"box","session":"s-1","person":"u-1","claimsRelay":true}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"Ada", "Lovelace", "box", "s-1", "u-1"} {
+		if strings.Contains(string(out), secret) {
+			t.Errorf("fixture keeps %q: %s", secret, out)
+		}
+	}
+	if !strings.Contains(string(out), `"kind": "person"`) {
+		t.Errorf("fixture lost the sender's kind: %s", out)
+	}
+}

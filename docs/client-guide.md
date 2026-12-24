@@ -782,6 +782,19 @@ proof's person id stays in the input audit (`person`). Nothing changes on a
 machine with one person, no file, or a `count` of one: the text is exactly as
 before. Your client sends nothing extra for this; it is the host's configuration.
 
+**Showing who sent a message (#738).** A user `text` entry of `GET …/record` that the
+service delivered carries `sender {kind, name?, machine?, session?, person?, claimsRelay?}`,
+and `labelLine` when a `[from: …]` or `[person: …]` line was written into the text. Show
+the sender from `sender`, never by reading the label out of the text: anyone can type a
+line that looks like one. To hide the label, remove the first occurrence of `labelLine`
+and nothing else. An entry with no `sender` is not "a person typed it": show it as you
+show any other user message, with no name. `kind: "unknown"` means the service delivered
+it, or may have, and cannot say who for. Both fields end with the input audit's retention,
+so keep your own copy if your view must outlast it. A new entry can reach a record read a
+few seconds after the runtime wrote it, while the send is still checking it; follow
+`session.record` and your own cursor as usual, and nothing is missed. Rules:
+[`api.md`](api.md), *Who sent an entry*.
+
 **Two behaviours changed in #257 (breaking for some callers).** An absent
 `submit` used to mean `false`: a caller that relied on that to stage text
 without submitting must now send `"submit": false`. And a caller that asks for
@@ -797,7 +810,12 @@ up yet, or an earlier held send ahead of this one. **Nothing was written yet, an
 you must not send it again**; keep no outbox of your own. A repeat while the hold
 is open (same sender, session and text, or the same `Idempotency-Key`; a reply is
 a repeat only of a reply to the same request) is answered with the same hold, so
-a client that resends anyway queues nothing twice. The service releases held
+a client that resends anyway queues nothing twice. That includes retrying a
+request that carried a human proof: the proof is spent or expired by then, and the
+retry is still recognised as the same person's (#738). It does not work the other
+way round: if the first call's proof had already lapsed, it went out as nobody's,
+and your user's own send with a good proof is queued as well, as theirs. A proof
+refused for any other reason matches no one. The service releases held
 sends one at a time, in the order they came, each when the session can take it,
 and a session you sent to after an open hold goes behind it even if it looks
 idle. Show `deferred` to your user as "waiting"; the answer arrives on the

@@ -46,6 +46,9 @@ type Step struct {
 	Ask     string   `json:"ask,omitempty"`
 	Options []string `json:"options,omitempty"`
 	Barrier string   `json:"barrier,omitempty"`
+	// AfterMs delays an echo the terminal stand-in writes as it takes a
+	// message.
+	AfterMs int `json:"afterMs,omitempty"`
 	// Ago dates the answer or the refusal back by this much. A case that needs
 	// an old one cannot wait for it, and has no clock to set.
 	Ago time.Duration `json:"ago,omitempty"`
