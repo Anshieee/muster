@@ -252,8 +252,8 @@ func TestClosedUsage_AFigureNoTombstoneTakesIsDropped(t *testing.T) {
 	now = now.Add(pendingFinalTTL + time.Minute)
 	h.stashFinal("rt", []driver.CapturedUsage{{ID: "new", Usage: someUsage(2)}})
 
-	h.closedByRequest("rt", "old")
-	h.closedByRequest("rt", "new")
+	h.closedByRequest("rt", "old", time.Now())
+	h.closedByRequest("rt", "new", time.Now())
 	got := h.list(time.Time{})
 	if len(got) != 2 {
 		t.Fatalf("want two records, got %+v", got)

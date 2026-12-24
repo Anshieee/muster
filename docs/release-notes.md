@@ -12,8 +12,25 @@ every entry sits under the release that actually carries it.
   and may deny. Send it with an `agentSpec` whose `plugins` names one of this
   machine's `opencode.plugins`; it needs the `send` grant. It is listed in
   `createPermissionModes` only where a plugin is configured and the runtime is on
-  the 1.x line. **What to do:** nothing, unless you want it. Note that every
-  plugin a definition names counts as its guard.
+  the 1.x line. At least one plugin the definition names must register a
+  `tool.execute.before` hook, or the create is refused. **What to do:** nothing,
+  unless you want it.
+- **`model` and `effort` on a session now mean what was asked** (muster #611):
+  the create's values, then each confirmed switch, kept across a restart, a
+  rename and on the closed record. What the runtime was seen to run is the new
+  `modelObserved`; on the opencode runtime a pinned session's read by id gave
+  that in `model` before. **What to do:** a client that reads `model` as proof of
+  what ran must read `modelObserved`. A peer on an older build still sends
+  `model` with the old meaning.
+- **A session says who opened it** (muster #612): `openedBy` and `parent`, on the
+  session and on the closed record, from what the service verified, never from
+  the create body. A host names the person with the acting-person headers, or the
+  session with the new `Fleet-Acting-Session`, under the `acting-person` grant.
+  **What to do:** set `"kind": "service"` or `"channel"` on the principals that
+  are one, or their sessions read `unknown`. See `docs/api.md`. A relayed create
+  now also carries the acting person, which it did not before. **Before rolling
+  back**, take `kind` out of the config: an older build refuses to start on it
+  (`unknown field "kind"`).
 
 - **`GET /v1/sessions?detail=list`, a leaner session list** (muster #608): what
   `detail=summary` leaves out (`evidence` sentences, the `attach` argv) and also

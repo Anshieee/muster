@@ -437,7 +437,9 @@ func TestResume_ThePinnedModelSurvivesARestartAndResolvesOnARead(t *testing.T) {
 		t.Fatalf("the session's record = %+v, want SpecModel anthropic/claude", rec)
 	}
 	known, _ := d1.wasSeen(sess.ID)
-	raw, _ := json.Marshal([]wireMessage{{Info: wireMessageInfo{Role: "assistant", ProviderID: "anthropic", ModelID: "claude"}}})
+	answer := wireMessage{Info: wireMessageInfo{Role: "assistant", ProviderID: "anthropic", ModelID: "claude"}}
+	answer.Info.Time.Completed = time.Now().UnixMilli()
+	raw, _ := json.Marshal([]wireMessage{answer})
 	if err := os.WriteFile(filepath.Join(known.srv.dir, "xdg", "data", "fake-messages.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -454,8 +456,8 @@ func TestResume_ThePinnedModelSurvivesARestartAndResolvesOnARead(t *testing.T) {
 	if m := got.Pins.Model; m.Requested != "anthropic/claude" || m.Honoured == nil || !*m.Honoured || m.Applied != "anthropic/claude" {
 		t.Errorf("model pin = %+v, want requested and applied anthropic/claude, honoured", m)
 	}
-	if got.Model != "anthropic/claude" {
-		t.Errorf("Model = %q, want anthropic/claude", got.Model)
+	if got.ModelObserved != "anthropic/claude" {
+		t.Errorf("ModelObserved = %q, want anthropic/claude", got.ModelObserved)
 	}
 }
 
@@ -473,8 +475,8 @@ func TestResume_ARecordWithoutAModelReportsNoModelPin(t *testing.T) {
 	}
 	d2 := newStateDriver(t, state)
 	t.Cleanup(func() { _ = d2.Shutdown() })
-	if got := readOne(t, d2, sess.ID); got.Pins != nil || got.Model != "" {
-		t.Errorf("Pins = %+v, Model = %q, want neither for a session that pinned nothing", got.Pins, got.Model)
+	if got := readOne(t, d2, sess.ID); got.Pins != nil || got.ModelObserved != "" {
+		t.Errorf("Pins = %+v, ModelObserved = %q, want neither for a session that pinned nothing", got.Pins, got.Model)
 	}
 }
 

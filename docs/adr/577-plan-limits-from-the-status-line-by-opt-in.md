@@ -28,8 +28,8 @@ status line must keep working with it on.
   `statusLine` is refused; which claimant wins is the caller's to say.
 - **The row is the machine's own sign-in.** The figures belong to an account; a session handed a
   credential of its own (`credentialVars`) runs on another, so its figures are not used for the
-  row. Per window the newest reporting session wins; a window past its reset is left out, not
-  shown as used.
+  row. Per window the latest reading wins, by the time it was read (amended by #772; it was the
+  newest reporting session); a window past its reset is left out, not shown as used.
 
 ## Consequences
 
@@ -56,3 +56,27 @@ status line must keep working with it on.
   it records what a create said, so a session started under the machine default is invisible to it,
   and a carried explicit `true` would make a resume fail on a driver that cannot relay, which is the
   outcome the carry for modes already avoids (#329).
+
+## Amended by #772
+
+- **A redraw is not a reading.** The status line document carries the figures of the session's last
+  API answer, and the engine redraws it without one. Stamping each redraw with the current time let an
+  idle session's old percentage outrank a newer one, and after a login switch put one account's
+  figures under another.
+- **The proof of a new answer is `cost.total_api_duration_ms`.** Measured on 2.1.357, one session: 0
+  and no `rate_limits` before the first answer; larger with each answer; unchanged by a redraw with no
+  answer; 0 again after `/clear`, with the old figures still in the document. So the relay keeps a
+  baseline (that counter, the `session_id`, the signed-in account) and saves a redraw's figures only
+  when the counter grew for the same conversation and account. Anything else only moves the baseline.
+- **Each window keeps its own read time**, and that orders readings. A file from a build before this
+  has none, so its figures rank below any proven one.
+- **The echo filter of #632 is gone.** It dropped a window identical to one another account held; the
+  rule above covers that case, and the filter also refused a real reading that happened to match.
+- **Why not "the highest percent wins".** A real reset in the middle of a window was observed, 97 to 0
+  with the same reset time, and it must show.
+- **Why not config:** no setting can tell an old figure from a new one.
+- **Accepted limits.** After an upgrade or a login switch a session reports again from its second
+  redraw with a new answer at the latest. Two requests in flight across a login switch can still put
+  one figure under the new account, until its next answer. Whether a request the engine makes on its
+  own, which grows the counter, also refreshes `rate_limits` has not been measured. Nor has whether a
+  refused request grows the counter: if it does not, figures carried only by the refusal are not saved.

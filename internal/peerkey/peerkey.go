@@ -105,7 +105,17 @@ const ReplyRequestHeader = "Fleet-Reply-Request"
 // sig=<base64url>`. The signature covers ExtensionMessage, which holds the
 // request's time and nonce, so the header cannot be moved to another request,
 // machine or header name.
-var ExtensionHeaders = []string{ReplyRequestHeader}
+var ExtensionHeaders = []string{ReplyRequestHeader, ActingSessionHeader, SenderHeader}
+
+// The headers a relayed create carries about its caller (muster #612).
+const (
+	// ActingSessionHeader names the session the caller acts for:
+	// {"machine","id","startedAt"?}.
+	ActingSessionHeader = "Fleet-Acting-Session"
+	// SenderHeader says what the entering machine's caller is:
+	// {"kind","name","session","machine"}.
+	SenderHeader = "Fleet-Sender"
+)
 
 // MaxExtensionBytes bounds the decoded value of an extension header.
 const MaxExtensionBytes = 2048

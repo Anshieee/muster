@@ -58,10 +58,17 @@ func TestRelaySubcommandRecordsFiguresAndAlwaysExitsZero(t *testing.T) {
 	if err := os.WriteFile(acct, []byte(`{"oauthAccount":{"emailAddress":"a@example.com","subscriptionType":"max"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	doc := `{"cwd":` + strconv.Quote(t.TempDir()) + `,"rate_limits":{"seven_day":{"used_percentage":94,"resets_at":4102444800}}}`
+	cwd := strconv.Quote(t.TempDir())
+	// The CLI's first redraw has no answer behind it; the figures are saved from the
+	// one after an answer, when the API time counter has grown (muster #772).
+	first := `{"cwd":` + cwd + `,"session_id":"c-1","cost":{"total_api_duration_ms":0}}`
+	doc := `{"cwd":` + cwd + `,"session_id":"c-1","cost":{"total_api_duration_ms":1035},` +
+		`"rate_limits":{"seven_day":{"used_percentage":94,"resets_at":4102444800}}}`
 	var out bytes.Buffer
-	if code := runStatusLineRelay([]string{"--dir", dir, "--credential", "default", "--account", acct, "--isolated"}, strings.NewReader(doc), &out); code != 0 {
-		t.Fatalf("exit %d", code)
+	for _, d := range []string{first, doc} {
+		if code := runStatusLineRelay([]string{"--dir", dir, "--credential", "default", "--account", acct, "--isolated"}, strings.NewReader(d), &out); code != 0 {
+			t.Fatalf("exit %d", code)
+		}
 	}
 	f, err := statusline.ReadFile(filepath.Join(dir, statusline.FileName))
 	if err != nil || len(f.Accounts) != 1 || len(f.Accounts[0].Windows) != 1 ||

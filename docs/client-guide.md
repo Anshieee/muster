@@ -1037,6 +1037,10 @@ or de-duplicates names.
 
 Fields the body does **not** have: `machine` (it is in the path) and `id` (it
 is the server's answer, not your input — sending one is ignored, not honoured).
+Nor `openedBy` and `parent` (muster #612): the service records who opened a
+session from what it can verify about the request. A host that acts for a person
+sends `Fleet-Acting-Person` and `Fleet-Acting-Issuer`; one that acts from a
+session sends `Fleet-Acting-Session` (api.md, *Who opened a session*).
 
 `agent`, `model` and `effort` are **hints**. A driver that cannot pin one says
 so rather than silently substituting a default — check `supportsPin` in
@@ -1060,11 +1064,11 @@ as against the runtime naming none, is `reportsModelFacts` in `/v1/runtimes`.
 mistaken for a flag is refused outright at creation** (`invalid`, naming the
 field) rather than silently dropped; a value that reaches the runtime intact
 can still be defaulted or ignored there, which is what the response's `agent`
-and `model` top-level fields, plus `pins`, are for (muster #84). Read the
-top-level `agent`/`model` as the APPLIED values — what the driver actually
-observed, empty when it does not know — never as an echo of what you asked
-for; the request lives in `pins.<field>.requested`, and whether it was
-honoured is `pins.<field>.honoured` (`null` until the driver can tell, which
+and `modelObserved` top-level fields, plus `pins`, are for (muster #84). Read
+`agent` and `modelObserved` as what the driver actually observed, empty when it
+does not know. **`model` and `effort` are what was asked** through this service
+— the create's values, then each confirmed switch — and are no proof of what
+runs (muster #611). Whether a request was honoured is `pins.<field>.honoured` (`null` until the driver can tell, which
 on most drivers today is never — a driver that passes a pin on a command line
 has no channel back from the runtime to confirm it, so `honoured: null` is
 the honest, standing answer, not a sign of anything wrong).
@@ -1136,9 +1140,10 @@ A record that names only one half of a model, or no model at all, leaves the pin
 neither, so `model` and `pins` stayed empty however many turns had run. A read of
 one session by id makes one bounded request for the runtime's newest messages,
 and only for a session that pinned an `agent` or a `model`: the pins come back as
-above, and the top-level `model` names the `provider/model` that turn ran on
-(`agent` is unchanged). A session that pinned neither reports no `pins` and no
-`model`, and costs the runtime nothing extra. Three reads do not look, and say so
+above, and `modelObserved` names the `provider/model` that turn ran on (`agent`
+is unchanged; `model` stays what was asked). A session that pinned neither
+reports no `pins` and no `modelObserved` from this read, and costs the runtime
+nothing extra. Three reads do not look, and say so
 in `pins.<field>.evidence`, with `honoured: null` and the request still in
 `requested`: a **listing** of sessions (it asks the runtime about no session's
 history, so its cost stays constant — read the session by id to resolve), a

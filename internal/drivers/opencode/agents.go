@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -236,6 +237,9 @@ type turnEvidence struct {
 	// create asks for, so the two compare directly.
 	modelRan  bool
 	modelUsed string
+	// modelAt is that message's own time, zero when it carries none. The
+	// session's ModelObserved needs it (muster #611); the pin verdict does not.
+	modelAt time.Time
 
 	// effortRan is true when that message names the variant (reasoning effort) the
 	// turn ran with (muster #657); effortUsed is that name. Unlike the model, the
@@ -287,6 +291,12 @@ func (d *Driver) readTurnEvidence(ctx context.Context, srv *server, id string) (
 		}
 		if info.ProviderID != "" && info.ModelID != "" {
 			ev.modelRan, ev.modelUsed = true, info.ProviderID+"/"+info.ModelID
+			switch {
+			case info.Time.Completed > 0:
+				ev.modelAt = time.UnixMilli(info.Time.Completed)
+			case info.Time.Created > 0:
+				ev.modelAt = time.UnixMilli(info.Time.Created)
+			}
 		}
 		if info.Variant != "" {
 			ev.effortRan, ev.effortUsed = true, info.Variant
@@ -336,8 +346,9 @@ const (
 // unresolved, with the reason it was not read.
 //
 // The returned model is the "provider/model" the newest assistant message names,
-// "" when it names none or nothing was read: Session.Model is an observed value,
-// never an echo of the request.
+// for Session.ModelObserved: "" when it names none, nothing was read, or the
+// message is not dated at or after this session's start — a resumed
+// conversation already holds an earlier session's answers (muster #611).
 //
 // live says the session's runtime is up and its status read succeeded.
 func (d *Driver) pinsOfRead(ctx context.Context, info knownSession, id string, byID, live bool) (*fleet.PinOutcome, string) {
@@ -358,7 +369,7 @@ func (d *Driver) pinsOfRead(ctx context.Context, info knownSession, id string, b
 		return unread(pinUnreadFailed)
 	}
 	model := ""
-	if ev.modelRan {
+	if ev.modelRan && !ev.modelAt.IsZero() && !ev.modelAt.Before(info.startedAt) {
 		model = ev.modelUsed
 	}
 	return pinOutcomeFrom(info.specAgent, info.specModel, info.specEffort, ev, "", info.specEffortChecked), model

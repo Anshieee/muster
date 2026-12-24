@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,11 +340,28 @@ func recordFigures(t *testing.T, d *Driver, session, credential string, at time.
 }
 
 // recordFiguresAs records a session's figures stamped with an account, as the
-// relay does when it reads the engine's account metadata.
+// relay does when it reads the engine's account metadata: a redraw before the
+// answer and the redraw that carries it.
 func recordFiguresAs(t *testing.T, d *Driver, session, credential string, account statusline.Account, at time.Time, windows ...statusline.Window) {
 	t.Helper()
+	redrawStatusLine(t, d, session, credential, account, true, at)
+	redrawStatusLine(t, d, session, credential, account, true, at, windows...)
+}
+
+// redrawCounter is the API time counter the test redraws share: it only grows.
+var redrawCounter atomic.Int64
+
+// redrawStatusLine is one redraw of a session's status line; answered says an
+// answer arrived since the previous one, so the counter grew.
+func redrawStatusLine(t *testing.T, d *Driver, session, credential string, account statusline.Account, answered bool, at time.Time, windows ...statusline.Window) {
+	t.Helper()
+	if answered {
+		redrawCounter.Add(1)
+	}
+	n := float64(redrawCounter.Load())
 	root, _ := d.statusLineRoot()
-	if err := statusline.Write(statusLineDirFor(root, session), credential, account, windows, at); err != nil {
+	redraw := statusline.Redraw{SessionID: "c-1", APIDurationMS: &n, Windows: windows}
+	if err := statusline.Write(statusLineDirFor(root, session), credential, account, redraw, at); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -539,16 +557,15 @@ func TestStatusLine_TheSignedInAccountIsAlwaysARow(t *testing.T) {
 	}
 }
 
-// TestStatusLine_AnEchoOfTheOldAccountsFiguresIsNotStampedWithTheNew: a redraw
-// after a login switch that still carries the previous account's exact window is
-// not recorded for the new account (muster #632).
-func TestStatusLine_AnEchoOfTheOldAccountsFiguresIsNotStampedWithTheNew(t *testing.T) {
+// TestStatusLine_ARedrawAfterALoginSwitchDoesNotReachTheNewAccount: a redraw
+// with no new answer still carries the previous account's figures, and they stay
+// with that account (muster #632, #772).
+func TestStatusLine_ARedrawAfterALoginSwitchDoesNotReachTheNewAccount(t *testing.T) {
 	store := writeAccountStore(t, "b@example.com", "pro")
 	d, _ := relayDriver(t, twoSessions(), testRelayExe, true, WithCredentialPath(store))
 	w := statusline.Window{Window: "weekly", UsedPercent: 70, ResetsAt: statusLineNow.Add(5 * 24 * time.Hour)}
 	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "a@example.com", Plan: "max"}, statusLineNow, w)
-	// The same window, now under b: it stays with a, not recorded for b.
-	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "b@example.com", Plan: "pro"}, statusLineNow.Add(time.Minute), w)
+	redrawStatusLine(t, d, "s1", credentialDefault, statusline.Account{Email: "b@example.com", Plan: "pro"}, false, statusLineNow.Add(time.Minute), w)
 	rows := d.Credentials()
 	if len(rows) != 2 {
 		t.Fatalf("credentials = %+v, want a and b rows", rows)
@@ -557,7 +574,45 @@ func TestStatusLine_AnEchoOfTheOldAccountsFiguresIsNotStampedWithTheNew(t *testi
 		t.Errorf("account a planLimits = %+v, want its weekly window", pl)
 	}
 	if pl := rows[1].PlanLimits; pl.Available || len(pl.Windows) != 0 {
-		t.Errorf("account b planLimits = %+v, want the echoed window left out", pl)
+		t.Errorf("account b planLimits = %+v, want the old figures left out", pl)
+	}
+}
+
+// TestStatusLine_AnOlderBuildsLaterStampDoesNotChooseThePlan is #772: a reading
+// an older build saved was stamped by any redraw, so a later stamp on it does not
+// outrank a proven reading's plan.
+func TestStatusLine_AnOlderBuildsLaterStampDoesNotChooseThePlan(t *testing.T) {
+	store := writeAccountStore(t, "b@example.com", "pro")
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, true, WithCredentialPath(store))
+	recordFiguresAs(t, d, "s1", credentialDefault, statusline.Account{Email: "a@example.com", Plan: "max_20x"},
+		statusLineNow, statusline.Window{Window: "weekly", UsedPercent: 11, ResetsAt: statusLineNow.Add(time.Hour)})
+	root, _ := d.statusLineRoot()
+	dir := statusLineDirFor(root, "s2")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := `{"credential":"default","accounts":[{"account":{"email":"a@example.com","plan":"max"},` +
+		`"windows":[{"window":"weekly","usedPercent":10,"resetsAt":"2030-01-01T00:00:00Z"}],` +
+		`"fetchedAt":"2030-01-01T00:00:00Z"}]}`
+	if err := os.WriteFile(filepath.Join(dir, statusline.FileName), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := d.Credentials()[0]
+	if accountEmail(a) != "a@example.com" || a.Account.Plan == nil || *a.Account.Plan != "max_20x" {
+		t.Fatalf("account a = %+v, want the proven reading's plan", a.Account)
+	}
+	if pl := a.PlanLimits; len(pl.Windows) != 1 || pl.Windows[0].UsedPercent != 11 || !pl.FetchedAt.Equal(statusLineNow) {
+		t.Errorf("account a planLimits = %+v, want the proven figure and its read time", pl)
+	}
+}
+
+// A session that has only redrawn has reported nothing, whatever it runs on.
+func TestStatusLine_ARedrawWithNoProvenFigureIsNotAReport(t *testing.T) {
+	d, _ := relayDriver(t, twoSessions(), testRelayExe, true)
+	redrawStatusLine(t, d, "s1", "c-abc123", statusline.Account{}, true, statusLineNow)
+	pl := credentialRow(t, d).PlanLimits
+	if pl.Available || !strings.Contains(pl.Reason, "no session") {
+		t.Errorf("planLimits = %+v, want nothing reported yet", pl)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/driver"
@@ -131,7 +132,7 @@ func TestDone_RelayedSendDoesNotClearHere(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The owning machine's session, as the relay would have mirrored it.
-	svc.labels.setIfAbsent("", "ps1", nil, map[string]string{fleet.LabelDone: "hub@2026-12-18T03:00:00Z"})
+	svc.labels.setIfAbsent("", "ps1", nil, map[string]string{fleet.LabelDone: "hub@2026-12-18T03:00:00Z"}, time.Time{})
 	srv := httptest.NewServer(NewMux(svc, Config{Token: testToken, AllowLocalMutations: true, AllowPeerRelay: true}))
 	t.Cleanup(srv.Close)
 
@@ -281,7 +282,7 @@ func TestDone_NoLabelNoEvent(t *testing.T) {
 func TestLabelStore_Clear(t *testing.T) {
 	ls := newLabelStore()
 	started := labelTestStart
-	ls.setIfAbsent("tmux", "s1", &started, map[string]string{"issue": "1"})
+	ls.setIfAbsent("tmux", "s1", &started, map[string]string{"issue": "1"}, time.Time{})
 
 	labels, recordedAt, changed := ls.clear("tmux", "s1", &started, fleet.LabelDone)
 	if changed {
@@ -306,7 +307,7 @@ func TestLabelStore_Clear(t *testing.T) {
 
 	// The record's own start time comes back even when clearing the key deletes
 	// the whole record — the clear event has only this to name the run.
-	ls.setIfAbsent("tmux", "s2", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"})
+	ls.setIfAbsent("tmux", "s2", &started, map[string]string{fleet.LabelDone: "wrap@2026-12-18T03:00:00Z"}, time.Time{})
 	_, recordedAt, changed = ls.clear("tmux", "s2", nil, fleet.LabelDone)
 	if !changed || recordedAt == nil || !recordedAt.Equal(started) {
 		t.Errorf("clearing a record's only label returned start time %v (changed=%v), want %v", recordedAt, changed, started)
