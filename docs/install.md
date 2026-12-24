@@ -1939,7 +1939,14 @@ own included, and a request cut off before then leaves it unable to run a turn.
 So a start waits a few seconds and goes on: the state says the runtime has not
 answered yet, and changes, with a `session.state` event, when it has. A runtime
 still unanswered when the service stops is not taken over at the next start; a
-new one is started for the session.
+new one is started for the session. A session created with caller-supplied
+environment is the exception: the service never keeps that environment, so it
+cannot start one, and the session is listed `unknown` until its caller revives
+it. Either way, a turn that was still waiting for that answer when the service
+stopped does not run by itself, so send it again; the conversation keeps its text. That turn is reported `interrupted`
+(retryable) where the stopping service ended the old runtime
+(`FLEET_OPENCODE_ADOPT=off`). Where the next start ended it, as it does by
+default, it is reported `failed` with `MessageAbortedError`.
 
 The service listens on its loopback entries **earlier in a start** than on the
 rest while the runtime and the setting are both on, because a runtime connects its

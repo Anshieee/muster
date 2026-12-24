@@ -272,6 +272,21 @@ func TestSessionRate_WhoIsNotCounted(t *testing.T) {
 		}
 	})
 
+	t.Run("text that is not submitted", func(t *testing.T) {
+		one, _ := chatPair(t, false)
+		alice := one.join(t, "alice")
+		one.join(t, "bob")
+		for i := 0; i < 3; i++ {
+			code, raw := labelCall(t, http.MethodPost, one.srv.URL+bobsInput, alice,
+				map[string]any{"text": "a draft", "submit": false}, nil)
+			if code != http.StatusOK {
+				t.Fatalf("an unsubmitted send = %d %s", code, raw)
+			}
+		}
+		// The whole hour is still there.
+		overTheBound(t, one, alice)
+	})
+
 	t.Run("a relaying machine", func(t *testing.T) {
 		// The machine that owns the receiver counts; the one passing it on
 		// keeps no count, or a message would be counted twice and against a

@@ -4,6 +4,7 @@ package opencode
 
 import (
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -29,6 +30,15 @@ func TestMessagingTool_ARuntimeStillBeingAskedIsNotTakenOver(t *testing.T) {
 	leakGuard(t, before.Pid)
 	if err := d1.Shutdown(); err != nil {
 		t.Fatal(err)
+	}
+	// The runtime was left running and still holds the request: stopping the
+	// service ends the question all the same.
+	ended := make(chan struct{})
+	go func() { d1.asks.Wait(); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the question about the tool is still open after Shutdown")
 	}
 
 	release() // the next runtime answers at once

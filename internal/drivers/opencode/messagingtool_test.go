@@ -419,6 +419,49 @@ func TestMessagingTool_TheAnnouncementOfASessionCarriesIt(t *testing.T) {
 	}
 }
 
+// The states a session moves through say it too, not only the announcement.
+func TestMessagingTool_AStateEventCarriesIt(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	d, _ := messagingDriver(t)
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+	stream := subscribe(t, d, driver.SubscribeFilter{})
+	if _, err := sendText(t, d, sess.SessionRef, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	postTo(t, d, sess.ID, "/__test/emit",
+		`{"type":"session.status","properties":{"sessionID":"`+sess.ID+`","status":{"type":"busy"}}}`)
+	for {
+		ev := next(t, stream)
+		p, ok := ev.Payload.(fleet.SessionStatePayload)
+		if ev.Kind != fleet.EventSessionState || !ok || p.Ref.ID != sess.ID {
+			continue
+		}
+		if p.State.MessagingTool == nil || !p.State.MessagingTool.Available {
+			t.Errorf("session.state says %+v, want the tool available", p.State.MessagingTool)
+		}
+		return
+	}
+}
+
+// An answer that comes after another runtime has taken over the session says
+// nothing about that one, and is not written into its record.
+func TestMessagingTool_ALateAnswerOfAReplacedRuntimeIsNotRecorded(t *testing.T) {
+	skipOnWindows(t, "starts the stand-in runtime as a real child process")
+	_, creds := credentialStoreForTest(t)
+	d := newStateDriver(t, t.TempDir(), WithSessionCredentials(creds), WithMessagingTool(messagingTestURL))
+	t.Cleanup(func() { _ = d.Shutdown() })
+	sess := mustCreate(t, d, "k1", fleet.SessionSpec{})
+
+	replaced := &server{}
+	replaced.setMessaging(false, messagingUnconfirmed)
+	if _, ok := d.recordMessaging(sess.ID, replaced); ok {
+		t.Error("the answer of a runtime that no longer serves the session was taken")
+	}
+	if rec := d.store.load(sess.ID); rec == nil || rec.MessagingTool == nil || !rec.MessagingTool.Available {
+		t.Errorf("the record says %+v, want what the serving runtime answered", rec.MessagingTool)
+	}
+}
+
 // A credential file that is gone or empty leaves the tool out: the runtime would
 // refuse its whole configuration over the reference, and the start with it.
 func TestMessagingTool_ACredentialFileThatCannotBeReadRefusesNothing(t *testing.T) {

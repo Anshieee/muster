@@ -36,7 +36,13 @@ Measured on the two supported runtime lines (1.19.6 and 2.6.6):
 1a. **On 1.x the question about the tool is never cancelled.** It is asked on a
    context the driver owns. A start waits a few seconds, then goes on; the answer
    is written to the session's record and announced when it comes. A runtime
-   whose question was still out when the service stopped is not taken over.
+   whose question was still out when the service stopped is not taken over: a new
+   one is started, except for a session created with caller-supplied
+   environment, which is listed `unknown` until its caller revives it. A turn
+   still waiting for the answer at that stop does not run by itself and its text stays in the
+   conversation. It is reported `interrupted` (retryable) where the stopping
+   service ended the runtime, and `failed` (`MessageAbortedError`) where the
+   next start did, which is the default.
 1b. **The entry's name ends in a hash of the session's token**, so a project
    cannot write it down in advance and a session keeps one name across relaunches
    and wakes. A random name per start was tried: a resumed conversation then
