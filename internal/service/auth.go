@@ -257,8 +257,9 @@ const (
 	// state, the subscription sign-in's start, poll and sign-out. Every route under
 	// /v1/runtimes/{runtime}/credentials/ needs it, reading a pending sign-in
 	// attempt included (the code it shows signs this machine in to whichever
-	// account approves it). Seeing which credentials exist is not this grant: that
-	// is `credentials` on GET /v1/runtimes, which is `read`.
+	// account approves it). Naming the default account (muster #792) needs it too.
+	// Seeing which credentials or accounts exist is not this grant: that is
+	// `credentials` on GET /v1/runtimes and GET …/accounts, which are `read`.
 	//
 	// ⚠️ It decides which provider account this machine's sessions bill and which
 	// key they run with, and the key travels in a request body. It changes no
@@ -504,6 +505,10 @@ func grantForVerb(r *http.Request) Grant {
 		// DELETE case below, which would otherwise call an unlink a session close. Listed
 		// here so every route a principal needs a grant for answers the same question in
 		// one place (muster #498).
+		return GrantCredentials
+	case r.Method != http.MethodGet && r.Method != http.MethodHead && isAccountsPath(path):
+		// Naming the default account (muster #792), checked by credentialsGate.
+		// Reading the list is a read.
 		return GrantCredentials
 	case r.Method == http.MethodDelete && isHoldPath(path):
 		// Cancelling a deferred send is withdrawing a send: the send grant, the

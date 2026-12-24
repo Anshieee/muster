@@ -24,6 +24,8 @@ func TestParseRowsReadsTheCredentialAndAcceptsListingsWithoutIt(t *testing.T) {
 		{"ten fields and the fingerprint", ten + reuse, "", true},
 		{"eleven fields and the fingerprint", eleven + reuse, "c-abc", true},
 		{"eleven fields, option unset", ten + sep + "" + reuse, "", true},
+		{"twelve fields", eleven + sep + "work", "c-abc", false},
+		{"twelve fields and the fingerprint", eleven + sep + "work" + reuse, "c-abc", true},
 	} {
 		rows, err := parseRows(c.in+"\n", sep)
 		if err != nil || len(rows) != 1 {
@@ -41,8 +43,11 @@ func TestParseRowsReadsTheCredentialAndAcceptsListingsWithoutIt(t *testing.T) {
 		if !rows[0].managed || rows[0].launchRC != map[bool]string{false: "", true: "1"}[len(strings.Split(c.in, sep)) >= 10] {
 			t.Errorf("%s: an earlier field moved: %+v", c.name, rows[0])
 		}
+		if want := map[bool]string{false: "", true: "work"}[strings.HasPrefix(c.name, "twelve")]; rows[0].account != want {
+			t.Errorf("%s: account = %q, want %q", c.name, rows[0].account, want)
+		}
 	}
-	if _, err := parseRows(nine+sep+"1"+sep+"c"+sep+"extra\n", sep); err == nil {
+	if _, err := parseRows(nine+sep+"1"+sep+"c"+sep+"work"+sep+"extra\n", sep); err == nil {
 		t.Error("a listing with an unexpected number of fields was accepted")
 	}
 }
