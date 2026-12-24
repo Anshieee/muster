@@ -1151,8 +1151,10 @@ that nobody sent a text. `truncated` means more records matched than `limit`;
 the newest are returned. `durable: false` means the machine has no state
 directory and the records go with the process.
 
-Records are kept for `inputAuditRetentionDays` (config file, default 14), in
-`input-audit.jsonl` in the state directory, up to 100000 of them. The log is
+Records are kept for `inputAuditRetentionDays` (config file, default 14), up to
+100000 of them, in `input-audit.jsonl` in the state directory. A read never
+returns one older than that; its line stays in the file until the file is next
+rewritten, usually within an hour of use (muster #752). The log is
 written before the driver is asked to deliver and completed after, so a crash
 mid-delivery leaves an `unknown` record rather than none. A create that carried a
 `prompt` is written the same way — before its prompt is handed to the driver

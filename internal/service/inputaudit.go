@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,9 +39,13 @@ import (
 // # Why a log and not history.go's document
 //
 // history.go rewrites one JSON document per change. /input is the hot path and
-// each record is immutable once final, so this store appends one JSON line per
-// record to input-audit.jsonl and keeps an index in memory. Retention prunes
-// by rewriting the file atomically.
+// every input waits on this store's lock, so recording, completing or dropping
+// one record costs the same whatever the size of the log (muster #752): each is
+// one JSON line appended to input-audit.jsonl, folded in order when the log is
+// read, over an index in memory. A later line with the same id completes the
+// record; a drop line removes it. What retention and the cap drop, and every
+// line a later one replaced, leaves the file when it is compacted: an atomic
+// rewrite, in batches.
 //
 // # Two phases, because a proof of absence must have no hole at the delivery
 //
@@ -77,8 +82,19 @@ const DefaultInputAuditRetention = 14 * 24 * time.Hour
 // told a window was lost rather than shown a short list as a complete one.
 const maxInputAuditRecords = 100000
 
-// inputAuditCompactEvery bounds how often retention rewrites the file.
-const inputAuditCompactEvery = time.Hour
+// inputAuditCompactEvery and inputAuditCompactBatch say when the file is
+// rewritten: after this long, or sooner once the lines a rewrite would remove
+// number at least this and at least as many as the records it would keep. The
+// second condition is what keeps the cost of a rewrite, spread over the lines
+// that called for it, independent of the size of the log.
+const (
+	inputAuditCompactEvery = time.Hour
+	inputAuditCompactBatch = 1000
+)
+
+// inputAuditReopenWait is how long a log that stays closed waits between the
+// rewrites that try to open it again, after the first, which is at once.
+const inputAuditReopenWait = time.Minute
 
 // Outcomes beyond a driver receipt's own.
 const (
@@ -203,10 +219,14 @@ func (rec InputRecord) withActing(a actingResult) InputRecord {
 	return rec
 }
 
-// inputAuditLine is what the log holds: a record, or the file's begin marker.
+// inputAuditLine is what the log holds: a record, the removal of an earlier one,
+// or the file's begin marker.
 type inputAuditLine struct {
 	Begin *time.Time   `json:"begin,omitempty"`
 	Rec   *InputRecord `json:"rec,omitempty"`
+	// Drop is the id of a record that no longer counts (muster #752). A version
+	// that predates it ignores the line, and reads the record back.
+	Drop string `json:"drop,omitempty"`
 }
 
 // InputAuditPage is the read's answer.
@@ -226,20 +246,32 @@ type InputAuditPage struct {
 }
 
 type inputAuditStore struct {
-	mu   sync.Mutex
-	dir  string // empty: in memory only
-	f    auditLogFile
-	recs []*InputRecord // oldest first
-	byID map[string]*InputRecord
+	mu  sync.Mutex
+	dir string // empty: in memory only
+	f   auditLogFile
+	// openFile is openAuditLog and renameFile os.Rename; a test makes them fail.
+	openFile   func(path string) (auditLogFile, error)
+	renameFile func(oldpath, newpath string) error
+	// reopenAfter holds back the next rewrite of a log that stays closed.
+	reopenAfter time.Time
+	// closed is set by close: nothing opens the log after that.
+	closed bool
+	recs   []*InputRecord // oldest first
+	byID   map[string]*InputRecord
 	// openCreate maps a create key's record id to what is remembered of its
 	// first create (muster #743); createaudit.go says when an entry exists. In memory only. A record that leaves the log takes its entry.
 	openCreate  map[string]*openCreate
 	retention   time.Duration
 	coveredFrom time.Time
 	lastCompact time.Time
-	seq         int64
-	epoch       string
-	now         func() time.Time
+	// maxRecords is maxInputAuditRecords; a test lowers it.
+	maxRecords int
+	// lines counts the record and drop lines in the file. Those beyond len(recs)
+	// are what a compaction removes.
+	lines int
+	seq   int64
+	epoch string
+	now   func() time.Time
 }
 
 func newInputAuditStore() *inputAuditStore {
@@ -250,6 +282,9 @@ func newInputAuditStore() *inputAuditStore {
 		retention:   DefaultInputAuditRetention,
 		coveredFrom: now,
 		lastCompact: now,
+		maxRecords:  maxInputAuditRecords,
+		openFile:    openAuditLog,
+		renameFile:  os.Rename,
 		epoch:       strconv.FormatInt(now.UnixNano(), 36),
 		now:         time.Now,
 	}
@@ -267,13 +302,17 @@ func (a *inputAuditStore) load(st *state.Store) error {
 	a.dir = st.Dir()
 	path := filepath.Join(a.dir, inputAuditFile)
 
-	torn, unterminated, begin, found, err := a.readLogLocked(path)
+	torn, unterminated, found, err := a.readLogLocked(path)
 	if err != nil {
 		return err
 	}
 	if found {
-		if !begin.IsZero() {
-			a.coveredFrom = begin
+		// A log with lines to shed is compacted by the first begin or query, not
+		// an hour from now: a service restarted more often than that would
+		// otherwise never shed them. Records that are only expired do not count
+		// here; retention is not known yet.
+		if a.lines > len(a.recs) {
+			a.lastCompact = time.Time{}
 		}
 		if torn >= 0 {
 			// The process died (or the disk filled) in the middle of a write. The
@@ -322,7 +361,10 @@ func (a *inputAuditStore) load(st *state.Store) error {
 	return nil
 }
 
-// readLogLocked adopts every record in the log at path. found is false when
+// readLogLocked folds the log at path into the store, line by line, and takes
+// coveredFrom from its begin marker. The cap is applied as each record is read,
+// which is when the running store applied it, so a restart drops the same
+// records even when a later line removed another. found is false when
 // there is no log. torn is the byte offset where a partial final line begins
 // (-1 when the log ends cleanly); unterminated is true when the final line is a
 // whole record with no newline after it.
@@ -331,14 +373,14 @@ func (a *inputAuditStore) load(st *state.Store) error {
 // so a crash or a short write leaves a tail with no newline. Any other line
 // that does not parse — in particular a newline-terminated one — is damage this
 // code did not cause, and stays an error the operator sees.
-func (a *inputAuditStore) readLogLocked(path string) (torn int64, unterminated bool, begin time.Time, found bool, err error) {
+func (a *inputAuditStore) readLogLocked(path string) (torn int64, unterminated, found bool, err error) {
 	torn = -1
 	raw, err := os.Open(path)
 	if os.IsNotExist(err) {
-		return torn, false, begin, false, nil
+		return torn, false, false, nil
 	}
 	if err != nil {
-		return torn, false, begin, false, fmt.Errorf("input audit: %w", err)
+		return torn, false, false, fmt.Errorf("input audit: %w", err)
 	}
 	defer raw.Close()
 	rd := bufio.NewReaderSize(raw, 64*1024)
@@ -346,7 +388,7 @@ func (a *inputAuditStore) readLogLocked(path string) (torn int64, unterminated b
 	for n := 1; ; n++ {
 		line, rerr := rd.ReadBytes('\n')
 		if rerr != nil && rerr != io.EOF {
-			return torn, false, begin, true, fmt.Errorf("input audit: reading %s: %w", inputAuditFile, rerr)
+			return torn, false, true, fmt.Errorf("input audit: reading %s: %w", inputAuditFile, rerr)
 		}
 		if len(line) == 0 {
 			break
@@ -358,25 +400,34 @@ func (a *inputAuditStore) readLogLocked(path string) (torn int64, unterminated b
 			var ln inputAuditLine
 			if jerr := json.Unmarshal(line, &ln); jerr != nil {
 				if terminated {
-					return torn, false, begin, true, fmt.Errorf("input audit: %s line %d is corrupt (not overwriting): %w", inputAuditFile, n, jerr)
+					return torn, false, true, fmt.Errorf("input audit: %s line %d is corrupt (not overwriting): %w", inputAuditFile, n, jerr)
 				}
-				return start, false, begin, true, nil // the torn tail; nothing follows it
+				return start, false, true, nil // the torn tail; nothing follows it
 			}
-			if ln.Begin != nil {
-				begin = *ln.Begin
+			if ln.Begin != nil && !ln.Begin.IsZero() {
+				a.coveredFrom = *ln.Begin
 			}
 			if ln.Rec != nil {
+				a.dropReusedIDLocked(*ln.Rec)
 				a.adoptLocked(*ln.Rec)
+				a.lines++
+				for len(a.recs) > a.maxRecords {
+					a.dropOldestLocked()
+				}
+			}
+			if ln.Drop != "" {
+				a.removeLocked(ln.Drop)
+				a.lines++
 			}
 			unterminated = !terminated
 		} else if !terminated {
-			return start, false, begin, true, nil // trailing blanks with no newline: a torn tail too
+			return start, false, true, nil // trailing blanks with no newline: a torn tail too
 		}
 		if rerr == io.EOF {
 			break
 		}
 	}
-	return torn, unterminated, begin, true, nil
+	return torn, unterminated, true, nil
 }
 
 // adoptLocked folds one log line in: a later line with the same id replaces the
@@ -391,13 +442,76 @@ func (a *inputAuditStore) adoptLocked(r InputRecord) {
 	a.byID[rec.ID] = &rec
 }
 
+// dropReusedIDLocked is for load: it takes out the held record that r's id
+// belonged to before r. A create's id comes from its key, so once the first
+// record has expired or been capped away, a new create takes the id again while
+// the old line is still in the file. Without this the new record would take the
+// old one's place at the front, where pruning stops early or drops it. A line
+// that completes a record has that record's At, so it is not caught.
+func (a *inputAuditStore) dropReusedIDLocked(r InputRecord) {
+	prev, ok := a.byID[r.ID]
+	if !ok || prev.At.Equal(r.At) {
+		return
+	}
+	// The running store had dropped it, and said so through coveredFrom.
+	if prev.At.After(a.coveredFrom) {
+		a.coveredFrom = prev.At
+	}
+	a.removeLocked(r.ID)
+}
+
+// removeLocked takes a record, and what is remembered of its create, out of
+// memory and reports whether it was there. The search starts at the newest end:
+// what is removed is a call that was just recorded.
+func (a *inputAuditStore) removeLocked(id string) bool {
+	delete(a.openCreate, id)
+	if _, ok := a.byID[id]; !ok {
+		return false
+	}
+	delete(a.byID, id)
+	for i := len(a.recs) - 1; i >= 0; i-- {
+		if a.recs[i].ID == id {
+			a.recs = slices.Delete(a.recs, i, i+1)
+			break
+		}
+	}
+	return true
+}
+
+// dropOldestLocked drops the oldest record, for retention or the cap, and moves
+// coveredFrom up to it. It reslices rather than copies; append moves the rest to
+// a new array now and then, which frees the old one.
+func (a *inputAuditStore) dropOldestLocked() {
+	r := a.recs[0]
+	delete(a.byID, r.ID)
+	delete(a.openCreate, r.ID)
+	if r.At.After(a.coveredFrom) {
+		a.coveredFrom = r.At
+	}
+	a.recs[0] = nil
+	a.recs = a.recs[1:]
+}
+
 func (a *inputAuditStore) openLocked() error {
-	f, err := os.OpenFile(filepath.Join(a.dir, inputAuditFile), os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if a.closed {
+		return nil
+	}
+	f, err := a.openFile(filepath.Join(a.dir, inputAuditFile))
 	if err != nil {
 		return fmt.Errorf("input audit: %w", err)
 	}
 	a.f = f
+	a.reopenAfter = time.Time{}
 	return nil
+}
+
+// openAuditLog opens the log at path for appending.
+func openAuditLog(path string) (auditLogFile, error) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err // not f: a nil *os.File is not a nil auditLogFile
+	}
+	return f, nil
 }
 
 // close releases the log's open file, so the process holds no handle to it
@@ -407,6 +521,7 @@ func (a *inputAuditStore) openLocked() error {
 func (a *inputAuditStore) close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.closed = true
 	if a.f == nil {
 		return nil
 	}
@@ -522,16 +637,7 @@ func (a *inputAuditStore) appendLocked(r InputRecord, sync bool, now time.Time) 
 	if a.dir == "" {
 		return
 	}
-	raw, err := json.Marshal(inputAuditLine{Rec: &r})
-	if err == nil {
-		raw = append(raw, '\n')
-		if a.f == nil {
-			err = fmt.Errorf("log is not open")
-		} else {
-			err = a.writeLineLocked(raw, sync)
-		}
-	}
-	if err != nil {
+	if err := a.writeLocked(inputAuditLine{Rec: &r}, sync); err != nil {
 		log.Printf("input audit: could not record %s: %v (reads now report coveredFrom after this call)", r.ID, err)
 		if now.After(a.coveredFrom) {
 			a.coveredFrom = now
@@ -539,13 +645,29 @@ func (a *inputAuditStore) appendLocked(r InputRecord, sync bool, now time.Time) 
 	}
 }
 
+// writeLocked appends one line to the log.
+func (a *inputAuditStore) writeLocked(ln inputAuditLine, sync bool) error {
+	raw, err := json.Marshal(ln)
+	if err != nil {
+		return err
+	}
+	if a.f == nil {
+		return fmt.Errorf("log is not open")
+	}
+	if err := a.writeLineLocked(append(raw, '\n'), sync); err != nil {
+		return err
+	}
+	a.lines++
+	return nil
+}
+
 // writeLineLocked appends one whole line, and leaves no part of it behind when
 // that fails. A short write (a full disk) that stayed in the file would sit
 // mid-file once a later append succeeded, and load refuses a corrupt line that
 // is not the last one — the service would not start. So the file is put back
 // to the length it had; if even that cannot be done the log is closed, so no
-// later append can bury the fragment, and the next start trims it as a torn
-// tail.
+// later append can bury the fragment. A compaction then replaces the file, or
+// the next start trims the fragment as a torn tail.
 func (a *inputAuditStore) writeLineLocked(raw []byte, sync bool) error {
 	fi, serr := a.f.Stat()
 	_, err := a.f.Write(raw)
@@ -565,35 +687,53 @@ func (a *inputAuditStore) writeLineLocked(raw []byte, sync bool) error {
 	return nil
 }
 
-// pruneLocked drops records past retention or past the cap and, at most once an
-// interval, rewrites the file without them. In-memory records are dropped at
-// once, so a read never returns what retention has expired.
+// pruneLocked drops records past retention or past the cap, then compacts the
+// file if that is due. In-memory records are dropped at once, so a read never
+// returns what retention has expired; their lines wait for the compaction.
 func (a *inputAuditStore) pruneLocked(now time.Time) {
 	cut := now.Add(-a.retention)
-	drop := 0
-	for drop < len(a.recs) && (a.recs[drop].At.Before(cut) || len(a.recs)-drop > maxInputAuditRecords) {
-		r := a.recs[drop]
-		delete(a.byID, r.ID)
-		delete(a.openCreate, r.ID)
-		if r.At.After(a.coveredFrom) {
-			a.coveredFrom = r.At
-		}
-		drop++
+	for len(a.recs) > 0 && (a.recs[0].At.Before(cut) || len(a.recs) > a.maxRecords) {
+		a.dropOldestLocked()
 	}
 	if cut.After(a.coveredFrom) {
 		a.coveredFrom = cut
 	}
-	if drop > 0 {
-		a.recs = append([]*InputRecord(nil), a.recs[drop:]...)
-	}
-	if a.dir == "" || (drop == 0 && now.Sub(a.lastCompact) < inputAuditCompactEvery) {
+	a.compactLocked(now)
+}
+
+// compactLocked rewrites the file when that is due: inputAuditCompactEvery or
+// inputAuditCompactBatch says so, or the log is closed. A closed log takes no
+// appends, whether a write that could not be cut off closed it or a failed
+// reopen did, and a rewrite is what can open it again: it replaces the file, so
+// it cannot bury a fragment (#331) as simply reopening could. It is tried at
+// once, then every inputAuditReopenWait while the log stays closed. This is the
+// one step here whose cost grows with the log.
+func (a *inputAuditStore) compactLocked(now time.Time) {
+	if a.dir == "" || a.closed {
 		return
 	}
-	if err := a.rewriteLocked(); err != nil {
-		log.Printf("input audit: compaction failed: %v", err)
-	} else {
-		a.lastCompact = now
+	wasClosed := a.f == nil
+	if wasClosed {
+		if now.Before(a.reopenAfter) {
+			return
+		}
+	} else if a.lines-len(a.recs) < max(inputAuditCompactBatch, len(a.recs)) && now.Sub(a.lastCompact) < inputAuditCompactEvery {
+		return
 	}
+	err := a.rewriteLocked()
+	if wasClosed && a.f == nil {
+		a.reopenAfter = now.Add(inputAuditReopenWait)
+	}
+	if err != nil {
+		log.Printf("input audit: compaction failed: %v", err)
+		if a.f == nil {
+			return
+		}
+		// Wait for the next batch or hour: retrying on the next call would make
+		// every input pay for a rewrite that is failing.
+		a.lines = len(a.recs)
+	}
+	a.lastCompact = now
 }
 
 // rewriteLocked replaces the log with a begin marker and the live records,
@@ -626,14 +766,20 @@ func (a *inputAuditStore) rewriteLocked() error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("input audit: %w", err)
 	}
-	if a.f != nil {
+	wasOpen := a.f != nil
+	if wasOpen {
 		a.f.Close()
 		a.f = nil
 	}
-	if err := os.Rename(tmpName, filepath.Join(a.dir, inputAuditFile)); err != nil {
-		_ = a.openLocked()
+	if err := a.renameFile(tmpName, filepath.Join(a.dir, inputAuditFile)); err != nil {
+		// The old file is still there. Open it again only if it was open: a log
+		// that was closed may end in a fragment, and an append would bury it.
+		if wasOpen {
+			_ = a.openLocked()
+		}
 		return fmt.Errorf("input audit: %w", err)
 	}
+	a.lines = len(a.recs)
 	return a.openLocked()
 }
 

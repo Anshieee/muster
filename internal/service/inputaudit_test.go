@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -490,9 +492,9 @@ func TestInputAudit_ShortWriteIsNotLeftInTheFile(t *testing.T) {
 	}
 }
 
-// If the fragment cannot be taken out, the log stops taking appends, so the
-// fragment stays the final line and the next start trims it.
-func TestInputAudit_ShortWriteThatCannotBeTrimmedStopsAppending(t *testing.T) {
+// If the fragment cannot be taken out, nothing is appended after it: the file is
+// replaced by a rewrite, and the next start loads.
+func TestInputAudit_ShortWriteThatCannotBeTrimmedIsNotBuried(t *testing.T) {
 	dir := t.TempDir()
 	st, _ := state.Open(dir)
 	a := newInputAuditStore()
@@ -503,12 +505,12 @@ func TestInputAudit_ShortWriteThatCannotBeTrimmedStopsAppending(t *testing.T) {
 	a.f = sw
 	a.begin(InputRecord{Session: "s", SHA256: textSHA256("lost")})
 	a.begin(InputRecord{Session: "s", SHA256: textSHA256("after")})
-	if a.f != nil {
-		t.Errorf("the log kept taking appends after a fragment it could not remove")
-	}
 	b := newInputAuditStore()
 	if err := b.load(st); err != nil {
-		t.Fatalf("the fragment was not recoverable as a torn tail: %v", err)
+		t.Fatalf("a fragment was left mid-file: %v", err)
+	}
+	if got := b.query(inputAuditQuery{Session: "s"}); len(got.Records) != 2 {
+		t.Errorf("records = %+v, want both", got.Records)
 	}
 }
 
@@ -564,5 +566,531 @@ func TestService_CloseReleasesTheInputAuditLog(t *testing.T) {
 	}
 	if err := svc.Close(); err != nil {
 		t.Errorf("a second Close must be safe: %v", err)
+	}
+}
+
+// muster #752. One record costs the same whatever the size of the log: it is one
+// line appended, and the file is rewritten in batches.
+
+func logInfo(t *testing.T, dir string) os.FileInfo {
+	t.Helper()
+	fi, err := os.Stat(filepath.Join(dir, inputAuditFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi
+}
+
+func logLines(t *testing.T, dir string) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, inputAuditFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(raw), "\n")
+}
+
+// reloaded is what a restart of the service would read from dir.
+func reloaded(t *testing.T, dir string, maxRecords int) *inputAuditStore {
+	t.Helper()
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newInputAuditStore()
+	a.maxRecords = maxRecords
+	if err := a.load(st); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	return a
+}
+
+func replayedCreate(a *inputAuditStore, key string) {
+	c := a.claimCreate("owner", key, textSHA256(key), "", time.Time{}, InputRecord{Session: "s", SHA256: textSHA256(key)},
+		func() proofDecision { return proofDecision{} })
+	a.settleCreate(c, "s", inputOutcomePending, true)
+}
+
+func TestInputAudit_DroppingARecordDoesNotRewriteTheLog(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256("kept")}), "submitted")
+	before := logInfo(t, dir)
+	replayedCreate(a, "k")
+	if !os.SameFile(before, logInfo(t, dir)) {
+		t.Error("dropping one record rewrote the whole log")
+	}
+	got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s"})
+	if len(got.Records) != 1 || got.Records[0].SHA256 != textSHA256("kept") {
+		t.Errorf("after a restart %+v, want only the input", got.Records)
+	}
+}
+
+func TestInputAudit_PruningDoesNotRewritePerRecord(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	a.setRetention(time.Hour)
+	t0 := time.Now()
+	a.now = func() time.Time { return t0.Add(-2 * time.Hour) }
+	a.begin(InputRecord{Session: "s", SHA256: textSHA256("old")})
+	a.now = func() time.Time { return t0 }
+	before := logInfo(t, dir)
+	a.begin(InputRecord{Session: "s", SHA256: textSHA256("new")})
+	if got := a.query(inputAuditQuery{Session: "s"}); len(got.Records) != 1 {
+		t.Fatalf("records = %+v, want the expired one gone from reads", got.Records)
+	}
+	if !os.SameFile(before, logInfo(t, dir)) {
+		t.Error("one expired record rewrote the whole log")
+	}
+	// An hour on, the file is compacted and the expired line leaves it.
+	a.now = func() time.Time { return t0.Add(inputAuditCompactEvery + time.Second) }
+	a.setRetention(2 * time.Hour)
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 2 {
+		t.Errorf("log has %d lines after the hourly compaction, want the marker and the live record", n)
+	}
+}
+
+func TestInputAudit_CompactsOnceABatchOfLinesIsDead(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	id := a.begin(InputRecord{Session: "s"})
+	// finish does not sync, so this is a cheap way to leave replaced lines.
+	for i := 0; i < inputAuditCompactBatch-1; i++ {
+		a.finish(id, "submitted")
+	}
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 1+inputAuditCompactBatch {
+		t.Fatalf("log has %d lines one short of a batch, want it left alone", n)
+	}
+	a.finish(id, "submitted")
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 2 {
+		t.Errorf("log has %d lines after a full batch, want the marker and the record", n)
+	}
+}
+
+// A restart reads what was read before it: here the cap drops a record for a
+// create that turns out to be a replay, and the file still holds both.
+func TestInputAudit_ARestartReadsWhatWasReadBeforeIt(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	a.maxRecords = 3
+	for _, text := range []string{"one", "two", "three"} {
+		a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256(text)}), "submitted")
+	}
+	replayedCreate(a, "k")
+	before := a.query(inputAuditQuery{Session: "s"})
+	if len(before.Records) != 2 {
+		t.Fatalf("records = %+v, want the two the cap and the drop left", before.Records)
+	}
+	a.close()
+	after := reloaded(t, dir, 3).query(inputAuditQuery{Session: "s"})
+	if !slices.Equal(after.Records, before.Records) || !after.CoveredFrom.Equal(before.CoveredFrom) {
+		t.Errorf("after a restart %+v from %v\nwant %+v from %v", after.Records, after.CoveredFrom, before.Records, before.CoveredFrom)
+	}
+}
+
+// A removal that cannot be written must not leave the record to come back.
+func TestInputAudit_AFailedDropLineRewritesTheLog(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	c := a.claimCreate("owner", "k", textSHA256("t"), "", time.Now(), InputRecord{Session: "s", SHA256: textSHA256("t")},
+		func() proofDecision { return proofDecision{} })
+	a.f = &shortWriter{File: a.f.(*os.File), failNext: true}
+	a.settleCreate(c, "s", inputOutcomePending, true)
+	if recs := loggedRecords(t, dir); len(recs) != 0 {
+		t.Errorf("on-disk records = %+v, want none", recs)
+	}
+}
+
+func TestInputAudit_ATornDropLineDoesNotStopTheService(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	id := a.begin(InputRecord{Session: "s", SHA256: textSHA256("one")})
+	a.close()
+	raw, _ := os.ReadFile(filepath.Join(dir, inputAuditFile))
+	writeAuditLog(t, dir, string(raw)+`{"drop":"`+id[:3])
+	if got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s"}); len(got.Records) != 1 {
+		t.Errorf("records = %+v, want the record whose removal was lost", got.Records)
+	}
+}
+
+// The lines the previous version wrote, spelled out: the begin marker, a pending
+// line replaced by its final one, and a create's record never completed.
+func TestInputAudit_ALogFromThePreviousVersionLoads(t *testing.T) {
+	dir := t.TempDir()
+	writeAuditLog(t, dir, `{"begin":"2026-10-01T10:00:00Z"}
+{"rec":{"id":"abc-1","at":"2026-10-01T11:00:00Z","principal":"p","machine":"owner","session":"s","sha256":"11","bytes":3,"humanRelay":true,"direction":"local","outcome":"pending","via":"grant"}}
+{"rec":{"id":"abc-1","at":"2026-10-01T11:00:00Z","principal":"p","machine":"owner","session":"s","sha256":"11","bytes":3,"humanRelay":true,"direction":"local","outcome":"submitted","via":"grant"}}
+{"rec":{"id":"create-22","at":"2026-10-01T11:01:00Z","principal":"p","machine":"owner","session":"s","sha256":"22","bytes":4,"humanRelay":false,"direction":"local","outcome":"pending"}}
+`)
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newInputAuditStore()
+	a.now = func() time.Time { return time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC) }
+	if err := a.load(st); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	got := a.query(inputAuditQuery{Session: "s"})
+	if len(got.Records) != 2 || got.Records[0].Outcome != "submitted" || got.Records[0].Via != "grant" ||
+		got.Records[1].ID != "create-22" || got.Records[1].Outcome != inputOutcomeUnknown {
+		t.Errorf("records = %+v", got.Records)
+	}
+	if want := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC); !got.CoveredFrom.Equal(want) {
+		t.Errorf("coveredFrom = %v, want the log's own %v", got.CoveredFrom, want)
+	}
+}
+
+// A create's id comes from its key, so a key used again after its record left
+// memory puts two records with one id in the file.
+func TestInputAudit_AReusedCreateIDLoadsInItsNewPlace(t *testing.T) {
+	for name, maxRecords := range map[string]int{"below the cap": maxInputAuditRecords, "at the cap": 3} {
+		t.Run(name, func(t *testing.T) {
+			a, dir := durableAuditStore(t)
+			a.maxRecords = maxRecords
+			a.setRetention(10 * time.Minute)
+			t0 := time.Now()
+			a.now = func() time.Time { return t0 }
+			create := func(text string) {
+				c := a.claimCreate("owner", "k", textSHA256(text), "", time.Time{}, InputRecord{Session: "s", SHA256: textSHA256(text)},
+					func() proofDecision { return proofDecision{} })
+				a.settleCreate(c, "s", "submitted", false)
+			}
+			input := func(text string) {
+				a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256(text)}), "submitted")
+			}
+			create("first create")
+			input("old-1")
+			input("old-2")
+			// Past retention but inside the hour, so the lines stay in the file.
+			later := t0.Add(20 * time.Minute)
+			a.now = func() time.Time { return later }
+			a.query(inputAuditQuery{Session: "s"})
+			create("new create")
+			input("new-1")
+			before := a.query(inputAuditQuery{Session: "s"})
+			if len(before.Records) != 2 {
+				t.Fatalf("records = %+v, want the new create and new-1", before.Records)
+			}
+			if n := logLines(t, dir); n != 11 {
+				t.Fatalf("log has %d lines, want both records under the one id still in it", n)
+			}
+			a.close()
+			b := reloaded(t, dir, maxRecords)
+			b.setRetention(10 * time.Minute)
+			b.now = a.now
+			after := b.query(inputAuditQuery{Session: "s"})
+			if !slices.Equal(after.Records, before.Records) || !after.CoveredFrom.Equal(before.CoveredFrom) {
+				t.Errorf("after a restart %+v from %v\nwant %+v from %v", after.Records, after.CoveredFrom, before.Records, before.CoveredFrom)
+			}
+		})
+	}
+}
+
+// A compaction whose reopen fails leaves nothing to write to: the next call has
+// to compact again, not wait for a batch or the hour.
+func TestInputAudit_AFailedReopenIsRetriedOnTheNextCall(t *testing.T) {
+	for name, fail := range map[string]func(a *inputAuditStore){
+		"after a batch": func(a *inputAuditStore) {
+			id := a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")})
+			for i := 0; i < inputAuditCompactBatch; i++ {
+				a.finish(id, "submitted")
+			}
+			a.query(inputAuditQuery{Session: "s"})
+		},
+		// The other rewrite: a create's drop line that could not be written.
+		"after a failed drop line": func(a *inputAuditStore) {
+			a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")}), "submitted")
+			c := a.claimCreate("owner", "k", textSHA256("t"), "", time.Time{}, InputRecord{Session: "s", SHA256: textSHA256("t")},
+				func() proofDecision { return proofDecision{} })
+			a.f = &shortWriter{File: a.f.(*os.File), failNext: true}
+			a.settleCreate(c, "s", inputOutcomePending, true)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, dir := durableAuditStore(t)
+			failures := 1
+			a.openFile = func(path string) (auditLogFile, error) {
+				if failures > 0 {
+					failures--
+					return nil, errors.New("too many open files")
+				}
+				return openAuditLog(path)
+			}
+			fail(a)
+			if a.f != nil || failures != 0 {
+				t.Fatal("the reopen did not fail, so the test proves nothing")
+			}
+			a.begin(InputRecord{Session: "s", SHA256: textSHA256("next")})
+			if a.f == nil {
+				t.Fatal("the log is still closed after the next call")
+			}
+			got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s"})
+			if len(got.Records) != 2 {
+				t.Errorf("after a restart %+v, want the first input and the next one", got.Records)
+			}
+		})
+	}
+}
+
+// cutShort makes the next write stop halfway and leaves the half in the file.
+func cutShort(a *inputAuditStore) {
+	a.f = &shortWriter{File: a.f.(*os.File), failNext: true, noTrunc: true}
+}
+
+// Whatever closed the log, the next prune opens it again: in the same call when
+// the bad write was a begin's, on the next one when it was a finish's.
+func TestInputAudit_ALogClosedByABadWriteIsOpenedAgain(t *testing.T) {
+	for name, arrange := range map[string]func(a *inputAuditStore){
+		"nothing to drop": func(*inputAuditStore) {},
+		"a record expiring": func(a *inputAuditStore) {
+			a.setRetention(10 * time.Minute)
+			later := time.Now().Add(20 * time.Minute)
+			a.now = func() time.Time { return later }
+		},
+		"at the cap": func(a *inputAuditStore) { a.maxRecords = 1 },
+	} {
+		t.Run(name+"/begin", func(t *testing.T) {
+			a, dir := durableAuditStore(t)
+			a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")}), "submitted")
+			arrange(a)
+			cutShort(a)
+			a.begin(InputRecord{Session: "s", SHA256: textSHA256("bad")})
+			if a.f == nil {
+				t.Fatal("the log is still closed after the call that closed it")
+			}
+			got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s", SHA256: textSHA256("bad")})
+			if len(got.Records) != 1 {
+				t.Errorf("after a restart %+v, want the record whose write was cut", got.Records)
+			}
+		})
+		t.Run(name+"/finish", func(t *testing.T) {
+			a, dir := durableAuditStore(t)
+			id := a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")})
+			cutShort(a)
+			a.finish(id, "submitted")
+			arrange(a)
+			a.begin(InputRecord{Session: "s", SHA256: textSHA256("next")})
+			if a.f == nil {
+				t.Fatal("the log is still closed after the next call")
+			}
+			got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s", SHA256: textSHA256("next")})
+			if len(got.Records) != 1 {
+				t.Errorf("after a restart %+v, want the next input", got.Records)
+			}
+		})
+	}
+}
+
+// A rewrite that cannot rename leaves the old file, and that one ends in the
+// fragment: it must stay closed, or the next append buries it.
+func TestInputAudit_AFailedRenameDoesNotReopenOverAFragment(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")}), "submitted")
+	a.renameFile = func(string, string) error { return errors.New("rename refused") }
+	cutShort(a)
+	a.begin(InputRecord{Session: "s", SHA256: textSHA256("cut")})
+	a.begin(InputRecord{Session: "s", SHA256: textSHA256("after")})
+	if a.f != nil {
+		t.Error("the log was opened again over a fragment")
+	}
+	got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s"}) // load fails on a buried one
+	if len(got.Records) != 1 {
+		t.Errorf("after a restart %+v, want the one whole record", got.Records)
+	}
+}
+
+// While the open keeps failing, the rewrite that tries it is not paid per call.
+func TestInputAudit_AClosedLogIsRetriedAtOnceThenByTheMinute(t *testing.T) {
+	a, _ := durableAuditStore(t)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	opens, failing := 0, true
+	a.openFile = func(path string) (auditLogFile, error) {
+		opens++
+		if failing {
+			return nil, errors.New("too many open files")
+		}
+		return openAuditLog(path)
+	}
+	call := func() { a.query(inputAuditQuery{Session: "s"}) }
+	want := func(n int, when string) {
+		t.Helper()
+		call()
+		if opens != n {
+			t.Errorf("%s: %d rewrites tried to open the log, want %d", when, opens, n)
+		}
+	}
+	a.f.Close()
+	a.f = nil
+	want(1, "the first call")
+	want(1, "the next call")
+	now = now.Add(inputAuditReopenWait - time.Second)
+	want(1, "within the wait")
+	now = now.Add(time.Second)
+	want(2, "after the wait")
+	want(2, "the call after that")
+
+	// An open that succeeds ends the wait, even one the schedule did not make:
+	// the next closing is retried at once.
+	failing = false
+	if err := a.rewriteLocked(); err != nil {
+		t.Fatal(err)
+	}
+	a.f.Close()
+	a.f = nil
+	want(4, "closed again")
+	if a.f == nil {
+		t.Error("the log is still closed")
+	}
+}
+
+func TestInputAudit_NothingOpensTheLogAfterClose(t *testing.T) {
+	a, _ := durableAuditStore(t)
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	renames := 0
+	a.renameFile = func(oldpath, newpath string) error {
+		renames++
+		return os.Rename(oldpath, newpath)
+	}
+	a.query(inputAuditQuery{Session: "s"})
+	a.begin(InputRecord{Session: "s"})
+	if renames != 0 {
+		t.Errorf("%d compactions after close, want none", renames)
+	}
+	replayedCreate(a, "k") // its drop line cannot be written, so it rewrites
+	if a.f != nil {
+		t.Error("the log was opened again after close")
+	}
+}
+
+func TestInputAudit_ALogWithDeadLinesIsCompactedSoonAfterLoad(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	a.finish(a.begin(InputRecord{Session: "s"}), "submitted")
+	a.close()
+	if n := logLines(t, dir); n != 3 {
+		t.Fatalf("log has %d lines, want the marker, the pending line and the final one", n)
+	}
+	reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 2 {
+		t.Errorf("log has %d lines after the first query, want it compacted", n)
+	}
+}
+
+func TestInputAudit_AFailedCompactionWaitsForTheNextBatch(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	id := a.begin(InputRecord{Session: "s"})
+	batch := func() {
+		for i := 0; i < inputAuditCompactBatch; i++ {
+			a.finish(id, "submitted")
+		}
+	}
+	batch()
+	// No temporary file can be made there; the open log still takes appends.
+	a.dir = filepath.Join(dir, "gone")
+	a.query(inputAuditQuery{Session: "s"})
+	a.dir = dir
+	full := logLines(t, dir)
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != full {
+		t.Errorf("log has %d lines, want %d: the next call must not retry", n, full)
+	}
+	batch()
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 2 {
+		t.Errorf("log has %d lines after another batch, want it compacted", n)
+	}
+	// The same for a compaction the hour called for.
+	later := time.Now().Add(inputAuditCompactEvery + time.Second)
+	a.now = func() time.Time { return later }
+	a.finish(id, "submitted")
+	a.dir = filepath.Join(dir, "gone")
+	a.query(inputAuditQuery{Session: "s"})
+	a.dir = dir
+	a.query(inputAuditQuery{Session: "s"})
+	if n := logLines(t, dir); n != 3 {
+		t.Errorf("log has %d lines, want 3: the next call must not retry", n)
+	}
+}
+
+func TestInputAudit_ABatchIsAtLeastAsManyLinesAsTheLiveRecords(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	live := inputAuditCompactBatch + inputAuditCompactBatch/2
+	for i := 0; i < live; i++ {
+		a.adoptLocked(InputRecord{ID: strconv.Itoa(i), At: time.Now().UTC(), Session: "s"})
+	}
+	if err := a.rewriteLocked(); err != nil {
+		t.Fatal(err)
+	}
+	dead := func(n int) {
+		for i := 0; i < n; i++ {
+			a.finish("0", "submitted")
+		}
+		a.query(inputAuditQuery{Session: "s"})
+	}
+	dead(inputAuditCompactBatch)
+	if n := logLines(t, dir); n != 1+live+inputAuditCompactBatch {
+		t.Fatalf("log has %d lines, want a floor's worth of dead lines left while the live records number more", n)
+	}
+	dead(live - inputAuditCompactBatch)
+	if n := logLines(t, dir); n != 1+live {
+		t.Errorf("log has %d lines once the dead number the live, want it compacted", n)
+	}
+}
+
+// The benchmarks for #752: audit time under the lock at a log of n records.
+// TMPDIR picks the disk. On a memory filesystem the syncs cost nothing, so the
+// figures there are the store's own work, not what an input waits.
+func benchAuditStore(b *testing.B, n int) *inputAuditStore {
+	b.Helper()
+	st, err := state.Open(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	a := newInputAuditStore()
+	if err := a.load(st); err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = a.close() })
+	at := time.Now().UTC()
+	for i := 0; i < n; i++ {
+		id := "seed-" + strconv.Itoa(i)
+		a.adoptLocked(InputRecord{ID: id, At: at, Principal: "person via peer", Machine: "owner",
+			Session: "0f8c2b1e-0000-4000-8000-000000000000", SHA256: textSHA256(id), Bytes: 120,
+			HumanRelay: true, Via: inputViaPeer, Direction: "relayed-in", Outcome: "submitted"})
+	}
+	if err := a.rewriteLocked(); err != nil {
+		b.Fatal(err)
+	}
+	return a
+}
+
+func BenchmarkInputAudit(b *testing.B) {
+	for _, n := range []int{100, 99000, maxInputAuditRecords} {
+		b.Run("input/"+strconv.Itoa(n), func(b *testing.B) {
+			a := benchAuditStore(b, n)
+			for b.Loop() {
+				a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256("t")}), "submitted")
+			}
+		})
+		b.Run("replayedCreate/"+strconv.Itoa(n), func(b *testing.B) {
+			a := benchAuditStore(b, n)
+			// The key's first create, so every one measured is a replay of it.
+			a.claimCreate("owner", "k", textSHA256("k"), "", time.Time{}, InputRecord{Session: "s", SHA256: textSHA256("k")},
+				func() proofDecision { return proofDecision{} })
+			for b.Loop() {
+				replayedCreate(a, "k")
+			}
+		})
+		// What a batch or the hour still costs once.
+		b.Run("compaction/"+strconv.Itoa(n), func(b *testing.B) {
+			a := benchAuditStore(b, n)
+			for b.Loop() {
+				if err := a.rewriteLocked(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
