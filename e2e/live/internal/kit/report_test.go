@@ -180,3 +180,26 @@ func TestMarkdownShowsPassNotes(t *testing.T) {
 		t.Fatalf("a pass note landed in the fail section:\n%s", md)
 	}
 }
+
+func TestDisruptiveCoverageNeedsOnePass(t *testing.T) {
+	r := &Report{Tier: tierDisruptive}
+	r.AddCase(CaseReport{ID: "D0", Kind: string(KindPass)})
+	for _, id := range []string{"D1", "D1t", "D2", "D3"} {
+		r.AddCase(CaseReport{ID: id, Kind: string(KindSkip), Reason: "not configured"})
+	}
+	gap, ok := DisruptiveCoverageGap(r.Cases)
+	if !ok {
+		t.Fatalf("an all-skipped run counts as covered")
+	}
+	r.AddCase(gap)
+	if !r.ExitNonZero() {
+		t.Errorf("an all-skipped run exits zero")
+	}
+	if md := r.Markdown(NewSanitizer(nil)); !strings.Contains(md, "no disruptive case passed") || strings.Contains(md, "_not covered_") {
+		t.Errorf("coverage section:\n%s", md)
+	}
+	r.AddCase(CaseReport{ID: "D3", Kind: string(KindPass)})
+	if _, ok := DisruptiveCoverageGap(r.Cases); ok {
+		t.Errorf("a passing D3 does not count")
+	}
+}

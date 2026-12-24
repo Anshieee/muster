@@ -317,6 +317,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		d.discardServer(srv)
 		return fleet.Session{}, err
 	}
+	// muster #639: the service's own tool is asked about, never required.
+	d.checkMessagingTool(ctx, srv, spec.Cwd)
 
 	// muster #419: a session is about to appear on this server, and a prompt may
 	// start it; whatever was read of the server before is no longer the truth.
@@ -716,6 +718,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 	// read, so it is stamped on whatever the read concluded — including dead.
 	if known, ok := d.wasSeen(ref.ID); ok && known.srv != nil {
 		st.Sandbox = known.srv.sandbox
+		st.MessagingTool = known.srv.messagingTool()
 		st.PermissionMode = known.srv.permission // muster #283
 		// muster #285: only where the session has a live server to ask. A read
 		// that failed or found the session gone has no figures worth adding.
@@ -747,7 +750,7 @@ func (d *Driver) readState(ctx context.Context, ref fleet.SessionRef) (fleet.Ses
 	}
 	if known.srv == nil {
 		// Listed, not running (muster #282): the reason is the whole answer.
-		return fleet.UnknownState(fleet.ConfidenceObserved, known.unknown), nil
+		return d.stampSince(ref.ID, fleet.UnknownState(fleet.ConfidenceObserved, known.unknown)), nil
 	}
 	srv := known.srv
 	// muster #280: in isolated mode the session IS its process. One that has
@@ -758,11 +761,11 @@ func (d *Driver) readState(ctx context.Context, ref fleet.SessionRef) (fleet.Ses
 	// starts a process.
 	switch d.phaseOf(srv) {
 	case phaseParked:
-		return d.parkedState(known), nil
+		return d.parkedState(ref.ID, known), nil
 	case phaseWedged:
-		return d.wedgedState(srv), nil // muster #513: being replaced; nothing is asked of it
+		return d.stampSince(ref.ID, d.wedgedState(srv)), nil // muster #513: being replaced; nothing is asked of it
 	case phaseExited:
-		return fleet.InferredState(fleet.StatusDead, d.exitedEvidence(srv), nil), nil
+		return d.exitedState(ref.ID, srv), nil
 	}
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
@@ -791,7 +794,8 @@ func (d *Driver) readState(ctx context.Context, ref fleet.SessionRef) (fleet.Ses
 	if present {
 		// muster #283: busy is the runtime's word for "its turn has not ended",
 		// which a turn stopped on a permission ask also satisfies.
-		st := d.withPermission(ctx, srv, ref.ID, classify(true, ws))
+		st, asked := d.withPermission(ctx, srv, ref.ID, classify(true, ws))
+		st = d.stampBusy(ref.ID, st, asked) // muster #733: after the overlay, so a wait has its own since
 		if st.Status == fleet.StatusWorking || st.Status == fleet.StatusWaitingInput {
 			d.sawWorking(ref.ID) // muster #426: a turn is running, so the last one is no longer the newest
 		}
@@ -830,8 +834,8 @@ func (d *Driver) readState(ctx context.Context, ref fleet.SessionRef) (fleet.Ses
 			d.keepIdle(srv, ref.ID, gen, idleMemo{sess: sess, lastTurn: copyTurnEnd(lastTurn)})
 		case isNotFound(err):
 			d.forgetIdle(srv, ref.ID)
-			return fleet.InferredState(fleet.StatusDead,
-				"session was previously observed and no longer exists on the runtime", nil), nil
+			return d.stampSince(ref.ID, fleet.InferredState(fleet.StatusDead,
+				"session was previously observed and no longer exists on the runtime", nil)), nil
 		default:
 			return fleet.SessionState{}, d.explainReadFailure(srv, err) // muster #474
 		}
@@ -859,7 +863,19 @@ func (d *Driver) readState(ctx context.Context, ref fleet.SessionRef) (fleet.Ses
 	if st.LastTurn == nil {
 		st.LastTurn = known.interrupted // muster #282
 	}
-	return st, nil
+	return d.stampSince(ref.ID, st), nil
+}
+
+// exitedState is what a session whose runtime process has exited reads: dead,
+// since the exit (muster #626), or since it was first seen dead where the exit
+// time is not known.
+func (d *Driver) exitedState(id string, srv *server) fleet.SessionState {
+	st := fleet.InferredState(fleet.StatusDead, d.exitedEvidence(srv), nil)
+	var at time.Time
+	if exited := d.exitTime(srv); exited != nil {
+		at = *exited
+	}
+	return d.stampSinceAt(id, st, at, "")
 }
 
 // exitedEvidence is what a session whose runtime process has exited is told, and
@@ -1316,13 +1332,13 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		live := false
 		switch {
 		case info.srv == nil:
-			st = fleet.UnknownState(fleet.ConfidenceObserved, info.unknown)
+			st = d.stampSince(id, fleet.UnknownState(fleet.ConfidenceObserved, info.unknown))
 		case d.phaseOf(info.srv) == phaseParked:
-			st = d.parkedState(info) // muster #421: idle, from memory; a listing never starts a process
+			st = d.parkedState(id, info) // muster #421: idle, from memory; a listing never starts a process
 		case d.phaseOf(info.srv) == phaseWedged:
-			st = d.wedgedState(info.srv) // muster #513: being replaced
+			st = d.stampSince(id, d.wedgedState(info.srv)) // muster #513: being replaced
 		case d.phaseOf(info.srv) == phaseExited:
-			st = fleet.InferredState(fleet.StatusDead, d.exitedEvidence(info.srv), nil)
+			st = d.exitedState(id, info.srv)
 		case r.stale:
 			// The server did not answer within a listing's budget, so this is
 			// the last state a read actually observed — served so one busy
@@ -1345,6 +1361,8 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 			if !present {
 				st.LastTurn = d.recordedTurn(id)
 			}
+			// muster #733: not a fresh observation, so it times nothing.
+			st = d.heldSince(id, st)
 		case r.err != nil:
 			// Session identity is known (this driver's own cache); which of
 			// them are busy is not. Degraded, not unreachable — this machine
@@ -1359,16 +1377,22 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 				// the driver's to name, and the runtime's text stays beside it.
 				evidence = fmt.Sprintf("%s (its status read failed: %v)", r.moved, r.err)
 			}
-			st = fleet.UnknownState(fleet.ConfidenceObserved, evidence)
+			st = d.stampSince(id, fleet.UnknownState(fleet.ConfidenceObserved, evidence))
 		default:
 			live = true
 			ws, present := r.statuses[id]
+			if !present && info.srv.wire == wire2 && d.childrenRunning(r.statuses, id) {
+				// muster #698, as State reads it: a parent whose sub-task runs is
+				// busy. A listing that called it idle would time an idle it is not in.
+				present, ws = true, wireStatus{Type: "busy"}
+			}
 			d.observeStatus(info.srv, id, present, ws) // muster #458
 			st = classify(present, ws)
+			asked := true
 			if present {
 				// One extra read per BUSY session, never per idle one: a
 				// parked ask must not show as working in a listing either (#283).
-				st = d.withPermission(readCtx, info.srv, id, st)
+				st, asked = d.withPermission(readCtx, info.srv, id, st)
 				if (st.Status == fleet.StatusWorking || st.Status == fleet.StatusWaitingInput) && !info.turn.seenWorking {
 					d.sawWorking(id) // muster #426: the last turn is no longer the newest
 				}
@@ -1392,10 +1416,13 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 					st.LastTurn = d.recordedTurn(id)
 				}
 			}
+			// muster #733: last, after any read of the turn's end above.
+			st = d.stampBusy(id, st, asked)
 		}
 
 		if info.srv != nil {
-			st.Sandbox = info.srv.sandbox           // muster #281
+			st.Sandbox = info.srv.sandbox // muster #281
+			st.MessagingTool = info.srv.messagingTool()
 			st.PermissionMode = info.srv.permission // muster #283
 			// muster #285: what a State read or a turn's end last learned, with no
 			// request made here; AsOf says how old it is.

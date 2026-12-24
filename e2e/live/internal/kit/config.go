@@ -21,6 +21,10 @@ const (
 	EnvTier      = "MUSTER_E2E_TIER"
 	EnvExpect    = "MUSTER_E2E_EXPECT"
 	EnvSweepAge  = "MUSTER_E2E_SWEEP_AGE"
+	// EnvDisruptive is the second half of the disruptive tier's opt-in; see
+	// DisruptiveOnly and DisruptiveShared.
+	EnvDisruptive  = "MUSTER_E2E_DISRUPTIVE"
+	EnvRestartWait = "MUSTER_E2E_RESTART_WAIT"
 
 	envPrefix    = "MUSTER_E2E_"
 	envModel_    = envPrefix + "MODEL_"
@@ -30,12 +34,26 @@ const (
 	defaultSweep = 90 * time.Minute
 	tierSmoke    = "smoke"
 	tierFull     = "full"
-	machineTOKEN = "_TOKEN_FILE"
-	machineCWD   = "_CWD"
-	machineURL   = "_URL"
-	machineSSH   = "_SSH"
-	machineOS    = "_OS"
-	machineADDR  = "_ADDR"
+	// tierDisruptive restarts an installed service; see restart.go.
+	tierDisruptive = "disruptive"
+	machineTOKEN   = "_TOKEN_FILE"
+	machineCWD     = "_CWD"
+	machineURL     = "_URL"
+	machineSSH     = "_SSH"
+	machineOS      = "_OS"
+	machineADDR    = "_ADDR"
+	machineRestart = "_RESTART"
+
+	// DisruptiveOnly restarts a service only when every session it holds is one
+	// this run created. DisruptiveShared restarts it anyway, and adds the D0
+	// comparison of the other sessions.
+	DisruptiveOnly   = "1"
+	DisruptiveShared = "shared"
+
+	// DefaultRestartWait is how long a restarted service has to answer again.
+	// It is generous because a service adopts its sessions' runtimes before it
+	// accepts changes, which takes minutes on a busy machine.
+	DefaultRestartWait = 5 * time.Minute
 )
 
 // MachineConfig is the per-machine configuration a run may carry. Every field
@@ -54,6 +72,10 @@ type MachineConfig struct {
 	// a caller falls back to the host of URL resolved to an IP, and otherwise
 	// the row skips. It is a secret and never reaches the report.
 	Addr string
+	// Restart is the shell command that restarts this machine's service through
+	// its service manager (`MUSTER_E2E_<ID>_RESTART`). Only the disruptive tier
+	// reads it. It is a secret and never reaches the report.
+	Restart string
 }
 
 // Config is everything the harness was told. It is read once and needs no
@@ -67,6 +89,10 @@ type Config struct {
 	Expect    []string // expected peer machine ids; empty means all
 	SweepAge  time.Duration
 	RunID     string
+	// Disruptive is DisruptiveOnly or DisruptiveShared in the disruptive tier,
+	// and empty in every other one.
+	Disruptive  string
+	RestartWait time.Duration
 
 	machines map[string]MachineConfig // keyed by NormalizeID(machine id)
 	models   map[string]string        // keyed by NormalizeID(runtime id)
@@ -93,8 +119,26 @@ func LoadConfig(environ []string, now time.Time) (*Config, error) {
 	if cfg.Tier == "" {
 		cfg.Tier = defaultTier
 	}
-	if cfg.Tier != tierSmoke && cfg.Tier != tierFull {
-		return nil, fmt.Errorf("%s must be %q or %q, got %q", EnvTier, tierSmoke, tierFull, cfg.Tier)
+	if cfg.Tier != tierSmoke && cfg.Tier != tierFull && cfg.Tier != tierDisruptive {
+		return nil, fmt.Errorf("%s must be %q, %q or %q, got %q", EnvTier, tierSmoke, tierFull, tierDisruptive, cfg.Tier)
+	}
+	if cfg.Tier == tierDisruptive {
+		cfg.Disruptive = env[EnvDisruptive]
+		if cfg.Disruptive != DisruptiveOnly && cfg.Disruptive != DisruptiveShared {
+			return nil, fmt.Errorf("tier %q restarts a live service and needs %s=%s or %s=%s, got %q",
+				tierDisruptive, EnvDisruptive, DisruptiveOnly, EnvDisruptive, DisruptiveShared, cfg.Disruptive)
+		}
+		cfg.RestartWait = DefaultRestartWait
+		if raw := env[EnvRestartWait]; raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", EnvRestartWait, err)
+			}
+			if d <= 0 {
+				return nil, fmt.Errorf("%s must be positive, got %q", EnvRestartWait, raw)
+			}
+			cfg.RestartWait = d
+		}
 	}
 	cfg.URL = strings.TrimSpace(env[EnvURL])
 	cfg.TokenFile = env[EnvTokenFile]
@@ -166,8 +210,26 @@ func LoadConfig(environ []string, now time.Time) (*Config, error) {
 			mc.OS = value
 		case machineADDR:
 			mc.Addr = value
+		case machineRestart:
+			mc.Restart = value
 		}
 		cfg.machines[id] = mc
+	}
+	if cfg.Tier == tierDisruptive {
+		// Every configured command is checked before anything is contacted, so a
+		// command that would signal a process never reaches a machine.
+		ids := make([]string, 0, len(cfg.machines))
+		for id := range cfg.machines {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			if cmd := cfg.machines[id].Restart; cmd != "" {
+				if err := CheckRestartCommand(cmd); err != nil {
+					return nil, fmt.Errorf("%s%s%s: %w", envPrefix, id, machineRestart, err)
+				}
+			}
+		}
 	}
 	return cfg, nil
 }
@@ -197,7 +259,7 @@ func NormalizeID(id string) string {
 // `_TOKEN_FILE` is not read as `_FILE`.
 func splitMachineKey(key string) (id, suffix string, ok bool) {
 	rest := strings.TrimPrefix(key, envPrefix)
-	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS, machineADDR} {
+	for _, s := range []string{machineTOKEN, machineCWD, machineURL, machineSSH, machineOS, machineADDR, machineRestart} {
 		if strings.HasSuffix(rest, s) {
 			id = strings.TrimSuffix(rest, s)
 			if id != "" {
@@ -247,6 +309,7 @@ func (c *Config) SensitiveStrings() []string {
 		add(mc.SSH)
 		add(mc.CWD)
 		add(mc.TokenFile)
+		add(mc.Restart)
 	}
 	out := make([]string, 0, len(seen))
 	for s := range seen {

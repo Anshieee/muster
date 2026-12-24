@@ -31,6 +31,9 @@ const (
 	// a ledger pattern can name one of its cases without touching the
 	// lifecycle or federation passes.
 	ModeCross Mode = "cross"
+	// ModeDisruptive is the cases that restart a service (D0-D3). Only the
+	// disruptive tier runs them.
+	ModeDisruptive Mode = "disruptive"
 )
 
 // Cell names one unit of work: a runtime on a machine, reached through an
