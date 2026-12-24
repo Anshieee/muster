@@ -566,6 +566,12 @@ SessionState {
   usage?         : Usage           // what the session has spent, as its RUNTIME reports it (#285): summed over every request; absent = not yet known, never zero
   scratch?       : ScratchUsage    // how much the session's scratch directory holds (#419, #431); absent = no such directory, or not measured yet — never zero
   memory?        : ResidentMemory  // the resident memory the session's runtime process group holds (#535); Linux only; absent = no process of the session's own to measure, or not measured yet — never zero
+  messagingTool? : MessagingTool   // whether the session was started with the service's messaging tool (#639); absent = the driver does not say, never "it has none"
+}
+
+MessagingTool {
+  available : boolean      // the session's runtime reported the tool connected when it started
+  reason?   : string       // why the tool is not available, in words for a person; absent when it is
 }
 
 ScratchUsage {
@@ -3912,6 +3918,13 @@ as before the failed one, `since` is carried across the gap. While the gap
 lasts, the `unknown` it reports has its own `since`, the first failed read, and
 that does not move on each further failed read. Otherwise one failed capture
 would make every idle session read as active a moment ago (#278).
+
+**A time the driver did not observe itself is named in `evidence`** (#733). A
+driver may take `since` from a durable record — one it wrote before a restart,
+or the runtime's own, such as when the newest turn ended, which also dates an
+idle stretch a turn interrupted between two reads. It never claims an earlier
+time than the record or its own observation supports: without either, `since`
+starts again at the first read.
 
 **Duration is the passive discriminator for a class of stall that otherwise
 requires touching the session.** A pane holding unsent input looks identical

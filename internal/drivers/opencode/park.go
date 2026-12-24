@@ -178,7 +178,7 @@ func withIdleSweep(every time.Duration) Option { return func(d *Driver) { d.idle
 // parkedState is what a state read of a parked session answers: idle, observed —
 // the park itself read it idle, and no process exists to have started anything
 // since — with the evidence that it is parked.
-func (d *Driver) parkedState(k knownSession) fleet.SessionState {
+func (d *Driver) parkedState(id string, k knownSession) fleet.SessionState {
 	note := k.srv.park.Load()
 	ev := "parked: the runtime's process was stopped after a period with nothing to do, to free its memory; " +
 		"the next input starts it again"
@@ -203,7 +203,17 @@ func (d *Driver) parkedState(k knownSession) fleet.SessionState {
 	if st.LastTurn == nil {
 		st.LastTurn = k.interrupted
 	}
-	return st
+	// muster #733: parking changes no status, so an idle stretch already timed goes
+	// on. One not yet timed began no later than the stop, which read it idle.
+	var stopped time.Time
+	from := ""
+	if note != nil && note.at.UnixMilli() > 0 {
+		stopped = note.at
+		if note.restored {
+			from = sinceFromPark
+		}
+	}
+	return d.stampSinceAt(id, st, stopped, from)
 }
 
 // parkedError is the refusal for a read that would need the process.

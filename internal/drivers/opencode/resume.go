@@ -291,6 +291,9 @@ func (d *Driver) relaunchWith(ctx context.Context, rec *sessionRecord, env map[s
 		srv.pauseForShutdown()
 		return nil, nil, err
 	}
+	// muster #639: asked about again on every relaunch and wake, and never a reason
+	// to fail one.
+	d.checkMessagingTool(ctx, srv, spec.Cwd)
 	var sess wireSession
 	if err := d.do(ctx, srv, "GET", "/session/"+url.PathEscape(rec.ID), nil, &sess); err != nil {
 		srv.pauseForShutdown()
@@ -524,6 +527,7 @@ func (d *Driver) serverShellFor(rec *sessionRecord) *server {
 		}
 		srv.sandbox = plan.state()
 	}
+	d.restoreMessaging(srv, rec)
 	srv.persisted.Store(true)
 	return srv
 }
@@ -558,6 +562,7 @@ func (d *Driver) interruptedTurn(ctx context.Context, srv *server, id string) *f
 // the line is set here and not only at create.
 func (d *Driver) stampProcess(rec *sessionRecord, srv *server) {
 	rec.Bin = d.bin
+	rec.MessagingTool = d.messagingRecord(srv)
 	rec.Pid = srv.proc.pid()
 	if _, port, ok := strings.Cut(strings.TrimPrefix(srv.baseURL, "http://"), ":"); ok {
 		rec.Port, _ = strconv.Atoi(port)
@@ -635,7 +640,7 @@ func (d *Driver) closeUnlaunched(req fleet.Request, ref fleet.SessionRef, prior 
 		Kind:    fleet.EventSessionClosed,
 		Payload: fleet.SessionStatePayload{
 			Ref:        fleet.SessionRef{Machine: d.machine, ID: ref.ID, Name: prior.name},
-			State:      fleet.InferredState(fleet.StatusDead, "the session was closed", nil),
+			State:      d.stampSince(ref.ID, fleet.InferredState(fleet.StatusDead, "the session was closed", nil)),
 			FinalUsage: d.finalFor(ref.ID),
 		},
 	})

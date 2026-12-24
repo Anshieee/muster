@@ -20,7 +20,10 @@ package live
 // collide with them.
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -565,5 +568,87 @@ func TestWireErrorEnvelope(t *testing.T) {
 	}
 	if kind := kit.ErrorKind(refusalRaw); kind != string(fleet.ErrorUnsupported) {
 		t.Errorf("refusal kind = %q, want %q", kind, fleet.ErrorUnsupported)
+	}
+}
+
+// TestWireHealth reads the service's REAL health answer through the kit: the
+// body is built by hand in the handler, so no exported type stands for it. The
+// cursor is a number, and a kit that read it as a string failed every live run
+// at P1.
+func TestWireHealth(t *testing.T) {
+	srv := httptest.NewServer(service.NewMux(service.New("self"), service.Config{Token: "wire-token"}))
+	defer srv.Close()
+	resp, err := kit.NewClient(srv.URL, "wire-token", 0).Get(t.Context(), "/v1/health")
+	if err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	if resp.Status != http.StatusOK {
+		t.Fatalf("health: status %d: %s", resp.Status, resp.Body)
+	}
+	var got kit.Health
+	wireDecode(t, resp.Body, &got)
+	if got.Epoch == "" {
+		t.Errorf("health carries no epoch: %s", resp.Body)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, got.StartedAt); err != nil {
+		t.Errorf("startedAt = %q: %v", got.StartedAt, err)
+	}
+}
+
+// TestWireDisruptive pins the shapes the disruptive tier reads and sends: a
+// turn's end, the revive capability, the revive body and a relayed frame.
+func TestWireDisruptive(t *testing.T) {
+	var state kit.State
+	wireDecode(t, wireJSON(t, fleet.SessionState{
+		Status:     fleet.StatusIdle,
+		Confidence: fleet.ConfidenceObserved,
+		LastTurn:   &fleet.TurnEnd{Outcome: "interrupted", Reason: "the service restarted"},
+	}), &state)
+	if state.LastTurn == nil || state.LastTurn.Outcome != "interrupted" {
+		t.Errorf("lastTurn = %+v", state.LastTurn)
+	}
+
+	yes := true
+	var caps kit.Capabilities
+	wireDecode(t, wireJSON(t, fleet.DriverCapabilities{Revives: &yes, Source: fleet.CapabilitiesObserved}), &caps)
+	if caps.Revives == nil || !*caps.Revives {
+		t.Errorf("revives = %v", caps.Revives)
+	}
+
+	// The revive route refuses a field it does not define, so the body the kit
+	// builds must decode strictly into the service's request.
+	var body fleet.ReviveRequest
+	dec := json.NewDecoder(bytes.NewReader(wireJSON(t, map[string]any{"env": map[string]string{"A": "1"}})))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || body.Env["A"] != "1" {
+		t.Errorf("revive body: %+v, %v", body, err)
+	}
+	if string(fleet.ReasonNotRevivable) != "not-revivable" || string(fleet.ReasonReconciling) != "reconciling" {
+		t.Errorf("reason codes changed: %q, %q", fleet.ReasonNotRevivable, fleet.ReasonReconciling)
+	}
+
+	var frame kit.Frame
+	wireDecode(t, wireJSON(t, fleet.Event{
+		Cursor: 4, Epoch: "entry", Machine: "peer", Kind: fleet.EventControlResync,
+		Payload: fleet.ControlResyncPayload{Reason: fleet.ResyncFeedGap},
+		Origin:  &fleet.EventOrigin{Cursor: 9, Epoch: "peer-epoch"},
+	}), &frame)
+	if frame.Origin == nil || frame.Origin.Cursor != 9 || frame.Origin.Epoch != "peer-epoch" {
+		t.Errorf("origin = %+v", frame.Origin)
+	}
+	if frame.Kind != kit.FrameControlResync || frame.ResyncReason() != kit.ResyncFeedGap {
+		t.Errorf("frame = %+v", frame)
+	}
+	if string(fleet.ResyncCursorExpired) != kit.ResyncCursorExpired ||
+		string(fleet.EventSessionState) != kit.FrameSessionState ||
+		string(fleet.SourceUnreachable) != kit.SourceUnreachable || string(fleet.SourceDegraded) != kit.SourceDegraded {
+		t.Errorf("the feed's words changed")
+	}
+	var status kit.Frame
+	wireDecode(t, wireJSON(t, fleet.Event{
+		Kind: fleet.EventSourceStatus, Payload: fleet.SourceStatus{Status: fleet.SourceUnreachable},
+	}), &status)
+	if status.SourceState() != kit.SourceUnreachable {
+		t.Errorf("source status = %q", status.SourceState())
 	}
 }

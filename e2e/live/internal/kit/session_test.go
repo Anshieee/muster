@@ -696,3 +696,92 @@ func TestAwaitReplyNoSession(t *testing.T) {
 		t.Fatalf("AwaitReply with no id did not error")
 	}
 }
+
+func TestReviveSendsEnvAndReadsTheReason(t *testing.T) {
+	var got map[string]any
+	answers := []struct {
+		status int
+		body   string
+	}{
+		{200, `{"id":"s1","state":{"status":"idle"},"conversation":{"known":true}}`},
+		{400, `{"error":{"kind":"invalid","message":"env must name exactly the variables"}}`},
+		{409, `{"error":{"kind":"conflict","reason":"not-revivable","message":"the session is running"}}`},
+	}
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/v1/machines/alpha/sessions/s1/revive" {
+			t.Errorf("request %s %s", r.Method, r.URL.Path)
+		}
+		got = nil
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(answers[n].status)
+		_, _ = io.WriteString(w, answers[n].body)
+		n++
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "t", 0), "run")
+	ctx := context.Background()
+
+	sess, err := s.Revive(ctx, "alpha", "s1", map[string]string{"A": "1"})
+	if err != nil || sess.State.Status != "idle" || !sess.Conversation.Known {
+		t.Fatalf("revive: %+v, %v", sess, err)
+	}
+	if fmt.Sprint(got) != "map[env:map[A:1]]" {
+		t.Errorf("body = %v", got)
+	}
+	for _, want := range []struct {
+		status int
+		reason string
+	}{{400, ""}, {409, "not-revivable"}} {
+		_, err := s.Revive(ctx, "alpha", "s1", map[string]string{"B": "1"})
+		var se *StatusError
+		if !errors.As(err, &se) || se.Status != want.status || ErrorReasonCode(se.Body) != want.reason {
+			t.Errorf("err = %v, want %d %q", err, want.status, want.reason)
+		}
+	}
+}
+
+func TestMutationsRetryWhileReconciling(t *testing.T) {
+	const reconciling = `{"error":{"kind":"unreachable","reason":"reconciling","message":"still reconciling"}}`
+	calls := map[string]int{}
+	keys := map[string]bool{}
+	refuse := 2
+	body := reconciling
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls[r.Method]++
+		if k := r.Header.Get("Idempotency-Key"); k != "" {
+			keys[k] = true
+		}
+		if calls[r.Method] <= refuse {
+			w.WriteHeader(504)
+			_, _ = io.WriteString(w, body)
+			return
+		}
+		if r.Method == "POST" {
+			w.WriteHeader(201)
+			_, _ = io.WriteString(w, `{"id":"s1"}`)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	s := NewSessions(NewClient(srv.URL, "t", 0), "run")
+	s.ReconcilePoll = time.Millisecond
+	ctx := context.Background()
+
+	if _, err := s.Create(ctx, CreateOpts{Cell: NewCell("a", "a", "opencode", ModeNone), Case: "x"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if calls["POST"] != 3 || len(keys) != 1 {
+		t.Errorf("POST calls %d with %d idempotency keys, want 3 with 1", calls["POST"], len(keys))
+	}
+	if err := s.Close(ctx, "a", "s1"); err != nil || calls["DELETE"] != 3 {
+		t.Errorf("close: %v after %d calls", err, calls["DELETE"])
+	}
+
+	// Any other 504 is returned at once.
+	calls, body = map[string]int{}, `{"error":{"kind":"unreachable","message":"the peer did not answer"}}`
+	if err := s.Close(ctx, "a", "s2"); err == nil || calls["DELETE"] != 1 {
+		t.Errorf("another 504: %v after %d calls", err, calls["DELETE"])
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -393,6 +394,11 @@ func runFakeOpencode(args []string) {
 		}
 	}
 
+	// muster #639: broken is the 1.x runtime after a client cut off GET /mcp while
+	// it was still connecting its tool servers: it reads as before and never runs a
+	// turn again. See .fake-mcp-hold below.
+	var broken atomic.Bool
+
 	var busMu sync.Mutex
 	bus := map[int]chan string{}
 	nextBus := 0
@@ -409,6 +415,10 @@ func runFakeOpencode(args []string) {
 			return
 		}
 		path := r.URL.Path
+		if broken.Load() && r.Method == http.MethodPost && strings.HasPrefix(path, "/session/") {
+			http.Error(w, "a tool server connection was interrupted", http.StatusInternalServerError)
+			return
+		}
 		// muster #473: a server that is up and answers 500 to everything but the
 		// test-only endpoints, from the moment the marker file appears in its
 		// working directory — the shape of a runtime whose sandbox lost its own
@@ -478,6 +488,20 @@ func runFakeOpencode(args []string) {
 			// every other stand-in session answers 404, which is "could not tell" to the
 			// driver. The runtime's own failed entry carries an error that echoes the
 			// command, which the driver must not repeat; the stand-in does the same.
+			//
+			// muster #639: .fake-mcp-hold in the working directory stands in for a
+			// tool server that is slow to connect. Like 1.x, the answer then comes
+			// only once .fake-mcp-release is there, and a client that goes away
+			// first leaves the runtime broken.
+			for fileExists(".fake-mcp-hold") && !fileExists(".fake-mcp-release") {
+				select {
+				case <-r.Context().Done():
+					broken.Store(true)
+					_ = os.WriteFile(".fake-mcp-aborted", nil, 0o600)
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
 			planted := map[string]string{}
 			if raw, err := os.ReadFile(".fake-mcp-status.json"); err == nil {
 				_ = json.Unmarshal(raw, &planted)
@@ -487,6 +511,8 @@ func runFakeOpencode(args []string) {
 				word := "connected"
 				if w, ok := planted[n]; ok {
 					word = w
+				} else if w, ok := planted[messagingToolName]; ok && strings.HasPrefix(n, messagingToolName+"-") {
+					word = w // the tool's own name ends differently at every start
 				}
 				entry := map[string]string{"status": word}
 				if word != "connected" {

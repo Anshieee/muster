@@ -204,7 +204,7 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// The MCP endpoint (muster #638): a session's tools for listing, sending and
 	// replying, on loopback only and under its own credential. Every tool call is
 	// served through this same mux as the request it stands for.
-	mux.HandleFunc(mcpPattern, loopbackOnly(withAuth(svc, cfg, handleMCP(svc, mux.ServeMux))))
+	mux.HandleFunc(mcpPattern, mcpEndpoint(svc, cfg, mux.ServeMux))
 	// Latency of every route and loop, per caller (#555).
 	mux.HandleFunc("GET /v1/metrics", withAuth(svc, cfg, reading(handleMetrics(svc))))
 
@@ -2573,7 +2573,20 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	var receipt fleet.DeliveryReceipt
 	var err error
-	if deferrable && svc.holds.openFor(id) {
+	// muster #639, until #750: a session takes only so many messages from
+	// sessions within an hour. Counted by the machine that owns the receiver,
+	// when the send is taken, so a held send is counted once and its release
+	// not again.
+	release, limited := func() {}, false
+	// A proven person is a human relay too (above), so one flag exempts both.
+	if caller.Kind == fleet.OpenerSession && submit && !humanRelay && via != resolvedPeer {
+		var ok bool
+		release, ok = svc.sessionRate.reserve(svc.sessionRateKey(resolvedRuntime, id))
+		limited = !ok
+	}
+	if limited {
+		receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: sessionRateRefusal()}
+	} else if deferrable && svc.holds.openFor(id) {
 		// FIFO: an earlier send of this session is waiting, so this one goes
 		// behind it even if the session could take it now.
 		receipt = hold("an earlier send to this session is held ahead of this one; held sends are delivered in order")
@@ -2585,6 +2598,11 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		case deferrable && errors.Is(err, driver.ErrSessionNotReady):
 			receipt, err = hold("the session is not ready to take input yet: its delivery lane is still coming up"), nil
 		}
+	}
+	// A message that did not arrive is not counted. `unknown` may have
+	// arrived, so it stays counted.
+	if err != nil || !(receipt.Outcome.Accepted() || receipt.Outcome == fleet.OutcomeUnknown) {
+		release()
 	}
 	if err != nil {
 		svc.inputAudit.finish(auditID, inputOutcomeError)

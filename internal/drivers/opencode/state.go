@@ -69,6 +69,9 @@ type turnRead struct {
 	// all, says nothing yet: the turn it starts has not been recorded, or is still
 	// running (muster #426).
 	settled bool
+	// completed is when the runtime finished that reply; zero when it did not say
+	// (muster #733).
+	completed time.Time
 	// err is a read that failed. It says nothing about the turn, and is never kept.
 	err error
 }
@@ -117,6 +120,9 @@ func (d *Driver) turnVerdict(ctx context.Context, srv *server, id string) turnRe
 		return turnRead{}
 	}
 	r := turnRead{settled: true}
+	if info.Time.Completed > 0 {
+		r.completed = time.UnixMilli(info.Time.Completed)
+	}
 	// muster #293: a turn that ran on a provider outside the operator's set
 	// is not an unremarkable idle, whatever its own outcome was. The runtime's
 	// words about an error on that turn, if it has one, ride along.
