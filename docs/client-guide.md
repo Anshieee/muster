@@ -388,7 +388,13 @@ Two rules that will save you an incident:
   is: present means this session was refused, and `state.quota.lifted` means the
   account recovered while this session's own refusal still stands. **Do not send
   while a block is in force; send to a `lifted` session — that is how its cut-off
-  resumes.**
+  resumes.** One more case lets you ask: `state.quota.state == "reset_due"` means
+  the limit's own reset time has passed. Send to **one** refused session then, and
+  to the rest only once that one has answered. So "do not send" is
+  `state.quota != null && !state.quota.lifted && state.quota.state != "reset_due"`.
+  Or let the service do it: `POST /v1/runtimes/{runtime}/quota/resume`, or the
+  machine's `quota.resumeAfterReset` setting (`GET /v1/health` → `quotaResume`
+  says whether it is on, so your scheduler does not do the same work).
 
   A machine can run sessions on several credentials at once (the sign-in the
   service runs under, plus any token a create or the machine's declared
@@ -405,9 +411,11 @@ Two rules that will save you an incident:
   it with `usage.credential`, which says whether a spend was a subscription or an
   API key. It is never the credential itself: a session started with none of its
   own shares the name `"default"`. `state.quota.resetHint` carries the runtime's
-  own words about when it lifts — **display it, do not parse it**; it is scraped
-  prose and another consumer of the same line ended up with the next widget glued
-  onto the end.
+  own words about when it lifts — **show it to a person, do not parse it**; it can
+  be scraped prose, and another consumer of the same line ended up with the next
+  widget glued onto the end. A program reads `state.quota.resetsAt`, which the
+  service works out from the runtime's record of the refusal; it is absent when
+  that record names no readable time, and **it never clears a block**.
 - **`quota_blocked` means the provider refused THIS session** — alive, but out
   of quota. Do not dispatch work to it and do not treat it as stuck: the account
   clears with time or a different sign-in, not with anything you send. A send to
@@ -1879,8 +1887,10 @@ assumed. The runtime does not warn, it refuses, so the first refusal is the
 earliest signal that exists; if you want a margin, keep it in your own dispatch
 budget, not in this event.  And
 `quota.resetHint` is prose the runtime printed (`"aug 10 at 12am (asia/tokyo)"`),
-so show it to a human rather than parsing it into a timer — the service itself
-never uses it to expire a block. What clears a block is any session's runtime
+so show it to a human; a timer uses `quota.resetsAt`, the same time read by the
+service. **The reset time never clears a block. It only says when asking again is
+reasonable**: two minutes after it the block reads `state: "reset_due"`, the event
+fires again, and the block stands until an answer is recorded. What clears a block is any session's runtime
 record on that credential showing an answer the credential served after the
 block began — not a session merely observed *working*, which is only a turn that
 has started. So a credential whose sessions all sit idle still reports

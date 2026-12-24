@@ -447,6 +447,10 @@ func grantForVerb(r *http.Request) Grant {
 		// asks for create and send as well (muster #714). An unlisted route would
 		// read as a read.
 		return GrantClose
+	case r.Method == http.MethodPost && strings.HasPrefix(path, "/v1/runtimes/") && strings.HasSuffix(path, "/quota/resume"):
+		// It sends to sessions (muster #623). An unlisted route would read as a
+		// read.
+		return GrantSend
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/input"):
 		return GrantSend
 	case r.Method == http.MethodPost && strings.HasSuffix(path, "/respond"):

@@ -1379,3 +1379,50 @@ type CapabilityRefresher interface {
 type ReservedEnvPrefixReporter interface {
 	ReservedEnvPrefixes() []string
 }
+
+// QuotaResumer is an OPTIONAL capability: a driver that remembers which sessions
+// a usage limit cut off, and can keep the durable mark that stops any of them
+// being resumed twice (muster #623). The service runs the resume; the driver
+// only holds the facts, because holds, labels, the audit and events are the
+// service's. A driver without it cannot be resumed.
+type QuotaResumer interface {
+	// CutOffs lists the sessions whose own record shows a usage-limit refusal
+	// that no later send or answer has ended, oldest refusal first, then id.
+	// From memory: it reads no screen and no record.
+	CutOffs() []CutOff
+	// QuotaBlocks lists every credential's block as it stands.
+	QuotaBlocks() []fleet.QuotaBlock
+	// ClaimResume marks one refusal of one session as spent on a resume, and
+	// returns only once that mark is on disk. It fails, leaving nothing
+	// marked, when the cut-off is no longer there, was claimed already, or
+	// cannot be saved: the caller sends nothing.
+	ClaimResume(id string, startedAt, refusal time.Time) error
+	// ReleaseResume takes a claim back, for a send that wrote nothing.
+	ReleaseResume(id string, startedAt, refusal time.Time)
+	// ResumeVerdict reads the session's own record for what followed since: an
+	// answer the account served, a new usage-limit refusal, or nothing yet.
+	ResumeVerdict(ctx context.Context, id string, since time.Time) (ResumeVerdict, error)
+}
+
+// CutOff is one session a usage limit cut off (QuotaResumer).
+type CutOff struct {
+	ID         string
+	StartedAt  time.Time
+	Credential string
+	// Refusal is when the account refused this session, by its own record.
+	Refusal time.Time
+	// ResetsAt is when that refusal's words say the limit lifts; nil when they
+	// name no time.
+	ResetsAt *time.Time
+	// Claimed is true when a resume has already been spent on this refusal.
+	Claimed bool
+}
+
+// ResumeVerdict is what a session's record says after a resume's send.
+type ResumeVerdict string
+
+const (
+	ResumePending ResumeVerdict = "pending"
+	ResumeServed  ResumeVerdict = "served"
+	ResumeRefused ResumeVerdict = "refused"
+)

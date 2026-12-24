@@ -331,6 +331,11 @@ type fileConfig struct {
 	// like InputAuditRetentionDays. A negative value is refused at startup.
 	DeferredExpiryHours int `json:"deferredExpiryHours,omitempty"`
 
+	// Quota is what this machine does about sessions a usage limit cut off
+	// (muster #623). Absent means it resumes none by itself. Config-file-only
+	// and per machine: it is read at start, so changing it needs a restart.
+	Quota *quotaConfig `json:"quota,omitempty"`
+
 	// ProfilingEndpoint switches on the profiling endpoint, GET /v1/debug/pprof/…
 	// (muster #450). Absent or false means off, which is the default: a machine
 	// nobody is investigating offers nothing to profile. It is the second of two
@@ -457,6 +462,53 @@ func loadConfigRaw(path string) (*fileConfig, []byte, error) {
 	return c, raw, err
 }
 
+// quotaConfig is the `quota` object (muster #623).
+type quotaConfig struct {
+	// ResumeAfterReset is "off" (the default) or "on": whether a cut-off session
+	// is sent ResumeText once its usage limit has reset.
+	ResumeAfterReset string `json:"resumeAfterReset,omitempty"`
+	// ResumeText replaces fleet.DefaultQuotaResumeText. A pointer, so that an
+	// empty string in the file is refused rather than read as absent.
+	ResumeText *string `json:"resumeText,omitempty"`
+}
+
+func (q *quotaConfig) validate() error {
+	if q == nil {
+		return nil
+	}
+	switch fleet.QuotaResumeMode(q.ResumeAfterReset) {
+	case "", fleet.QuotaResumeOff, fleet.QuotaResumeOn:
+	default:
+		return fmt.Errorf("quota.resumeAfterReset %q is not %q or %q", q.ResumeAfterReset, fleet.QuotaResumeOff, fleet.QuotaResumeOn)
+	}
+	if q.ResumeText == nil {
+		return nil
+	}
+	switch text := strings.TrimSpace(*q.ResumeText); {
+	case text == "":
+		return fmt.Errorf("quota.resumeText is empty; leave the key out for the default")
+	case strings.HasPrefix(text, "/") || strings.HasPrefix(text, "!"):
+		return fmt.Errorf("quota.resumeText may not start with %q: the runtime would read it as a command", text[:1])
+	}
+	return nil
+}
+
+// quotaResume is what the settings mean, with the defaults filled in. Safe on a
+// nil config.
+func (c *fileConfig) quotaResume() (mode fleet.QuotaResumeMode, text string) {
+	mode, text = fleet.QuotaResumeOff, fleet.DefaultQuotaResumeText
+	if c == nil || c.Quota == nil {
+		return mode, text
+	}
+	if fleet.QuotaResumeMode(c.Quota.ResumeAfterReset) == fleet.QuotaResumeOn {
+		mode = fleet.QuotaResumeOn
+	}
+	if c.Quota.ResumeText != nil {
+		text = *c.Quota.ResumeText
+	}
+	return mode, text
+}
+
 func parseConfig(path string, raw []byte) (*fileConfig, error) {
 	var c fileConfig
 	dec := json.NewDecoder(newTrimReader(raw))
@@ -504,6 +556,9 @@ func parseConfig(path string, raw []byte) (*fileConfig, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if err := c.HumanProof.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := c.Quota.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	// #566: a closed set, so a typo ("proof_only", "proof") cannot silently keep

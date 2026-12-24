@@ -814,6 +814,8 @@ func eventSubject(ev fleet.Event) (id, cwd string, hasCwd bool) {
 		return p.Ref.ID, "", false
 	case fleet.DeliveryHoldPayload:
 		return p.Ref.ID, "", false
+	case fleet.SessionResumedPayload:
+		return p.Ref.ID, "", false
 	case map[string]any:
 		switch ev.Kind {
 		case fleet.EventSessionCreated:
@@ -821,7 +823,8 @@ func eventSubject(ev fleet.Event) (id, cwd string, hasCwd bool) {
 			cwd, hasCwd = p["cwd"].(string)
 			return id, cwd, hasCwd && id != ""
 		case fleet.EventSessionState, fleet.EventSessionClosed, fleet.EventSessionLabels, fleet.EventSessionRecord,
-			fleet.EventDeliveryDeferred, fleet.EventDeliveryReleased, fleet.EventDeliveryEnded:
+			fleet.EventDeliveryDeferred, fleet.EventDeliveryReleased, fleet.EventDeliveryEnded,
+			fleet.EventSessionResumed:
 			ref, _ := p["ref"].(map[string]any)
 			id, _ = ref["id"].(string)
 			return id, "", false

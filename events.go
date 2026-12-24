@@ -87,6 +87,10 @@ const (
 	EventDeliveryDeferred EventKind = "delivery.deferred"
 	EventDeliveryReleased EventKind = "delivery.released"
 	EventDeliveryEnded    EventKind = "delivery.ended"
+
+	// EventSessionResumed says a usage-limit resume sent to a session (muster
+	// #623). One per send that wrote or may have written.
+	EventSessionResumed EventKind = "session.resumed"
 )
 
 // ResyncReason is control.resync's payload discriminant (api-http.md §4,
@@ -246,6 +250,7 @@ type MachineAccountPayload struct {
 //   - EventMachineQuota -> MachineQuotaPayload
 //   - EventMachineAccount -> MachineAccountPayload
 //   - EventControlResync -> ControlResyncPayload
+//   - EventSessionResumed -> SessionResumedPayload
 //   - EventDeliveryDeferred, EventDeliveryReleased, EventDeliveryEnded ->
 //     DeliveryHoldPayload
 //
