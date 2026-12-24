@@ -35,6 +35,24 @@ func TestSend_ALongNameKeepsItsOriginInTheLabel(t *testing.T) {
 	}
 }
 
+// muster #787: a sender whose session or agent does not print still opens with a
+// label line on this runtime.
+func TestSend_AnUnprintableSenderIsStillLabelled(t *testing.T) {
+	for _, tc := range []struct {
+		from fleet.MessageFrom
+		want string
+	}{
+		{fleet.MessageFrom{Session: "x\u0378", Machine: "m"}, "[from: unidentified · m]\nhello"},
+		{fleet.MessageFrom{Agent: "x\u0378", Session: "x\u0378", Machine: "m"}, "[from: unidentified · m]\nhello"},
+		{fleet.MessageFrom{Agent: "worker", Session: "x\u0378", Machine: "m"}, "[from: worker · m]\nhello"},
+	} {
+		from := driver.Labelable(tc.from)
+		if got := paneLabelled("hello", &from, "", 0); got != tc.want {
+			t.Errorf("the pane is given %q, want %q", got, tc.want)
+		}
+	}
+}
+
 // Without a request the key is the one every stored record already has; with one,
 // the same words answering two requests are two messages.
 func TestModuleSend_TheRequestIsPartOfTheLedgerKey(t *testing.T) {

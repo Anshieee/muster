@@ -21,6 +21,14 @@ every entry sits under the release that actually carries it.
   older build is settled the old way (matched by name and directory). Running an
   older build again after this one reads an unsettled key without its attempts.
 
+- **A send is no longer delivered unlabelled when `from.session` does not
+  print** (muster #787): a session holding a code point this build's Unicode
+  tables do not assign left a sender that is not a human relay with no
+  `[from: …]` line. The session is now dropped from the label, and `agent` is
+  kept when it prints, else reads `unidentified`. This includes a session acting
+  with its own credential whose id holds such a code point. **What to do:**
+  nothing.
+
 - **A replayed create no longer rewrites an input audit log it cannot open on
   every call** (muster #782): that rewrite now happens at most once a minute, as
   a compaction does, and nothing rewrites the log after the service has closed
