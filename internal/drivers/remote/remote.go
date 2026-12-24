@@ -1904,12 +1904,17 @@ func (d *Driver) transportFailure(ctx context.Context, req fleet.Request, method
 
 // setExtension puts v on a request as an extension header, which the signer
 // signs when this driver authenticates by key.
+// The JSON is written without HTML escaping: an extension value is bounded, and
+// the escaped form of an accepted id can be six times its length, which a signer
+// refuses and the create with it.
 func setExtension(req *http.Request, name string, v any) error {
-	raw, err := json.Marshal(v)
-	if err != nil {
+	var raw bytes.Buffer
+	enc := json.NewEncoder(&raw)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		return fmt.Errorf("remote: encoding %s: %w", name, err)
 	}
-	req.Header.Set(name, peerkey.EncodeExtension(raw))
+	req.Header.Set(name, peerkey.EncodeExtension(bytes.TrimRight(raw.Bytes(), "\n")))
 	return nil
 }
 

@@ -149,6 +149,10 @@ func said(o *fleet.Opener, p *fleet.ParentSession) string {
 
 func TestOpener_AcrossAPeer(t *testing.T) {
 	acting := peerkey.EncodeExtension([]byte(`{"machine":"entry","id":"lead"}`))
+	// The longest id accepted, of the character a JSON encoder writes longest:
+	// the header the relay builds must stay inside an extension value.
+	long := strings.Repeat("&", 512)
+	longActing := peerkey.EncodeExtension([]byte(`{"machine":"entry","id":"` + long + `"}`))
 	cases := []struct {
 		name, token string
 		headers     map[string]string
@@ -158,6 +162,8 @@ func TestOpener_AcrossAPeer(t *testing.T) {
 			map[string]string{"Fleet-Acting-Person": "u-7", "Fleet-Acting-Issuer": "idp", peerkey.ActingSessionHeader: acting},
 			"person|u-7|idp| from entry/lead"},
 		{"a session", "webui-token", map[string]string{peerkey.ActingSessionHeader: acting}, "session|lead||entry from entry/lead"},
+		{"a session with the longest id", "webui-token", map[string]string{peerkey.ActingSessionHeader: longActing},
+			"session|" + long + "||entry from entry/" + long},
 		{"a service", "botsvc-token", nil, "service|botsvc||entry"},
 		{"nobody in particular", "plain-token", map[string]string{
 			// Neither claim is this caller's to make.
