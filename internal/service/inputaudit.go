@@ -92,6 +92,10 @@ const (
 	inputAuditCompactBatch = 1000
 )
 
+// inputAuditReopenWait is how long a log that stays closed waits between the
+// rewrites that try to open it again, after the first, which is at once.
+const inputAuditReopenWait = time.Minute
+
 // Outcomes beyond a driver receipt's own.
 const (
 	// inputOutcomePending is a delivery in flight (or, after a restart, one the
@@ -245,10 +249,15 @@ type inputAuditStore struct {
 	mu  sync.Mutex
 	dir string // empty: in memory only
 	f   auditLogFile
-	// openFile is openAuditLog; a test makes it fail.
-	openFile func(path string) (auditLogFile, error)
-	recs     []*InputRecord // oldest first
-	byID     map[string]*InputRecord
+	// openFile is openAuditLog and renameFile os.Rename; a test makes them fail.
+	openFile   func(path string) (auditLogFile, error)
+	renameFile func(oldpath, newpath string) error
+	// reopenAfter holds back the next rewrite of a log that stays closed.
+	reopenAfter time.Time
+	// closed is set by close: nothing opens the log after that.
+	closed bool
+	recs   []*InputRecord // oldest first
+	byID   map[string]*InputRecord
 	// openCreate maps a create key's record id to what is remembered of its
 	// first create (muster #743); createaudit.go says when an entry exists. In memory only. A record that leaves the log takes its entry.
 	openCreate  map[string]*openCreate
@@ -275,6 +284,7 @@ func newInputAuditStore() *inputAuditStore {
 		lastCompact: now,
 		maxRecords:  maxInputAuditRecords,
 		openFile:    openAuditLog,
+		renameFile:  os.Rename,
 		epoch:       strconv.FormatInt(now.UnixNano(), 36),
 		now:         time.Now,
 	}
@@ -483,11 +493,15 @@ func (a *inputAuditStore) dropOldestLocked() {
 }
 
 func (a *inputAuditStore) openLocked() error {
+	if a.closed {
+		return nil
+	}
 	f, err := a.openFile(filepath.Join(a.dir, inputAuditFile))
 	if err != nil {
 		return fmt.Errorf("input audit: %w", err)
 	}
 	a.f = f
+	a.reopenAfter = time.Time{}
 	return nil
 }
 
@@ -507,6 +521,7 @@ func openAuditLog(path string) (auditLogFile, error) {
 func (a *inputAuditStore) close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.closed = true
 	if a.f == nil {
 		return nil
 	}
@@ -651,8 +666,8 @@ func (a *inputAuditStore) writeLocked(ln inputAuditLine, sync bool) error {
 // mid-file once a later append succeeded, and load refuses a corrupt line that
 // is not the last one — the service would not start. So the file is put back
 // to the length it had; if even that cannot be done the log is closed, so no
-// later append can bury the fragment, and the next start trims it as a torn
-// tail.
+// later append can bury the fragment. A compaction then replaces the file, or
+// the next start trims the fragment as a torn tail.
 func (a *inputAuditStore) writeLineLocked(raw []byte, sync bool) error {
 	fi, serr := a.f.Stat()
 	_, err := a.f.Write(raw)
@@ -686,21 +701,33 @@ func (a *inputAuditStore) pruneLocked(now time.Time) {
 	a.compactLocked(now)
 }
 
-// compactLocked rewrites the file when inputAuditCompactEvery or
-// inputAuditCompactBatch says to. It is the one step here whose cost grows with
-// the log.
+// compactLocked rewrites the file when that is due: inputAuditCompactEvery or
+// inputAuditCompactBatch says so, or the log is closed. A closed log takes no
+// appends, whether a write that could not be cut off closed it or a failed
+// reopen did, and a rewrite is what can open it again: it replaces the file, so
+// it cannot bury a fragment (#331) as simply reopening could. It is tried at
+// once, then every inputAuditReopenWait while the log stays closed. This is the
+// one step here whose cost grows with the log.
 func (a *inputAuditStore) compactLocked(now time.Time) {
-	if a.dir == "" {
+	if a.dir == "" || a.closed {
 		return
 	}
-	batch := max(inputAuditCompactBatch, len(a.recs))
-	if a.lines-len(a.recs) < batch && now.Sub(a.lastCompact) < inputAuditCompactEvery {
+	wasClosed := a.f == nil
+	if wasClosed {
+		if now.Before(a.reopenAfter) {
+			return
+		}
+	} else if a.lines-len(a.recs) < max(inputAuditCompactBatch, len(a.recs)) && now.Sub(a.lastCompact) < inputAuditCompactEvery {
 		return
 	}
-	if err := a.rewriteLocked(); err != nil {
+	err := a.rewriteLocked()
+	if wasClosed && a.f == nil {
+		a.reopenAfter = now.Add(inputAuditReopenWait)
+	}
+	if err != nil {
 		log.Printf("input audit: compaction failed: %v", err)
 		if a.f == nil {
-			return // no log to write to: no back-off, see reopenLocked
+			return
 		}
 		// Wait for the next batch or hour: retrying on the next call would make
 		// every input pay for a rewrite that is failing.
@@ -739,29 +766,21 @@ func (a *inputAuditStore) rewriteLocked() error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("input audit: %w", err)
 	}
-	if a.f != nil {
+	wasOpen := a.f != nil
+	if wasOpen {
 		a.f.Close()
 		a.f = nil
 	}
-	if err := os.Rename(tmpName, filepath.Join(a.dir, inputAuditFile)); err != nil {
-		_ = a.reopenLocked()
+	if err := a.renameFile(tmpName, filepath.Join(a.dir, inputAuditFile)); err != nil {
+		// The old file is still there. Open it again only if it was open: a log
+		// that was closed may end in a fragment, and an append would bury it.
+		if wasOpen {
+			_ = a.openLocked()
+		}
 		return fmt.Errorf("input audit: %w", err)
 	}
 	a.lines = len(a.recs)
-	return a.reopenLocked()
-}
-
-// reopenLocked opens the log again after a rewrite closed it. When that fails
-// nothing is being written, so the next begin or query compacts again instead
-// of waiting for a batch or the hour. The next write does not simply reopen it:
-// after a fragment that could not be cut off, that would bury the fragment in
-// the middle of the file (#331), and a rewrite cannot.
-func (a *inputAuditStore) reopenLocked() error {
-	err := a.openLocked()
-	if err != nil {
-		a.lastCompact = time.Time{}
-	}
-	return err
+	return a.openLocked()
 }
 
 // inputAuditQuery selects records. Zero fields match everything.

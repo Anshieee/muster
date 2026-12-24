@@ -45,13 +45,17 @@ record of that finding.
      plus that floor, and an expired record leaves the disk within about an hour
      of use instead of at once.
    - A failed compaction waits for the next batch or hour, so while they keep
-     failing the file has no such bound. One exception: if the log could not be
-     opened again afterwards, nothing is being written, and the next begin or
-     query compacts again.
+     failing the file has no such bound.
+   - A closed log is different, as nothing is being written to it: a write that
+     could not be cut off closes it, and so does a failed reopen after a
+     compaction. The next begin or query compacts at once, then at most once a
+     minute while the log stays closed. A compaction replaces the file, so it
+     cannot bury a fragment; if its rename fails, it opens the old file again
+     only if that was open when it began (#331).
    - A log with replaced or removed lines at start is compacted by the first
      begin or query. Records that have only expired do not count, as retention is
-     not yet known at load: they wait for that run's next batch or hour, so a
-     service that is always restarted within the hour sheds them only by a batch.
+     not yet known at load: in a log with no such lines they wait for that run's
+     next batch or hour.
    - The cap is applied while the log is read, when the running store applied it,
      so a restart reads the records that were read before it. A create's id comes
      from its key and can be taken again once the first record has expired or

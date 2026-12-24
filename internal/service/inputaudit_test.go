@@ -492,9 +492,9 @@ func TestInputAudit_ShortWriteIsNotLeftInTheFile(t *testing.T) {
 	}
 }
 
-// If the fragment cannot be taken out, the log stops taking appends, so the
-// fragment stays the final line and the next start trims it.
-func TestInputAudit_ShortWriteThatCannotBeTrimmedStopsAppending(t *testing.T) {
+// If the fragment cannot be taken out, nothing is appended after it: the file is
+// replaced by a rewrite, and the next start loads.
+func TestInputAudit_ShortWriteThatCannotBeTrimmedIsNotBuried(t *testing.T) {
 	dir := t.TempDir()
 	st, _ := state.Open(dir)
 	a := newInputAuditStore()
@@ -505,12 +505,12 @@ func TestInputAudit_ShortWriteThatCannotBeTrimmedStopsAppending(t *testing.T) {
 	a.f = sw
 	a.begin(InputRecord{Session: "s", SHA256: textSHA256("lost")})
 	a.begin(InputRecord{Session: "s", SHA256: textSHA256("after")})
-	if a.f != nil {
-		t.Errorf("the log kept taking appends after a fragment it could not remove")
-	}
 	b := newInputAuditStore()
 	if err := b.load(st); err != nil {
-		t.Fatalf("the fragment was not recoverable as a torn tail: %v", err)
+		t.Fatalf("a fragment was left mid-file: %v", err)
+	}
+	if got := b.query(inputAuditQuery{Session: "s"}); len(got.Records) != 2 {
+		t.Errorf("records = %+v, want both", got.Records)
 	}
 }
 
@@ -829,6 +829,139 @@ func TestInputAudit_AFailedReopenIsRetriedOnTheNextCall(t *testing.T) {
 				t.Errorf("after a restart %+v, want the first input and the next one", got.Records)
 			}
 		})
+	}
+}
+
+// cutShort makes the next write stop halfway and leaves the half in the file.
+func cutShort(a *inputAuditStore) {
+	a.f = &shortWriter{File: a.f.(*os.File), failNext: true, noTrunc: true}
+}
+
+// Whatever closed the log, the next prune opens it again: in the same call when
+// the bad write was a begin's, on the next one when it was a finish's.
+func TestInputAudit_ALogClosedByABadWriteIsOpenedAgain(t *testing.T) {
+	for name, arrange := range map[string]func(a *inputAuditStore){
+		"nothing to drop": func(*inputAuditStore) {},
+		"a record expiring": func(a *inputAuditStore) {
+			a.setRetention(10 * time.Minute)
+			later := time.Now().Add(20 * time.Minute)
+			a.now = func() time.Time { return later }
+		},
+		"at the cap": func(a *inputAuditStore) { a.maxRecords = 1 },
+	} {
+		t.Run(name+"/begin", func(t *testing.T) {
+			a, dir := durableAuditStore(t)
+			a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")}), "submitted")
+			arrange(a)
+			cutShort(a)
+			a.begin(InputRecord{Session: "s", SHA256: textSHA256("bad")})
+			if a.f == nil {
+				t.Fatal("the log is still closed after the call that closed it")
+			}
+			got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s", SHA256: textSHA256("bad")})
+			if len(got.Records) != 1 {
+				t.Errorf("after a restart %+v, want the record whose write was cut", got.Records)
+			}
+		})
+		t.Run(name+"/finish", func(t *testing.T) {
+			a, dir := durableAuditStore(t)
+			id := a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")})
+			cutShort(a)
+			a.finish(id, "submitted")
+			arrange(a)
+			a.begin(InputRecord{Session: "s", SHA256: textSHA256("next")})
+			if a.f == nil {
+				t.Fatal("the log is still closed after the next call")
+			}
+			got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s", SHA256: textSHA256("next")})
+			if len(got.Records) != 1 {
+				t.Errorf("after a restart %+v, want the next input", got.Records)
+			}
+		})
+	}
+}
+
+// A rewrite that cannot rename leaves the old file, and that one ends in the
+// fragment: it must stay closed, or the next append buries it.
+func TestInputAudit_AFailedRenameDoesNotReopenOverAFragment(t *testing.T) {
+	a, dir := durableAuditStore(t)
+	a.finish(a.begin(InputRecord{Session: "s", SHA256: textSHA256("first")}), "submitted")
+	a.renameFile = func(string, string) error { return errors.New("rename refused") }
+	cutShort(a)
+	a.begin(InputRecord{Session: "s", SHA256: textSHA256("cut")})
+	a.begin(InputRecord{Session: "s", SHA256: textSHA256("after")})
+	if a.f != nil {
+		t.Error("the log was opened again over a fragment")
+	}
+	got := reloaded(t, dir, maxInputAuditRecords).query(inputAuditQuery{Session: "s"}) // load fails on a buried one
+	if len(got.Records) != 1 {
+		t.Errorf("after a restart %+v, want the one whole record", got.Records)
+	}
+}
+
+// While the open keeps failing, the rewrite that tries it is not paid per call.
+func TestInputAudit_AClosedLogIsRetriedAtOnceThenByTheMinute(t *testing.T) {
+	a, _ := durableAuditStore(t)
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	opens, failing := 0, true
+	a.openFile = func(path string) (auditLogFile, error) {
+		opens++
+		if failing {
+			return nil, errors.New("too many open files")
+		}
+		return openAuditLog(path)
+	}
+	call := func() { a.query(inputAuditQuery{Session: "s"}) }
+	want := func(n int, when string) {
+		t.Helper()
+		call()
+		if opens != n {
+			t.Errorf("%s: %d rewrites tried to open the log, want %d", when, opens, n)
+		}
+	}
+	a.f.Close()
+	a.f = nil
+	want(1, "the first call")
+	want(1, "the next call")
+	now = now.Add(inputAuditReopenWait - time.Second)
+	want(1, "within the wait")
+	now = now.Add(time.Second)
+	want(2, "after the wait")
+	want(2, "the call after that")
+
+	// An open that succeeds ends the wait, even one the schedule did not make:
+	// the next closing is retried at once.
+	failing = false
+	if err := a.rewriteLocked(); err != nil {
+		t.Fatal(err)
+	}
+	a.f.Close()
+	a.f = nil
+	want(4, "closed again")
+	if a.f == nil {
+		t.Error("the log is still closed")
+	}
+}
+
+func TestInputAudit_NothingOpensTheLogAfterClose(t *testing.T) {
+	a, _ := durableAuditStore(t)
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	renames := 0
+	a.renameFile = func(oldpath, newpath string) error {
+		renames++
+		return os.Rename(oldpath, newpath)
+	}
+	a.query(inputAuditQuery{Session: "s"})
+	a.begin(InputRecord{Session: "s"})
+	if renames != 0 {
+		t.Errorf("%d compactions after close, want none", renames)
+	}
+	replayedCreate(a, "k") // its drop line cannot be written, so it rewrites
+	if a.f != nil {
+		t.Error("the log was opened again after close")
 	}
 }
 
