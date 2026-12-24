@@ -24,9 +24,17 @@
 // redraw's figures are saved only when it proves a new answer (muster #772):
 // cost.total_api_duration_ms grew since the last redraw of the same session_id
 // under the same signed-in account. The counter grows with an answer only, stays
-// put on an idle redraw and falls back to 0 when a conversation is cleared, while
-// the old figures stay in the document. Each saved window keeps the time it was
-// proven, and that time, not the time of the last redraw, orders two readings.
+// put on an idle redraw and is 0 again after a `/clear`, which also starts a new
+// session_id, while the old figures stay in the document. Each saved window keeps
+// the time it was proven, and that time, not the time of the last redraw, orders
+// two readings.
+//
+// Two cases need more than the counter (muster #777). A refused request changes
+// the figures and leaves the counter where it was, so at an unchanged counter the
+// windows that moved up since the last redraw are saved too, except between a
+// login switch and the first answer after it. And two relays of
+// one session can overlap, so inside a conversation the counter never moves back
+// except to 0: a lower one is a relay that finished late.
 //
 // # The person's own status line
 //
@@ -53,6 +61,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -63,9 +72,9 @@ const FileName = "figures.json"
 
 // Window is one usage window as the relay recorded it. Window is the wire name
 // (see WindowName), UsedPercent is 0 to 100 and may exceed 100, ResetsAt is when
-// the window starts again. ReadAt is when a redraw proving a new API answer last
-// carried this window; it is zero on a window ParseRedraw returns, and on one
-// saved by a build that did not record it (muster #772).
+// the window starts again. ReadAt is when a redraw proving a new reading last
+// carried this window; it is zero on a window ParseRedraw returns, on one in
+// Baseline.Seen and on one saved by a build that did not record it (muster #772).
 type Window struct {
 	Window      string    `json:"window"`
 	UsedPercent float64   `json:"usedPercent"`
@@ -110,23 +119,102 @@ func (r AccountReading) ProvenAt() time.Time {
 	return at
 }
 
-// Baseline is what the relay's last redraw saw: the conversation it was for, that
-// conversation's API time counter and the email of the account then signed in
-// (empty when none was read). The next redraw is compared with it to tell a new
-// answer from a redraw of an old one (muster #772).
+// Baseline is what the relay has seen up to now: the conversation the last redraw
+// was for, that conversation's API time counter and the email of the account then
+// signed in (empty when none was read). The next redraw is compared with it to
+// tell a new answer from a redraw of an old one (muster #772).
 type Baseline struct {
 	SessionID     string  `json:"sessionId"`
 	APIDurationMS float64 `json:"apiDurationMs"`
 	Account       string  `json:"account,omitempty"`
+	// Seen is the figures the redraws carried, saved or not. It is nil only in a
+	// file written before muster #777, and empty when no redraw carried any.
+	Seen []Window `json:"seen"`
+	// Switched says the signed-in account changed and no answer has been proven
+	// since, so a figure that moves may still be the old login's.
+	Switched bool `json:"switched,omitempty"`
+	// Left is where the last conversation or counter left behind stood: what a
+	// `/clear` moved away from. A redraw that says exactly that is a relay from
+	// before the move.
+	Left Position `json:"left,omitzero"`
 }
 
-// provenBy reports whether a redraw that saw next carries figures of an answer
-// received since the redraw that saw b: the same conversation under the same
-// account, and a counter that grew. An equal counter is an idle redraw and a
-// lower one is a reset.
-func (b *Baseline) provenBy(next Baseline) bool {
-	return b != nil && b.SessionID == next.SessionID && b.Account == next.Account &&
-		next.APIDurationMS > b.APIDurationMS
+// Position is one conversation at one value of its API time counter.
+type Position struct {
+	SessionID     string  `json:"sessionId"`
+	APIDurationMS float64 `json:"apiDurationMs"`
+}
+
+// advance compares a redraw under account with the baseline b, nil before the
+// first one. next is the baseline to keep and proven the windows the redraw
+// carries that are a new reading. ok is false when there is nothing to write: the
+// redraw repeats what b holds, or its relay finished late.
+func (b *Baseline) advance(redraw Redraw, account string, now time.Time) (next Baseline, proven []Window, ok bool) {
+	id, counter := redraw.SessionID, *redraw.APIDurationMS
+	next = Baseline{SessionID: id, APIDurationMS: counter, Account: account}
+	if b == nil {
+		next.Seen = overlay(nil, redraw.Windows)
+		return next, nil, true
+	}
+	same := b.SessionID == id
+	// A counter goes back inside a conversation only to 0.
+	late := same && counter > 0 && counter < b.APIDurationMS
+	if late || b.Left == (Position{SessionID: id, APIDurationMS: counter}) {
+		return Baseline{}, nil, false
+	}
+	next.Left = b.Left
+	if (!same || counter < b.APIDurationMS) && b.APIDurationMS > 0 {
+		next.Left = Position{SessionID: b.SessionID, APIDurationMS: b.APIDurationMS}
+	}
+	next.Seen = overlay(b.Seen, redraw.Windows)
+	next.Switched = b.Switched || b.Account != account
+	switch {
+	case !same || b.Account != account:
+		// Another conversation or login: the figures may be the one before's.
+	case counter > b.APIDurationMS:
+		proven, next.Switched = redraw.Windows, false
+	case counter == b.APIDurationMS && b.Seen != nil && !b.Switched:
+		// An idle redraw carries what the last one did. A refused request does not.
+		proven = movedUp(b.Seen, redraw.Windows, now)
+		next.Seen = overlay(b.Seen, proven)
+	}
+	return next, proven, len(proven) > 0 || !next.equal(*b)
+}
+
+func (b Baseline) equal(o Baseline) bool {
+	return b.SessionID == o.SessionID && b.APIDurationMS == o.APIDurationMS && b.Account == o.Account &&
+		b.Switched == o.Switched && b.Left == o.Left && (b.Seen == nil) == (o.Seen == nil) &&
+		slices.EqualFunc(b.Seen, o.Seen, func(x, y Window) bool {
+			return x.Window == y.Window && x.UsedPercent == y.UsedPercent && x.ResetsAt.Equal(y.ResetsAt)
+		})
+}
+
+// movedUp is the windows of carried that say more than seen did: one seen did not
+// have, a higher percentage or a later reset time. A window whose reset time has
+// passed says nothing.
+func movedUp(seen, carried []Window, now time.Time) []Window {
+	var out []Window
+	for _, w := range carried {
+		i := slices.IndexFunc(seen, func(s Window) bool { return s.Window == w.Window })
+		if w.ResetsAt.After(now) && (i < 0 || w.UsedPercent > seen[i].UsedPercent || w.ResetsAt.After(seen[i].ResetsAt)) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// overlay is seen with carried laid over it, window by window. It is never nil.
+func overlay(seen, carried []Window) []Window {
+	out := append([]Window{}, seen...)
+	for _, w := range carried {
+		if i := slices.IndexFunc(out, func(s Window) bool { return s.Window == w.Window }); i >= 0 {
+			out[i] = w
+		} else {
+			out = append(out, w)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Window < out[j].Window })
+	return out
 }
 
 // Figures is what one session's relay last saw. Credential names the credential
@@ -391,11 +479,12 @@ func maxTier(base, userTier, organizationTier string) string {
 	return base
 }
 
-// Write records one redraw in dir as FileName, atomically and owner-only. Every
+// Write records one redraw in dir as FileName, atomically and owner-only. A
 // redraw that names a conversation and carries a counter moves the baseline; its
-// windows are saved only when it proves a new answer since the last one (muster
-// #772). One that names no conversation or carries no counter proves nothing and
-// changes nothing, as does an exact repeat of the last redraw's baseline.
+// windows are saved only when it proves a new reading since the last one
+// (Baseline.advance; muster #772, #777). One that names no conversation or carries
+// no counter proves nothing and changes nothing, as does an exact repeat of the
+// last redraw and one whose relay finished late.
 //
 // Saved windows are kept one reading per account (muster #632). Within one account
 // they merge with what is there: a window the document no longer carries keeps its
@@ -411,11 +500,10 @@ func Write(dir, credential string, account Account, redraw Redraw, now time.Time
 	if f, err := ReadFile(filepath.Join(dir, FileName)); err == nil {
 		prev = f
 	}
-	next := Baseline{SessionID: redraw.SessionID, APIDurationMS: *redraw.APIDurationMS, Account: account.Email}
-	if prev.Baseline != nil && *prev.Baseline == next {
+	next, proven, ok := prev.Baseline.advance(redraw, account.Email, now)
+	if !ok {
 		return nil
 	}
-	proven := prev.Baseline.provenBy(next)
 
 	// Drop windows past their reset, and any account they leave empty.
 	readings := prev.Accounts[:0]
@@ -425,8 +513,8 @@ func Write(dir, credential string, account Account, redraw Redraw, now time.Time
 			readings = append(readings, r)
 		}
 	}
-	if proven && len(redraw.Windows) > 0 {
-		readings = record(readings, account, redraw.Windows, now.UTC())
+	if len(proven) > 0 {
+		readings = record(readings, account, proven, now.UTC())
 	}
 	sort.Slice(readings, func(i, j int) bool { return readings[i].Account.Email < readings[j].Account.Email })
 

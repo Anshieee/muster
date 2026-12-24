@@ -598,10 +598,15 @@ PlanWindow {
   carries the figures of a session's last answer and is redrawn without a new one, so **a redraw
   is not a reading** (muster #772): a session's figures are taken only from a redraw that shows a
   new answer — the engine's API time counter (`cost.total_api_duration_ms`) grew since the last
-  redraw of the same conversation under the same signed-in account. A session therefore adds no
-  figure until its first answer after it starts, after a conversation is cleared or after a login
-  switch; the first answer seen together with a switch is skipped, so it can take until the
-  second. Each window carries the time it was last read that way, and for each window the latest
+  redraw of the same conversation under the same signed-in account — with one exception (muster
+  #777): a refused request leaves the counter where it was, so at an unchanged counter a window
+  whose percentage went up, or whose reset time moved later, is read too. A session therefore adds
+  no figure until its first answer, or first refused request, after it starts or after a
+  conversation is cleared. After a login switch it takes an answer; the first one seen together
+  with the switch is skipped, so it can take until the second. It can also take until the second
+  answer after the service is upgraded from a build that kept no record of the counter. A relay
+  that finishes after a later one does not move that record back. Each window carries the time it
+  was last read that way, and for each window the latest
   such reading for that account wins, not the latest redraw and not the highest percent (a window
   may be reset before its `resetsAt`). Figures saved by a build before this rule have no read
   time: they rank below any figure that has one and show only when there is nothing else. A window
