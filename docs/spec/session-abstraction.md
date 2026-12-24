@@ -5853,6 +5853,29 @@ status simply stops over-claiming.
 > findings into 97. Keep the fact at the level it is true of, and let the thing
 > that is not itself in that state say so.
 
+**F66 · A long session title made the input box disappear.** The runtime prints
+a session's title inside the rule above its input box. A conversation copied to
+another account is named after its first prompt, so the title can be wider than
+the pane; the runtime cuts it short and the row keeps one rule rune. The rule
+test wants three, so the row above the prompt row was "not a rule" and the
+composer read *absent*: a healthy, empty session refused every input, unsent
+text in the box went unseen, and a rename could not be delivered to shorten the
+title that caused it. Measured on a live runtime (2.1.352 and 2.1.358, 80×24):
+
+- the title row is `" a long title… ─"`, painted in the colour of the box's
+  closing rule, or over that colour for a session given its own;
+- the box's prompt row is its marker followed by a **no-break space**; a menu's
+  highlighted option uses the same marker and an ordinary space;
+- a box scrolled past its first rows puts the title beside the scroll label,
+  `"─── ↑ 14 more  a long title… ─"`, or after a run of rule for a short one.
+
+The rule test is unchanged, because it also bounds dialogs and notices. The row
+directly above a prompt row, and only that row, is additionally accepted when it
+carries those marks. Without them the verdict is *clipped* when the rest of the
+box is there, and *absent* only for a shape that is not an input box. The same
+row is skipped by the readers of the transcript above the composer, because a
+title is a person's words.
+
 ### The pattern worth naming
 
 §5.7 — *absence and failure are different answers* — has now been discovered

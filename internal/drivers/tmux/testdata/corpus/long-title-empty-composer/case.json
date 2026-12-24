@@ -1,0 +1,11 @@
+{
+  "name": "long-title-empty-composer",
+  "for": "A session whose title is wider than the pane. The runtime prints the title inside the rule above the input box, so that rule keeps one rule rune and was not read as the box's top edge: the composer read as absent, the state read 'unknown' and every input was refused, for a healthy session with an empty box. This case pins that the box is found and empty, so the session settles to idle.",
+  "source": "#773",
+  "redactedFrom": "real capture, redacted by corpus-redact from a Claude Code 2.1.358 session on a scratch multiplexer server (80x24), started with a made-up 108-column name",
+  "alive": true,
+  "observations": [
+    { "afterSeconds": 0, "young": false, "want": "unknown" },
+    { "afterSeconds": 60, "young": false, "want": "idle" }
+  ]
+}

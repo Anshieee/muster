@@ -59,6 +59,9 @@ func TestBottomCutComposerReadsClippedNotAbsent(t *testing.T) {
 			strings.Replace(full, strings.Repeat("─", 53)+" some-session ─\n", "", 1), composerAbsent},
 		{"a numbered option on the last row: a menu, not a composer",
 			strings.Replace(full, "\n❯", "\n❯ 1. Yes", 1), composerAbsent},
+		// A long session title leaves the opening rule one rule rune (muster#773).
+		{"a title row above the prompt row on the last row of the pane",
+			strings.Replace(full, strings.Repeat("─", 53)+" some-session ─\n❯", " a long made up title that is cut… ─\n❯\u00a0", 1), composerClipped},
 		{"a whole composer, its closing rule drawn", noticeScreen(noticeFullPane-3, "", rule, "  ⏵⏵ bypass permissions on"), composerFound},
 	} {
 		s := newScreenVisible(tc.raw, 24)

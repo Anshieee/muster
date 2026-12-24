@@ -649,12 +649,20 @@ const (
 // commands the human already ran (see the /remote-control fixture). Those
 // are history. Only the fenced one is live input.
 func composerSpan(s screen) (prompt, last int, scan composerScan) {
+	prompt, last, scan, _ = locateComposer(s)
+	return prompt, last, scan
+}
+
+// locateComposer is composerSpan that also says why a composer reads clipped:
+// unprovenTop is true when the whole box is on screen and only its top row
+// cannot be told apart from text (muster#773).
+func locateComposer(s screen) (prompt, last int, scan composerScan, unprovenTop bool) {
 	// The pane's bottom edge cutting the composer's closing rule off. Asked
 	// first, because the walk below cannot answer it: it takes the LAST rule on
 	// screen for the closing fence, and here that rule is the OPENING one, so it
 	// walks up out of the composer into whatever sits above it (muster#216).
 	if bottomCutComposer(s) {
-		return 0, 0, composerClipped
+		return 0, 0, composerClipped, false
 	}
 
 	// Walk back to the closing rule.
@@ -674,7 +682,7 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 		// captures are, and treating every one of those as clipped would
 		// make the clipped predicate a catch-all, exactly what it must not
 		// be (see composerClipped's own doc comment).
-		return 0, 0, composerAbsent
+		return 0, 0, composerAbsent, false
 	}
 
 	// Find a prompt-marked line above it, stopping at another rule.
@@ -696,11 +704,11 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 					// The same visible-pane rule the end of this function applies
 					// (muster#169): a fence in the history margin is not read.
 					if i < s.visibleTop {
-						return 0, 0, composerClipped
+						return 0, 0, composerClipped, false
 					}
-					return i + 1, last, composerFound
+					return i + 1, last, composerFound, false
 				}
-				return 0, 0, composerAbsent // opening rule reached with no composer between
+				return 0, 0, composerAbsent, false // opening rule reached with no composer between
 			}
 			break
 		}
@@ -710,6 +718,12 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 		}
 		if isShellModeRow(s.lines[i]) {
 			shell = i
+		}
+		// A shell-mode row's title row is the top of its box (muster#773): the
+		// walk must not climb past it and take a command echoed in the
+		// transcript for the prompt row.
+		if shell == i+1 && titleRow(s, i, shell, last) != fenceNo {
+			break
 		}
 	}
 	if prompt < 0 {
@@ -723,7 +737,7 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 		// because the capture ended first. muster#134's own fixture is
 		// exactly this shape — a tall composer's tail, no opening fence and
 		// no prompt row anywhere in the captured lines.
-		return 0, 0, composerClipped
+		return 0, 0, composerClipped, false
 	}
 
 	// THE COMPOSER MUST BE FENCED, and this check is the whole reason this
@@ -741,8 +755,9 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 	//
 	// So: the first non-blank line above the prompt must be a rule. A menu's
 	// preceding line is menu text and fails this; a real composer's is its
-	// opening fence.
-	fenced := false
+	// opening fence, which openingFence also recognises when a long session
+	// title has left it too few rule runes to read as one (muster#773).
+	//
 	// ranOffTop tracks whether the walk below ever found a non-blank line to
 	// judge at all. If every row above the prompt down to the top of the
 	// capture is blank, this driver never got to see whether an opening
@@ -750,22 +765,15 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 	// opposed to seeing a real, non-rule line and correctly ruling the
 	// composer out (fixtureMenuSelected's own shape: a question line sits
 	// right above the highlighted option, settling it as composerAbsent).
-	ranOffTop := true
-	fence := -1
-	for i := prompt - 1; i >= 0; i-- {
-		if strings.TrimSpace(s.lines[i]) == "" {
-			continue
-		}
-		fenced = isRule(s.lines[i])
-		fence = i
-		ranOffTop = false
-		break
+	fence := firstNonBlankAbove(s.lines, prompt)
+	if fence < 0 {
+		return 0, 0, composerClipped, false
 	}
-	if !fenced {
-		if ranOffTop {
-			return 0, 0, composerClipped
-		}
-		return 0, 0, composerAbsent
+	switch openingFence(s, fence, prompt, last) {
+	case fenceNo:
+		return 0, 0, composerAbsent, false
+	case fenceUnsure:
+		return 0, 0, composerClipped, true
 	}
 	// A composer is only read from the VISIBLE pane (muster#169). When
 	// its opening fence sits in the history margin above the pane, the rows
@@ -778,9 +786,9 @@ func composerSpan(s screen) (prompt, last int, scan composerScan) {
 	// inside the pane leaves the prompt row and every text row inside it too,
 	// since both sit below the fence.
 	if fence < s.visibleTop {
-		return 0, 0, composerClipped
+		return 0, 0, composerClipped, false
 	}
-	return prompt, last, composerFound
+	return prompt, last, composerFound, false
 }
 
 // scrollDir is which edge of the composer's box a scroll label sits on.
@@ -801,11 +809,12 @@ const (
 //
 // The label is the whole of the rule's content: nothing but rule runes, spaces
 // and these three words, so a line of prose that happens to say "more" is not
-// one.
+// one. The one exception is measured (muster#773): a named session's opening
+// rule carries its name after the "↑ N more" label (see titledScrollLabel).
 func composerScrollLabel(line string) (dir scrollDir, hidden int, ok bool) {
 	body := strings.Trim(strings.TrimSpace(line), string(ruleRune)+" ")
 	f := strings.Fields(body)
-	if len(f) != 3 || f[2] != "more" {
+	if len(f) < 3 || f[2] != "more" || (len(f) > 3 && !(f[0] == "↑" && titledScrollLabel(line))) {
 		return 0, 0, false
 	}
 	n, err := strconv.Atoi(f[1])
@@ -819,6 +828,20 @@ func composerScrollLabel(line string) (dir scrollDir, hidden int, ok bool) {
 		return scrollDown, n, true
 	}
 	return 0, 0, false
+}
+
+// titledScrollLabel reports whether a scroll label's rule also carries the
+// session's name, in the two shapes measured on 2.1.358: a name that leaves
+// room keeps a run of rule between, "─── ↑ 14 more ────── a name ─", and one
+// cut short follows two spaces, "─── ↑ 14 more  a long name… ─". Either way the
+// row starts with rule and ends in a space and one rule rune.
+func titledScrollLabel(line string) bool {
+	if !isRule(line) || !strings.HasPrefix(line, string(ruleRune)) || !titleCapped(line) ||
+		strings.HasSuffix(line, string(ruleRune)+string(ruleRune)) {
+		return false
+	}
+	_, after, found := strings.Cut(line, " more")
+	return found && (strings.HasPrefix(after, "  ") || strings.HasPrefix(after, " "+string(ruleRune)))
 }
 
 // composerHiddenRows is how many of a composer's rows are scrolled out of its
@@ -882,10 +905,13 @@ func bottomCutComposer(s screen) bool {
 		return false
 	}
 	fence := firstNonBlankAbove(s.lines, n-1)
-	if fence < 0 || !isRule(s.lines[fence]) {
+	if fence < 0 {
 		return false
 	}
-	return !strings.ContainsAny(s.lines[fence], "╭╮╰╯│")
+	if isRule(s.lines[fence]) {
+		return !strings.ContainsAny(s.lines[fence], "╭╮╰╯│")
+	}
+	return titleRow(s, fence, n-1, -1) != fenceNo
 }
 
 // isShellModeRow reports whether a screen row is the prompt row of a composer
@@ -963,6 +989,9 @@ func composerClippedCause(s screen) string {
 	if bottomCutComposer(s) {
 		return "is cut off by the bottom edge of the pane (its opening rule and prompt row are " +
 			"the last rows shown, its closing rule is not drawn)"
+	}
+	if _, _, _, unproven := locateComposer(s); unproven {
+		return "has a row above its prompt row that this driver cannot tell is the box's top edge"
 	}
 	return "is taller than this driver's capture window or reaches above the visible pane"
 }
@@ -2350,7 +2379,9 @@ func usageLimit(s screen) (resetHint string, blocked bool) {
 	seen := 0
 	for i := end - 1; i >= 0 && seen < liveTail; i-- {
 		line := strings.ToLower(strings.TrimSpace(s.lines[i]))
-		if line == "" || isRule(s.lines[i]) {
+		// Nor a title row (muster#773): it is the box's top edge, in the words
+		// of whoever named the session.
+		if line == "" || isRule(s.lines[i]) || isTitleRow(s, i) {
 			continue
 		}
 		seen++
@@ -2471,7 +2502,7 @@ func lastTurnFailed(s screen) (*fleet.TurnEnd, bool) {
 	var seen []string
 	for i := end - 1; i >= 0 && len(seen) < window; i-- {
 		line := strings.TrimSpace(s.lines[i])
-		if line == "" || isRule(s.lines[i]) {
+		if line == "" || isRule(s.lines[i]) || isTitleRow(s, i) {
 			continue
 		}
 		seen = append([]string{line}, seen...)
@@ -2796,6 +2827,11 @@ func spinner(s screen) (running bool, found bool) {
 	// `❯`, `⏵⏵`, `▸`, `⎿` — and a matcher loose enough to survive an
 	// animation frame must not treat the first symbol it meets as decisive.
 	for i := top; i >= 0; i-- {
+		// A title cut short ends in the running tense's "…" (muster#773), so a
+		// title opening with a symbol would read as a live status line.
+		if isTitleRow(s, i) {
+			continue
+		}
 		if running, ok := statusLine(strings.TrimSpace(s.lines[i])); ok {
 			return running, true
 		}
