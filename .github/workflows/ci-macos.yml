@@ -71,3 +71,11 @@ jobs:
         run: go test -race ./internal/drivers/tmux -run '^(TestSubscribe(EmitsRecordEventFromTheWatch|ServesTheWatch|CoalescesRecordGrowth|AddsNoWatch|FallsBackToThePassWhenTheWatch|RewatchesARecord|RetriesTheWatch|LogsAFailedWatch|ForgetsAFailedWatch)|TestWatchHub|TestRecordWatcher)' -count=1 -v
         env:
           MUSTER_TMUX_WATCH_REQUIRE: "1"
+      # Account folders (#790) are links, a state file and a sandbox grant made
+      # on resolved paths, and macOS resolves paths differently (a temporary
+      # directory is itself behind a link there). Named narrowly, like the step
+      # above; a skip cannot pass here, since these skip only on Windows.
+      - name: account folders (links, state file, sandbox grant)
+        run: |
+          go test ./internal/accountfolder ./internal/trustseed -count=1 -v
+          go test ./internal/drivers/tmux -run '^(TestCreateOnAnAccountFolder|TestProcessRecordWrittenThroughAnAccountFolder|TestCreateRefusesAnUnusableAccountFolder|TestCreateGivesOneAccountOnePath|TestCreateCarriesTheAnswers|TestSandbox(GrantCannotReachAnotherAccount|DefaultAccountOwnsNoAccountFolder|NarrowsItsOwnGrant|NarrowedGrant|GrantsLessWhere|ChecksTheFinishedPlan|GrantsNoAccountFolder|DoesNotFollowALink)|TestAConfigurationFolderOutsideTheAccountFolders)' -count=1 -v
