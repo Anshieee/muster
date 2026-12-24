@@ -7,6 +7,12 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A relayed receipt keeps `sessionIds`** (muster #756): a send addressed by a
+  conversation id to a session on a peer was refused without the field, so the
+  caller had only the prose in `reason` to find the ids to use. A send to a
+  local session was never affected. **What to do:** nothing; upgrade the
+  machines that relay.
+
 - **`choice` no longer types into a question card's text field** (muster #829):
   with the highlight on the free-text row, the option's digit was typed into it
   and the receipt read `submitted` while the question stayed up. The driver now
