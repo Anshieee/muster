@@ -124,6 +124,56 @@ Like `TestSpecTypeBlocksMatchGoFields`, the doc is read as the person reading it
 would read it — a table between two markers is the claim — and the code is what
 is checked, in both directions.
 
+## The shared runtime contract (`internal/e2efake`)
+
+One list of cases, run through the service's real HTTP routes over a scripted
+stand-in for each engine: the real driver on one side, a program that plays a
+script and writes that engine's own record format on the other. No model is
+called. Each case states what `/record` and `/turns` must hold, then compares the
+whole reading with a golden file.
+
+| Case | What it asks |
+|---|---|
+| `echo_once` | The record holds the sent message once, before the reply. |
+| `echo_none` | The same when the engine never writes the sent message. |
+| `echo_late` | The same when the engine writes it after its reply. |
+| `echo_twice` | The same when the engine writes it twice. |
+| `send_idle` | A send to an idle session is taken and read back. |
+| `second_send` | Two exchanges stay in order. |
+| `send_after_error` | A send after a refused turn works. |
+| `tool_call` | A call and its result read as one completed entry. |
+| `question_respond` | A question is answered through `/respond`. |
+| `permission_respond` | A permission ask shows as waiting, with options and a nonce, and is answered. |
+| `interrupt` | A running turn is cut and the next send works. |
+| `close` | A closed session is gone. |
+
+Every case ends with a check that no engine process is left. A system entry (a runtime's notice of a refused turn) is not part of the exchange
+a predicate reads; a golden still pins it.
+
+### Running it
+
+A runtime that cannot run on a host skips and says why. Two variables:
+
+| Variable | Effect |
+|---|---|
+| `FLEET_TMUX_INTEGRATION=1` | Runs the terminal runtime. It starts a multiplexer server of its own for each case (`FLEET_TMUX_BIN` names another build). |
+| `MUSTER_E2EFAKE_REQUIRE=1` | Turns every skip into a failure. |
+
+The `runtime-contract` CI job sets both for the terminal runtime and then reads
+two lines out of the log: the pass of the terminal group, and
+`contract: terminal ran 12 of 12 cases`. The other runtimes run with the rest of
+the tests.
+
+### The two records it keeps
+
+- **The ledger of expected failures** (`*_ledger_test.go`): runtime, case, issue
+  number and the exact message. A case that starts passing, or fails some other
+  way, fails the run.
+- **Goldens** (`testdata/golden/<runtime>/`): there is no flag that rewrites them.
+  `CHANGES.md` holds each file's SHA-256 and the reason it reads that way, so a
+  changed golden needs a new line. `PROVENANCE.md` says which engine shapes were
+  measured and which are synthetic.
+
 ## Why field-name-only is the check, not a rewrite of these docs into a schema
 
 The tempting stronger version of this check is a real schema — JSON Schema

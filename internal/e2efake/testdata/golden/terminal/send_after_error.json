@@ -1,0 +1,43 @@
+{
+  "record": {
+    "messages": [
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "user",
+        "text": "first of all"
+      },
+      {
+        "at": "present",
+        "kind": "system",
+        "role": "assistant",
+        "text": "API Error: the provider refused the turn",
+        "error": "server_error"
+      },
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "user",
+        "text": "and then"
+      },
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "assistant",
+        "text": "reply two",
+        "model": "fake-model"
+      }
+    ],
+    "next": "<cursor1>",
+    "format": 1
+  },
+  "turns": {
+    "turns": [
+      {
+        "at": "present",
+        "text": "reply two"
+      }
+    ],
+    "next": "<cursor2>"
+  }
+}
