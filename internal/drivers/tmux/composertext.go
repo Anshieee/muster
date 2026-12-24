@@ -84,7 +84,7 @@ func composerSegments(s screen) ([]string, composerScan) {
 	if scan != composerFound {
 		return nil, scan
 	}
-	if prompt < len(s.raw) && allDim(afterMarker(s.raw[prompt])) {
+	if prompt < len(s.raw) && emptyBoxHint(afterMarker(s.raw[prompt])) {
 		return nil, composerFound
 	}
 	var segs []string
