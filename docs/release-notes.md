@@ -20,7 +20,9 @@ every entry sits under the release that actually carries it.
   session with the new `Fleet-Acting-Session`, under the `acting-person` grant.
   **What to do:** set `"kind": "service"` or `"channel"` on the principals that
   are one, or their sessions read `unknown`. See `docs/api.md`. A relayed create
-  now also carries the acting person, which it did not before.
+  now also carries the acting person, which it did not before. **Before rolling
+  back**, take `kind` out of the config: an older build refuses to start on it
+  (`unknown field "kind"`).
 
 - **`GET /v1/sessions?detail=list`, a leaner session list** (muster #608): what
   `detail=summary` leaves out (`evidence` sentences, the `attach` argv) and also

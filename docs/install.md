@@ -575,7 +575,9 @@ order of this page and the order of its output are the same.
    here, they are proven per request. Left out, the sessions it opens read
    `openedBy.kind: "unknown"` unless the request names a person or a session
    (`api.md`, *Who opened a session*). It is applied within seconds, and across
-   a peer the entering machine's configuration is the one that counts.
+   a peer the entering machine's configuration is the one that counts. A build
+   older than the key refuses a config that has it, so remove it before rolling
+   back.
 
    **A client that should see only this machine** — a second UI beside the main
    one, say — gets a principal with `"scope": "local"`:
