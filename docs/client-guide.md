@@ -1189,6 +1189,19 @@ times out and gets retried without one produces two agents in the same working
 directory, and nothing afterwards can detect it. Same key + same body returns
 the original session; same key + different body is a `409`.
 
+**A `504` with `reason: "create-outcome-unknown"` means: repeat the same call**
+(muster #757, terminal runtime). The start got no answer and the session may
+exist. Keep the key and the body, wait for `Retry-After` when the answer carries
+one, and send it again. You get either the session the first call started, or,
+once the service has looked and not found it, a new one. **Do not mint a fresh
+key** for this: that is how one request becomes two sessions. When the session
+you get was adopted, `promptDelivery` is `refused`: send the prompt with `input`
+if the session still needs it. Check `model` and `effort` on an adopted session
+if they matter to you; they are not restored. A session that arrived late
+usually has no service credential of its own. And "not found" is all the service
+knows: a session that was deleted, or that ended, between your two calls is
+started again.
+
 **Same key + same body, but that session has since ended, is also a `409`**
 (muster #234) — not the plain `201` it used to be. Before this fix, a
 replay of a key whose session had already died came back with the identical
@@ -2072,7 +2085,9 @@ open; one that does not must not be handed a guess.
 | `unreachable` | 504 | **the machine did not answer** |
 
 `reason` names a `conflict` more specifically than `kind` alone can, for the
-cases that have one — check it before parsing `message`.
+cases that have one — check it before parsing `message`. On a create, a `504`
+with `reason: "create-outcome-unknown"` is answered by repeating the same call
+with the same key (above).
 
 `message` names the grant you were missing, which makes a permissions problem a
 one-line fix rather than a guess.

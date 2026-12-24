@@ -221,14 +221,16 @@ func (d *Driver) stageEnv(env map[string]string) (string, error) {
 			dir = sub
 		}
 	}
-	path := filepath.Join(dir, "spec-env-"+d.nonce())
+	path := filepath.Join(dir, stagedEnvPrefix+d.nonce())
 	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
 		return "", err
 	}
 	return path, nil
 }
 
-// sweepStagedEnv removes a staged env file the session never read.
+// sweepStagedEnv removes a staged env file the session never read. A create
+// whose outcome was never learned does not call it until the key is settled
+// (muster #757).
 //
 // The wrapper unlinks it as its first act, so in the ordinary case this finds
 // nothing — which is the point. What it covers is the create that produced a
@@ -236,7 +238,7 @@ func (d *Driver) stageEnv(env map[string]string) (string, error) {
 // holding whatever the caller put in it, indefinitely, with nothing that ever
 // looks at it again.
 func (d *Driver) sweepStagedEnv(path string) {
-	time.Sleep(envCaptureWindow)
+	time.Sleep(d.envWindow)
 	_ = os.Remove(path)
 }
 

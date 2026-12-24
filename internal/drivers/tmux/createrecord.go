@@ -103,16 +103,20 @@ const createRecordFileName = "create-record"
 // for none of the three, so createRecordFor has cwd to corroborate against
 // regardless (matched against, never trusted alone — §5.4).
 func (d *Driver) noteCreateRecord(id, cwd string, spec fleet.SessionSpec) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.createRecords == nil {
-		d.createRecords = map[string]createRecord{}
-	}
-	rec := createRecord{
+	d.putCreateRecord(id, createRecord{
 		Cwd: cwd, At: d.now(),
 		Agent: string(spec.Agent), Model: spec.Model, Effort: spec.Effort,
 		SurfaceRequested: spec.RemoteControl == nil || *spec.RemoteControl,
 		PromptCarried:    spec.Prompt != "",
+	})
+}
+
+// putCreateRecord stores rec as id's create record.
+func (d *Driver) putCreateRecord(id string, rec createRecord) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.createRecords == nil {
+		d.createRecords = map[string]createRecord{}
 	}
 	d.createRecords[id] = rec
 	d.saveCreateRecordsLocked()
@@ -223,9 +227,16 @@ func (d *Driver) saveCreateRecordsLocked() {
 	_ = d.store.Save(createRecordFileName, createRecordFile{Records: d.createRecords})
 }
 
+// promptPendingAtStartEvidence is what a delivery still pending when the service
+// stopped reads as afterwards (muster #757): whatever was delivering it is gone,
+// and nothing says how far it got.
+const promptPendingAtStartEvidence = "the service restarted while this prompt's delivery was " +
+	"still pending, so whether it was delivered is not known"
+
 // loadCreateRecords restores create records at startup, sweeping anything
 // already past createRecordRetention — the same "sweep on load" shape
-// loadResumeIntents already uses.
+// loadResumeIntents already uses. A delivery that was still pending is resolved
+// here: no goroutine is left that would ever resolve it.
 func (d *Driver) loadCreateRecords() {
 	if d.store == nil {
 		return
@@ -238,6 +249,13 @@ func (d *Driver) loadCreateRecords() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.createRecords = f.Records
+	for id, rec := range d.createRecords {
+		if rec.PromptCarried && rec.PromptOutcome == "" {
+			rec.PromptOutcome = string(fleet.OutcomeUnknown)
+			rec.PromptEvidence, rec.PromptWaitingOn = promptPendingAtStartEvidence, ""
+			d.createRecords[id] = rec
+		}
+	}
 	d.sweepCreateRecordsLocked()
 	d.saveCreateRecordsLocked()
 }

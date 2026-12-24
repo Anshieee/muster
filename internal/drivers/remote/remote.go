@@ -1421,6 +1421,10 @@ func routeMissing(err error) bool {
 		fe.Message == fmt.Sprintf(noEnvelopeFormat, http.StatusMethodNotAllowed)
 }
 
+// maxPeerRetryAfter is the longest wait, in seconds, read from a peer's
+// Retry-After header.
+const maxPeerRetryAfter = 3600
+
 // decodeError turns a peer's error envelope back into a typed error,
 // preserving the kind rather than flattening every failure into "something
 // went wrong". The 404/504 distinction in particular must survive the trip.
@@ -1430,6 +1434,12 @@ func decodeError(resp *http.Response, machine fleet.MachineId) error {
 		e := env.Error
 		if e.Machine == "" {
 			e.Machine = machine
+		}
+		// The header is not part of the body, so it is carried by hand for the
+		// relaying service to send on (muster #757). Seconds only, and bounded:
+		// it is another machine's text.
+		if n, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && n > 0 && n <= maxPeerRetryAfter {
+			e.RetryAfter = time.Duration(n) * time.Second
 		}
 		return &e
 	}

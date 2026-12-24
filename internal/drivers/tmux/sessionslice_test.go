@@ -208,3 +208,24 @@ func TestCreateStartsTheServerInTheSlice(t *testing.T) {
 		t.Fatalf("placed call = %q", placed)
 	}
 }
+
+// muster #757: a placed start that failed after the session was seen, or could
+// not be ruled out, is marked so: the create keeps its key.
+func TestAPlacedStartThatMayHaveStartedIsMarkedUnsure(t *testing.T) {
+	for name, has := range map[string]error{
+		"the session is there": nil,
+		"it cannot be told":    errors.New("server exited unexpectedly"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &sliceMux{t: t, has: has, refuse: true}
+			d, _ := sliceDriver(t, m, slicetest.OK)
+			_, err := d.newSession(context.Background(), "work", newSessionArgs)
+			if err == nil {
+				t.Fatal("setup: the placed call was expected to fail")
+			}
+			if got := classifyStart(context.Background(), true, err); got != startUnknown {
+				t.Errorf("classified %d for %v, want unknown", got, err)
+			}
+		})
+	}
+}
