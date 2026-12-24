@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A long sender keeps its session and machine on the label, and `from` has a
+  size limit** (muster #760): on `…/input` and on a reply, a `from.agent` over 256
+  bytes or a `from.session` over 512 is now `400`, and nothing is delivered or
+  stored. The name on a `[from: …]` line still holds 64 code points, but a longer
+  `agent · session · machine` is now cut part by part instead of from the end:
+  the agent first, then the session, then the machine, each cut ending in `…`, so
+  such a label reads differently. A label that fits is unchanged. The machine
+  that owns the session writes the line, so a peer on an older build still cuts
+  from the end. **What to do:** ordinary senders need to do nothing; a caller
+  that sends a longer `agent` or `session` must shorten it.
+
 - **`permissionMode: "auto"` on the opencode runtime** (muster #656): a session
   that asks nothing, as `bypass` does, and whose tool calls a guard plugin checks
   and may deny. Send it with an `agentSpec` whose `plugins` names one of this

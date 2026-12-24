@@ -3332,7 +3332,7 @@ func (d *Driver) send(ctx context.Context, req fleet.Request, ref fleet.SessionR
 	// labelled send is never also given a person line — and an empty
 	// opts.Person (no proof, one person, no file, an unknown name) adds nothing.
 	person := ""
-	if driver.LabelName(driver.SenderLabel(opts.From)) == "" && leadingCommand(text) == "" {
+	if driver.PrintedSender(opts.From) == "" && leadingCommand(text) == "" {
 		person = driver.PersonName(opts.Person)
 	}
 

@@ -25,6 +25,16 @@ func TestSend_LabelCarriesTheNumber(t *testing.T) {
 	}
 }
 
+// muster #760: a long agent name leaves the session and the machine on the line
+// this runtime pastes.
+func TestSend_ALongNameKeepsItsOriginInTheLabel(t *testing.T) {
+	from := &fleet.MessageFrom{Agent: strings.Repeat("a", 80), Session: "s-1", Machine: "m"}
+	want := "[from: " + strings.Repeat("a", 53) + "… · s-1 · m]\nhello"
+	if got := paneLabelled("hello", from, "", 0); got != want {
+		t.Errorf("the pane is given %q, want %q", got, want)
+	}
+}
+
 // Without a request the key is the one every stored record already has; with one,
 // the same words answering two requests are two messages.
 func TestModuleSend_TheRequestIsPartOfTheLedgerKey(t *testing.T) {

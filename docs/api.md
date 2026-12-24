@@ -2150,6 +2150,12 @@ service's.
 - **`agent` and `session` are your own statement.** The service carries them
   but cannot verify them — under a shared token nothing tells one caller from
   another. Do not treat a label as proof of who sent something.
+- **A long sender is cut part by part, not from the end (#760).** The name on
+  the line holds 64 code points. When `agent · session · machine` is longer, the
+  agent is cut first, then the session, each to no less than 16, and the machine
+  only if that is still too long. A cut part ends in `…`.
+- **`from.agent` is at most 256 bytes and `from.session` at most 512.** A longer
+  one is `400`, and nothing is delivered or stored.
 - **`machine` is not yours to set.** The service stamps the machine where your
   request entered the fleet and ignores any value you send. If it cannot
   establish one across a relay, it leaves the machine out.
