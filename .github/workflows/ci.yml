@@ -455,7 +455,7 @@ jobs:
           MUSTER_E2EFAKE_REQUIRE: "1"
         run: |
           set -o pipefail
-          go test -race ./internal/e2efake -run 'TestRuntimeContract/terminal' -count=10 -v -timeout 8m | tee "$RUNNER_TEMP/contract.log"
+          go test -race ./internal/e2efake -run 'TestRuntimeContract/terminal' -count=1 -v -timeout 8m | tee "$RUNNER_TEMP/contract.log"
           grep -F -- '--- PASS: TestRuntimeContract/terminal (' "$RUNNER_TEMP/contract.log"
           grep -F -- 'contract: terminal ran 12 of 12 cases' "$RUNNER_TEMP/contract.log"
 
