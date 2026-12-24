@@ -36,6 +36,11 @@ const (
 	termPidDir   = "pids"
 	termWrites   = "writes.log"
 	termAnswers  = "answers.log"
+	termPrompts  = "prompts.log"
+	// termScript, in a session's working directory, is that session's own
+	// scenario. Its turn files and logs are then kept there too, so sessions of
+	// one case do not share them.
+	termScript = "scenario.json"
 	// The order between a send and the turn it starts: the stand-in shows the
 	// message taken and waits for proceed-<turn>; when the turn can go no further
 	// it writes settled-<turn> with the status the screen now shows.
@@ -67,6 +72,7 @@ const (
 type termFake struct {
 	st     stamp
 	cwd    string
+	gates  string // where the turn files and the logs are
 	conv   string
 	record string // the transcript file
 
@@ -82,6 +88,7 @@ type termFake struct {
 	rest    []Step
 	prompt  map[string]any // the user row of this turn
 	text    string         // assistant words still streaming: not yet in the record
+	textAgo time.Duration  // how far back that block is dated
 	toolID  string         // the call a result belongs to
 	askCall string         // the question's call
 	serial  int
@@ -119,7 +126,19 @@ func newTermFake(st stamp) (*termFake, error) {
 	if cwd, err = filepath.EvalSymlinks(cwd); err != nil {
 		return nil, err
 	}
-	f := &termFake{st: st, cwd: cwd, conv: newUUID()}
+	f := &termFake{st: st, cwd: cwd, gates: st.Dir, conv: newUUID()}
+	script, err := os.ReadFile(filepath.Join(cwd, termScript))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return nil, err
+	default:
+		var own Scenario
+		if err := json.Unmarshal(script, &own); err != nil {
+			return nil, fmt.Errorf("%s: %w", termScript, err)
+		}
+		f.st.Scenario, f.gates = own, cwd
+	}
 	f.record = filepath.Join(st.Dir, termRecords, mungeDir(cwd), f.conv+".jsonl")
 	started, err := processStart()
 	if err != nil {
@@ -230,7 +249,7 @@ func (f *termFake) resume() error {
 	default:
 		return nil
 	}
-	_, err := os.Stat(filepath.Join(f.st.Dir, marker))
+	_, err := os.Stat(filepath.Join(f.gates, marker))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -245,7 +264,7 @@ func (f *termFake) resume() error {
 
 // read takes what was typed or pasted.
 func (f *termFake) read(chunk []byte) error {
-	appendLine(filepath.Join(f.st.Dir, termWrites), strconv.Quote(string(chunk)))
+	appendLine(filepath.Join(f.gates, termWrites), strconv.Quote(string(chunk)))
 	// The interrupt key arrives by itself; a longer sequence starts with the same
 	// byte.
 	if !f.pasting && len(f.input) == 0 && string(chunk) == "\x1b" {
@@ -332,6 +351,7 @@ func (f *termFake) submit() error {
 		return nil
 	}
 	f.composer = nil
+	appendLine(filepath.Join(f.gates, termPrompts), strconv.Quote(text))
 	// A prompt past the script gets a turn that says nothing and ends.
 	f.rest = []Step{idle()}
 	if f.turn < len(f.st.Scenario.Turns) {
@@ -368,7 +388,7 @@ func (f *termFake) play() error {
 			}
 		case stepAssistant:
 			if err = f.flush(); err == nil {
-				f.text = step.Text
+				f.text, f.textAgo = step.Text, step.Ago
 				f.lines = append(f.lines, "⏺ "+step.Text)
 			}
 		case stepToolCall:
@@ -387,6 +407,15 @@ func (f *termFake) play() error {
 				f.lines = append(f.lines, "⏺ "+banner)
 				row := f.says("<synthetic>", map[string]any{"type": "text", "text": banner})
 				row["isApiErrorMessage"], row["error"] = true, "server_error"
+				err = f.write(row)
+			}
+		case stepLimit:
+			if err = f.flush(); err == nil {
+				f.lines = append(f.lines, "  ⎿  "+step.Text,
+					"     /usage-credits to finish what you’re working on.")
+				row := f.says("<synthetic>", map[string]any{"type": "text", "text": step.Text})
+				row["isApiErrorMessage"], row["error"] = true, "rate_limit"
+				row["timestamp"] = stamped(step.Ago)
 				err = f.write(row)
 			}
 		case stepAsk:
@@ -452,7 +481,7 @@ func (f *termFake) answer(r rune) error {
 	if n < 1 || n > len(f.options(step)) {
 		return nil
 	}
-	appendLine(filepath.Join(f.st.Dir, termAnswers), strconv.Itoa(n))
+	appendLine(filepath.Join(f.gates, termAnswers), strconv.Itoa(n))
 	if step.Ask == askQuestion && n <= len(step.Options) {
 		if err := f.writeResult(f.askCall, fmt.Sprintf("User has answered your questions: %q=%q",
 			step.Text, step.Options[n-1])); err != nil {
@@ -512,7 +541,9 @@ func (f *termFake) draw() {
 		if f.status != "" {
 			tail = []string{f.status}
 		}
-		tail = append(tail, rule, "❯ "+string(f.composer), rule, termFooter)
+		tail = append(tail, rule)
+		tail = append(tail, composerRows(string(f.composer))...)
+		tail = append(tail, rule, termFooter)
 	}
 	head := f.lines
 	if room := termHeight - len(tail); len(head) > room {
@@ -526,6 +557,32 @@ func (f *termFake) draw() {
 	fmt.Print("\x1b[H" + strings.Join(frame, "\x1b[K\r\n") + "\x1b[K")
 }
 
+// composerRows lays the unsent text out as the runtime does: the mark on the
+// first row, every further row indented under it, long lines broken at a space.
+func composerRows(text string) []string {
+	var rows []string
+	// A paste arrives with its line breaks as carriage returns.
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", "\n"), "\n") {
+		for utf8.RuneCountInString(line) > termWidth-2 {
+			head := string([]rune(line)[:termWidth-2])
+			cut := strings.LastIndexByte(head, ' ')
+			if cut <= 0 {
+				cut = len(head)
+			}
+			rows, line = append(rows, line[:cut]), strings.TrimPrefix(line[cut:], " ")
+		}
+		rows = append(rows, line)
+	}
+	for i := range rows {
+		if i == 0 {
+			rows[i] = "❯ " + rows[i]
+		} else {
+			rows[i] = "  " + rows[i]
+		}
+	}
+	return rows
+}
+
 func (f *termFake) newID(prefix string) string {
 	f.serial++
 	return fmt.Sprintf("%s_fake%04d", prefix, f.serial)
@@ -534,7 +591,12 @@ func (f *termFake) newID(prefix string) string {
 // row is the envelope every transcript line carries.
 func (f *termFake) row(kind string) map[string]any {
 	return map[string]any{"type": kind, "uuid": newUUID(), "sessionId": f.conv, "cwd": f.cwd,
-		"isSidechain": false, "timestamp": time.Now().UTC().Format(time.RFC3339Nano)}
+		"isSidechain": false, "timestamp": stamped(0)}
+}
+
+// stamped is the time ago from now, as a transcript row writes it.
+func stamped(ago time.Duration) string {
+	return time.Now().Add(-ago).UTC().Format(time.RFC3339Nano)
 }
 
 func (f *termFake) says(model string, block map[string]any) map[string]any {
@@ -566,6 +628,7 @@ func (f *termFake) flush() error {
 		return nil
 	}
 	row := f.says("fake-model", map[string]any{"type": "text", "text": f.text})
+	row["timestamp"] = stamped(f.textAgo)
 	f.text = ""
 	return f.write(row)
 }
@@ -591,7 +654,7 @@ func (f *termFake) writeQuestion(step Step) error {
 
 // settle tells the test side the turn went as far as it can.
 func (f *termFake) settle(status string) error {
-	path := filepath.Join(f.st.Dir, termSettled+strconv.Itoa(f.turn))
+	path := filepath.Join(f.gates, termSettled+strconv.Itoa(f.turn))
 	if err := os.WriteFile(path+".tmp", []byte(status), 0o600); err != nil {
 		return err
 	}

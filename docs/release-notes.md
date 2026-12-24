@@ -25,6 +25,16 @@ every entry sits under the release that actually carries it.
   unless you already pointed `CLAUDE_CONFIG_DIR` inside that directory, or grant
   sandboxed sessions the whole state directory or a folder above it.
 
+- **A create no longer answers `201` with an empty body** (muster #774): when
+  the new session's state could not be read inside the create (the read failed or
+  ran out of time, or the session's process ended at once), the answer could not
+  be encoded and reached the caller as a success with no body, so the session's
+  id was lost. It now names the session, with `state.status` `unknown` and the
+  cause in `state.evidence`. Separately, any answer the service cannot encode is
+  now logged and answered as `unreachable` (504, `retryable: false`) instead of
+  a success with no body. **What to do:** nothing; a caller that reads
+  `state.status` should treat `unknown` as "read it again", not as dead.
+
 - **A failed turn no longer leaves the session refusing input** (muster #788):
   after a turn that failed, the runtime shows `Send a message to try again` in
   its empty input box with its cursor drawn over the first letter. That one
