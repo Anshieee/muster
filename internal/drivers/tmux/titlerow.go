@@ -89,6 +89,66 @@ func titleRow(s screen, i, prompt, closing int) fenceVerdict {
 	return fenceNo
 }
 
+// The runtime draws the same title row under a question or permission dialog,
+// as the last row of the pane (muster#799):
+//
+//	 tab to amend · esc to cancel
+//	 4. a made up title that is cut… ─
+//
+// There it tops nothing, and its words were read as the dialog's: a title
+// opening "❯ 1." became the highlighted option, one opening "3." became a third
+// option, and one quoting a footer named the dialog's kind. An untitled session
+// draws no row there at all, so the row is dropped and the dialog reads as it
+// would without a name.
+//
+// It is recognised by where it stands, not by its paint (the box's colour, or
+// none at all): the last row of the screen, ending in a space and one rule rune,
+// under the key-hint row of a dialog, with at most blank rows between (the
+// review screen of a many-question dialog keeps some). Measured on 2.1.358 at
+// 44, 50 and 80 columns, on permission dialogs, question cards and the review
+// screen. A short title leaves the row a rule, and is dropped the same way.
+
+// dialogTitleRow reports whether the last of lines is that row.
+func dialogTitleRow(lines []string) bool {
+	n := len(lines)
+	if n < 2 {
+		return false
+	}
+	row := lines[n-1]
+	if !strings.HasSuffix(row, " "+string(ruleRune)) ||
+		!(strings.HasPrefix(row, " ") || strings.HasPrefix(row, string(ruleRune))) {
+		return false
+	}
+	above := firstNonBlankAbove(lines, n-1)
+	if above < 0 {
+		return false
+	}
+	return dialogKeyHint(lines[above]) || reviewScreenEnd(lines, above)
+}
+
+// dialogKeyHint reports whether a row is the key hint a dialog ends with: one of
+// the menu footers, or a list of keys that closes with the way out. The second
+// form is the multi-select question's, "space to toggle · esc to cancel", which
+// carries none of the footers.
+func dialogKeyHint(line string) bool {
+	return hasMenuFooter(line) || strings.HasSuffix(strings.ToLower(line), "· esc to cancel")
+}
+
+// reviewScreenEnd reports whether row i is the last option of a many-question
+// dialog's review screen, which some builds draw with no key hint under it.
+func reviewScreenEnd(lines []string, i int) bool {
+	above := firstNonBlankAbove(lines, i)
+	if above < 0 {
+		return false
+	}
+	option := func(line string, n int) bool {
+		body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), composerRuneMarker))
+		got, text, ok := numberedOption(body)
+		return ok && got == n && text == reviewOptions[n-1]
+	}
+	return option(lines[above], 1) && option(lines[i], 2)
+}
+
 // isTitleRow reports whether row i is the top edge, carrying a title, of the
 // input box whose prompt row is the next one. The readers of the transcript
 // above the composer skip it: a title is a person's words, often a copy of a

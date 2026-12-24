@@ -77,6 +77,11 @@ func RedactCapture(raw string) string {
 	// The composer's top edge carrying a long session title (muster#773) is
 	// recognised by the rows below it, so it too is found over the whole capture.
 	titles, closings := titleRows(splitScreen(raw))
+	// A title under a dialog (muster#799) is dropped from the screen above, so
+	// it is asked for by itself, whether or not it is still a rule.
+	if last >= 0 && dialogTitleRow(stripped[:last+1]) {
+		titles[last] = true
+	}
 	afterRule := false
 	var cardRows []string
 	if hasCard {
@@ -452,7 +457,7 @@ func redactRuleLine(stripped string) string {
 
 // redactComposerLine handles the one line where a rendering ATTRIBUTE, not
 // just a marker, is structural: composerText tells a placeholder hint from
-// real typed input by SGR intensity (allDim), so the redacted form must
+// real typed input by SGR intensity (emptyBoxHint), so the redacted form must
 // keep that signal rather than merely keep the marker.
 func redactComposerLine(raw string) string {
 	frag := afterMarker(raw)
@@ -461,7 +466,7 @@ func redactComposerLine(raw string) string {
 	if text == "" {
 		return composerRuneMarker + strings.TrimSuffix(sep, " ")
 	}
-	if allDim(frag) {
+	if emptyBoxHint(frag) {
 		return composerRuneMarker + sep + sgrDimOn + inputPlaceholder + sgrReset
 	}
 	return composerRuneMarker + sep + inputPlaceholder
@@ -716,6 +721,9 @@ var knownFooterPhrases = []string{
 	"shift+tab to cycle",
 	"manual mode on", "accept edits on", "plan mode on", "auto mode on", "bypass permissions on",
 	"don't ask on",
+	// The multi-select question's key hint, which carries none of the menu
+	// footers and is what the title row under it is told by (muster#799).
+	"space to toggle · esc to cancel",
 }
 
 // isKnownFooter matches the runtime's fixed menu/status footers. Every
