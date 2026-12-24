@@ -1714,6 +1714,13 @@ outlives the session: it is kept for the closed-session retention period.
 - An `Idempotency-Key` replay returns the session the first call made; its
   `carried` is whatever that first call reported, not a fresh decision.
 
+A create whose start got no answer (terminal runtime, muster #757) is `504`
+`unreachable`, `reason: "create-outcome-unknown"`, `retryable: true`, and keeps
+its key. Repeat the same call: it adopts the session the first one started
+(never typing its `prompt`, so `promptDelivery` is `refused`), answers the same
+`504` with `Retry-After` while it is too early to say, or starts again once a
+look has found nothing. See [`spec/api-http.md`](spec/api-http.md) §3.3.
+
 Replaying a spent `Idempotency-Key` against a session that has since ended is
 `409` (`reason: "replay-of-ended-session"`), not `201` — muster #234. The
 key stays spent regardless; mint a new one rather than retrying this call.

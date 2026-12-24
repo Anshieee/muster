@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -303,8 +304,11 @@ func TestCreateWaitingOnAKeyWhoseOutcomeWasLostFindsTheSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	inside, release := make(chan struct{}), make(chan struct{})
-	starts := 0
+	starts, command := 0, ""
 	e.setMux(func(_ context.Context, args []string) ([]byte, error, bool) {
+		if format := args[len(args)-1]; args[0] == "list-panes" && strings.Contains(format, "#{pane_start_command}") {
+			return []byte("gamma" + testNonce + "F1785760000" + testNonce + "F" + command + testNonce + "R\n"), nil, true
+		}
 		if args[0] != "new-session" {
 			return nil, nil, false
 		}
@@ -315,6 +319,8 @@ func TestCreateWaitingOnAKeyWhoseOutcomeWasLostFindsTheSession(t *testing.T) {
 		close(inside)
 		<-release
 		e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
+		// muster #757: a session is found by the mark in its start command.
+		command = strings.Join(args, " ")
 		cancel()
 		return nil, errors.New("signal: killed"), true
 	})

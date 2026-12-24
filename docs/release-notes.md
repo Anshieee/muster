@@ -7,6 +7,20 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **Retrying a create that timed out no longer starts a second session** (muster
+  #757, terminal runtime): when the call that starts a session gets no answer,
+  the create now answers `504` `unreachable` with `reason:
+  "create-outcome-unknown"` and **keeps its `Idempotency-Key`**. Repeating the
+  call adopts the session the first one started, or starts again only after the
+  service has looked and not found it (with `Retry-After` for the first 30
+  seconds). An adopted create does not type its `prompt` and says so
+  (`promptDelivery: refused`). A repeat of a create that carried a prompt no
+  longer answers with `promptDelivery` absent: it is `refused` or `unknown`.
+  **What to do:** on that `reason`, repeat with the same key and body, never a
+  fresh key; on a `refused` prompt, send it with `input`. A key recorded by an
+  older build is settled the old way (matched by name and directory). Running an
+  older build again after this one reads an unsettled key without its attempts.
+
 - **A record entry names who sent it** (muster #738): a user `text` entry of
   `GET …/record` that this service delivered now carries `sender`, and
   `labelLine` when a label line was written into the text. Both fields are

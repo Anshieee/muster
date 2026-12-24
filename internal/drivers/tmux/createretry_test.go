@@ -1,0 +1,964 @@
+package tmux
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
+	"github.com/futurelastic/muster/internal/state"
+)
+
+// muster #757: a create whose start call gave no answer keeps its idempotency
+// key. These run the real driver over a multiplexer that keeps each session's
+// start command, refuses a duplicate name, and can lose an answer.
+
+// How one start call of the fake multiplexer ends.
+type startPlan int
+
+const (
+	startOK startPlan = iota
+	// startLostKilled: the session starts and the caller's context ends before
+	// the answer.
+	startLostKilled
+	// startLostServer: the session starts and the client loses the server.
+	startLostServer
+	// startNever: the answer is lost and no session appears (yet).
+	startNever
+	// startRefused: the multiplexer refuses, with words of its own.
+	startRefused
+)
+
+type retryEnv struct {
+	*sandboxEnv
+	def   fleet.AgentSpec
+	extra []Option
+
+	nonces atomic.Int64
+
+	fmu      sync.Mutex
+	cmds     map[string]string // start command by session name
+	created  map[string]int64
+	starts   [][]string // every new-session asked
+	plans    []startPlan
+	cancel   context.CancelFunc
+	before   func(n int, args []string) // runs ahead of each new-session
+	lookErr  error
+	namesErr error
+	rowsErr  error
+}
+
+func newRetryEnv(t *testing.T, extra ...Option) *retryEnv {
+	t.Helper()
+	def, _ := defWithMemory(t, "remember this\n")
+	r := &retryEnv{def: def, cmds: map[string]string{}, created: map[string]int64{}}
+	r.extra = append([]Option{
+		WithStatusLineRelay("/opt/muster/muster", true), liveDeadline(),
+		withNonce(func() string { return "n" + strconv.FormatInt(1000+r.nonces.Add(1), 10) }),
+	}, extra...)
+	r.sandboxEnv = newSandboxEnv(t, r.extra...)
+	r.setMux(r.mux)
+	return r
+}
+
+func (r *retryEnv) setMux(f func(ctx context.Context, args []string) ([]byte, error, bool)) {
+	r.mu.Lock()
+	r.sandboxEnv.mux = f
+	r.mu.Unlock()
+}
+
+// restart is a new driver over the same state and the same multiplexer.
+func (r *retryEnv) restart() {
+	r.t.Helper()
+	st, err := state.Open(filepath.Dir(r.root))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	opts := []Option{
+		withExec(r.exec),
+		withClock(func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.now }),
+		WithLoginShell(testShell),
+		WithState(st),
+		WithRecordRoot(filepath.Join(r.cfg, agentProjectsDir)),
+		WithSandbox(SandboxOptions{Home: r.home}),
+	}
+	old := r.d
+	r.d = New("testbox", append(opts, r.extra...)...)
+	r.d.sandboxGo = old.sandboxGo
+	r.d.sandboxHost = old.sandboxHost
+}
+
+// addStarted puts a session on the multiplexer as the start call args would.
+func (r *retryEnv) addStarted(args []string) bool {
+	name := sessionNameOf(args)
+	r.f.mu.Lock()
+	for _, s := range r.f.sessions {
+		if s.name == name {
+			r.f.mu.Unlock()
+			return false
+		}
+	}
+	r.f.mu.Unlock()
+	r.mu.Lock()
+	at := r.now.Unix()
+	r.mu.Unlock()
+	r.f.addSession(fakeSession{name: name, paneID: "%" + name, cwd: r.cwd, pid: 900, created: at, title: "2_1_220"}, idleFixtureFor(name))
+	r.fmu.Lock()
+	r.cmds[name], r.created[name] = strings.Join(args, " "), at
+	r.fmu.Unlock()
+	return true
+}
+
+func (r *retryEnv) mux(ctx context.Context, args []string) ([]byte, error, bool) {
+	switch args[0] {
+	case "new-session":
+		r.fmu.Lock()
+		r.starts = append(r.starts, args)
+		n := len(r.starts)
+		plan := startOK
+		if n <= len(r.plans) {
+			plan = r.plans[n-1]
+		}
+		before, cancel := r.before, r.cancel
+		r.fmu.Unlock()
+		if before != nil {
+			before(n, args)
+		}
+		if plan == startRefused {
+			return nil, errors.New("cannot create session"), true
+		}
+		if plan == startNever {
+			return nil, &exec.ExitError{Stderr: []byte("lost server\n")}, true
+		}
+		if !r.addStarted(args) {
+			return nil, &exec.ExitError{Stderr: []byte("duplicate session: " + sessionNameOf(args) + "\n")}, true
+		}
+		switch plan {
+		case startLostKilled:
+			cancel()
+			return nil, errors.New("signal: killed"), true
+		case startLostServer:
+			return nil, &exec.ExitError{Stderr: []byte("server exited unexpectedly\n")}, true
+		}
+		return nil, nil, true
+
+	case "list-sessions":
+		if r.namesErr != nil {
+			return nil, r.namesErr, true
+		}
+		return nil, nil, false
+
+	case "list-panes":
+		format := args[len(args)-1]
+		if strings.Contains(format, "#{pane_start_command}") {
+			if r.lookErr != nil {
+				return nil, r.lookErr, true
+			}
+			_, rest, _ := strings.Cut(format, "#{session_name}")
+			sep, _, _ := strings.Cut(rest, "#{session_created}")
+			_, end, _ := strings.Cut(format, "#{pane_start_command}")
+			var b strings.Builder
+			r.f.mu.Lock()
+			defer r.f.mu.Unlock()
+			r.fmu.Lock()
+			defer r.fmu.Unlock()
+			for _, s := range r.f.sessions {
+				b.WriteString(s.name + sep + strconv.FormatInt(s.created, 10) + sep + r.cmds[s.name] + end + "\n")
+			}
+			return []byte(b.String()), nil, true
+		}
+		if r.rowsErr != nil {
+			return nil, r.rowsErr, true
+		}
+		// The fake answers the enumeration with the fixed test nonce; this
+		// driver's counts.
+		out, err := r.f.exec(ctx, "tmux", args...)
+		if _, rest, ok := strings.Cut(format, "#{session_name}"); ok {
+			sep, _, _ := strings.Cut(rest, "#{")
+			out = []byte(strings.ReplaceAll(string(out), testNonce+"F", sep))
+		}
+		return out, err, true
+	}
+	return nil, nil, false
+}
+
+func (r *retryEnv) spec(name string) fleet.SessionSpec {
+	def := r.def
+	return fleet.SessionSpec{
+		Machine: "testbox", Cwd: fleet.AbsolutePath(r.cwd), Name: name,
+		Sandbox: &fleet.SandboxSpec{}, AgentSpec: &def,
+	}
+}
+
+func plainSpec(r *retryEnv, name string) fleet.SessionSpec {
+	return fleet.SessionSpec{Machine: "testbox", Cwd: fleet.AbsolutePath(r.cwd), Name: name}
+}
+
+func (r *retryEnv) create(key string, spec fleet.SessionSpec) (fleet.Session, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.fmu.Lock()
+	r.cancel = cancel
+	r.fmu.Unlock()
+	return r.d.Create(ctx, testCaller, key, spec)
+}
+
+func (r *retryEnv) started() int {
+	r.fmu.Lock()
+	defer r.fmu.Unlock()
+	return len(r.starts)
+}
+
+func (r *retryEnv) startArgs(n int) []string {
+	r.fmu.Lock()
+	defer r.fmu.Unlock()
+	return r.starts[n]
+}
+
+// sessions are the names the multiplexer holds beyond the fixture's two.
+func (r *retryEnv) sessions() []string {
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	var names []string
+	for _, s := range r.f.sessions {
+		if s.name != "alpha💬" && s.name != "beta" {
+			names = append(names, s.name)
+		}
+	}
+	return names
+}
+
+func (r *retryEnv) remove(name string) {
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	r.f.sessions = slices.DeleteFunc(r.f.sessions, func(s fakeSession) bool { return s.name == name })
+}
+
+func (r *retryEnv) rename(from, to string) {
+	r.f.mu.Lock()
+	for i := range r.f.sessions {
+		if r.f.sessions[i].name == from {
+			r.f.sessions[i].name = to
+		}
+	}
+	r.f.mu.Unlock()
+	r.fmu.Lock()
+	r.cmds[to] = r.cmds[from]
+	r.fmu.Unlock()
+}
+
+func (r *retryEnv) attempts(key string) []idemAttempt {
+	_, rec, _ := r.d.idem.lookup(key)
+	return rec.Attempts
+}
+
+// unknownOutcome asserts err is the retryable answer for a create whose session
+// is neither known to be there nor known to be absent.
+func unknownOutcome(t *testing.T, err error) *fleet.Error {
+	t.Helper()
+	var fe *fleet.Error
+	if !errors.As(err, &fe) || fe.Kind != fleet.ErrorUnreachable || fe.Reason != fleet.ReasonCreateOutcomeUnknown || !fe.Retryable {
+		t.Fatalf("err = %v, want a retryable unreachable with reason %q", err, fleet.ReasonCreateOutcomeUnknown)
+	}
+	return fe
+}
+
+const pastQuiet = createSettleQuiet + time.Second
+
+// ---- the answer was lost and the session is there -------------------------
+
+func TestRetryAfterALostAnswerAdoptsTheSession(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	_, err := r.create("k", r.spec("gamma"))
+	unknownOutcome(t, err)
+
+	got, err := r.create("k", r.spec("gamma"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "gamma" || !got.Replayed || got.Adopted == nil || got.StartedAt == nil {
+		t.Errorf("retry = %+v, want gamma, replayed and adopted with its start", got)
+	}
+	if r.started() != 1 {
+		t.Errorf("new-session ran %d times, want 1", r.started())
+	}
+	again, err := r.create("k", r.spec("gamma"))
+	if err != nil || again.ID != "gamma" || !again.Replayed || again.Adopted != nil {
+		t.Errorf("second repeat = %+v, %v; want the plain replay", again, err)
+	}
+}
+
+func TestLostAnswerIsAdoptedAfterARestart(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	_, err := r.create("k", r.spec("gamma"))
+	unknownOutcome(t, err)
+	r.restart()
+
+	got, err := r.create("k", r.spec("gamma"))
+	if err != nil || got.ID != "gamma" || !got.Replayed || r.started() != 1 {
+		t.Errorf("after a restart = %+v, %v, %d starts; want the session adopted", got, err, r.started())
+	}
+}
+
+func TestAdoptionFindsARenamedSession(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	_, err := r.create("k", r.spec("gamma"))
+	unknownOutcome(t, err)
+	r.rename("gamma", "delta")
+
+	got, err := r.create("k", r.spec("gamma"))
+	if err != nil || got.ID != "delta" || r.started() != 1 {
+		t.Fatalf("retry = %+v, %v, %d starts; want the renamed session", got, err, r.started())
+	}
+	for _, c := range r.f.callsSnapshot() {
+		if len(c) > 0 && c[0] == "rename-session" {
+			t.Errorf("adoption renamed the session: %v", c)
+		}
+	}
+}
+
+func TestAdoptionRefusesASessionItDidNotStart(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startNever}
+	_, err := r.create("k", plainSpec(r, "gamma"))
+	unknownOutcome(t, err)
+	// Somebody else's session: the same name and directory, no mark.
+	r.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: r.cwd, pid: 1, created: r.now.Unix(), title: "2_1_220"}, idleFixtureFor("gamma"))
+	r.advance(pastQuiet)
+
+	got, err := r.create("k", plainSpec(r, "gamma"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "gamma-2" || got.Replayed {
+		t.Errorf("retry = %q replayed=%v, want a new session numbered around the stranger", got.ID, got.Replayed)
+	}
+	for _, c := range r.f.callsSnapshot() {
+		if len(c) > 3 && c[0] == "set-option" && c[2] == "gamma" {
+			t.Errorf("an option was set on a session this create did not start: %v", c)
+		}
+	}
+}
+
+// ---- a second attempt under the same key ----------------------------------
+
+func TestAnAbsentSessionIsStartedAgainOnlyAfterTheQuietPeriod(t *testing.T) {
+	t.Run("retryable before, a new attempt after", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startNever}
+		_, err := r.create("k", plainSpec(r, "gamma"))
+		unknownOutcome(t, err)
+		r.advance(10 * time.Second)
+		_, err = r.create("k", plainSpec(r, "gamma"))
+		fe := unknownOutcome(t, err)
+		if fe.RetryAfter != createSettleQuiet-10*time.Second || !fe.AskedNothing {
+			t.Errorf("RetryAfter = %v askedNothing=%v, want what is left of the quiet period", fe.RetryAfter, fe.AskedNothing)
+		}
+		if r.started() != 1 {
+			t.Fatalf("new-session ran inside the quiet period")
+		}
+		r.advance(pastQuiet)
+		got, err := r.create("k", plainSpec(r, "gamma"))
+		if err != nil || got.ID != "gamma" || got.Replayed || r.started() != 2 {
+			t.Errorf("after the quiet period = %+v, %v, %d starts; want a new attempt", got, err, r.started())
+		}
+	})
+	t.Run("a session appearing meanwhile is adopted", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startNever}
+		_, err := r.create("k", plainSpec(r, "gamma"))
+		unknownOutcome(t, err)
+		r.addStarted(r.startArgs(0))
+		got, err := r.create("k", plainSpec(r, "gamma"))
+		if err != nil || got.ID != "gamma" || !got.Replayed || r.started() != 1 {
+			t.Errorf("retry = %+v, %v; want the late session adopted", got, err)
+		}
+	})
+}
+
+func TestAnUnnamedCreateWhoseStartArrivesLateMakesOneSession(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		name := "after the second new-session"
+		if before {
+			name = "before the second new-session"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newRetryEnv(t)
+			r.plans = []startPlan{startNever}
+			_, err := r.create("k", plainSpec(r, ""))
+			unknownOutcome(t, err)
+			r.advance(pastQuiet)
+			if before {
+				r.before = func(n int, _ []string) {
+					if n == 2 {
+						r.addStarted(r.startArgs(0))
+					}
+				}
+			}
+			got, err := r.create("k", plainSpec(r, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !before && r.addStarted(r.startArgs(0)) {
+				t.Error("the late first start was not refused: the second attempt did not reuse the name")
+			}
+			if s := r.sessions(); len(s) != 1 || s[0] != got.ID {
+				t.Errorf("sessions = %v, answered %q; want exactly one", s, got.ID)
+			}
+			if got.Replayed != before {
+				t.Errorf("replayed = %v", got.Replayed)
+			}
+		})
+	}
+}
+
+func TestAStartLandingBeforeTheSecondNewSessionIsAdopted(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startNever}
+	_, err := r.create("k", r.spec("gamma"))
+	unknownOutcome(t, err)
+	r.advance(pastQuiet)
+	r.before = func(n int, _ []string) {
+		if n == 2 {
+			r.addStarted(r.startArgs(0))
+		}
+	}
+	got, err := r.create("k", r.spec("gamma"))
+	if err != nil || got.ID != "gamma" || !got.Replayed {
+		t.Fatalf("retry = %+v, %v; want the first attempt's session", got, err)
+	}
+	if s := r.sessions(); !slices.Equal(s, []string{"gamma"}) {
+		t.Errorf("sessions = %v, want only gamma", s)
+	}
+	for _, dir := range (&cleanupEnv{sandboxEnv: r.sandboxEnv}).dirs("gamma") {
+		if _, err := os.Stat(dir); err != nil {
+			t.Errorf("a directory of the adopted session is gone: %v", err)
+		}
+	}
+	if _, rec, _ := r.d.idem.lookup("k"); rec.Phase != idemComplete {
+		t.Errorf("key = %+v, want it complete", rec)
+	}
+}
+
+func TestADuplicateNameHeldByAStrangerIsNotAdopted(t *testing.T) {
+	stranger := func(r *retryEnv) {
+		r.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: r.cwd, pid: 1, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
+	}
+	t.Run("with an earlier attempt the key stays", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startNever}
+		_, err := r.create("k", plainSpec(r, "gamma"))
+		unknownOutcome(t, err)
+		r.advance(pastQuiet)
+		r.before = func(n int, _ []string) {
+			if n == 2 {
+				stranger(r)
+			}
+		}
+		_, err = r.create("k", plainSpec(r, "gamma"))
+		unknownOutcome(t, err)
+		if n := len(r.attempts("k")); n != 1 {
+			t.Errorf("attempts = %d, want the first one alone", n)
+		}
+	})
+	t.Run("without one the key is freed", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.before = func(int, []string) { stranger(r) }
+		_, err := r.create("k", plainSpec(r, "gamma"))
+		if err == nil || !strings.Contains(err.Error(), "create:") {
+			t.Fatalf("err = %v, want the refusal", err)
+		}
+		if _, _, found := r.d.idem.lookup("k"); found {
+			t.Error("the key was not freed")
+		}
+	})
+}
+
+func TestAnUnconfinedAttemptIsNotReportedConfinedByAnotherKeysLeftovers(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startNever}
+	_, err := r.create("a", plainSpec(r, "gamma"))
+	unknownOutcome(t, err)
+	// Another key takes the name, confined, and its session ends.
+	if _, err := r.create("b", r.spec("gamma")); err != nil {
+		t.Fatal(err)
+	}
+	r.remove("gamma")
+	r.advance(pastQuiet)
+
+	got, err := r.create("a", plainSpec(r, "gamma"))
+	if err != nil || got.ID != "gamma" {
+		t.Fatalf("retry = %+v, %v", got, err)
+	}
+	if st := r.d.sandboxStateFor("gamma"); st != nil {
+		t.Errorf("the unconfined session is reported as sandboxed: %s", st.Mechanism)
+	}
+	// The status line folder is the second attempt's own; the other two are not.
+	for _, dir := range (&cleanupEnv{sandboxEnv: r.sandboxEnv}).dirs("gamma")[:2] {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("%s was left from another key's session: %v", dir, err)
+		}
+	}
+}
+
+func TestASecondAttemptWithUnreadableNamesTouchesNothing(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startNever}
+	_, err := r.create("k", r.spec("gamma"))
+	unknownOutcome(t, err)
+	files := (&cleanupEnv{sandboxEnv: r.sandboxEnv}).files("gamma")
+	if len(files) == 0 {
+		t.Fatal("setup: the first attempt left no files")
+	}
+	r.advance(pastQuiet)
+	r.namesErr, r.rowsErr = errors.New("server exited unexpectedly"), errors.New("server exited unexpectedly")
+
+	_, err = r.create("k", r.spec("gamma"))
+	unknownOutcome(t, err)
+	after := (&cleanupEnv{sandboxEnv: r.sandboxEnv}).files("gamma")
+	for p, content := range files {
+		if after[p] != content {
+			t.Errorf("%s was touched", p)
+		}
+	}
+	if n := len(r.attempts("k")); n != 1 || r.started() != 1 {
+		t.Errorf("attempts = %d, starts = %d; want neither added", n, r.started())
+	}
+}
+
+// ---- which failures free the key ------------------------------------------
+
+func TestRetryAfterARefusedStartCreates(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startRefused}
+	if _, err := r.create("k", plainSpec(r, "gamma")); err == nil {
+		t.Fatal("setup: expected a refusal")
+	}
+	got, err := r.create("k", plainSpec(r, "gamma"))
+	if err != nil || got.Replayed || r.started() != 2 {
+		t.Errorf("retry = %+v, %v; want a new create at once", got, err)
+	}
+}
+
+func TestRefusedStartIsFreeAfterARestart(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startRefused}
+	if _, err := r.create("k", plainSpec(r, "gamma")); err == nil {
+		t.Fatal("setup: expected a refusal")
+	}
+	r.restart()
+	got, err := r.create("k", plainSpec(r, "gamma"))
+	if err != nil || got.Replayed || r.started() != 2 {
+		t.Errorf("retry = %+v, %v; want a new create at once", got, err)
+	}
+}
+
+// killedBySignal is the error of a client a signal ended, as the runner reports it.
+func killedBySignal(t *testing.T) error {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("no signals")
+	}
+	err := exec.Command("sh", "-c", "kill -9 $$").Run()
+	if err == nil {
+		t.Fatal("setup: the shell was not killed")
+	}
+	return err
+}
+
+func TestAKilledClientKeepsTheKey(t *testing.T) {
+	for name, fail := range map[string]func(t *testing.T) error{
+		"killed by a signal": killedBySignal,
+		"lost server": func(*testing.T) error {
+			return &exec.ExitError{Stderr: []byte("lost server\n")}
+		},
+		"server exited": func(*testing.T) error {
+			return &exec.ExitError{Stderr: []byte("server exited unexpectedly\n")}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			failure := fail(t)
+			r := newRetryEnv(t)
+			r.setMux(func(ctx context.Context, args []string) ([]byte, error, bool) {
+				if args[0] == "new-session" {
+					return nil, failure, true
+				}
+				return r.mux(ctx, args)
+			})
+			_, err := r.create("k", plainSpec(r, "gamma"))
+			unknownOutcome(t, err)
+			if len(r.attempts("k")) != 1 {
+				t.Error("the key was released")
+			}
+		})
+	}
+}
+
+func TestAFailedListingDoesNotFreeTheKey(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostServer}
+	_, err := r.create("k", plainSpec(r, "gamma"))
+	unknownOutcome(t, err)
+	r.advance(pastQuiet)
+	r.lookErr = errors.New("server exited unexpectedly")
+
+	_, err = r.create("k", plainSpec(r, "gamma"))
+	if fe := unknownOutcome(t, err); !fe.AskedNothing {
+		t.Error("a repeat that could not look asked the runtime for nothing")
+	}
+	if len(r.attempts("k")) != 1 || r.started() != 1 {
+		t.Errorf("attempts = %d, starts = %d; want the record kept and no new-session", len(r.attempts("k")), r.started())
+	}
+}
+
+// ---- the prompt ------------------------------------------------------------
+
+func (r *retryEnv) pasted() int { return countCalls(r.f, "load-buffer") }
+
+func promptOutcomeIs(p *fleet.PromptDelivery, want fleet.Outcome) bool {
+	return p != nil && p.Outcome != nil && *p.Outcome == want
+}
+
+func assertPromptRefused(t *testing.T, what string, s fleet.Session, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	if !promptOutcomeIs(s.PromptDelivery, fleet.OutcomeRefused) {
+		t.Errorf("%s: promptDelivery = %+v, want refused", what, s.PromptDelivery)
+	}
+}
+
+func TestAnAdoptedCreateSaysItsPromptWasNotDelivered(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	spec := plainSpec(r, "gamma")
+	spec.Prompt = "do the thing"
+	_, err := r.create("k", spec)
+	unknownOutcome(t, err)
+
+	got, err := r.create("k", spec)
+	assertPromptRefused(t, "adoption", got, err)
+	got, err = r.create("k", spec)
+	assertPromptRefused(t, "second repeat", got, err)
+	r.restart()
+	got, err = r.create("k", spec)
+	assertPromptRefused(t, "after a restart", got, err)
+
+	listed, err := r.d.List(context.Background(), testCaller, driver.ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := listed.Items()
+	i := slices.IndexFunc(items, func(s fleet.Session) bool { return s.ID == "gamma" })
+	if i < 0 {
+		t.Fatalf("gamma is not listed: %+v", items)
+	}
+	assertPromptRefused(t, "listing", items[i], nil)
+	if n := r.pasted(); n != 0 {
+		t.Errorf("%d pastes into the adopted session, want none", n)
+	}
+}
+
+func TestAReplayNeverDropsACarriedPrompt(t *testing.T) {
+	assertUnknown := func(t *testing.T, s fleet.Session, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !promptOutcomeIs(s.PromptDelivery, fleet.OutcomeUnknown) {
+			t.Errorf("promptDelivery = %+v, want unknown, never absent", s.PromptDelivery)
+		}
+	}
+	t.Run("the create record is gone", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startLostKilled}
+		spec := plainSpec(r, "gamma")
+		spec.Prompt = "do the thing"
+		_, err := r.create("k", spec)
+		unknownOutcome(t, err)
+		if _, err := r.create("k", spec); err != nil {
+			t.Fatal(err)
+		}
+		r.d.mu.Lock()
+		r.d.createRecords = map[string]createRecord{}
+		r.d.mu.Unlock()
+		spec.Prompt = "" // the key's record says one was carried, not the repeat
+		s, err := r.create("k", spec)
+		assertUnknown(t, s, err)
+	})
+	t.Run("a record an older build wrote", func(t *testing.T) {
+		r := newRetryEnv(t)
+		if err := r.d.idem.reserve("k", "alpha💬", "/work/alpha"); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		spec := fleet.SessionSpec{Machine: "testbox", Cwd: "/work/alpha", Name: "alpha💬", Prompt: "do the thing"}
+		s, err := r.create("k", spec)
+		assertUnknown(t, s, err)
+		s, err = r.create("k", spec)
+		assertUnknown(t, s, err)
+		if r.pasted() != 0 || r.started() != 0 {
+			t.Errorf("pastes = %d, starts = %d; want none", r.pasted(), r.started())
+		}
+	})
+}
+
+func TestAPromptPendingAtARestartReadsUnknown(t *testing.T) {
+	r := newRetryEnv(t)
+	r.d.noteCreateRecord("gamma", r.cwd, fleet.SessionSpec{Prompt: "do the thing"})
+	r.restart()
+	cr, ok := r.d.createRecordFor("gamma", r.cwd)
+	if p := promptDeliveryFor(cr); !ok || !promptOutcomeIs(p, fleet.OutcomeUnknown) {
+		t.Errorf("promptDelivery = %+v (found %v), want unknown", p, ok)
+	}
+}
+
+func TestAFailedKeySaveReadsNotDelivered(t *testing.T) {
+	r := newRetryEnv(t)
+	file := filepath.Join(filepath.Dir(r.root), idemFileName+".json")
+	r.before = func(int, []string) {
+		// The intent is written; the completion cannot be.
+		if err := os.Remove(file); err != nil {
+			t.Error(err)
+		}
+		if err := os.MkdirAll(filepath.Join(file, "in-the-way"), 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+	spec := plainSpec(r, "gamma")
+	spec.Prompt = "do the thing"
+	if _, err := r.create("k", spec); err == nil {
+		t.Fatal("setup: the save was expected to fail")
+	}
+	got, err := r.create("k", spec)
+	assertPromptRefused(t, "repeat", got, err)
+}
+
+// ---- what adoption repeats -------------------------------------------------
+
+func TestAdoptionFinishesTheSession(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startLostKilled}
+	spec := plainSpec(r, "gamma")
+	spec.Prompt, spec.Model, spec.TrustCwd = "do the thing", "some-model", true
+	_, err := r.create("k", spec)
+	unknownOutcome(t, err)
+	r.f.setCapture("%gamma", fixtureTrustPrompt)
+
+	got, err := r.create("k", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Pins == nil || got.Pins.Model == nil || got.Pins.Model.Requested != "some-model" {
+		t.Errorf("pins = %+v, want the first create's model", got.Pins)
+	}
+	if _, ok := r.d.createRecordFor("gamma", r.cwd); !ok {
+		t.Error("no create record was written")
+	}
+	for _, option := range []string{"remain-on-exit", managedSessionOption, launchRemoteControlOption} {
+		if !slices.ContainsFunc(r.f.callsSnapshot(), func(c []string) bool {
+			return len(c) > 3 && c[0] == "set-option" && c[2] == "gamma" && c[3] == option
+		}) {
+			t.Errorf("%s was not set on the adopted session", option)
+		}
+	}
+	answered := cmdWaitFor(5*time.Second, func() bool { return countCalls(r.f, "send-keys") > 0 })
+	r.f.setCapture("%gamma", idleFixtureFor("gamma"))
+	if !answered {
+		t.Error("the consented boot question was not answered")
+	}
+	if r.pasted() != 0 {
+		t.Error("the prompt was typed into the adopted session")
+	}
+}
+
+// ---- the staged environment file ------------------------------------------
+
+func stagedFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	got, err := filepath.Glob(filepath.Join(dir, stagedEnvPrefix+"*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func gone(path string) func() bool {
+	return func() bool { _, err := os.Stat(path); return os.IsNotExist(err) }
+}
+
+func envSpec(r *retryEnv, name string) fleet.SessionSpec {
+	s := plainSpec(r, name)
+	s.Env = map[string]string{"SOME_VARIABLE": "a value"}
+	return s
+}
+
+const shortWindow = 50 * time.Millisecond
+
+func TestAStartAfterTheCaptureWindowStillGetsItsEnvironment(t *testing.T) {
+	r := newRetryEnv(t, withEnvWindow(shortWindow))
+	r.plans = []startPlan{startNever}
+	_, err := r.create("k", envSpec(r, "gamma"))
+	unknownOutcome(t, err)
+	path := r.attempts("k")[0].EnvPath
+	time.Sleep(4 * shortWindow)
+	r.addStarted(r.startArgs(0))
+	raw, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(raw), "SOME_VARIABLE=a value") {
+		t.Errorf("the staged environment of a late start = %q, %v", raw, err)
+	}
+}
+
+func TestTheStagedFileGoesWhenTheKeyDoes(t *testing.T) {
+	lost := func(t *testing.T, r *retryEnv) string {
+		t.Helper()
+		r.plans = []startPlan{startNever}
+		_, err := r.create("k", envSpec(r, "gamma"))
+		unknownOutcome(t, err)
+		path := r.attempts("k")[0].EnvPath
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+		return path
+	}
+	t.Run("after adoption and the window", func(t *testing.T) {
+		r := newRetryEnv(t, withEnvWindow(shortWindow))
+		path := lost(t, r)
+		r.addStarted(r.startArgs(0))
+		if _, err := r.create("k", envSpec(r, "gamma")); err != nil {
+			t.Fatal(err)
+		}
+		if !cmdWaitFor(5*time.Second, gone(path)) {
+			t.Error("still there")
+		}
+	})
+	t.Run("when the key expires", func(t *testing.T) {
+		r := newRetryEnv(t)
+		path := lost(t, r)
+		r.advance(defaultIdempotencyRetention + time.Second)
+		if _, err := r.d.List(context.Background(), testCaller, driver.ListFilter{}); err != nil {
+			t.Fatal(err)
+		}
+		if !gone(path)() {
+			t.Error("still there after a listing past the retention")
+		}
+	})
+	t.Run("when a new attempt succeeds", func(t *testing.T) {
+		r := newRetryEnv(t)
+		path := lost(t, r)
+		r.advance(pastQuiet)
+		if _, err := r.create("k", envSpec(r, "gamma")); err != nil {
+			t.Fatal(err)
+		}
+		if !gone(path)() {
+			t.Error("the earlier attempt's file is still there")
+		}
+	})
+	t.Run("at start-up without a key", func(t *testing.T) {
+		r := newRetryEnv(t)
+		named := lost(t, r)
+		dir := filepath.Dir(named)
+		orphan := filepath.Join(dir, stagedEnvPrefix+"orphan")
+		if err := os.WriteFile(orphan, []byte("A=b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(orphan, old, old); err != nil {
+			t.Fatal(err)
+		}
+		r.restart()
+		if got := stagedFiles(t, dir); !slices.Equal(got, []string{named}) {
+			t.Errorf("staged files after a start = %v, want only the pending key's", got)
+		}
+	})
+	t.Run("with no state directory, after the window", func(t *testing.T) {
+		f := twoSessions()
+		var staged atomic.Value
+		d := New("testbox", withNonce(randomNonce), liveDeadline(), withEnvWindow(shortWindow),
+			withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if args[0] == "new-session" {
+					a := agentArgv(args)
+					staged.Store(a[5])
+					return nil, &exec.ExitError{Stderr: []byte("lost server\n")}
+				}
+				return f.exec(ctx, name, args...)
+			}))
+		_, err := d.Create(context.Background(), testCaller, "k", fleet.SessionSpec{
+			Cwd: "/w", Name: "gamma", Env: map[string]string{"SOME_VARIABLE": "v"},
+		})
+		unknownOutcome(t, err)
+		path, _ := staged.Load().(string)
+		if !strings.Contains(path, stagedEnvPrefix) {
+			t.Fatalf("setup: staged = %q", path)
+		}
+		if !cmdWaitFor(5*time.Second, gone(path)) {
+			t.Error("still there")
+		}
+	})
+}
+
+func TestAQuietPeriodAfterARestartCountsFromStartUp(t *testing.T) {
+	r := newRetryEnv(t)
+	if err := r.d.idem.reserve("k", "never-started", r.cwd); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(10 * time.Minute)
+	r.restart()
+	_, err := r.create("k", plainSpec(r, "never-started"))
+	if fe := unknownOutcome(t, err); fe.RetryAfter != createSettleQuiet {
+		t.Errorf("RetryAfter = %v, want the whole quiet period", fe.RetryAfter)
+	}
+	if r.started() != 0 {
+		t.Error("new-session ran right after start-up")
+	}
+}
+
+// muster #757 point 6, the guard #717 added: a name let go while another create
+// is listing the live names stays taken for that listing, which may be from
+// before the name's session started.
+func TestAReleasedNameStaysTakenForAListingUnderWay(t *testing.T) {
+	f := &fakeMux{captures: map[string]string{}}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	d := New("testbox", withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if args[0] == "list-sessions" && calls.Add(1) == 2 {
+			close(entered)
+			<-resume
+			return nil, nil
+		}
+		return f.exec(ctx, name, args...)
+	}))
+	first, release, ok := d.claimName(context.Background(), "gamma", "")
+	if !ok || first.name != "gamma" {
+		t.Fatalf("setup: %+v %v", first, ok)
+	}
+	second := make(chan string, 1)
+	go func() {
+		claim, releaseSecond, ok := d.claimName(context.Background(), "gamma", "")
+		if ok {
+			defer releaseSecond()
+		}
+		second <- claim.name
+	}()
+	<-entered
+	release()
+	close(resume)
+	if got := <-second; got != "gamma-2" {
+		t.Errorf("the second claim got %q, want gamma-2", got)
+	}
+}

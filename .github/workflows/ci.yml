@@ -425,6 +425,18 @@ jobs:
           grep -F -- '--- PASS: TestCredentialLoginLiveAWrongOrIncompleteCodeNeverApproves' "$RUNNER_TEMP/signin.log"
           grep -F -- '--- PASS: TestCredentialLoginLiveATokenInTheServerEnvironmentIsNotASignIn' "$RUNNER_TEMP/signin.log"
           grep -F -- '--- PASS: TestCredentialLoginLiveAGoneSignInSessionFailsTheAttempt' "$RUNNER_TEMP/signin.log"
+      - name: what the adoption of a create rests on
+        env:
+          FLEET_TMUX_INTEGRATION: "1"
+        run: |
+          set -o pipefail
+          go test ./internal/drivers/tmux -run CreateMarkLive -count=1 -v -timeout 3m | tee "$RUNNER_TEMP/createmark.log"
+          # A skip is not a pass: the measurement must have actually run.
+          if grep -F -- '--- SKIP' "$RUNNER_TEMP/createmark.log"; then
+            echo "the create-mark measurement was skipped; it must run against the multiplexer" >&2
+            exit 1
+          fi
+          grep -F -- '--- PASS: TestCreateMarkLiveRealMultiplexer' "$RUNNER_TEMP/createmark.log"
       - name: muster compat --only M-SEND-RO
         run: |
           go build -o "$RUNNER_TEMP/muster" ./cmd/muster

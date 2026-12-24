@@ -514,6 +514,9 @@ type Driver struct {
 	// (holdKey, muster #717), under keyMu.
 	keyMu    sync.Mutex
 	heldKeys map[string]*keyHold
+	// envWindow is how long a staged environment file is left for its session to
+	// read (envCaptureWindow; a test shortens it).
+	envWindow time.Duration
 
 	// quotas is the account-level block of each CREDENTIAL (§2.3's QuotaBlock,
 	// muster #490), remembered because it outlives the screen that announced it
@@ -1086,6 +1089,7 @@ func withPSExec(f execFunc) Option { return func(d *Driver) { d.psRun = f } }
 // withClock and withNonce make tests deterministic.
 func withClock(f func() time.Time) func(*Driver) { return func(d *Driver) { d.now = f } }
 func withNonce(f func() string) func(*Driver)    { return func(d *Driver) { d.nonce = f } }
+func withEnvWindow(w time.Duration) Option       { return func(d *Driver) { d.envWindow = w } }
 
 // New builds a Driver for one machine.
 func New(machine fleet.MachineId, opts ...Option) *Driver {
@@ -1109,6 +1113,7 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 		nonce:            randomNonce,
 		observed:         map[string]observation{},
 		retention:        defaultIdempotencyRetention,
+		envWindow:        envCaptureWindow,
 	}
 	for _, o := range opts {
 		o(d)
@@ -1135,6 +1140,9 @@ func New(machine fleet.MachineId, opts ...Option) *Driver {
 		idem, _ = newIdemStore(nil, d.retention, d.now)
 	}
 	d.idem = idem
+	// muster #757: the staged environment of a freed or expired key goes with it.
+	d.idem.forget = func(envPath string) { _ = os.Remove(envPath) }
+	d.sweepStagedOnStart()
 	d.loadQuota()
 	d.loadStranded()
 	d.loadDelivery()
@@ -2508,6 +2516,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	d.sweepAgentSpecs(rows)    // muster #509: and agent definitions
 	d.sweepStatusLines(rows)   // muster #577: and status line figures
 	d.sweepRecordIndexes(rows) // muster #651: and record offset indexes
+	d.idem.sweep()             // muster #757: and expired create keys, with their staged files
 	driver.NotePhase(ctx, "list.reap", phase)
 	phase = time.Now()
 
@@ -5800,6 +5809,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// A completed key returns what it produced; a pending one means this
 	// driver was interrupted mid-create and must find out what happened
 	// before doing anything (§10, see idempotency.go).
+	// prior is the pending record this call starts again under: an earlier call's
+	// outcome was never learned and its session is not there (muster #757).
+	var prior *idemRecord
 	if ref, rec, found := d.idem.lookup(key); found {
 		if rec.Phase == idemComplete {
 			// muster #234: a completed key's session can have ended since
@@ -5808,7 +5820,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// the same 201-shaped session a live create gets, with nothing to
 			// tell the two apart. Corroborate against what is actually running
 			// before replaying the record, the same existence check
-			// resolvePending below makes for a PENDING record's own recovery.
+			// settlePending makes for a PENDING record's own recovery.
 			live, err := d.sessionLive(ctx, ref.ID)
 			if err != nil {
 				// §5.7: a failed read is never presented as an observation —
@@ -5832,36 +5844,13 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 					ClosedAt: &closedAt,
 				}
 			}
-			cr, ok := d.createRecordFor(ref.ID, string(spec.Cwd))
-			pins, surface, prompt := sessionFactsFor(cr, ok, ref.ID)
-			return fleet.Session{
-				SessionRef: ref, Cwd: spec.Cwd,
-				Pins: pins, RuntimeSurface: surface, PromptDelivery: prompt,
-				Conversation:      conversationCapturedRef(spec.ConversationId),
-				IdentityAssertion: d.identityAssertionForCreate(ref.ID),
-				Marker:            d.markerForCreate(ref.ID),
-				// muster #743: a completed key returns what it produced; this
-				// call delivered nothing new, so its prompt and proof must not
-				// be attributed to this session.
-				Replayed: true,
-			}, nil
+			return d.replayOf(ref, rec, spec, spec.ConversationId), nil
 		}
-		if adopted, ok := d.resolvePending(ctx, key, rec); ok {
-			cr, found := d.createRecordFor(adopted.ID, string(spec.Cwd))
-			pins, surface, prompt := sessionFactsFor(cr, found, adopted.ID)
-			return fleet.Session{
-				SessionRef: adopted, Cwd: spec.Cwd,
-				Pins: pins, RuntimeSurface: surface, PromptDelivery: prompt,
-				Conversation:      conversationCapturedRef(spec.ConversationId),
-				IdentityAssertion: d.identityAssertionForCreate(adopted.ID),
-				Marker:            d.markerForCreate(adopted.ID),
-				// muster #743: a surviving session from an interrupted create
-				// is the same replay — this call started nothing.
-				Replayed: true,
-			}, nil
+		answer, again, settled, err := d.settlePending(ctx, req, key, rec, spec)
+		if settled {
+			return answer, err
 		}
-		// Nothing was started, or nothing survives. Safe to proceed.
-		_ = d.idem.release(key)
+		prior = again
 	}
 
 	// The name is resolved BEFORE the argv is built, and this ordering is the
@@ -5872,9 +5861,15 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// builder handed the REQUESTED name would bind remote control to a name
 	// the session does not have — which fails exactly the way this whole area
 	// fails: silently, later, and somewhere else.
-	requested := spec.Name
+	requested, marker := spec.Name, spec.Marker
 	if requested == "" {
 		requested = "fleet-" + d.nonce()
+	}
+	if prior != nil {
+		// muster #757: the first attempt's name, exactly: the multiplexer then
+		// refuses this call if that attempt's session arrives first. It is
+		// already resolved, so no marker is applied to it again.
+		requested, marker = prior.Attempts[0].Name, ""
 	}
 	// muster #617: the reserved sign-in prefix is the service's own, never a
 	// caller's. Refused before resolveName so the refusal is specific rather
@@ -5882,7 +5877,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if reservedSignInName(sanitizeName(requested)) {
 		return fleet.Session{}, fmt.Errorf("create: %q is reserved for the service's own sign-in sessions", requested)
 	}
-	claim, releaseName, ok := d.claimName(ctx, requested, spec.Marker)
+	claim, releaseName, ok := d.claimName(ctx, requested, marker)
 	if !ok {
 		return fleet.Session{}, fmt.Errorf(
 			"create: could not derive a free session name from %q; either it sanitizes "+
@@ -5892,6 +5887,20 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// and must run while it is still this create's (muster #717).
 	defer releaseName()
 	name, markerApplied := claim.name, claim.markerApplied
+	if prior != nil {
+		markerApplied = name == requested && prior.Attempts[0].MarkerApplied
+		// The recorded name is taken: it may be the late session.
+		if name != requested {
+			hit, err := d.lookForStarted(ctx, *prior)
+			if err != nil {
+				return fleet.Session{}, d.createOutcomeUnknown(
+					"the recorded session name is taken and the sessions could not be read", 0, true)
+			}
+			if hit != nil {
+				return d.adoptStarted(ctx, req, key, *prior, hit, spec)
+			}
+		}
+	}
 	if spec.Cwd == "" {
 		return fleet.Session{}, errors.New("create: cwd is required")
 	}
@@ -6086,27 +6095,28 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// muster #717: what an earlier session left under this name is not this one's.
 	writesByName := spec.Sandbox != nil || spec.AgentSpec != nil || d.statusLineWanted(spec)
 	if err := d.clearNameLeftovers(ctx, name, claim.listed, writesByName); err != nil {
-		return fleet.Session{}, err
-	}
-
-	// Intent first. A crash between here and the session starting leaves a
-	// pending record, which the next attempt resolves by looking rather
-	// than guessing.
-	if err := d.idem.reserve(key, name, string(spec.Cwd)); err != nil {
-		return fleet.Session{}, fmt.Errorf("create: recording intent: %w", err)
+		if prior == nil {
+			return fleet.Session{}, err
+		}
+		// muster #757: what holds the name may be an earlier attempt's own
+		// session, so it is looked for rather than answered as a conflict.
+		hit, lookErr := d.lookForStarted(ctx, *prior)
+		if lookErr == nil && hit != nil {
+			return d.adoptStarted(ctx, req, key, *prior, hit, spec)
+		}
+		return fleet.Session{}, d.createOutcomeUnknown(
+			fmt.Sprintf("the recorded session name %q is taken, or cannot be read", name), 0, true)
 	}
 
 	// muster #637: mint the session's own credential, now that the name is
-	// fixed and the intent is recorded. The pending record is bound to the
-	// name here and dropped by the defer unless the session demonstrably
-	// starts (Keep below); a create that fails leaves no token behind. A
-	// bare-exec session has no environment channel to deliver the path, so it
-	// is not minted here at all.
+	// fixed. Its pending record is bound to the name here and dropped by the
+	// defer unless the session demonstrably starts (Keep below); a create that
+	// fails leaves no token behind. A bare-exec session has no environment
+	// channel to deliver the path, so it is not minted here at all.
 	var credential *sessioncred.Pending
 	if d.sessionCreds != nil && !d.bareExec {
 		p, err := d.sessionCreds.Mint(d.runtime)
 		if err != nil {
-			_ = d.idem.release(key)
 			// muster #637: the credential could not be made, so this create
 			// cannot be trusted to have one. That is the service's to retry,
 			// not a refusal — unreachable, not invalid.
@@ -6121,7 +6131,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// Bind removed its own record on a failed write; Drop clears the
 			// token file it was still holding.
 			p.Drop()
-			_ = d.idem.release(key)
 			return fleet.Session{}, &fleet.Error{
 				Kind:      fleet.ErrorUnreachable,
 				Message:   "create: binding a session credential: " + err.Error(),
@@ -6137,7 +6146,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// sandbox below grants its links, and the runtime starts in it.
 	if account != "" {
 		if err := d.prepareAccountFolder(account); err != nil {
-			_ = d.idem.release(key)
 			return fleet.Session{}, err
 		}
 	}
@@ -6153,7 +6161,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	if spec.AgentSpec != nil {
 		prep, err := d.prepareAgentSpec(spec, name, &built)
 		if err != nil {
-			_ = d.idem.release(key)
 			return fleet.Session{}, err
 		}
 		agentPlugin = prep
@@ -6170,7 +6177,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	{
 		prep, err := d.prepareStatusLine(spec, name, &built)
 		if err != nil {
-			_ = d.idem.release(key)
 			return fleet.Session{}, err
 		}
 		if prep != nil {
@@ -6209,7 +6215,6 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 		wrapped, drop, err := d.prepareSandbox(sandboxed, name, sandboxProg, sandboxMech, argv)
 		if err != nil {
-			_ = d.idem.release(key)
 			return fleet.Session{}, err
 		}
 		argv = wrapped
@@ -6250,17 +6255,21 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	envPath, err := d.stageEnv(launchEnv)
 	if err != nil {
 		d.mods.abandon(name)
-		_ = d.idem.release(key)
 		return fleet.Session{}, fmt.Errorf("create: staging env: %w", err)
 	}
-	recordPath := ""
+	// muster #757: the mark is what later proves a session is this call's own.
+	// It is part of the start command from the moment the session exists, so no
+	// second call has to succeed.
+	recordPath, mark := "", ""
 	if !d.bareExec {
 		recordPath = d.envRecordPath()
+		mark = filepath.Base(recordPath)
 		argv = loginWrap(d.loginShell(), recordPath, envPath, string(spec.Cwd), argv)
 	} else {
 		// muster #545: no shell to unset the multiplexer's address, so the agent
 		// is started through env, which does (environment.go).
-		argv = append([]string{"env", "-u", "TMUX", "-u", "TMUX_PANE", "--"}, argv...)
+		mark = createMarkVar + "=" + d.nonce()
+		argv = append([]string{"env", "-u", "TMUX", "-u", "TMUX_PANE", "--", mark}, argv...)
 	}
 
 	// #47, point 5: seed this session's own working directory before the
@@ -6284,6 +6293,36 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	args := append([]string{
 		"new-session", "-d", "-s", name, "-c", string(spec.Cwd), "--",
 	}, argv...)
+	// muster #269: whether the remote-control flag really goes on the command
+	// line (finishStarted).
+	launchRC := "0"
+	for _, a := range argv {
+		if a == "--remote-control" {
+			launchRC = "1"
+			break
+		}
+	}
+	attempt := idemAttempt{
+		Mark: mark, Name: name, At: d.now(), EnvPath: envPath, RecordPath: recordPath,
+		Agent: string(spec.Agent), Model: spec.Model, Effort: spec.Effort,
+		SurfaceRequested: spec.RemoteControl == nil || *spec.RemoteControl,
+		PromptCarried:    spec.Prompt != "",
+		Resume:           spec.Resume, ConversationId: spec.ConversationId,
+		Marker: sanitizeName(spec.Marker), MarkerApplied: markerApplied,
+		PermissionMode: spec.PermissionMode, TrustCwd: spec.TrustCwd, Consents: spec.Consents,
+		LaunchRemoteControl: launchRC, Credential: credentialIdentity(spec.Env),
+	}
+	// Intent first, immediately before the call: a pending record means
+	// new-session may have been asked. A crash from here on leaves one, which
+	// the next call resolves by looking rather than guessing. When it cannot be
+	// written, nothing is asked.
+	if err := d.idem.attempt(key, string(spec.Cwd), spec.Labels, attempt); err != nil {
+		d.mods.abandon(name)
+		if envPath != "" {
+			_ = os.Remove(envPath)
+		}
+		return fleet.Session{}, fmt.Errorf("create: recording intent: %w", err)
+	}
 	// muster #450: the one step of a create that has been seen to take most of
 	// its time. Noted whether or not it succeeds — a create that failed after 27 s
 	// in the terminal is exactly the line someone will read. A no-op unless the
@@ -6295,41 +6334,72 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	_, newSessionErr := d.newSession(ctx, name, args)
 	driver.NotePhase(ctx, "terminal", terminalStart)
 	if newSessionErr != nil {
-		// The reservation is released, so a retry is not answered with a
-		// session that was never started (see below for the one exception).
-		d.mods.abandon(name)
-		// Unknown outcome: the call was made and its answer never arrived.
-		unknown := asked && ctx.Err() != nil
-		// A call already waiting on this key must find out what happened by
-		// looking, as after an interrupted create, so its record stays pending.
-		if !unknown || !d.keyAwaited(key) {
-			_ = d.idem.release(key)
-		}
-		// And the staged file is now certain to have no reader. It may hold a
-		// credential, so it goes now rather than at the sweep below.
-		if envPath != "" {
-			_ = os.Remove(envPath)
-		}
-		// muster #637: when the multiplexer's own answer never arrived (the
-		// call ran out of time or the caller went away), the session may still
-		// have started — the honest move is to settle the record without
-		// removing it, so a later listing or a retrying create decides, rather
-		// than to delete a token a live session may be holding. A clear
-		// failure leaves the deferred Drop to remove it.
-		//
-		// The test is on the context, not on the error: a command killed
-		// because its context ended surfaces as "signal: killed", which is
-		// neither context.DeadlineExceeded nor context.Canceled.
-		// muster #717: the same doubt covers the directories kept under the
-		// name. They stay, and the sweeps remove them once no listed session
-		// carries it.
-		if unknown {
+		switch classifyStart(ctx, asked, newSessionErr) {
+		case startUnknown:
+			// muster #757: the session may have started. The key stays, and so
+			// does everything that session would need: a retry settles it.
+			d.idem.unknown(key, mark)
+			// muster #637: settle the credential record without removing it, so
+			// a later listing decides, rather than delete a token a live
+			// session may be holding.
 			if credential != nil {
 				credential.Leave()
 			}
+			// muster #717: the same doubt covers the directories kept under the
+			// name. They stay, and the sweeps remove them once no listed session
+			// carries it.
 			sandboxOK, agentSpecKept, statusRelayKept = true, true, true
+			// The staged environment is the session's variables, read by its
+			// shell: it stays until the key is settled. Outside the state
+			// directory nothing would ever find it again, so it goes as usual.
+			if envPath != "" && !d.keepsStagedEnv(envPath) {
+				go d.sweepStagedEnv(envPath)
+			}
+			return fleet.Session{}, d.createOutcomeUnknown(
+				"the multiplexer gave no answer, so whether the session started is not known", 0, false)
+
+		case startDuplicate:
+			// muster #757: the name may be held by an earlier attempt's own
+			// session, which arrived late. This call started nothing.
+			d.mods.abandon(name)
+			if envPath != "" {
+				_ = os.Remove(envPath)
+			}
+			if prior != nil {
+				look, cancelLook := context.WithTimeout(context.WithoutCancel(ctx), createFinishTimeout)
+				defer cancelLook()
+				hit, err := d.lookForStarted(look, *prior)
+				if err != nil {
+					d.idem.drop(key, mark)
+					sandboxOK, agentSpecKept, statusRelayKept = true, true, true
+					return fleet.Session{}, d.createOutcomeUnknown(
+						"the recorded session name is taken and the sessions could not be read", 0, false)
+				}
+				if hit != nil {
+					d.idem.drop(key, mark)
+					// The files under the name are the adopted session's now.
+					sandboxOK, agentSpecKept, statusRelayKept = true, true, true
+					return d.adoptStarted(look, req, key, *prior, hit, spec)
+				}
+			}
+			if d.idem.drop(key, mark) > 0 {
+				return fleet.Session{}, d.createOutcomeUnknown(
+					"the recorded session name is taken by a session this key did not start", 0, false)
+			}
+			return fleet.Session{}, fmt.Errorf("create: %w", newSessionErr)
+
+		default:
+			// Nothing was started. The key is freed, unless an earlier attempt's
+			// outcome is still unsettled.
+			d.mods.abandon(name)
+			d.idem.drop(key, mark)
+			// The staged file is certain to have no reader, and may hold a
+			// credential, so it goes now.
+			if envPath != "" {
+				_ = os.Remove(envPath)
+			}
+			return fleet.Session{}, fmt.Errorf("create: %w", newSessionErr)
 		}
-		return fleet.Session{}, fmt.Errorf("create: %w", newSessionErr)
 	}
 	// The session started: settle its credential, and end any earlier holder of
 	// the same name (muster #637).
@@ -6348,97 +6418,30 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// and a file of values must not outlive the session it was staged for.
 		go d.sweepStagedEnv(envPath)
 	}
-	// muster #235: keep this session's pane around after its own process
-	// exits, so reapExited (below, called from List) can capture why before
-	// removing it. Without this, a pane and whatever it could have said about
-	// its own exit vanish together the instant the process dies, and the
-	// service can only ever record `closedBy: absent`. remain-on-exit is a
-	// WINDOW option — targeting the session by name here scopes it to that
-	// session's own (only) window, never global: this driver's multiplexer
-	// server may host other tools' sessions too, and -g would silently change
-	// their behaviour as well. Best-effort: a failure here does not fail a
-	// create that already succeeded; the session simply falls back to
-	// today's behaviour (vanishes with its process) if it never applies.
-	if _, err := d.run(ctx, d.bin, "set-option", "-t", name, "remain-on-exit", "on"); err != nil {
-		log.Printf("tmux: create %q: could not enable remain-on-exit, its own exit will not be captured: %s", name, logtext.Text(err.Error(), logErrorMax))
-	}
-	// muster #236: mark this session as one this driver started, in a
-	// SEPARATE invocation for the same reason remain-on-exit above is
-	// separate from new-session — chaining either into a single call would
-	// fail the whole create over a rejected option, which is worse than the
-	// residual race narrowed rather than closed here. reapDeadRows reads
-	// this back (managedSessionOption) before ever killing a dead pane: a
-	// session sharing this multiplexer server that this driver did not
-	// start must never carry it, so a session created outside this driver
-	// is left alone even with remain-on-exit set by someone else. A session
-	// option, not -g and not -p: it is inherited by the session's own
-	// panes without touching anything else on the server. Best-effort, like
-	// remain-on-exit: a failure here does not fail a create that already
-	// succeeded, and the session simply falls back to today's un-owned
-	// behaviour (its dead pane, if any, is never reaped by this driver).
-	if _, err := d.run(ctx, d.bin, "set-option", "-t", name, managedSessionOption, "1"); err != nil {
-		log.Printf("tmux: create %q: could not mark it as managed, its dead pane will never be reaped: %s", name, logtext.Text(err.Error(), logErrorMax))
-	}
-	// muster #269: record whether the remote-control flag really went on the
-	// command line — not what the caller asked for, which a missing name can
-	// silently turn into "no flag" (claudeCodeCommand). `off` is only ever
-	// claimed from this fact, never from the request. Best-effort: without it
-	// the session simply makes no launch-based claim.
-	launchRC := "0"
-	for _, a := range argv {
-		if a == "--remote-control" {
-			launchRC = "1"
-			break
+	if prior != nil {
+		for _, a := range prior.Attempts {
+			// A file under the same path is this call's own.
+			if a.EnvPath != envPath {
+				d.removeAttemptFiles(a)
+			}
 		}
 	}
-	if _, err := d.run(ctx, d.bin, "set-option", "-t", name, launchRemoteControlOption, launchRC); err != nil {
-		log.Printf("tmux: create %q: could not record its remote-control launch, `off` will not be claimed for it: %s", name, logtext.Text(err.Error(), logErrorMax))
-	}
-	// muster #490: name the credential the session was started with, where the
-	// session is (credentialOption). Only a session handed a credential of its
-	// own needs one: an unset option reads as credentialDefault, so the common
-	// create costs nothing extra. Best-effort like the options above, and it
-	// fails toward the default: without it the session's block is the ambient
-	// credential's, which is what every session's was before this existed.
-	if credential := credentialIdentity(spec.Env); credential != credentialDefault {
-		if _, err := d.run(ctx, d.bin, "set-option", "-t", name, credentialOption, credential); err != nil {
-			log.Printf("tmux: create %q: could not record which credential it runs on, its quota will be tracked with the ambient one: %s", name, logtext.Text(err.Error(), logErrorMax))
-		}
-	}
+	d.finishStarted(ctx, name, attempt)
 	// #185: the process exists now, so the module can be asked to attach —
 	// asynchronously; this create's response never waits on it.
 	d.mods.launched(name)
 
 	ref := fleet.SessionRef{Machine: d.machine, ID: name, Name: name}
+	// Written before the key is marked complete (muster #757), so a repeat that
+	// finds the key complete finds these.
+	d.noteStartFacts(name, string(spec.Cwd), attempt, attempt.PromptCarried, "", false)
 	if err := d.idem.complete(key, ref); err != nil {
+		if attempt.PromptCarried {
+			// Nothing will type it now: the delivery below is never started.
+			d.notePromptDelivered(name, fleet.OutcomeRefused, adoptedPromptEvidence)
+		}
 		return fleet.Session{}, fmt.Errorf("create: recording result: %w", err)
 	}
-	if spec.Resume != "" {
-		// #72: recorded now, before there is any way yet to tell whether
-		// the runtime actually honoured it — see resumeintent.go.
-		d.noteResumeIntent(name, string(spec.Cwd), string(spec.Resume))
-	}
-	if spec.ConversationId != "" {
-		// #224: recorded now, for the mirror reason resumeIntent is recorded
-		// above — before there is any way yet to tell whether the runtime's
-		// own record agrees with the id this create asked it to start under.
-		// See conversationintent.go.
-		d.noteConversationIntent(name, string(spec.Cwd), spec.ConversationId)
-	}
-	// #84/#85/#86: recorded now, before there is any way yet to tell what
-	// became of the pin, the surface, or the prompt — see createrecord.go.
-	// The same record List reads back on every later listing, so the 201
-	// body built below and the first 200 body are computed from one fact,
-	// never two that can drift apart.
-	d.noteCreateRecord(name, string(spec.Cwd), spec)
-	// muster #96/#97: recorded now too, for the same "before there is
-	// any way to tell what became of it" reason as the create record just
-	// above — the marker fact #96 needs, and the identity #97's List/
-	// reassertNames will have something to put back if the runtime ever
-	// disagrees with it. Cwd/Pane/Created are filled in by noteSessionSet
-	// on this session's first List (see its own "stub" branch); this call
-	// only knows the name and the marker decision.
-	d.noteAssertedName(name, string(spec.Cwd), name, sanitizeName(spec.Marker), markerApplied)
 
 	if recordPath != "" {
 		go d.captureEnvironment(name, recordPath)
@@ -6460,8 +6463,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// cannot claim the runtime carries it (that claim is List's to make, on
 	// a later read). Same "one fact, not two that can drift" property
 	// noteCreateRecord's own comment states for pins/surface/prompt above,
-	// and shared with the idempotent-replay returns near the top of this
-	// function via identityAssertionForCreate.
+	// and shared with the idempotent-replay answers through replayOf.
 	return fleet.Session{
 		SessionRef: ref, Cwd: spec.Cwd,
 		Pins: pins, RuntimeSurface: surface, PromptDelivery: prompt,

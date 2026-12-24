@@ -49,7 +49,7 @@ served, and the federated ones have been exercised peer to peer.
 | `not_found` | 404 | The machine answered, and there is no such session |
 | `conflict` | 409 | Idempotency key reused with a different body; a replayed key whose session has since ended (`reason: "replay-of-ended-session"`, §3.3); a create on the terminal runtime that could not read the session names and found a session of the name it resolved already running; or a destructive request whose `startedAt` disagrees with the live session (§5.4) — the request is well formed, the caller's belief is stale |
 | `unsupported` | 501 | Driver lacks the capability (§4.3 of the model) — for a portable agent definition, `reason: "agent-spec-unsupported"`, and no reason when the definition names a plugin (§2.1 of the model); or a runtime this machine's operator enabled has no working driver and no retry under way (`reason: "runtime-unavailable"`, §3.1); or, on macOS, a create that would start the terminal runtime's session server from a context other than `Background` (`reason: "unsafe_server_context"`, `retryable: false`, §3.1); or a create whose `posture` the resolved runtime cannot enforce (`reason: "posture-unenforceable"`, `retryable: false`, §3.2); or a create on a machine whose operator REQUIRES a sandbox the resolved runtime cannot enforce (`reason: "sandbox-required"`, `retryable: false`, §3.2); or the record route on a machine whose operator refused it (`reason: "record-off"`, §3.2) — no grant would help; or a create whose runtime could not be started because its executable (or the sandbox launcher, or the directory it starts in) is missing or may not be run on this machine (`retryable: false`, §3.3) — nothing in the request was wrong, and it stays so until the machine is put right |
-| `unreachable` | 504 | **The machine did not answer.** Nothing is known. Also a call that would change one of this machine's own sessions, made while it is still reconciling what it found at start (`reason: "reconciling"`, `retryable: true`, with `Retry-After`; reads are answered); a runtime that is enabled and still being retried (`reason: "runtime-unavailable"`, `retryable: true`, §3.1); and a call that ran out of time — the request's deadline, a step's own budget (the message names it, §3.3), or a caller that hung up — with `retryable: true`, **never `invalid`**: running out of time refuses nothing the caller asked for. Likewise a runtime that **failed** on this machine without refusing anything: one that exited before it answered on every start attempt, that answered a request with a 5xx, or that could not be started at all for want of a process, memory, descriptor, port or sandbox prefix — `retryable: true`, never `invalid` (the machine could not do it now; a client that treats a 400 as final stops asking). The message names the status, the attempts or the step that failed, and never the runtime's own text, its path, a directory or an address |
+| `unreachable` | 504 | **The machine did not answer.** Nothing is known. Also a call that would change one of this machine's own sessions, made while it is still reconciling what it found at start (`reason: "reconciling"`, `retryable: true`, with `Retry-After`; reads are answered); a runtime that is enabled and still being retried (`reason: "runtime-unavailable"`, `retryable: true`, §3.1); and a call that ran out of time — the request's deadline, a step's own budget (the message names it, §3.3), or a caller that hung up — with `retryable: true`, **never `invalid`**: running out of time refuses nothing the caller asked for. Also a create whose start call on the terminal runtime got no answer, so its session may or may not exist (`reason: "create-outcome-unknown"`, `retryable: true`, §3.3). Likewise a runtime that **failed** on this machine without refusing anything: one that exited before it answered on every start attempt, that answered a request with a 5xx, or that could not be started at all for want of a process, memory, descriptor, port or sandbox prefix — `retryable: true`, never `invalid` (the machine could not do it now; a client that treats a 400 as final stops asking). The message names the status, the attempts or the step that failed, and never the runtime's own text, its path, a directory or an address |
 
 **An answer the service cannot encode is an `unreachable`, never a success with
 no body** (muster #774): the service logs the encoder's error and answers 504
@@ -1809,6 +1809,30 @@ Idempotency-Key: <caller-supplied, required>
 rejected with `invalid`. The rationale is §10: a timed-out federated create
 that gets retried produces two agents writing to the same working directory,
 and the caller cannot detect it afterwards.
+
+**A create that got no answer keeps its key (terminal runtime, muster #757).**
+When the call that starts the session ends without an answer (the deadline, a
+killed or disconnected client), the session may exist. The create answers `504`
+`unreachable`, `reason: "create-outcome-unknown"`, `retryable: true`, and the
+key is **not** released. A later call with the same key and body then does one of
+these:
+
+| what the service finds | answer |
+|---|---|
+| the session that create started, under its name or a new one | `201`, that session, as a replay. It is finished as the create would have finished it: its options, any consented start-up question, its labels (the first create's). The `model`, `effort`, opener and parent of the create are not restored |
+| nothing, within 30 seconds of the unanswered call (or of the service's start, for a key found then) | `504` `create-outcome-unknown`, with `Retry-After` |
+| nothing, later | a new attempt under the same name, so a session that arrives late is refused by the multiplexer as a duplicate, or found and adopted |
+| the sessions cannot be read | `504` `create-outcome-unknown`; nothing is started |
+
+Only a session that carries the mark this create put in its start command is
+adopted; a stranger of the same name never is. **An adopted create never types
+its `prompt`**: it answers `promptDelivery` `refused`, and the caller sends the
+text with `input` if the session still needs it. A session that was deleted
+between the two calls reads as absent, so a new one is started. A session that
+arrived late was usually started after the service stopped waiting to give it
+its own service credential. The key is remembered for 30 minutes from the last
+unanswered call. A start the multiplexer clearly refused frees the key at once,
+as before, unless an earlier call under it is still unanswered.
 
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
