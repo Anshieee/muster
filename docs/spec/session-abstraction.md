@@ -270,6 +270,40 @@ directory's project level, because an agent defined only at user level is not lo
 runtime refuses to start rather than substitute another. Engine-neutral callers spell it
 `posture.configuration: "given"` (api-http.md §3.3).
 
+**An account folder is a configuration folder for a second account** (muster #790). On the terminal
+runtime a create whose `env` (or the machine's `sessionEnv`) sets `CLAUDE_CONFIG_DIR` to a direct
+child of the service's account root (`<state dir>/accounts/<name>`; a name starts with a letter or
+digit and holds only letters, digits, `.`, `_` and `-`) starts a session on that folder's account.
+The session is given the folder's one path, however the create spelled it. Before the session starts
+the service prepares the folder: the runtime's transcripts and per-process records, and the user's
+configuration (settings, instructions and what they import, agents, commands, skills, rules,
+plugins, hooks), are linked to the default folder; the state file is copied once, without the
+default account's identity or caches; the sign-in is never linked or copied. A configuration entry
+the folder already has, a link included, is kept and logged.
+
+Answers a person gave once (folder trust, imports, one-time questions, tool-server and API-key
+approvals) are then carried between the folders, adding only: an answer is never turned into its
+opposite, and where two folders answered one question differently neither answer is carried. Tool
+servers are copied from the default account only.
+
+A folder that cannot be prepared, or a path under the account root that is not such a folder, is
+refused `invalid` and no session is started; a refused preparation may already have made some of the
+folder's links. A sign-in or state file that is a link, or not a plain file, refuses the folder. Any
+other `CLAUDE_CONFIG_DIR` is passed on as before and nothing is written to it.
+
+Under `sandbox` the session may read its own folder and the shared entries, and never another
+account's: a grant that covers the account root, or lies in another account's folder, is refused
+`invalid`, on the default account too, and a link leading out of the folder is not followed into a
+grant. No session is granted an account folder to write, its own included: a write grant or working
+directory inside one is refused. Where a default grant of the service's own would take the state
+directory in (the directory the agent is installed in, say), it is narrowed to leave the whole state
+directory out: only the directories beside the way down to it are granted, and what the session needs
+inside it is granted by name.
+
+A session keeps the account it started on for as long as it runs. A later create that resumes its
+conversation without the variable starts on the default account; keeping the account across a resume
+is muster #795.
+
 **`sandbox` is a requirement, and it is refused rather than degraded** (muster #281). Environment
 isolation decides what a session is *handed*; it does not decide what the session can *reach*. A
 process started with a clean environment still reads the service user's home directory (git and

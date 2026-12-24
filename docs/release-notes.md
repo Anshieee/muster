@@ -32,6 +32,24 @@ every entry sits under the release that actually carries it.
   matches no one, so on a machine that prints no person line a retry with such a
   proof is a second message. **What to do:** nothing.
 
+- **A session can run on a second account** (muster #790): on the terminal
+  runtime, a create whose `CLAUDE_CONFIG_DIR` names a directory under
+  `<state dir>/accounts/` now gets that folder prepared before it starts (shared
+  entries linked, state file copied without the account's identity), answers such
+  as folder trust carried between the folders, and a sandbox that keeps it to
+  that folder. A path under `accounts/` that is not such a folder is refused
+  `invalid`. Signing in to the folder is still a manual step
+  ([install.md](install.md#account-folders-a-second-account-for-the-terminal-runtime)).
+  Also new on the terminal runtime, for every account: a `sandbox` grant or
+  working directory that takes in `<state dir>/accounts`, or lies in another
+  account's folder there, is refused `invalid`, and so is a write grant or
+  working directory inside any account folder, so a sandboxed session cannot
+  renew its sign-in there. Where the agent is installed above the state
+  directory, a sandboxed session on any account is no longer granted the state
+  directory, or the loose files beside the way to it. **What to do:** nothing,
+  unless you already pointed `CLAUDE_CONFIG_DIR` inside that directory, or grant
+  sandboxed sessions the whole state directory or a folder above it.
+
 - **A create no longer answers `201` with an empty body** (muster #774): when
   the new session's state could not be read inside the create (the read failed or
   ran out of time, or the session's process ended at once), the answer could not

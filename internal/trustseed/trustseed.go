@@ -772,6 +772,7 @@ var seededKeys = []string{trustKey, importsApprovedKey, importsShownKey}
 func (s *Seeder) ensureKeys(targets []string) (granted grants, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer LockStateFile(s.statePath)()
 
 	before, err := os.Stat(s.statePath)
 	if err != nil {
@@ -867,12 +868,10 @@ func (s *Seeder) ensureKeys(targets []string) (granted grants, err error) {
 	// just wrote. Abandoning costs nothing — the merge above is add-only, so
 	// nothing this pass would have contributed is lost, only delayed to the
 	// next one.
-	after, statErr := os.Stat(s.statePath)
-	if statErr != nil || !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
-		return grants{}, errLostRace
-	}
-
-	if err := writeFileAtomic(s.statePath, out, before.Mode()); err != nil {
+	if err := WriteFileIfUnchanged(s.statePath, out, before); err != nil {
+		if errors.Is(err, ErrChanged) {
+			return grants{}, errLostRace
+		}
 		return grants{}, fmt.Errorf("trustseed: writing %s: %w", s.statePath, err)
 	}
 	return granted, nil
@@ -913,12 +912,60 @@ func lookupKeys(path string) []string {
 	return keys
 }
 
-// writeFileAtomic mirrors internal/state.Store.Save's write discipline (temp
-// file in the same directory, fsynced, then renamed over the target) against
-// an arbitrary path rather than one inside a state directory this service
-// owns outright — this file is the RUNTIME's, so its existing permission
-// bits are preserved explicitly rather than left to os.CreateTemp's default.
-func writeFileAtomic(path string, data []byte, mode fs.FileMode) error {
+// stateLocks holds one mutex per state file, shared by everything in this
+// process that reads, changes and writes one: this package's Seeder and
+// internal/accountfolder, which both write the default file (muster #790).
+var stateLocks sync.Map
+
+// LockStateFile takes the lock of the state file at path and returns the
+// function that releases it. Two spellings of one file share a lock.
+func LockStateFile(path string) func() {
+	key := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(key); err == nil {
+		key = resolved
+	}
+	m, _ := stateLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// ErrChanged is WriteFileIfUnchanged's answer when the file is no longer the
+// one that was read, so nothing was written.
+var ErrChanged = errors.New("trustseed: state file changed since it was read")
+
+// WriteFileIfUnchanged replaces the file at path, keeping the mode of before,
+// unless it is no longer the file that was read: another file, size or
+// modification time. The comparison is made after the new content is on disk,
+// just ahead of the rename, so the window left for another process's write is as
+// small as this can make it. It is not zero: the runtime takes no lock of ours.
+//
+// A path that is a link stays a link: what it leads to is replaced. Renaming
+// over the link would leave a person who keeps the file elsewhere with two files
+// that drift apart.
+//
+// It mirrors internal/state.Store.Save's write discipline (temp file in the same
+// directory, fsynced, then renamed over the target) against an arbitrary path
+// rather than one inside a state directory this service owns outright — this
+// file is the RUNTIME's, so its existing permission bits are preserved
+// explicitly rather than left to os.CreateTemp's default.
+func WriteFileIfUnchanged(path string, data []byte, before fs.FileInfo) error {
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	}
+	return writeFile(target, data, before.Mode(), func() error {
+		// Another file under the name, a link put there since the read
+		// included, is a change: nothing is written through it.
+		after, err := os.Stat(target)
+		if err != nil || !os.SameFile(after, before) || !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+			return ErrChanged
+		}
+		return nil
+	})
+}
+
+func writeFile(path string, data []byte, mode fs.FileMode, check func() error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".trustseed-*.tmp")
 	if err != nil {
@@ -940,6 +987,9 @@ func writeFileAtomic(path string, data []byte, mode fs.FileMode) error {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
 		return err
 	}
 	return os.Rename(tmpName, path)
