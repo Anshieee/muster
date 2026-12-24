@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"strings"
 	"testing"
 
 	fleet "github.com/futurelastic/muster"
@@ -111,5 +112,132 @@ func TestColouredOrMixedInputIsStillADraft(t *testing.T) {
 		if allDim(frag) {
 			t.Errorf("%s: %q reads as a wholly muted hint, so a draft would be treated as empty", name, frag)
 		}
+	}
+}
+
+// muster#788: after a failed turn the runtime shows a hint in the empty box with
+// its cursor drawn over the first letter, in reverse video. The rows below are
+// what 2.1.358 painted, 80x24, against an unreachable API address. A corpus case
+// cannot hold them: redaction rewrites the row.
+const (
+	failedTurnHintDark  = "\x1b[39m❯\u00a0\x1b[7mS\x1b[0;2mend a message to try again\x1b[0m"
+	failedTurnHintLight = "\x1b[39m❯\u00a0\x1b[7mS\x1b[0m\x1b[38;5;240mend a message to try again\x1b[39m"
+	failedTurnHintAnsi  = "\x1b[39m❯\u00a0\x1b[7mS\x1b[0m\x1b[90mend a message to try again\x1b[39m"
+)
+
+// Drafts with the cursor on their first letter, as the same build painted them.
+var draftsUnderTheCursor = map[string]string{
+	"the hint's own words, typed":           "\x1b[39m❯\u00a0\x1b[7mS\x1b[0mend a message to try again",
+	"one letter":                            "\x1b[39m❯\u00a0\x1b[7mx\x1b[0m",
+	"a command and its muted argument hint": "\x1b[39m❯\u00a0\x1b[7m/\x1b[0mmodel\x1b[38;5;248m[model]\x1b[39m",
+	"a pasted block":                        "\x1b[39m❯\u00a0\x1b[7m[\x1b[0mPasted text #1 +5 lines]",
+}
+
+func failedTurnScreen(row string) string {
+	return "\x1b[38;5;211m∷\x1b[39m \x1b[3m\x1b[38;5;211mAPI Error: Connection refused — a firewall or proxy may be blocking it\x1b[0m\n" +
+		"  \x1b[3m\x1b[38;5;211m(ECONNREFUSED)\x1b[0m\n\n\n\n\n" +
+		"\x1b[38;5;244m" + strings.Repeat("─", 57) + " a short made up name ─\n" + row + "\n" +
+		"\x1b[38;5;244m" + strings.Repeat("─", 80) + "\n" +
+		"\x1b[39m  \x1b[38;5;220m⏵⏵ auto mode on\x1b[38;5;248m (shift+tab to cycle) · ← for agents\x1b[39m\n"
+}
+
+func TestTheHintUnderTheCursorIsAnEmptyBox(t *testing.T) {
+	for name, row := range map[string]string{
+		"dark": failedTurnHintDark, "light": failedTurnHintLight, "light ansi": failedTurnHintAnsi,
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := failedTurnScreen(row)
+			s := newScreen(raw)
+			if text, scan := composerText(s); scan != composerFound || text != "" {
+				t.Errorf("composerText = %q, %v, want an empty, found composer", text, scan)
+			}
+			if segs, _ := composerSegments(s); len(segs) != 0 {
+				t.Errorf("composerSegments = %q, want none", segs)
+			}
+			if st := classify(raw, true); st.WaitingOn == fleet.WaitingUnsentInput || st.ComposerDigest != "" {
+				t.Errorf("state = %s/%s (%s), want no unsent input", st.Status, st.WaitingOn, st.Evidence)
+			}
+			got, f, _ := sendCardSession(t, raw, "do the thing")
+			if got.Outcome == fleet.OutcomeRefused || len(f.pasteLog) != 1 || f.pasteLog[0] != "do the thing" {
+				t.Errorf("outcome %q (%s), pasted %v, want the input accepted", got.Outcome, got.Reason, f.pasteLog)
+			}
+			// The redactor agrees, or a redacted capture of this screen would
+			// read as a draft.
+			if text, _ := composerText(newScreen(RedactCapture(raw))); text != "" {
+				t.Errorf("the redacted screen holds %q", text)
+			}
+		})
+	}
+}
+
+func TestADraftUnderTheCursorIsStillUnsent(t *testing.T) {
+	for name, row := range draftsUnderTheCursor {
+		t.Run(name, func(t *testing.T) {
+			raw := failedTurnScreen(row)
+			if text, scan := composerText(newScreen(raw)); scan != composerFound || text == "" {
+				t.Fatalf("composerText = %q, %v, want the draft", text, scan)
+			}
+			got, f, _ := sendCardSession(t, raw, "do the thing")
+			if got.Outcome != fleet.OutcomeRefused || !strings.Contains(got.Reason, "unsent input") {
+				t.Errorf("outcome %q (%s), want a refusal over the draft", got.Outcome, got.Reason)
+			}
+			nothingWritten(t, f)
+			if text, _ := composerText(newScreen(RedactCapture(raw))); text == "" {
+				t.Errorf("redaction turned the draft into an empty box")
+			}
+		})
+	}
+}
+
+// Only the first rune is excused, only when it is in reverse video, and only
+// with muted text after it.
+func TestOnlyTheCursorsOwnLetterIsExcused(t *testing.T) {
+	for name, frag := range map[string]string{
+		"reverse video is over":     "\u00a0\x1b[7mS\x1b[27mend\x1b[2m later",
+		"a second letter is normal": "\u00a0\x1b[7mS\x1b[0me\x1b[2mnd a message",
+		"first letter, no reverse":  "\u00a0S\x1b[2mend a message",
+		"reverse video, not first":  "\u00a0\x1b[2mSend \x1b[0;7ma\x1b[0;2m message",
+		"one reversed letter":       "\u00a0\x1b[7mx\x1b[0m ",
+		"reverse ended before it":   "\u00a0\x1b[7m\x1b[27mS\x1b[2mend a message",
+		// The agent view's own box, behind an ordinary space.
+		"an ordinary space after the marker": " \x1b[7md\x1b[0m\x1b[38;5;248mescribe a task for a new session\x1b[39m",
+	} {
+		if emptyBoxHint(frag) {
+			t.Errorf("%s: %q reads as the hint", name, frag)
+		}
+	}
+}
+
+// The feedback card reads its own prompt row, and the hint there is empty too.
+func TestAFeedbackCardOverTheHintUnderTheCursorIsAnswerable(t *testing.T) {
+	rows := strings.Split(strings.TrimRight(corpusScreen(t, "feedback-card-over-clipped-composer"), "\n"), "\n")
+	rows[len(rows)-1] = failedTurnHintDark
+	c, ok := liveFeedbackCard(newScreen(strings.Join(rows, "\n")))
+	if !ok || !c.rowEmpty || !c.answerable() {
+		t.Errorf("card found=%v rowText=%q rowEmpty=%v, want an answerable card over an empty row", ok, c.rowText, c.rowEmpty)
+	}
+}
+
+// The runtime's agent view, opened by Left on an empty box, as 2.1.358 painted
+// its own input box. Enter there starts another session, so it is not this
+// session's empty box.
+const agentViewScreen = "  \x1b[1mWorking\x1b[0m\n" +
+	"  \x1b[38;5;248mSessions at work, even after you exit.\x1b[39m\n\n" +
+	"\x1b[2m────────────────────────────────────────────────────────────────────────────────\n" +
+	"\x1b[0m\x1b[38;5;248m❯\x1b[39m \x1b[7md\x1b[0m\x1b[38;5;248mescribe a task for a new session\x1b[39m\n" +
+	"\x1b[2m────────────────────────────────────────────────────────────────────────────────\n" +
+	"\x1b[0m  \x1b[38;5;220m⏵⏵ auto mode\x1b[38;5;248m · enter to return · space to reply · ctrl+x to remove\x1b[39m\n"
+
+func TestASendToTheAgentViewIsRefused(t *testing.T) {
+	if text, scan := composerText(newScreen(agentViewScreen)); scan != composerFound || text == "" {
+		t.Fatalf("composerText = %q, %v, want the view's box read as not empty", text, scan)
+	}
+	got, f, _ := sendCardSession(t, agentViewScreen, "do the thing")
+	if got.Outcome != fleet.OutcomeRefused || !strings.Contains(got.Reason, "unsent input") {
+		t.Errorf("outcome %q (%s), want a refusal", got.Outcome, got.Reason)
+	}
+	nothingWritten(t, f)
+	if text, _ := composerText(newScreen(RedactCapture(agentViewScreen))); text == "" {
+		t.Errorf("redaction turned the view's box into an empty one")
 	}
 }

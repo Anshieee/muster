@@ -7,6 +7,23 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A failed turn no longer leaves the session refusing input** (muster #788):
+  after a turn that failed, the runtime shows `Send a message to try again` in
+  its empty input box with its cursor drawn over the first letter. That one
+  letter is not dim or grey, so the hint read as text a person had typed: the
+  session reported unsent input and `…/input` was refused. It now reads as an
+  empty box. A draft with the cursor on its first letter still reads as unsent,
+  a one-letter draft included. **What to do:** nothing; sessions stuck this way
+  read correctly on the next look.
+
+- **A session title under a question or permission dialog is no longer read as
+  part of the dialog** (muster #799): the runtime draws the title row under a
+  dialog too. A long title could be taken for an option or hide the whole prompt
+  (the session then did not read as waiting on anything), and a title's words
+  could name a footer or a countdown. The dialog now reads as it does for an
+  untitled session: the same prompt, options, kind and nonce, a narrow pane that
+  wraps the dialog's key hint included. **What to do:** nothing.
+
 - **Plan usage: a refused request's figure is now saved, and a status line relay that finishes late
   no longer makes an old figure look new** (muster #777): the engine's API time counter does not grow
   on a refused request, so a window that reached its limit that way could stay at its earlier
@@ -99,9 +116,8 @@ every entry sits under the release that actually carries it.
   the same now holds for a box whose closing rule the pane cut off, whose rows
   above are no longer counted as the box's own. Above an input box, the words of
   such a title are no longer read as a usage limit, a failed turn or a working
-  spinner; under a question or permission dialog they still can be (muster
-  #799). **What to do:** nothing; sessions stuck this way read correctly on the
-  next look.
+  spinner (for the row under a dialog, see muster #799 above). **What to do:**
+  nothing; sessions stuck this way read correctly on the next look.
 
 - **`model` and `effort` on a session now mean what was asked** (muster #611):
   the create's values, then each confirmed switch, kept across a restart, a
