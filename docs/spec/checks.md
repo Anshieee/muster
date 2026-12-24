@@ -150,6 +150,22 @@ whole reading with a golden file.
 Every case ends with a check that no engine process is left. A system entry (a runtime's notice of a refused turn) is not part of the exchange
 a predicate reads; a golden still pins it.
 
+### The resume after a usage limit
+
+One case outside that list, on the terminal driver alone
+(`TestQuotaResumeTerminal`), because it is the one place the runner's half of the
+resume and the driver's half meet (`api-http.md` §3.6). Three sessions on one
+credential, two of them cut off by a usage limit whose reset has passed:
+
+- with the setting off, none is sent anything;
+- with it on, the oldest refusal is asked first and nobody else is until its
+  answer is recorded;
+- that first recorded answer clears the block, the other cut-off session is then
+  resumed, and the third is never sent to.
+
+Its refusals are dated back in the record, since the runner leaves a young block
+alone and no clock can be set from outside the service.
+
 ### Running it
 
 A runtime that cannot run on a host skips and says why. Two variables:
@@ -161,8 +177,9 @@ A runtime that cannot run on a host skips and says why. Two variables:
 
 The `runtime-contract` CI job sets both for the terminal runtime and then reads
 two lines out of the log: the pass of the terminal group, and
-`contract: terminal ran 12 of 12 cases`. The other runtimes run with the rest of
-the tests.
+`contract: terminal ran 12 of 12 cases`. It then runs
+`TestQuotaResumeTerminal` and reads its pass line. The other runtimes run with
+the rest of the tests.
 
 ### The two records it keeps
 
