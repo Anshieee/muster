@@ -7,6 +7,7 @@ import (
 
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/tmux"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/service"
 )
 
@@ -32,6 +33,13 @@ func takeBaseline(svc interface {
 	svc.StartHolds()
 	return reconciles
 }
+
+// What a diagnostic line keeps of text a session or a peer supplied, in bytes
+// before any quoting (muster #759).
+const (
+	logPathMax     = 1024
+	logPeerTextMax = 512
+)
 
 // finishStartup is the part of startup that runs after the listeners are open
 // (muster #508), in the order it always ran: the reconcile (§12), the delivery
@@ -61,10 +69,11 @@ func finishStartup(ctx context.Context, svc *service.Service, localDriver driver
 			// value: a session this service cannot explain is one for a
 			// human to look at, and a human cannot look at a count.
 			for _, s := range got.Orphaned {
-				log.Printf("muster:   orphaned %q cwd=%s (%s)", s.ID, s.Cwd, s.State.Evidence)
+				log.Printf("muster:   orphaned %q cwd=%s (%s)", s.ID,
+					logtext.Field(logtext.Clip(string(s.Cwd), logPathMax)), logtext.Text(s.State.Evidence, logPeerTextMax))
 			}
 			for _, s := range got.Vanished {
-				log.Printf("muster:   vanished %q (%s)", s.ID, s.State.Evidence)
+				log.Printf("muster:   vanished %q (%s)", s.ID, logtext.Text(s.State.Evidence, logPeerTextMax))
 			}
 			// #185: an adopted session's delivery lane stays, to be re-attached
 			// when its module is ready; a vanished one's is closed and dropped.

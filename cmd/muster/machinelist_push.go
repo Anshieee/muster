@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/machinelist"
 	"github.com/futurelastic/muster/internal/service"
 )
@@ -90,7 +91,8 @@ func (a machineListAPI) Accept(raw []byte, by string) (fleet.MachineListReceipt,
 	}
 	// The log is local and gets the whole error; what goes back to the peer is
 	// scrubbed of this machine's paths.
-	log.Printf("muster: machine list push from %q REFUSED (%s): %v; nothing written", by, ferr.Reason, err)
+	log.Printf("muster: machine list push from %q REFUSED (%s): %s; nothing written",
+		by, ferr.Reason, logtext.Text(err.Error(), logPathMax))
 	return fleet.MachineListReceipt{}, ferr
 }
 

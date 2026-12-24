@@ -5109,7 +5109,10 @@ the only one, which is why the list has no `since=`.
   a send accepts), a machine name longer than 256, or an actor longer than 512 is
   cut, and a cut value holds `...`: at the end, except the actor's, which keeps both
   ends so the peer that vouched for the caller stays on the line. The caps count the
-  value's own bytes; escaping can print up to four times as many. The terminal
+  value's own bytes; escaping can print up to four times as many. The exception is
+  a `verb=credentials` line's runtime and provider names: they are cut to 40 bytes,
+  and every character outside letters, digits, `-`, `_` and `.` is dropped, with no
+  mark. The terminal
   driver's `send` line and the peer-call failure line write a session id and a
   relayed name the same way.
 - **A request answered with an error says why** (muster #416). The line ends with

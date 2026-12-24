@@ -369,6 +369,10 @@ func logSessionID(id string) string {
 	return logtext.Field(logtext.Clip(id, sendLogIDMax))
 }
 
+// logErrorMax holds an error's text in a create's diagnostic line, a path it
+// names among it.
+const logErrorMax = 1024
+
 // sendLogIDMax is the longest session id the service accepts on a send.
 const sendLogIDMax = 512
 
