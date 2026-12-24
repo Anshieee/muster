@@ -1,0 +1,30 @@
+{
+  "record": {
+    "messages": [
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "assistant",
+        "text": "reply one",
+        "model": "fake-model"
+      },
+      {
+        "at": "present",
+        "kind": "text",
+        "role": "user",
+        "text": "hello there"
+      }
+    ],
+    "next": "<cursor1>",
+    "format": 1
+  },
+  "turns": {
+    "turns": [
+      {
+        "at": "present",
+        "text": "reply one"
+      }
+    ],
+    "next": "<cursor2>"
+  }
+}
