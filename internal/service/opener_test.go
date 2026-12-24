@@ -566,3 +566,20 @@ func TestSessionRecord_AllFieldsEverywhere(t *testing.T) {
 		t.Errorf("closed: %s, want %s", got, want)
 	}
 }
+
+// A session's own credential cannot create (muster #637), so it claims nothing
+// here: a session is named as an opener only by a trusted host.
+func TestOpener_SessionCredentialClaimsNothing(t *testing.T) {
+	d := newLabelDriver()
+	_, srv, store, _ := sessionCredRig(t, d)
+	code, raw := labelCall(t, http.MethodPost, srv.URL+"/v1/machines/test-machine/sessions", mintBare(t, store, "me"),
+		map[string]any{"cwd": "/work"}, withHeaders(map[string]string{"Idempotency-Key": "own"}, actingSession("test-machine", "me")))
+	if code != http.StatusUnauthorized || !strings.Contains(string(raw), "session-credential") {
+		t.Errorf("create with a session's credential: %d %s", code, raw)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.sessions) != 0 {
+		t.Errorf("it created %d sessions", len(d.sessions))
+	}
+}
