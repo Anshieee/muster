@@ -244,15 +244,18 @@ func notFreeTextReason(p *fleet.SessionPrompt) string {
 	reason := "text answers through the free-text row, and this prompt is not recognised as " +
 		"offering one (prompt.freeText is not set); answer it with " + answerWith
 	if freeTextRow(p) == 0 {
+		// The runtime appends a free-text row to every multi-select question, and
+		// the free-text and chat rows together: either one showing with no
+		// placeholder means the row no longer reads as one.
+		filled := p.MultiSelect
 		for _, o := range p.Options {
 			if label, _, _ := checkboxLabel(o); isChatLabel(label) {
-				// The runtime appends the free-text and chat rows together, so a
-				// chat row with no placeholder above it is a free-text row that
-				// no longer reads as one.
-				return reason + ". It has the runtime's chat row but no free-text placeholder: the " +
-					"row already holds text, typed by a person or by an earlier attempt, and nothing " +
-					"is typed over it"
+				filled = true
 			}
+		}
+		if filled {
+			return reason + ". It has no free-text placeholder: the row already holds text, typed by " +
+				"a person or by an earlier attempt, and nothing is typed over it"
 		}
 	}
 	return reason

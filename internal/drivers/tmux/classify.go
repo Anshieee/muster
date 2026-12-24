@@ -130,6 +130,11 @@ const (
 	// A tool-permission dialog uses neither of the above. Four footers on one
 	// runtime is why detection is structural first and footer second.
 	amendFooter = "Tab to amend"
+	// The second question-card design (muster#822, see askheader.go) words two
+	// more. A multi-select question's hint carries none of the three above, and
+	// neither does the hint while its free-text row has the highlight.
+	toggleFooter = "space to toggle · esc to cancel"
+	submitFooter = "enter to submit ·"
 	// spinnerRune is ONE of the glyphs that prefix the status line — see
 	// hasSpinnerGlyph for why matching this exact character was a bug. Kept
 	// as a fixture anchor for tests, not used for detection.
@@ -158,6 +163,8 @@ var menuFooterNeedles = []string{
 	strings.ToLower(selectFooter),
 	strings.ToLower(confirmFooter),
 	strings.ToLower(amendFooter),
+	toggleFooter,
+	submitFooter,
 }
 
 // hasMenuFooter reports whether a row carries one of the runtime's menu
@@ -1345,6 +1352,10 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	// amend: the footer read was the tool-permission dialog's (muster#544).
 	amend := false
 	tabBar := false
+	// The second question-card design (muster#822): its header was read, and
+	// the Submit/Next row under a multi-select question's boxes, highlighted or
+	// not.
+	askCard, closing, onClosing := false, false, false
 	var question []string
 	from := 0
 	if len(s.lines) > promptScanDepth {
@@ -1508,10 +1519,12 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 				descs = nil
 				footer, amend, tabBar = false, false, false
 				header, headerRow = "", -1
+				askCard = false
 				question = since
 				bodyStart, dividerSeen, ruleSeen = 0, false, false
 			}
 			lastNumber, since = n, nil
+			closing, onClosing = false, false
 			// A numbered row is the run itself, however it is bounded below, and
 			// a footer read before it is above the run, not under it.
 			stray, footerAdjacent, footerStray = false, false, false
@@ -1558,7 +1571,16 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 			// made every hook-flagged write dialog read as no prompt at all.
 			continue
 		}
-		if len(p.Options) == 0 && (isDialogTabBar(line) || (wasRule && isDialogChip(line))) {
+		if wasRule && !hasPane && len(p.Options) > 0 && isAskHeader(line) {
+			// A header under a rule opens a dialog, so whatever numbered rows
+			// stood above it were transcript (muster#822), as a restarted
+			// numbering is (#322).
+			p.Options, p.Selected, lastNumber, since = nil, 0, 0, nil
+			descs, question = nil, nil
+			footer, amend, tabBar = false, false, false
+			stray, footerAdjacent, footerStray = false, false, false
+		}
+		if len(p.Options) == 0 && (isDialogTabBar(line) || (wasRule && (isDialogChip(line) || isAskHeader(line)))) {
 			// The dialog's header. Everything above it is the transcript the
 			// dialog was drawn under, and the header itself is not the
 			// question, so neither belongs in Question (muster#204: it
@@ -1566,10 +1588,21 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 			// Which layout do you prefer?"). The header is not lost: it is
 			// part of the nonce, below.
 			tabBar = tabBar || isDialogTabBar(line)
+			askCard, closing, onClosing = isAskHeader(line), false, false
 			header, headerRow = line, idx
 			question = nil
 			bodyStart, dividerSeen, ruleSeen = 0, false, false
 			continue
+		}
+		if askCard && len(p.Options) > 0 && isClosingLabel(body) && (selected || rowIndent(raw) <= labelCol) {
+			if _, _, box := checkboxLabel(p.Options[len(p.Options)-1]); box {
+				// The row that closes a multi-select question's boxes
+				// (muster#822). It is the dialog's own chrome: not an option,
+				// not a description, and not a row between the run and its
+				// footer.
+				closing, onClosing = true, selected
+				continue
+			}
 		}
 		described := false
 		if len(p.Options) > 0 && !hasPane && !wasGap && !isRule(line) && !isDialogDivider(line) &&
@@ -1809,20 +1842,29 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		if headerRow < len(s.raw) {
 			rawHeader = s.raw[headerRow]
 		}
-		shape.tab = dialogTabPosition(rawHeader)
-		if isDialogTabBar(header) {
-			if tabs, cur, ok := dialogTabs(rawHeader); ok {
-				p.Tabs = tabs
-				if cur >= 0 {
-					p.Tab = &cur
-				}
+		var tabs []fleet.PromptTab
+		cur := -1
+		switch {
+		case askCard:
+			tabs, cur, shape.tab = askTabs(rawHeader)
+		case isDialogTabBar(header):
+			shape.tab = dialogTabPosition(rawHeader)
+			tabs, cur, _ = dialogTabs(rawHeader)
+		default:
+			shape.tab = dialogTabPosition(rawHeader)
+		}
+		if len(tabs) > 0 {
+			p.Tabs = tabs
+			if cur >= 0 {
+				p.Tab = &cur
 			}
 		}
 		p.Nonce = promptNonceWithHeader(p, header, shape.tab)
 	} else {
 		p.Nonce = promptNonce(p)
 	}
-	p.MultiSelect = tabBar && multiSelectBoxes(p) > 0
+	shape.closed, shape.onClosing = closing, onClosing
+	p.MultiSelect = (tabBar || closing) && multiSelectBoxes(p, closing) > 0
 	p.FreeText = freeTextOffered(p, shape)
 	preview := ""
 	if hasPane {
@@ -2011,7 +2053,11 @@ func isEscapeAffordance(label string) bool {
 // why a row that already holds text is not found again, and why a driver that
 // needs the row's position after typing has to carry the index it found first.
 func isFreeTextLabel(label string) bool {
-	return normalisedAffordance(label) == "type something"
+	switch normalisedAffordance(label) {
+	case "type something", "type something else": // the second design's wording, muster#822
+		return true
+	}
+	return false
 }
 
 func isChatLabel(label string) bool {
@@ -2074,7 +2120,7 @@ func freeTextOffered(p *fleet.SessionPrompt, shape menuShape) bool {
 	if !boxed {
 		return true
 	}
-	return p.MultiSelect && idx == multiSelectBoxes(p)+1
+	return p.MultiSelect && idx == multiSelectBoxes(p, shape.closed)+1
 }
 
 // isDialogTabBar recognises the tab row above a question in the runtime's
@@ -2110,12 +2156,17 @@ func isDialogTabBar(line string) bool {
 // inside a multi-question dialog) is not an option at all and never parses
 // as one.
 //
+// The second design (muster#822) has no chat row: the unnumbered Submit/Next
+// row ends the boxes, and closed says the parser read one. There the free-text
+// row, once it holds text, reads as one more box and is counted as one — as it
+// is in the first design, where the chat row is what ends the run.
+//
 // Every condition is required, and failing one yields 0 — "not recognised",
-// never a guess. The tab-bar requirement is checked by the caller, from the
-// raw lines: it is what keeps an agent's own `[ ] todo` checklist, painted
-// into a transcript above an ordinary menu, from reading as a multi-select
-// question.
-func multiSelectBoxes(p *fleet.SessionPrompt) int {
+// never a guess. The tab-bar (or closing-row) requirement is checked by the
+// caller, from the raw lines: it is what keeps an agent's own `[ ] todo`
+// checklist, painted into a transcript above an ordinary menu, from reading as
+// a multi-select question.
+func multiSelectBoxes(p *fleet.SessionPrompt, closed bool) int {
 	if p == nil || !optionsAreContiguous(p.Options) {
 		return 0
 	}
@@ -2127,8 +2178,8 @@ func multiSelectBoxes(p *fleet.SessionPrompt) int {
 		}
 		boxes++
 	}
-	if boxes == 0 || boxes == len(p.Options) {
-		// No boxes, or no escape row after them: not the measured shape.
+	if boxes == 0 || (boxes == len(p.Options) && !closed) {
+		// No boxes, or nothing that ends them: not the measured shape.
 		return 0
 	}
 	for _, o := range p.Options[boxes:] {
@@ -2377,7 +2428,10 @@ func reviewScreenPrompt(p *fleet.SessionPrompt) bool {
 			return false
 		}
 	}
-	return p.Question == reviewQuestion || strings.HasSuffix(p.Question, " "+reviewQuestion)
+	// The second design draws no such line (muster#822). Its header says the
+	// same: a tab bar with its Submit tab painted, so no question is current.
+	return p.Question == reviewQuestion || strings.HasSuffix(p.Question, " "+reviewQuestion) ||
+		(len(p.Tabs) >= 2 && p.Tab == nil)
 }
 
 // promptNonce is a digest of what is being asked. It changes whenever the

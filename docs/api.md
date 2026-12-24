@@ -2448,11 +2448,20 @@ instead of `choice`:
 { "choices": [1, 3], "nonce": "…" }
 ```
 
+The runtime draws a question card in two designs, and a session can show either:
+one opens with `←  ☐ <header>  ✔ Submit  →` (or one `☐` chip) and ends its boxes
+with a `Chat about this` row, the other opens with `Ask · <header>` (or
+`Ask  <tabs>  Submit`) and ends them with its own `Submit`/`Next` row. The fields
+read the same on both.
+
 The driver ticks exactly those boxes and clears the rest, flipping only the
 ones that differ and reading each flip back, then moves the dialog one step on
 — to the next question, or to its review screen — and stops there. The answers
-are handed over only when you answer that review screen (`Ready to submit your
-answers?`) with `{"choice": 1, "nonce": "…"}` and its own nonce. `choice` on a
+are handed over only when you answer that review screen (its options are
+`Submit answers` and `Cancel`) with `{"choice": 1, "nonce": "…"}` and its own
+nonce. **One card has no review screen:** a lone multi-select question of the
+second design. Its one step on is its own `Submit` row, so that call hands the
+answers in, the card leaves the screen, and the receipt says so. `choice` on a
 checkbox row, and accepting the highlighted row, are refused on a multi-select
 question: each would flip one box and answer nothing. `choices` is a `400` when
 empty, repeated, below 1, or combined with `choice` or `cancel`. Send it only to
@@ -2460,7 +2469,8 @@ a prompt reporting `multiSelect` — an older peer never reports the field, and
 would read the rest of the body as "accept the highlighted option".
 
 **Answering in your own words.** Every question an agent asks also offers a
-free-text row, the runtime's `Type something`. A question that offers it
+free-text row, the runtime's `Type something` (`Type something else` on the
+second design). A question that offers it
 reports `prompt.freeText: true`, and `respond` takes the text to type into it:
 
 ```json
@@ -2504,6 +2514,9 @@ Rules that follow from how the row behaves on the one runtime measured:
   whitespace are removed is refused, and why Enter is only ever pressed after the
   row has been read back showing the text. A paste that did not land — or landed
   altered — is `unknown`, with nothing confirmed.
+- **A filled row on the second design reads as one more checkbox** of a
+  multi-select question, as it does on the first: `multiSelect` stays, `freeText`
+  goes, and `choices` may name it to keep it ticked or leave it out to clear it.
 - **Once a row holds text it is no longer offered.** The row can only be found by
   its placeholder, so after text is typed — by a person, or by an earlier attempt
   that ended `unknown` — `freeText` is absent and `text` is refused rather than

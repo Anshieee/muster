@@ -310,6 +310,10 @@ func redactRow(raw string, afterRule bool) string {
 	if selected {
 		body = strings.TrimSpace(strings.TrimPrefix(content, composerRuneMarker))
 	}
+	if selected && isClosingLabel(body) &&
+		strings.HasPrefix(strings.TrimPrefix(content, composerRuneMarker), "  ") {
+		return trimmed
+	}
 	if n, text, ok := numberedOption(body); ok {
 		prefix := ""
 		if selected {
@@ -349,6 +353,15 @@ func redactRow(raw string, afterRule bool) string {
 	// chrome; each question's header is the agent's own words.
 	if isDialogTabBar(content) || (afterRule && isDialogChip(content)) {
 		return leading + redactHeader(raw)
+	}
+	// The second design's header, and the row that closes its multi-select
+	// boxes (muster#822), which is one of two fixed words. The classifier reads
+	// both.
+	if afterRule && isAskHeader(content) {
+		return leading + redactAskHeader(raw)
+	}
+	if isClosingLabel(content) {
+		return trimmed
 	}
 
 	// The review screen's confirmation line (#159) is a runtime literal and
@@ -537,6 +550,7 @@ var knownOptionPhrases = []string{
 	"resume full session as-is",
 	"chat about this",
 	"type something",
+	"type something else",
 }
 
 // knownOptionExact reports whether text, whole, is one of the runtime's
@@ -750,6 +764,9 @@ var knownFooterPhrases = []string{
 	// The multi-select question's key hint, which carries none of the menu
 	// footers and is what the title row under it is told by (muster#799).
 	"space to toggle · esc to cancel",
+	// The second question-card design's hint while its free-text row has the
+	// highlight (muster#822).
+	submitFooter,
 }
 
 // isKnownFooter matches the runtime's fixed menu/status footers. Every
