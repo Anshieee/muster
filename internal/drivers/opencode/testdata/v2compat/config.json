@@ -1,0 +1,125 @@
+[
+ {
+  "type": "document",
+  "path": "<dir>/xdg/config/opencode/opencode.json",
+  "info": {
+   "$schema": "https://opencode.ai/config.json",
+   "permissions": [
+    {
+     "action": "shell",
+     "resource": "*",
+     "effect": "allow"
+    },
+    {
+     "action": "edit",
+     "resource": "*",
+     "effect": "allow"
+    },
+    {
+     "action": "external_directory",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "external_directory",
+     "resource": "<dir>/*",
+     "effect": "allow"
+    },
+    {
+     "action": "external_directory",
+     "resource": "muster-readiness-<marker>/*",
+     "effect": "deny"
+    },
+    {
+     "action": "webfetch",
+     "resource": "*",
+     "effect": "allow"
+    }
+   ],
+   "policies": [
+    {
+     "action": "provider.use",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "provider.use",
+     "resource": "muster-compat",
+     "effect": "allow"
+    }
+   ],
+   "agents": {
+    "probe": {
+     "model": {
+      "providerID": "muster-compat",
+      "model": "probe"
+     },
+     "mode": "primary",
+     "permissions": [
+      {
+       "action": "shell",
+       "resource": "*",
+       "effect": "ask"
+      }
+     ]
+    }
+   },
+   "mcp": {
+    "servers": {
+     "probe": {
+      "type": "local",
+      "command": [
+       "true"
+      ]
+     }
+    }
+   },
+   "instructions": [
+    "<dir>/AGENTS.md"
+   ]
+  }
+ },
+ {
+  "type": "directory",
+  "path": "<dir>/xdg/config/opencode"
+ },
+ {
+  "type": "document",
+  "info": {
+   "model": {
+    "providerID": "muster-compat",
+    "model": "probe"
+   },
+   "agents": {
+    "title": {
+     "model": {
+      "providerID": "muster-compat",
+      "model": "probe"
+     }
+    }
+   },
+   "providers": {
+    "muster-compat": {
+     "name": "muster compat check",
+     "package": "aisdk:@ai-sdk/openai-compatible",
+     "settings": {
+      "apiKey": "none",
+      "baseURL": "http://127.0.0.1:1/v1"
+     },
+     "models": {
+      "probe": {
+       "name": "probe",
+       "capabilities": {
+        "tools": true
+       },
+       "limit": {
+        "context": 100000,
+        "output": 4000
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+]

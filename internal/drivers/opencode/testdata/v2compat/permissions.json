@@ -1,0 +1,23 @@
+{
+ "location": {
+  "directory": "<dir>"
+ },
+ "data": [
+  {
+   "id": "per_2a98ea3b2001QTmolVtFxHxycl",
+   "sessionID": "ses_sample",
+   "action": "shell",
+   "resources": [
+    "echo muster-compat"
+   ],
+   "save": [
+    "echo *"
+   ],
+   "source": {
+    "type": "tool",
+    "messageID": "msg_2a98ea38d001pPDDM9gFj6hjvS",
+    "id": "call_compat"
+   }
+  }
+ ]
+}
