@@ -89,8 +89,9 @@ func pendingAgentText(s screen) (text string, truncated bool, nonce string, ok b
 			rows = append(rows, "")
 			continue
 		}
-		// The head is in the first column, whichever bullet it is.
-		if _, _, ok := cutResponseBullet(line); ok && indentOf(line) == 0 {
+		// The head is in the first column, whichever bullet it is. A
+		// reduced-motion status line opens the same way and is not one.
+		if _, _, ok := cutResponseBullet(line); ok && indentOf(line) == 0 && !reducedMotionStatus(s, i) {
 			head = i
 			break
 		}

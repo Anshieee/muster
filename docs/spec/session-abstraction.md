@@ -5646,6 +5646,16 @@ upward scan meets on a refused screen. An earlier character was already chrome
 here (F42); matching this one at any indent would report a refused session as
 idle.
 
+**With reduced motion the status line opens with that glyph too** (muster#832).
+The running line is then `● Nucleating…` in the first column instead of an
+animation frame; the finished line keeps its own glyph. Unread, a turn in
+progress is `unknown` and then `idle`. Admitting `●` as one more status glyph is
+not enough, because an answer can be worded exactly like a status,
+`● Done, now checking…`. Paint tells them apart: the status line's words are
+drawn in the glyph's own colour, and a row the agent wrote is not. Where the
+bullet has no colour, only one word and its ellipsis, or a phrase with the
+elapsed time after it, is read.
+
 **And the same corroboration must run in reverse.** A notice sits on screen long
 after the limit lifts, because nobody types into a session that refused them, so
 nothing overwrites it. Measured on a working machine: two sessions reporting
