@@ -577,7 +577,9 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 	// muster #836: the wrapper writes this just before it starts the CLI, so
 	// watchSignIn can tell a CLI that exited 0 from a shell that ended 0 without
 	// ever starting it.
-	att.record = d.envRecordPath()
+	// A name of its own: a created session's record has a reader that removes
+	// it, and that reader must never find this one.
+	att.record = d.envRecordPath() + "-signin"
 	argv := loginWrap(d.loginShell(), att.record, envPath, cwd, command)
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", att.name, "-c", cwd, "--"}, argv...)
 	args = append(args, ";", "set-option", "-t", att.name, "remain-on-exit", "on")
@@ -633,7 +635,10 @@ func (d *Driver) waitForURL(ctx context.Context, att *signInAttempt) string {
 // expires, a vanished session fails.
 func (d *Driver) watchSignIn(att *signInAttempt) {
 	ctx := context.Background()
-	defer os.Remove(att.record)
+	// The wrapper's record goes before the attempt is reported settled, and
+	// only once: nothing done for this attempt afterwards can touch the next.
+	dropRecord := sync.OnceFunc(func() { _ = os.Remove(att.record) })
+	defer dropRecord()
 	for {
 		m := d.signIn()
 		m.mu.Lock()
@@ -654,6 +659,8 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 			d.resolveFailed(ctx, att, "the sign-in session ended before the CLI reported a result")
 			return
 		case dead:
+			_, ran := os.Stat(att.record)
+			dropRecord()
 			if status == envRefusedStatus {
 				d.resolveFailed(ctx, att, "the sign-in did not start: its environment was gone before the login shell read it; start again")
 				return
@@ -662,7 +669,7 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 				d.resolveFailed(ctx, att, "the CLI did not accept the sign-in; start again for a new address")
 				return
 			}
-			if _, err := os.Stat(att.record); err != nil {
+			if ran != nil {
 				d.resolveFailed(ctx, att, "the sign-in did not start: the login shell ended without starting the CLI; start again")
 				return
 			}

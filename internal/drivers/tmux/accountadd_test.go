@@ -575,14 +575,11 @@ func TestAccountAddSignsInToTheStagedFolderWithoutTheStagedEnvironment(t *testin
 	if !slices.Contains(a.cli.loginArgs, "BROWSER=true") {
 		t.Errorf("sign-in command = %q", a.cli.loginArgs)
 	}
-	// muster #836: the record that says the CLI was started goes with the
-	// attempt.
+	// muster #836: the record that says the CLI was started is gone by the time
+	// the attempt reads settled, so no later attempt can lose its own to it.
 	record := a.cli.loginArgs[slices.Index(a.cli.loginArgs, "muster")+1]
-	if record == "" || !cmdWaitFor(5*time.Second, func() bool {
-		_, err := os.Stat(record)
-		return os.IsNotExist(err)
-	}) {
-		t.Errorf("the sign-in's record %q is left behind", record)
+	if _, err := os.Stat(record); record == "" || !os.IsNotExist(err) {
+		t.Errorf("the sign-in's record %q is left behind: %v", record, err)
 	}
 }
 

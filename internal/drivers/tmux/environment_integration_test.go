@@ -111,6 +111,12 @@ func startupShell(t *testing.T, shell, rc string) string {
 			t.Fatal(err)
 		}
 	}
+	// Only the files above: a distribution's system-wide zsh files can stop at
+	// a prompt of their own (an "insecure directories" question, on a shared
+	// runner) before the wrapper is ever reached.
+	if err := os.WriteFile(filepath.Join(home, ".zshenv"), []byte("unsetopt GLOBAL_RCS\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	wrapper := filepath.Join(t.TempDir(), "startupshell")
 	script := "#!/bin/sh\nHOME=" + home + " ZDOTDIR=" + home + " exec " + bin + " " + run + " \"$@\"\n"
 	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
