@@ -828,6 +828,63 @@ func TestWire2Config_DeniedByWildcardIsNotWaitedFor(t *testing.T) {
 	}
 }
 
+// muster #748: a 2.x rule's `resource` is a pattern. Each row is what a real
+// 2.6.6 did with `disabled_providers: [pattern]`: deny the provider, or leave it
+// listed.
+func TestWire2ResourceMatches(t *testing.T) {
+	for _, c := range []struct {
+		pattern, provider string
+		want              bool
+	}{
+		{"oth*", "oth", true},
+		{"oth*", "other", true},
+		{"oth*", "stub", false},
+		{"*the*", "Other", true},
+		{"**", "bs/x", true},
+		{"oth?r", "other", true},
+		{"oth?", "oth", false},
+		{"oth?", "other", false},
+		{"o?h", "oah", true},
+		{"o.h", "o.h", true},
+		{"o.h", "oah", false},
+		{"OTH*", "other", false},
+		{"[os]ther", "other", false},
+		{"q[r]", "q[r]", true},
+		{"q[r]", "qr", false},
+		{"{oth,stub}", "stub", false},
+		{"a *", "a", true},
+		{"a *", "a b", true},
+		{`bs\x`, "bs/x", true},
+		{`ot\*`, "oth", false},
+	} {
+		if got := wire2ResourceMatches(c.pattern, c.provider); got != c.want {
+			t.Errorf("wire2ResourceMatches(%q, %q) = %v, want %v", c.pattern, c.provider, got, c.want)
+		}
+	}
+}
+
+// muster #748: a pattern denies the providers it matches and no other, and the
+// last matching rule still wins whether it names a pattern or an id.
+func TestWire2ProviderDeniedByPattern(t *testing.T) {
+	deny := wire2PolicyEntry{Action: "provider.use", Effect: "deny", Resource: "oth*"}
+	allow := wire2PolicyEntry{Action: "provider.use", Effect: "allow", Resource: "other"}
+	for _, c := range []struct {
+		name     string
+		policies []wire2PolicyEntry
+		provider string
+		want     bool
+	}{
+		{"a matching pattern denies", []wire2PolicyEntry{deny}, "other", true},
+		{"a pattern that does not match denies nothing", []wire2PolicyEntry{deny}, "stub", false},
+		{"a later allow of the id wins", []wire2PolicyEntry{deny, allow}, "other", false},
+		{"a later pattern deny wins", []wire2PolicyEntry{allow, deny}, "other", true},
+	} {
+		if got := wire2ProviderDenied(c.policies, c.provider); got != c.want {
+			t.Errorf("%s: wire2ProviderDenied(%q) = %v, want %v", c.name, c.provider, got, c.want)
+		}
+	}
+}
+
 // muster #710: an ALLOWED provider that is merely late is still waited for —
 // that is what fixed the unstable "none declared" rows. The policy allows it and
 // the routes name it on the second read, so the settled set must be read.

@@ -6220,11 +6220,14 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// when this attempt fails, and the sweeps take it once no listed session
 	// carries the name. The sandbox report is kept only for an attempt that was
 	// confined: it is a statement about whatever session holds the name.
-	openHere, openConfined := false, false
+	// muster #834: nor may a report be read while an open attempt under this name
+	// was not confined, since that may be the session which holds it.
+	openHere, openConfined, openUnconfined := false, false, false
 	if prior != nil {
 		for _, a := range prior.Attempts {
 			if a.Name == name {
 				openHere, openConfined = true, openConfined || a.Confined
+				openUnconfined = openUnconfined || !a.Confined
 			}
 		}
 	}
@@ -6270,6 +6273,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// shell (which only reads the startup files, enters the directory and execs)
 	// stays outside and everything the agent starts is inside.
 	sandboxOK := openConfined
+	var report *sandboxRecord
 	if spec.Sandbox != nil {
 		sandboxed := spec
 		if statusRelay != nil {
@@ -6294,6 +6298,12 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 				drop()
 			}
 		}()
+		// muster #834: kept with the attempt, and put back once the session is
+		// known to be this one. Until then the name may be the unconfined one's.
+		report = d.readSandboxReport(name)
+		if openUnconfined {
+			d.dropSandboxReport(name)
+		}
 	}
 
 	// Wrap the agent in a login+interactive shell so it inherits the same
@@ -6382,7 +6392,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Marker: sanitizeName(spec.Marker), MarkerApplied: markerApplied,
 		PermissionMode: spec.PermissionMode, TrustCwd: spec.TrustCwd, Consents: spec.Consents,
 		LaunchRemoteControl: launchRC, Credential: credentialIdentity(spec.Env),
-		Confined: spec.Sandbox != nil,
+		Confined: spec.Sandbox != nil, Report: report,
 	}
 	if account != "" {
 		attempt.Account = filepath.Base(account)
@@ -6492,6 +6502,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	sandboxOK = true
 	agentSpecKept = true
 	statusRelayKept = true
+	if openUnconfined {
+		d.restoreSandboxReport(report)
+	}
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()

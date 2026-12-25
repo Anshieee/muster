@@ -306,11 +306,14 @@ func (p DeliveryPath) MarshalJSON() ([]byte, error) {
 // outcome is the part that matters, and refusing it would invite a retry of a
 // send that may have delivered.
 func (r *DeliveryReceipt) UnmarshalJSON(b []byte) error {
+	// Every serialised field of the receipt is listed here too, or a relayed
+	// receipt loses it (#756).
 	type wire struct {
-		Outcome  Outcome `json:"outcome"`
-		Reason   string  `json:"reason,omitempty"`
-		HoldID   string  `json:"holdId,omitempty"`
-		Delivery *struct {
+		Outcome    Outcome  `json:"outcome"`
+		Reason     string   `json:"reason,omitempty"`
+		SessionIds []string `json:"sessionIds,omitempty"`
+		HoldID     string   `json:"holdId,omitempty"`
+		Delivery   *struct {
 			Route  Route  `json:"route"`
 			Module string `json:"module,omitempty"`
 		} `json:"delivery,omitempty"`
@@ -320,7 +323,7 @@ func (r *DeliveryReceipt) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, HoldID: w.HoldID, Reply: w.Reply}
+	*r = DeliveryReceipt{Outcome: w.Outcome, Reason: w.Reason, SessionIds: w.SessionIds, HoldID: w.HoldID, Reply: w.Reply}
 	if w.Delivery != nil && w.Delivery.Route.IsPath() {
 		switch {
 		case w.Delivery.Route == RouteModule && w.Delivery.Module != "":
