@@ -109,6 +109,14 @@ type seenRecord struct {
 	// create's own are in Launch.Recipe; a switch wins over them.
 	SetModel  string `json:"setModel,omitempty"`
 	SetEffort string `json:"setEffort,omitempty"`
+	// PendingModel and PendingEffort are a switch typed into this run that the
+	// runtime had not answered when the call returned (muster #775); SetModelAt
+	// and SetEffortAt are when the command behind SetModel and SetEffort was
+	// typed, so an answer read late never replaces a later-typed one.
+	PendingModel  *fleet.TypedSwitch `json:"pendingModel,omitempty"`
+	PendingEffort *fleet.TypedSwitch `json:"pendingEffort,omitempty"`
+	SetModelAt    time.Time          `json:"setModelAt,omitzero"`
+	SetEffortAt   time.Time          `json:"setEffortAt,omitzero"`
 	// ObservedModel is the last model the runtime was seen to name for this
 	// run, so a listing that read none still answers.
 	ObservedModel string `json:"observedModel,omitempty"`
@@ -540,6 +548,8 @@ func (h *historyStore) sightLocked(rt fleet.RuntimeId, s fleet.Session, at time.
 func (r *seenRecord) startRun(at time.Time) {
 	r.Launch, r.ObsMode = nil, ""
 	r.SetModel, r.SetEffort, r.ObservedModel = "", "", ""
+	r.PendingModel, r.PendingEffort = nil, nil
+	r.SetModelAt, r.SetEffortAt = time.Time{}, time.Time{}
 	r.OpenedBy, r.Parent = nil, nil
 	r.StartedAt, r.CreatedAt, r.FirstSeen = nil, time.Time{}, at
 }

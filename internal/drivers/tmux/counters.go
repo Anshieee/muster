@@ -508,6 +508,11 @@ const (
 	// the screen fallback reports queued".
 	counterTranscriptDifferentTurnRecorded = "transcript_source.different_turn_recorded"
 
+	// counterSwitchAnswerUnrecognised (muster #775) counts a model or effort
+	// command the runtime answered in words this driver does not know. Nothing
+	// is recorded for it, so a rise means the runtime changed its wording.
+	counterSwitchAnswerUnrecognised = "switch.answer_unrecognised"
+
 	// muster #222: SyncTitle's own outcomes, one exclusive counter per
 	// fleet.TitleSyncStatus a tmux SyncTitle call can actually produce (never
 	// title_sync.not_applicable — that value is the SERVICE's, for a driver

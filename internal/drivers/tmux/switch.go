@@ -3,7 +3,6 @@ package tmux
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
@@ -152,34 +151,46 @@ func (d *Driver) switchSetting(ctx context.Context, req fleet.Request, ref fleet
 	}
 
 	text := "/" + kind + " " + value
+	typed := d.aboutToType(ctx, ref, kind, value)
 	receipt, err := d.sendAllowing(ctx, req, ref, text, driver.SendOptions{Submit: true, Route: fleet.RouteTerminal}, text)
-	if err != nil {
+	if receipt.Outcome == fleet.OutcomeRefused {
 		return receipt, err
-	}
-	// Only a command the runtime's own transcript recorded counts as applied. A
-	// handed-over but unrecorded one is reported as the driver saw it and not
-	// remembered. (This driver reports a confirmed slash command as queued, so the
-	// evidence, not the outcome name, is what says it was confirmed.)
-	if (receipt.Outcome != fleet.OutcomeQueued && receipt.Outcome != fleet.OutcomeSubmitted) ||
-		!strings.Contains(receipt.Reason, transcriptRecordedText) {
-		return receipt, nil
 	}
 
 	// The runtime may answer with a picker rather than apply the value. It is not
 	// answered here, and what it shows is not echoed.
-	after, err := d.State(ctx, req, ref)
-	if err == nil && after.Prompt != nil {
+	after, stateErr := d.State(ctx, req, ref)
+	// muster #611: a session that was replaced under the same name while the
+	// command ran confirms nothing.
+	if now, ok := d.startObserved(ref.ID); !known || !ok || !now.Equal(started) {
+		return receipt, err
+	}
+	// muster #775: the command may have landed, whatever the send reports. The
+	// service keeps it until the runtime's record answers.
+	typed.StartedAt = started
+	receipt.TypedSwitch = &typed
+	if err != nil {
+		return receipt, err
+	}
+	if stateErr == nil && after.Prompt != nil {
 		receipt.Outcome = fleet.OutcomeUnknown
-		receipt.Reason = "the runtime took the command but is showing a prompt; the " + kind +
-			" is not confirmed and the prompt was left for a person"
+		receipt.Reason = "the session is showing a prompt after the command was typed; the " + kind +
+			" is not confirmed and the prompt was left for a person. It is recorded if the runtime's " +
+			"own record later says it was applied"
 		return receipt, nil
 	}
 
-	// muster #611: the service records the value, against the run it was typed
-	// into. A session that was replaced under the same name while the command
-	// ran confirms nothing.
-	if now, ok := d.startObserved(ref.ID); known && ok && now.Equal(started) {
+	// Only the runtime's own answer in its record counts: the command entry is
+	// written for a declined one too.
+	switch verdict, _ := d.SettleSwitch(ctx, typed, "", ""); verdict {
+	case driver.SwitchApplied:
+		// The service records the value, against the run it was typed into.
 		receipt.SwitchedRun = &started
+	case driver.SwitchNotApplied:
+		receipt.TypedSwitch = nil
+		receipt.Outcome = fleet.OutcomeUnknown
+		receipt.Reason = "the runtime took the command and did not answer that it set the " + kind +
+			"; it is not recorded"
 	}
 	return receipt, nil
 }

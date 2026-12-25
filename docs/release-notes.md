@@ -22,6 +22,13 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing; sessions started before the upgrade refuse
   `turn: "next"` until they are started again.
 
+- **A model or effort switch the runtime applies later is now recorded** (muster
+  #775, terminal runtime): one made before the first turn, or accepted by a
+  person at the runtime's own prompt, left `model` / `effort` on the old value.
+  A switch declined within the call is no longer recorded as applied. **What to
+  do:** nothing; upgrade the machines. Read the session again after a `queued`
+  or `unknown` switch.
+
 - **A session made by hand is no longer listed as confined** (muster #838,
   terminal runtime): after a confined session ended by itself, a session opened
   by hand under its name was listed with its `sandbox`. The listing now says so
