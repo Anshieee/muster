@@ -22,14 +22,36 @@ import "runtime"
 // has one (macOS: the background class, which also throttles the thread's disk
 // I/O; Linux: nice 19). Where it has none, or the call is refused, fn still runs,
 // at normal priority: a lower priority is a courtesy, never a condition.
+//
+// On Linux the process's main thread is never the one lowered.
 func Go(fn func()) {
-	go func() {
-		runtime.LockOSThread()
-		if lower() != nil {
-			// The thread is still at normal priority, so it may go back to the
-			// pool; returning locked is what retires a lowered one.
-			runtime.UnlockOSThread()
-		}
-		fn()
-	}()
+	go run(fn, nil)
+}
+
+// run is the body of Go's goroutine. It closes placed, when there is one, once it
+// is locked to its thread.
+func run(fn func(), placed chan<- struct{}) {
+	runtime.LockOSThread()
+	if placed != nil {
+		close(placed)
+	}
+	if onMainThread() {
+		// The runtime does not end the main thread when a goroutine exits
+		// locked to it: it parks that thread for good, still lowered, and a
+		// process listing reports the main thread's priority as the whole
+		// process's (muster #761). So the work moves to another goroutine.
+		// This one stays locked until that one is locked too, which is what
+		// keeps it off this thread.
+		moved := make(chan struct{})
+		go run(fn, moved)
+		<-moved
+		runtime.UnlockOSThread()
+		return
+	}
+	if lower() != nil {
+		// The thread is still at normal priority, so it may go back to the
+		// pool; returning locked is what retires a lowered one.
+		runtime.UnlockOSThread()
+	}
+	fn()
 }

@@ -117,18 +117,24 @@ func debugGate(svc *Service, cfg Config, next http.HandlerFunc) http.HandlerFunc
 	}
 }
 
+// debugIndexBody is GET /v1/debug/pprof/'s answer.
+type debugIndexBody struct {
+	Profiles []debugIndexItem `json:"profiles"`
+}
+
+type debugIndexItem struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
 // handleDebugIndex lists what the endpoint serves.
 func handleDebugIndex() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		type item struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-		}
-		out := make([]item, 0, len(debugProfiles))
+		out := make([]debugIndexItem, 0, len(debugProfiles))
 		for _, p := range debugProfiles {
-			out = append(out, item{Name: p.Name, Description: p.Description})
+			out = append(out, debugIndexItem{Name: p.Name, Description: p.Description})
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"profiles": out})
+		writeJSON(w, http.StatusOK, debugIndexBody{Profiles: out})
 	}
 }
 

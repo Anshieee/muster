@@ -219,6 +219,17 @@ func (svc *Service) authenticateSigned(cfg Config, r *http.Request, deferBody bo
 	return p, nil
 }
 
+// peerKeyBody and peerKeyAnswer are POST /v1/peer-key's body and answer.
+type peerKeyBody struct {
+	PublicKey string `json:"publicKey"`
+}
+
+type peerKeyAnswer struct {
+	Machine       string     `json:"machine"`
+	Fingerprint   string     `json:"fingerprint"`
+	PreviousUntil *time.Time `json:"previousKeyAcceptedUntil,omitempty"`
+}
+
 // handleRotatePeerKey answers POST /v1/peer-key: the calling peer replaces the
 // public key this machine verifies its signatures with. The old key signs the
 // request (authenticateSigned already checked it), so only the holder of the
@@ -232,9 +243,7 @@ func handleRotatePeerKey(svc *Service, cfg Config) http.HandlerFunc {
 				Message: "a key rotation must be signed with the key being replaced: a bearer token cannot change a signing key"})
 			return
 		}
-		var body struct {
-			PublicKey string `json:"publicKey"`
-		}
+		var body peerKeyBody
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "body must be {\"publicKey\": \"ed25519:...\"}"})
 			return
@@ -267,11 +276,7 @@ func handleRotatePeerKey(svc *Service, cfg Config) http.HandlerFunc {
 		}
 		log.Printf("audit: peer %q rotated its signing key to %s (previous accepted until %s)",
 			p.Name, peerkey.Fingerprint(next), rec.PreviousUntil.UTC().Format(time.RFC3339))
-		writeJSON(w, http.StatusOK, struct {
-			Machine       string     `json:"machine"`
-			Fingerprint   string     `json:"fingerprint"`
-			PreviousUntil *time.Time `json:"previousKeyAcceptedUntil,omitempty"`
-		}{string(p.Name), peerkey.Fingerprint(next), previousUntil(rec)})
+		writeJSON(w, http.StatusOK, peerKeyAnswer{string(p.Name), peerkey.Fingerprint(next), previousUntil(rec)})
 	}
 }
 
