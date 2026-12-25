@@ -6286,8 +6286,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			sandboxed.Sandbox = withStatusLineGrant(sandboxed.Sandbox, d.statusLine.exe, statusRelay.dir)
 		}
 		if waiting != nil {
-			// muster #749: the hook runs the binary and writes its directory.
-			sandboxed.Sandbox = withStatusLineGrant(sandboxed.Sandbox, d.nextTurnExe, waiting.dir)
+			// muster #749: the hook runs the binary and writes its box.
+			sandboxed.Sandbox = withNextTurnGrant(sandboxed.Sandbox, d.nextTurnExe, waiting.dir)
 		}
 		if agentPlugin != nil {
 			// The plugin directory, and the knowledge home, are readable inside it.

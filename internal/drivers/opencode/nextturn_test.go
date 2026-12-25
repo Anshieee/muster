@@ -5,6 +5,9 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -51,7 +54,7 @@ func setBusy(f *fakeServer, id string, busy bool) {
 
 func polled(t *testing.T, d *Driver, ref fleet.SessionRef) map[string]fleet.Outcome {
 	t.Helper()
-	results, err := d.NextTurnPoll(context.Background(), ref)
+	results, err := d.NextTurnPoll(context.Background(), ref, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +122,46 @@ func TestNextTurn_AnUnknownSessionIsNotFound(t *testing.T) {
 	if _, _, err := d.NextTurnCheck(context.Background(), gone); err == nil {
 		t.Fatal("check of an unknown session answered")
 	}
-	if _, err := d.NextTurnPoll(context.Background(), gone); err == nil {
+	if _, err := d.NextTurnPoll(context.Background(), gone, ""); err == nil {
 		t.Fatal("poll of an unknown session answered")
+	}
+}
+
+// On the 2.x wire a waiting message is admitted without waking the session.
+func TestNextTurn_TheTwoWireAdmitsItWithoutResuming(t *testing.T) {
+	stand := &wire2StandIn{reply: func(w http.ResponseWriter, _ string) { _, _ = w.Write([]byte(`{"data":{}}`)) }}
+	d, srv := newWire2Driver(t, stand)
+	if err := d.sendQuietPrompt(context.Background(), srv, "ses_1", "waited", "", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	stand.mu.Lock()
+	defer stand.mu.Unlock()
+	var body map[string]any
+	if err := json.Unmarshal([]byte(stand.lastBody), &body); err != nil {
+		t.Fatalf("%s: %q", stand.lastPath, stand.lastBody)
+	}
+	if resume, ok := body["resume"].(bool); !ok || resume {
+		t.Fatalf("%s was sent %s", stand.lastPath, stand.lastBody)
+	}
+}
+
+// What a session still holds when it goes is kept for the service to read.
+func TestNextTurn_ASessionsSpoolOutlivesItWhileSomethingIsKept(t *testing.T) {
+	_, d, ref := nextTurnRig(t)
+	stageWaiting(t, d, ref, "a", 1, "kept")
+	s, ok := d.nextTurnSpool(ref.ID)
+	if !ok {
+		t.Fatal("no spool")
+	}
+	d.dropNextTurn(ref.ID)
+	if s.Waiting() != 1 {
+		t.Fatal("removed with a message in it")
+	}
+	if !d.WithdrawNextTurn(ref, "", "a") {
+		t.Fatal("not taken back")
+	}
+	d.dropNextTurn(ref.ID)
+	if _, err := os.Stat(s.Dir); !os.IsNotExist(err) {
+		t.Fatalf("an empty spool was kept: %v", err)
 	}
 }

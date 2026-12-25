@@ -143,6 +143,9 @@ type Service struct {
 	// close, so a message taken back is never staged again.
 	waiting *holdStore
 	waitMu  sync.Mutex
+	// waitClosing counts, under waitMu, the closes now taking a session's
+	// waiting messages back.
+	waitClosing map[string]int
 	// relaunch holds the paced relaunch runs and the sessions they hold (muster #714).
 	relaunch *relaunchRunner
 	// requests keeps what a session's sends asked to have answered, and the
@@ -445,13 +448,15 @@ func newService(self fleet.MachineId) *Service {
 		inputAudit: newInputAuditStore(),
 		holds:      newHoldStore(),
 		waiting:    newWaitingStore(),
-		relaunch:   newRelaunchRunner(),
-		strands:    newStrandStore(),
-		closer:     newCloserState(),
-		lists:      newListSnapshots(),
-		metrics:    telemetry.Default(),
-		peerKeys:   newPeerKeyStore(),
-		sigReplay:  peerkey.NewReplayCache(maxSignedNonces),
+		// muster #749.
+		waitClosing: map[string]int{},
+		relaunch:    newRelaunchRunner(),
+		strands:     newStrandStore(),
+		closer:      newCloserState(),
+		lists:       newListSnapshots(),
+		metrics:     telemetry.Default(),
+		peerKeys:    newPeerKeyStore(),
+		sigReplay:   peerkey.NewReplayCache(maxSignedNonces),
 		// #130: every instance starts with the shipped default in force,
 		// not a zero value a caller could mistake for "no limit" — see the
 		// field's own doc comment.

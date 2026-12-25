@@ -2163,14 +2163,18 @@ waking a session for.
 
 - An ordinary send made after it is not held back by it. Several waiting
   messages arrive together, oldest first, each with its own sender's line.
+- At most 50 messages or 256 KiB wait for one session, and 100 messages or
+  512 KiB from one sender; past that the send is `refused`.
 - It persists, follows a rename, can be cancelled and expires like any hold
   (`deferredExpiryHours`). `GET …/holds` shows the open ones and, for 24 hours,
   how each ended: an `expired` one was never written.
 - A session that cannot take it answers `refused`, or `501 unsupported` where the
   runtime does not declare `deliversNextTurn`. It is never sent as an ordinary
   message instead. A peer that predates the field is answered `501`.
-- On the terminal runtime only a session this service started can take one, and
-  a delivery holds at most 9600 characters with the sender's line.
+- On the terminal runtime only a session this service started can take one. It is
+  read as a turn ends, as a `user` message from the engine's `Stop` hook, and the
+  turn goes on for one more step. A message is at most 9300 characters with the
+  sender's line.
 - `400` with `submit: false`, `resumeIfStranded`, `replaceIfStranded`,
   `expect` or a `route` other than `auto`.
 - It is always labelled with its sender, a `human-relay` caller's too.

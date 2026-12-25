@@ -3683,10 +3683,9 @@ default, `"start"`, delivers as described above: an idle session starts working
 on it. With `"next"` the service writes nothing on its own account. It keeps the
 message, answers `200` with `outcome: "deferred"`, a `holdId` and a `reason`
 saying it waits for the next turn, and the session's runtime delivers it inside
-a turn that something else starts — or, where the runtime cannot put it into
-that turn, right after its opening message. An idle session stays idle. A
-session that is working reads it in the turn it is running. A session that is
-closed, or that has no other turn before the message expires, never reads it.
+a turn that something else starts. An idle session stays idle. A session that is
+working reads it in the turn it is running. A session that is closed, or that has
+no other turn before the message expires, never reads it.
 
 - **It holds nothing back.** Waiting messages are a queue of their own: an
   ordinary send to the same session, from the same sender or any other, is
@@ -3694,6 +3693,15 @@ closed, or that has no other turn before the message expires, never reads it.
 - **Several arrive together, oldest first**, each labelled with its own sender's
   line, as far as the runtime's room for one delivery reaches; the rest follow
   in order.
+- **The queue is bounded**: at most 50 messages or 256 KiB waiting for one
+  session, and 100 messages or 512 KiB from one sender across sessions. A send
+  past a bound is `refused`, the bound named, and nothing is kept.
+- **It is kept for one run of the session.** A later session under the same name
+  is not given it. A paced relaunch (§3.5) carries it to the run it starts,
+  with a new reply number where it has one; if the session does not come back it
+  ends `ended`.
+- **It does not keep a session open**: auto-close does not wait for it, and it
+  ends `ended`.
 - **The rules of a hold apply**: persisted across a restart, listed and
   cancellable through `…/holds`, following a rename, ended with the session,
   and `expired` after `deferredExpiryHours`. An expired message was never
@@ -3719,10 +3727,18 @@ closed, or that has no other turn before the message expires, never reads it.
   `supportsNextTurn: true`, and answers `501 unsupported` otherwise: a peer that
   predates the field would deliver it as an ordinary send, or refuse the body.
 
-On the terminal runtime (`claude-code`) the message travels as context added by
-the engine's own hooks, so only a session this service started carries it, the
-text never appears as typed input, and one delivery holds at most 9600
-characters including the sender's line. On `opencode` it is recorded as a user
+On the terminal runtime (`claude-code`) the message is handed to the model by the
+engine's own `Stop` hook, as a `user` message the engine marks as relayed by a
+hook. So only a session this service started carries it; it is read at the **end**
+of a turn, which then goes on for one more model step (a turn interrupted, or
+ending on a refusal or an error, takes nothing); it is `delivered` once the model
+has answered after it; a turn takes one batch; the
+engine shows it on the session's screen as a `Stop` hook reporting a problem; it
+is never typed input; and one delivery holds at most 10,000 characters, 9,300 for
+one message with its sender's line. A batch opens by saying whose words follow,
+and each message in it opens with a line `[nt_… message i of n]` that no body can
+reproduce; the line directly under it is that message's first line (§3.4). On
+`opencode` it is recorded as a user
 message that starts no turn, and needs a state directory
 (docs/adr/749-a-waiting-message-joins-the-next-turn.md).
 
@@ -3737,7 +3753,8 @@ DELETE /v1/machines/{machine}/sessions/{id}/holds/{holdId}
 ```
 
 A deferred send is listed while its `state` is `open`. A waiting message
-(`turn: "next"`) is listed while it is `open`, positioned in its own queue, and
+(`turn: "next"`) is listed while it is `open`, positioned among the caller's own
+waiting messages, and
 for 24 hours after it ended, with no `position` and its ending in `state`
 (`released` with an `outcome`, `expired`, `cancelled`, `refused`, `ended`) — so
 its sender can read that it expired.
@@ -3746,7 +3763,10 @@ Both need the `send` grant and show a principal only its own holds. A session's
 own credential may use the `GET`, listing its own sends, and may not use the
 `DELETE` (muster #749). Across a relay the owning machine keeps a hold under the
 original caller only when it trusts the relaying machine; from one it does not,
-a session's `GET` lists nothing. Events on the
+a session's `GET` lists nothing. A relaying machine reads a peer's list for a
+session only when that peer says `supportsNextTurn`, and answers `501
+unsupported` otherwise: an older peer would answer with every caller's sends. For
+a session, `position` counts its own sends only. Events on the
 session's stream (§4): `delivery.deferred` when a hold is made, `delivery.released`
 when its text reached the session (the payload's `outcome` is the receipt it got),
 `delivery.ended` when it ended without being delivered (`ended`, `expired`,

@@ -396,7 +396,7 @@ func main() {
 	// The hook a session runs for waiting messages (muster #749) is the same
 	// case: it runs inside the agent's own turn and reads nothing but its spool.
 	if len(os.Args) > 1 && os.Args[1] == nextTurnHookArg {
-		os.Exit(runNextTurnHook(os.Args[2:], os.Stdin, os.Stdout))
+		os.Exit(runNextTurnHook(os.Args[2:], os.Stdin, os.Stderr))
 	}
 	// Name this executable as that launcher before any driver is built: the Linux
 	// mechanism is offered only when there is one to start a session through.

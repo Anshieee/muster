@@ -689,13 +689,17 @@ the sender's own text.
 to an idle session starts a turn, which costs that session work and money. With
 `"turn": "next"` it starts none: the answer is `deferred` with a `holdId`, and
 the session reads the message inside the next turn something else starts — one
-you or a person send later, or the one it is already running. It never holds
+you or a person send later, or the one it is already running. **On the terminal
+runtime it is read at the end of that turn, not at its start**, and the turn then
+goes on for one more model request. A turn that is interrupted, or that ends on a
+refusal, an error or a usage limit, reads nothing: the message goes on waiting. It never holds
 back an ordinary send. Ask `GET …/holds` how it ended; `expired` means the
 session had no other turn in time and nothing was written. Do not use it for
 anything the receiver must act on now, or at all: a session nobody prompts again
 never reads it. A runtime that cannot do this (`deliversNextTurn` absent), a
 session started without it, and an old peer all refuse rather than deliver it as
-an ordinary message.
+an ordinary message. A send past the queue's bounds (50 messages or 256 KiB for
+one session, 100 or 512 KiB from you) is `refused` too.
 
 **The message goes in `text`, and only `text` — a body that gets this wrong is
 a `400` and nothing is delivered.** `input` does not take `prompt`, the field

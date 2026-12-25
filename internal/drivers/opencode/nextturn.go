@@ -58,29 +58,34 @@ func (d *Driver) nextTurnSpool(id string) (nextturn.Spool, bool) {
 	return nextturn.Spool{Dir: filepath.Join(root, name)}, true
 }
 
+// dropNextTurn removes a session's spool once nothing is kept in it. One that
+// still holds a message stays for the service to read what became of it, and goes
+// when the service has finished with the last one (ForgetNextTurn).
 func (d *Driver) dropNextTurn(id string) {
-	if s, ok := d.nextTurnSpool(id); ok {
+	if s, ok := d.nextTurnSpool(id); ok && !s.Unsettled(time.Now()) {
 		_ = os.RemoveAll(s.Dir)
 	}
 }
 
-// NextTurnCheck implements driver.NextTurnDeliverer.
-func (d *Driver) NextTurnCheck(_ context.Context, ref fleet.SessionRef) (int, string, error) {
+// NextTurnCheck implements driver.NextTurnDeliverer. The runtime never uses a
+// session id twice, so a target names no run.
+func (d *Driver) NextTurnCheck(_ context.Context, ref fleet.SessionRef) (driver.NextTurnTarget, string, error) {
+	var target driver.NextTurnTarget
 	if d.nextTurnRoot() == "" {
-		return 0, "this service keeps no state directory for this runtime, so it cannot keep a message waiting for a next turn", nil
+		return target, "this service keeps no state directory for this runtime, so it cannot keep a message waiting for a next turn", nil
 	}
 	k, ok := d.wasSeen(ref.ID)
 	if !ok {
-		return 0, "", fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
+		return target, "", fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
 	}
 	if err := d.requireLive(k); err != nil {
-		return 0, "", err
+		return target, "", err
 	}
-	return 0, "", nil
+	return target, "", nil
 }
 
 // NextTurnPoll implements driver.NextTurnDeliverer.
-func (d *Driver) NextTurnPoll(_ context.Context, ref fleet.SessionRef) ([]driver.NextTurnResult, error) {
+func (d *Driver) NextTurnPoll(_ context.Context, ref fleet.SessionRef, _ string) ([]driver.NextTurnResult, error) {
 	var out []driver.NextTurnResult
 	if s, ok := d.nextTurnSpool(ref.ID); ok {
 		for _, r := range s.Results() {
@@ -109,16 +114,16 @@ func (d *Driver) StageNextTurn(_ context.Context, ref fleet.SessionRef, msg driv
 }
 
 // WithdrawNextTurn implements driver.NextTurnDeliverer.
-func (d *Driver) WithdrawNextTurn(ref fleet.SessionRef, id string) bool {
+func (d *Driver) WithdrawNextTurn(ref fleet.SessionRef, _, id string) bool {
 	s, ok := d.nextTurnSpool(ref.ID)
 	if !ok {
-		return true
+		return false
 	}
 	return s.Withdraw(id)
 }
 
 // ForgetNextTurn implements driver.NextTurnDeliverer.
-func (d *Driver) ForgetNextTurn(ref fleet.SessionRef, id string) {
+func (d *Driver) ForgetNextTurn(ref fleet.SessionRef, _, id string) {
 	s, ok := d.nextTurnSpool(ref.ID)
 	if !ok {
 		return

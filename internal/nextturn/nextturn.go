@@ -1,6 +1,6 @@
 // Package nextturn is the handover of a message that waits for a session's next
-// turn (muster #749): a directory per session, owner-only, that the service puts
-// labelled messages into and whatever delivers them takes them out of.
+// turn (muster #749): a directory per session that the service puts labelled
+// messages into and whatever delivers them takes them out of.
 //
 // # Why a directory
 //
@@ -9,12 +9,19 @@
 // service is restarting. So the handover is files, and every step is a rename,
 // which exactly one of two contenders wins:
 //
-//	wait/   staged, not written anywhere. Withdrawing one here is final.
-//	taken/  claimed for a write. Not yet proven to have reached the session.
-//	done/   the result, kept until the service has read it.
+//	box/wait/   staged, not written anywhere. Withdrawing one here is final.
+//	box/taken/  claimed for a write. Not yet proven to have reached the session.
+//	box/done/   the result, kept until the service has read it.
 //
 // A message expired in wait/ is never taken. A message in taken/ is past the
 // point of being withdrawn, and is never offered more than MaxOffers times.
+//
+// # What the session may write
+//
+// Only box/. The spool's own directory, above it, is the service's: whose it is
+// and what the session is started with are kept there, out of a sandboxed
+// session's reach. Nothing in box/ is believed beyond what it says about the
+// session's own messages (fs.go).
 package nextturn
 
 import (
@@ -23,11 +30,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -36,10 +44,16 @@ import (
 // show it: after this many the result is unknown, never a further copy.
 const MaxOffers = 2
 
+// unsettledFor is how long a spool that still holds messages or results is kept
+// after it was made, for the service to read how they ended.
+const unsettledFor = 48 * time.Hour
+
 const (
-	waitDir  = "wait"
-	takenDir = "taken"
-	doneDir  = "done"
+	boxName   = "box"
+	waitDir   = boxName + "/wait"
+	takenDir  = boxName + "/taken"
+	doneDir   = boxName + "/done"
+	readyName = boxName + "/ready"
 )
 
 // Message is one waiting message. Text is the whole block the session is given,
@@ -59,13 +73,11 @@ type Message struct {
 // Taken is a message claimed for a write, with what proves whether it arrived.
 type Taken struct {
 	Message
-	// Marker is a string the write carries, to look for in Transcript after
+	// Marker is a string the write carries, to look for in the transcript after
 	// Offset.
 	Marker     string `json:"marker,omitempty"`
 	Transcript string `json:"transcript,omitempty"`
 	Offset     int64  `json:"offset,omitempty"`
-	// Turn names the turn the message was written into, when the taker can.
-	Turn string `json:"turn,omitempty"`
 }
 
 // Result is how one message ended.
@@ -78,12 +90,28 @@ type Result struct {
 // Spool is one session's directory.
 type Spool struct{ Dir string }
 
+// Box is the part of the spool a sandboxed session is granted to write.
+func (s Spool) Box() string { return filepath.Join(s.Dir, boxName) }
+
+// open returns the spool confined: nothing reached through it leaves Dir.
+func (s Spool) open() (*os.Root, error) { return os.OpenRoot(s.Dir) }
+
 // Prepare makes the directory.
 func (s Spool) Prepare() error {
-	for _, d := range []string{waitDir, takenDir, doneDir} {
-		if err := os.MkdirAll(filepath.Join(s.Dir, d), 0o700); err != nil {
-			return fmt.Errorf("nextturn: preparing the spool: %w", err)
+	err := os.MkdirAll(s.Dir, 0o700)
+	if err == nil {
+		var r *os.Root
+		if r, err = s.open(); err == nil {
+			defer r.Close()
+			for _, d := range []string{boxName, waitDir, takenDir, doneDir} {
+				if err = mkdir(r, d); err != nil {
+					break
+				}
+			}
 		}
+	}
+	if err != nil {
+		return fmt.Errorf("nextturn: preparing the spool: %w", err)
 	}
 	return nil
 }
@@ -91,104 +119,97 @@ func (s Spool) Prepare() error {
 // NewID is a random name for a take or a spool.
 func NewID(prefix string) string {
 	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// The clock keeps names apart within one process, which is all a name
-		// here has to do.
-		return prefix + hex.EncodeToString([]byte(time.Now().Format("150405.000000000")))
-	}
+	// crypto/rand.Read does not fail: it ends the process rather than hand back
+	// anything that can be guessed, which a marker must never be.
+	_, _ = rand.Read(b[:])
 	return prefix + hex.EncodeToString(b[:])
 }
 
 func fileName(seq int64, id string) string { return fmt.Sprintf("%020d-%s.json", seq, id) }
 
-// find returns the file of id in one of the spool's directories, "" when there
-// is none. File names sort by sequence.
-func (s Spool) find(dir, id string) string {
-	for _, name := range s.names(dir) {
+// find returns the name of id's file in one of the box's folders, "" when there
+// is none. An error means the folder could not be searched.
+func find(r *os.Root, dir, id string) (string, error) {
+	names, err := list(r, dir)
+	for _, name := range names {
 		if strings.HasSuffix(name, "-"+id+".json") {
-			return filepath.Join(s.Dir, dir, name)
+			return dir + "/" + name, nil
 		}
 	}
-	return ""
+	return "", err
 }
 
-func (s Spool) names(dir string) []string {
-	entries, err := os.ReadDir(filepath.Join(s.Dir, dir))
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
-			out = append(out, e.Name())
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func readJSON(path string, into any) error {
-	raw, err := os.ReadFile(path)
+func readJSON(r *os.Root, name string, max int64, into any) error {
+	raw, err := readFile(r, name, max)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(raw, into)
 }
 
-// writeFile replaces path with data in one step.
-func writeFile(path string, data []byte) error {
-	tmp := path + "." + NewID("") + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func writeJSON(path string, v any) error {
+func writeJSON(r *os.Root, name string, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	return writeFile(path, raw)
+	return writeFile(r, name, raw)
 }
 
 // Stage puts a message in the queue. Staging one that is already anywhere in
 // the spool does nothing, so it may be repeated after a restart.
 func (s Spool) Stage(m Message) error {
-	if s.find(waitDir, m.ID) != "" || s.find(takenDir, m.ID) != "" || s.find(doneDir, m.ID) != "" {
-		return nil
-	}
 	if err := s.Prepare(); err != nil {
 		return err
 	}
-	if err := writeJSON(filepath.Join(s.Dir, waitDir, fileName(m.Seq, m.ID)), m); err != nil {
+	r, err := s.open()
+	if err != nil {
+		return fmt.Errorf("nextturn: staging: %w", err)
+	}
+	defer r.Close()
+	for _, dir := range []string{waitDir, takenDir, doneDir} {
+		name, err := find(r, dir, m.ID)
+		if err != nil {
+			return fmt.Errorf("nextturn: staging: %w", err)
+		}
+		if name != "" {
+			return nil
+		}
+	}
+	if err := writeJSON(r, waitDir+"/"+fileName(m.Seq, m.ID), m); err != nil {
 		return fmt.Errorf("nextturn: staging: %w", err)
 	}
 	return nil
 }
 
 // Withdraw removes a message that has not been taken. True means it was never
-// written and now never will be.
+// written and now never will be; a spool that cannot be searched is false.
 //
 // The message may be moving while it is looked for: taken, or put back by
 // Return from another process. A look that finds it nowhere is therefore
 // repeated once before it is believed.
 func (s Spool) Withdraw(id string) bool {
+	r, err := s.open()
+	if err != nil {
+		return false
+	}
+	defer r.Close()
 	nowhere := 0
 	for look := 0; look < 8; look++ {
-		if path := s.find(waitDir, id); path != "" {
-			if os.Remove(path) == nil {
+		waiting, err := find(r, waitDir, id)
+		if err != nil {
+			return false
+		}
+		if waiting != "" {
+			if r.Remove(waiting) == nil {
 				return true
 			}
 			nowhere = 0
 			continue
 		}
-		if s.find(takenDir, id) != "" || s.find(doneDir, id) != "" {
-			return false
+		for _, dir := range []string{takenDir, doneDir} {
+			if name, err := find(r, dir, id); err != nil || name != "" {
+				return false
+			}
 		}
 		if nowhere++; nowhere == 2 {
 			return true
@@ -204,11 +225,17 @@ func (s Spool) Withdraw(id string) bool {
 //
 // claim describes the write; each claimed message carries a copy of it.
 func (s Spool) Take(now time.Time, claim Taken, fits func([]Message, Message) bool) []Message {
+	r, err := s.open()
+	if err != nil {
+		return nil
+	}
+	defer r.Close()
+	names, _ := list(r, waitDir) // what a crowded folder does show is still taken
 	var got []Message
-	for _, name := range s.names(waitDir) {
-		from := filepath.Join(s.Dir, waitDir, name)
+	for _, name := range names {
+		from := waitDir + "/" + name
 		var m Message
-		if err := readJSON(from, &m); err != nil {
+		if err := readJSON(r, from, maxMessageBytes, &m); err != nil || m.ID == "" {
 			continue
 		}
 		if !m.ExpiresAt.IsZero() && !now.Before(m.ExpiresAt) {
@@ -217,8 +244,8 @@ func (s Spool) Take(now time.Time, claim Taken, fits func([]Message, Message) bo
 		if fits != nil && !fits(got, m) {
 			break
 		}
-		to := filepath.Join(s.Dir, takenDir, name)
-		if err := os.Rename(from, to); err != nil {
+		to := takenDir + "/" + name
+		if err := r.Rename(from, to); err != nil {
 			continue // another taker, or a withdrawal, won
 		}
 		m.Offers++
@@ -226,7 +253,7 @@ func (s Spool) Take(now time.Time, claim Taken, fits func([]Message, Message) bo
 		t.Message = m
 		// A failed write leaves the message claimed with no proof to look for,
 		// which reads as unknown rather than as not written.
-		_ = writeJSON(to, t)
+		_ = writeJSON(r, to, t)
 		got = append(got, m)
 	}
 	return got
@@ -234,26 +261,42 @@ func (s Spool) Take(now time.Time, claim Taken, fits func([]Message, Message) bo
 
 // Claimed lists the messages that are taken and not yet settled.
 func (s Spool) Claimed() []Taken {
+	r, err := s.open()
+	if err != nil {
+		return nil
+	}
+	defer r.Close()
+	names, _ := list(r, takenDir)
 	var out []Taken
-	for _, name := range s.names(takenDir) {
+	for _, name := range names {
 		var t Taken
-		if err := readJSON(filepath.Join(s.Dir, takenDir, name), &t); err == nil && t.ID != "" {
-			out = append(out, t)
+		if err := readJSON(r, takenDir+"/"+name, maxMessageBytes, &t); err != nil || t.ID == "" {
+			continue
 		}
+		if !markerShaped(t.Marker) {
+			t.Marker = ""
+		}
+		out = append(out, t)
 	}
 	return out
 }
 
 // Finish settles a taken message.
 func (s Spool) Finish(id string, outcome fleet.Outcome, reason string) error {
-	from := s.find(takenDir, id)
-	if from == "" {
-		return nil
-	}
-	if err := writeJSON(filepath.Join(s.Dir, doneDir, filepath.Base(from)), Result{ID: id, Outcome: outcome, Reason: reason}); err != nil {
+	r, err := s.open()
+	if err != nil {
 		return fmt.Errorf("nextturn: recording the result: %w", err)
 	}
-	if err := os.Remove(from); err != nil && !errors.Is(err, os.ErrNotExist) {
+	defer r.Close()
+	from, err := find(r, takenDir, id)
+	if from == "" {
+		return err
+	}
+	to := doneDir + "/" + from[len(takenDir)+1:]
+	if err := writeJSON(r, to, Result{ID: id, Outcome: outcome, Reason: reason}); err != nil {
+		return fmt.Errorf("nextturn: recording the result: %w", err)
+	}
+	if err := r.Remove(from); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -262,36 +305,103 @@ func (s Spool) Finish(id string, outcome fleet.Outcome, reason string) error {
 // Return puts a taken message back to wait: what it was written into did not
 // keep it. The offer it has used stays counted.
 func (s Spool) Return(t Taken) error {
-	from := s.find(takenDir, t.ID)
-	if from == "" {
-		return nil
-	}
-	if err := writeJSON(from, t.Message); err != nil {
+	r, err := s.open()
+	if err != nil {
 		return err
 	}
-	return os.Rename(from, filepath.Join(s.Dir, waitDir, filepath.Base(from)))
+	defer r.Close()
+	from, err := find(r, takenDir, t.ID)
+	if from == "" {
+		return err
+	}
+	if err := writeJSON(r, from, t.Message); err != nil {
+		return err
+	}
+	return r.Rename(from, waitDir+"/"+from[len(takenDir)+1:])
 }
 
-// Results lists the settled messages, oldest first.
+// Results lists the settled messages, oldest first. A result's words are cut and
+// cleaned: the box is the session's to write.
 func (s Spool) Results() []Result {
+	r, err := s.open()
+	if err != nil {
+		return nil
+	}
+	defer r.Close()
+	names, _ := list(r, doneDir)
 	var out []Result
-	for _, name := range s.names(doneDir) {
-		var r Result
-		if err := readJSON(filepath.Join(s.Dir, doneDir, name), &r); err == nil && r.ID != "" {
-			out = append(out, r)
+	for _, name := range names {
+		var res Result
+		if err := readJSON(r, doneDir+"/"+name, maxResultBytes, &res); err != nil || res.ID == "" {
+			continue
 		}
+		switch res.Outcome {
+		case fleet.OutcomeDelivered, fleet.OutcomeQueued, fleet.OutcomeUnknown, fleet.OutcomeRefused:
+		default:
+			continue
+		}
+		res.Reason = cleanReason(res.Reason)
+		out = append(out, res)
 	}
 	return out
 }
 
+const maxReasonRunes = 300
+
+func cleanReason(s string) string {
+	s = strings.Map(func(c rune) rune {
+		if unicode.IsPrint(c) {
+			return c
+		}
+		return ' '
+	}, s)
+	if runes := []rune(s); len(runes) > maxReasonRunes {
+		return string(runes[:maxReasonRunes])
+	}
+	return s
+}
+
 // Forget drops everything kept of a message.
 func (s Spool) Forget(id string) {
-	for _, d := range []string{waitDir, takenDir, doneDir} {
-		if path := s.find(d, id); path != "" {
-			_ = os.Remove(path)
+	r, err := s.open()
+	if err != nil {
+		return
+	}
+	defer r.Close()
+	for _, dir := range []string{waitDir, takenDir, doneDir} {
+		if name, _ := find(r, dir, id); name != "" {
+			_ = r.Remove(name)
 		}
 	}
 }
 
 // Waiting is the number of messages staged and not taken.
-func (s Spool) Waiting() int { return len(s.names(waitDir)) }
+func (s Spool) Waiting() int {
+	r, err := s.open()
+	if err != nil {
+		return 0
+	}
+	defer r.Close()
+	names, _ := list(r, waitDir)
+	return len(names)
+}
+
+// Unsettled reports whether the spool still holds a message or a result and is
+// recent enough, at now, to be kept for it.
+func (s Spool) Unsettled(now time.Time) bool {
+	info, err := os.Stat(s.Dir)
+	if err != nil || now.Sub(info.ModTime()) >= unsettledFor {
+		return false
+	}
+	r, err := s.open()
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	for _, dir := range []string{waitDir, takenDir, doneDir} {
+		if names, _ := list(r, dir); len(names) > 0 {
+			return true
+		}
+	}
+	return false
+}

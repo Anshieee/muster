@@ -1038,6 +1038,15 @@ type HoldRelayer interface {
 	CancelHold(ctx context.Context, req fleet.Request, ref fleet.SessionRef, holdID string) (fleet.Hold, error)
 }
 
+// NextTurnRelayer is a HoldRelayer that can say whether its peer carries a
+// send's `turn: "next"` (muster #749). A build that does is also one that keeps a
+// relayed session's list of held sends to that session alone, so the list is
+// relayed for a session only to such a peer. The error wraps the refusal when the
+// peer does not say so.
+type NextTurnRelayer interface {
+	RequireNextTurn(ctx context.Context, req fleet.Request) error
+}
+
 // StrandFinisher is an OPTIONAL capability (muster #589): a driver that keeps
 // its own memory of the deliveries it left in a session's composer, and can
 // finish one without the sender asking again.

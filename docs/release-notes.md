@@ -14,7 +14,11 @@ every entry sits under the release that actually carries it.
   `deliversNextTurn` on `/v1/runtimes` says which runtimes can, `GET …/holds`
   now also lists waiting messages and, for 24 hours, how they ended, and a
   session's own credential may read its own holds. On the terminal runtime the
-  sessions this service starts now carry three of the engine's hooks.
+  message is read at the **end** of a turn, not at its start, and costs that turn
+  one more model request; an interrupted turn, or one that ends on an error,
+  reads nothing and the message waits. The sessions this service starts now carry
+  two of the engine's hooks (`SessionStart`, `Stop`), and `muster compat
+  --claude` has a new `must` check, `F-HOOKROLE`.
   **What to do:** nothing; sessions started before the upgrade refuse
   `turn: "next"` until they are started again.
 

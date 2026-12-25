@@ -26,10 +26,21 @@ type turnBox struct {
 	refusal string
 	max     int
 	pollErr error
+	// stageErr, when set, is asked about each message about to be staged.
+	stageErr func(text string) error
+	// runs is the run each name is on: a test changes it to stand for a new
+	// session under an old name.
+	runs map[string]string
+	// live reports whether the runtime has a session of that id.
+	live func(id string) bool
+}
+
+func newTurnBox(t *testing.T, live func(string) bool) *turnBox {
+	return &turnBox{root: t.TempDir(), runs: map[string]string{}, live: live}
 }
 
 func (d *chatDriver) takeTurns(t *testing.T) {
-	d.turns = &turnBox{root: t.TempDir()}
+	d.turns = newTurnBox(t, d.has)
 }
 
 // loseSpool throws away the runtime's own copy of everything waiting. Under the
@@ -47,11 +58,25 @@ func (d *chatDriver) Capabilities() fleet.DriverCapabilities {
 	return c
 }
 
-func (d *chatDriver) spool(id string) nextturn.Spool {
-	d.turns.mu.Lock()
-	defer d.turns.mu.Unlock()
-	return nextturn.Spool{Dir: d.turns.root + "/" + id}
+func (b *turnBox) set(f func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	f()
 }
+
+func (b *turnBox) run(id string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.runs[id]
+}
+
+func (b *turnBox) spoolOf(id, run string) nextturn.Spool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return nextturn.Spool{Dir: b.root + "/" + id + "@" + run}
+}
+
+func (d *chatDriver) spool(id string) nextturn.Spool { return d.turns.spoolOf(id, d.turns.run(id)) }
 
 func (d *chatDriver) has(id string) bool {
 	d.labelDriver.mu.Lock()
@@ -60,38 +85,74 @@ func (d *chatDriver) has(id string) bool {
 	return ok
 }
 
-func (d *chatDriver) NextTurnCheck(_ context.Context, ref fleet.SessionRef) (int, string, error) {
-	if !d.has(ref.ID) {
-		return 0, "", fleet.ErrNoSuchSession
+func (b *turnBox) NextTurnCheck(_ context.Context, ref fleet.SessionRef) (driver.NextTurnTarget, string, error) {
+	if !b.live(ref.ID) {
+		return driver.NextTurnTarget{}, "", fleet.ErrNoSuchSession
 	}
-	d.turns.mu.Lock()
-	defer d.turns.mu.Unlock()
-	return d.turns.max, d.turns.refusal, nil
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return driver.NextTurnTarget{MaxChars: b.max, Instance: b.runs[ref.ID]}, b.refusal, nil
 }
 
-func (d *chatDriver) StageNextTurn(_ context.Context, ref fleet.SessionRef, msg driver.NextTurnMessage) error {
-	return d.spool(ref.ID).Stage(nextturn.Message{ID: msg.ID, Seq: msg.Seq, Text: msg.Text, ExpiresAt: msg.ExpiresAt})
+func (b *turnBox) StageNextTurn(_ context.Context, ref fleet.SessionRef, msg driver.NextTurnMessage) error {
+	b.mu.Lock()
+	fail := b.stageErr
+	b.mu.Unlock()
+	if fail != nil {
+		if err := fail(msg.Text); err != nil {
+			return err
+		}
+	}
+	if msg.Instance != b.run(ref.ID) {
+		return fleet.ErrNoSuchSession
+	}
+	return b.spoolOf(ref.ID, msg.Instance).Stage(nextturn.Message{ID: msg.ID, Seq: msg.Seq, Text: msg.Text, ExpiresAt: msg.ExpiresAt})
 }
 
-func (d *chatDriver) WithdrawNextTurn(ref fleet.SessionRef, id string) bool {
-	return d.spool(ref.ID).Withdraw(id)
+func (b *turnBox) WithdrawNextTurn(ref fleet.SessionRef, instance, id string) bool {
+	s := b.spoolOf(ref.ID, instance)
+	return s.Withdraw(id)
 }
 
-func (d *chatDriver) NextTurnPoll(_ context.Context, ref fleet.SessionRef) ([]driver.NextTurnResult, error) {
+func (b *turnBox) NextTurnPoll(_ context.Context, ref fleet.SessionRef, instance string) ([]driver.NextTurnResult, error) {
 	var out []driver.NextTurnResult
-	for _, r := range d.spool(ref.ID).Results() {
+	for _, r := range b.spoolOf(ref.ID, instance).Results() {
 		out = append(out, driver.NextTurnResult{ID: r.ID, Outcome: r.Outcome, Reason: r.Reason})
 	}
-	d.turns.mu.Lock()
-	err := d.turns.pollErr
-	d.turns.mu.Unlock()
-	if err == nil && !d.has(ref.ID) {
+	b.mu.Lock()
+	err := b.pollErr
+	current := b.runs[ref.ID] == instance
+	b.mu.Unlock()
+	if err == nil && (!current || !b.live(ref.ID)) {
 		err = fleet.ErrNoSuchSession
 	}
 	return out, err
 }
 
-func (d *chatDriver) ForgetNextTurn(ref fleet.SessionRef, id string) { d.spool(ref.ID).Forget(id) }
+func (b *turnBox) ForgetNextTurn(ref fleet.SessionRef, instance, id string) {
+	b.spoolOf(ref.ID, instance).Forget(id)
+}
+
+func (d *chatDriver) NextTurnCheck(ctx context.Context, ref fleet.SessionRef) (driver.NextTurnTarget, string, error) {
+	return d.turns.NextTurnCheck(ctx, ref)
+}
+
+func (d *chatDriver) StageNextTurn(ctx context.Context, ref fleet.SessionRef, msg driver.NextTurnMessage) error {
+	return d.turns.StageNextTurn(ctx, ref, msg)
+}
+
+func (d *chatDriver) WithdrawNextTurn(ref fleet.SessionRef, instance, id string) bool {
+	return d.turns.WithdrawNextTurn(ref, instance, id)
+}
+
+func (d *chatDriver) NextTurnPoll(ctx context.Context, ref fleet.SessionRef, instance string) ([]driver.NextTurnResult, error) {
+	return d.turns.NextTurnPoll(ctx, ref, instance)
+}
+
+func (d *chatDriver) ForgetNextTurn(ref fleet.SessionRef, instance, id string) {
+	// The staged spool may be gone with the runtime's state; nothing to drop then.
+	d.turns.ForgetNextTurn(ref, instance, id)
+}
 
 // claim takes what waits, as a turn does, and reports nothing yet.
 func (d *chatDriver) claim(id string) []nextturn.Message {
@@ -290,12 +351,12 @@ func TestNextTurn_RefusedAndNeverSentAsAnOrdinaryMessage(t *testing.T) {
 		}
 	}
 
-	one.d.turns.refusal = "this session was started without the hook"
+	one.d.turns.set(func() { one.d.turns.refusal = "this session was started without the hook" })
 	if code, raw := send(map[string]any{"text": "x", "turn": "next"}); code != http.StatusOK ||
 		!strings.Contains(raw, `"refused"`) || !strings.Contains(raw, "without the hook") {
 		t.Errorf("a session that cannot = %d %s", code, raw)
 	}
-	one.d.turns.refusal, one.d.turns.max = "", 40
+	one.d.turns.set(func() { one.d.turns.refusal, one.d.turns.max = "", 40 })
 	if code, raw := send(map[string]any{"text": strings.Repeat("y", 100), "turn": "next"}); code != http.StatusOK ||
 		!strings.Contains(raw, `"refused"`) || !strings.Contains(raw, "at most 40") {
 		t.Errorf("too long = %d %s", code, raw)

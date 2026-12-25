@@ -22,9 +22,11 @@ const nextTurnHookArg = "next-turn-hook"
 const maxHookInput = 64 << 20
 
 // runNextTurnHook is `muster next-turn-hook --dir D`. It reads one hook call on
-// standard input, hands the session what waits in D, and always exits 0: a hook
-// that fails shows the person an error, or blocks their prompt.
-func runNextTurnHook(args []string, stdin io.Reader, stdout io.Writer) int {
+// standard input and, when D has something to hand the session, writes it to
+// standard error and answers nextturn.HandoverExit, which the hook's command
+// line turns into the engine's own "go on, and read this". Anything else is 0: a
+// hook that fails shows the person an error.
+func runNextTurnHook(args []string, stdin io.Reader, stderr io.Writer) int {
 	fs := flag.NewFlagSet(nextTurnHookArg, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	dir := fs.String("dir", "", "the session's spool directory")
@@ -36,7 +38,8 @@ func runNextTurnHook(args []string, stdin io.Reader, stdout io.Writer) int {
 		return 0
 	}
 	if out := (nextturn.Spool{Dir: *dir}).Hook(in, time.Now()); out != nil {
-		_, _ = stdout.Write(out)
+		_, _ = stderr.Write(out)
+		return nextturn.HandoverExit
 	}
 	return 0
 }

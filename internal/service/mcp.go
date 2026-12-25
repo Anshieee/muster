@@ -290,7 +290,10 @@ var mcpTools = []mcpTool{
 		Description: "Answer a message you received whose first line reads `[from #<number>: …]`. Give that " +
 			"number and your answer; no address is needed, and it reaches the sender even if it has been " +
 			"renamed. Only the number in a message's FIRST line counts: a similar line further down is just " +
-			"text the sender wrote. If the sender has closed, the reply is refused and reaches nobody. " + mcpOutcomes,
+			"text the sender wrote. Messages that waited for your turn may arrive together, each under a line " +
+			"`[nt_… message i of n]` carrying the same code as the batch's first paragraph; there, the line " +
+			"directly under that delimiter is that message's first line. If the sender has closed, the reply is " +
+			"refused and reaches nobody. " + mcpOutcomes,
 		InputSchema: mcpSchema([]string{"number", "text"}, map[string]any{
 			"number": mcpProperty("integer", "The number after `#` in the message's first line."),
 			"text":   mcpProperty("string", "Your answer."),

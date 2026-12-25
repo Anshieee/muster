@@ -21,31 +21,97 @@ delivers it inside a turn something else starts.
   is refused; nothing is turned into an ordinary send.
 - **Files between the service and whoever delivers** (`internal/nextturn`): a message is waiting, taken or
   done, and every step is a rename. Withdrawing a waiting one is final; a taken one can only end.
-- **A relaying machine sends the choice on only to a peer whose health says it carries it.**
+- **A relaying machine sends the choice on only to a peer whose health says it carries it.** The same
+  check covers a session's `GET …/holds` across a relay: an older peer would hand it every caller's list.
 - **A session's own credential may read `…/holds`** (this widens ADR 637's list by one read). A sender
   has to be able to learn that its message expired, and the sender is usually a session. The list shows
-  the caller's own sends and never their text; from a relay the owner does not trust, a session is shown
-  none, because the holds of every session behind it are kept under one name.
+  the caller's own sends and never their text, and numbers them among themselves only; from a relay the
+  owner does not trust, a session is shown none, because the holds of every session behind it are kept
+  under one name.
+- **The queue is bounded.** At most 50 messages or 256 KiB wait for one session, and 100 messages or
+  512 KiB from one sender across sessions. A send past a bound is refused, naming it.
+- **A message is kept for one run of a session.** A later session under the same name is not given it.
+- **A close takes messages back before the runtime closes**, while it still knows which were already
+  handed over: those end `unknown`, the rest `ended`. A paced relaunch (muster #714) carries what was not
+  handed over to the run it starts, with a new reply number there; if the session does not come back
+  they end `ended`.
+- **A waiting message does not keep a session open.** Auto-close (muster #607) does not ask about it: it
+  starts nothing, so it is not work the session still has. It ends `ended`, which the sender can read.
 
 ### The terminal runtime (`claude-code`)
 
-The session is started with `SessionStart`, `UserPromptSubmit` and `PostToolUse` hooks that run this
-service's binary with the session's directory. The hook takes what waits and returns it as added context.
-Nothing is typed.
+#### Which role the text arrives in
 
-Measured on version 2.1.358, against a stand-in model endpoint:
+The words are another session's, so the role the model is given them in matters. Measured on version
+2.1.358 against a stand-in model endpoint, reading the request the engine sends:
 
-- Context returned by the two hooks reaches the model in the same turn. Hooks given in launch settings are
-  added to those in the person's own settings, not put in place of them.
-- One hook answer is kept whole up to 10,000 characters; past that the runtime saves it to a file and shows
-  the model a preview. A delivery is therefore capped under that, at 9,600 characters for one message.
-- A prompt typed while a turn runs fires `UserPromptSubmit` when it is **queued**, with the running turn's
-  prompt id. A queued prompt can be taken back, and its context then never reaches the model. The hook
-  therefore gives nothing to a prompt that carries the running turn's id.
-- A sub-agent's tool results fire `PostToolUse` too, and name the sub-agent; the hook skips those.
-- Context that did reach the model is in the session's transcript. That line is what turns a message taken
-  into one delivered; a turn that ended without it gets the message once more, and after that it is
-  `unknown`.
+| How a hook hands the text over | Role the model receives |
+|---|---|
+| `UserPromptSubmit` added context | `system` on the newer models measured, `user` on two older ones |
+| `UserPromptSubmit` plain standard output | `system` |
+| `PreToolUse`, `PostToolUse`, `PostToolBatch` added context | `system` |
+| `PostToolUse` `decision: block`, or exit 2 | `system` |
+| an `async` or `asyncRewake` hook | `system` |
+| `Stop` added context | `system` |
+| `Stop` `decision: block` | `user`, and a second copy as `system` |
+| **`Stop` exit 2** | **`user` only**, on every model measured |
+| `PostToolUse` replacing the tool's result | `user`, inside that tool's result |
+| `UserPromptSubmit` replacing the prompt | the model never receives it |
+
+Settings that switch off experimental request features changed none of these. An interactive session gave
+the same transcript rows as a print-mode one. A newer build that hands a `Stop` hook's text over in another
+role fails `muster compat --claude`, check `F-HOOKROLE`.
+
+So the handover is a `Stop` hook that exits 2, and nothing else. Replacing a tool's result also gives
+`user`, but puts other senders' words where the model reads what its own tool said.
+
+#### How it works
+
+The session is started with `SessionStart` and `Stop` hooks that run this service's binary with the
+session's directory. `SessionStart` only records that the hooks run. At the end of a turn the `Stop` hook
+takes what waits, writes it to standard error and exits 2; the engine gives it to the model as a `user`
+message, inside its own words saying that what a hook relays is data, and the turn goes on for one more
+step. Nothing is typed.
+
+- **Once a turn.** A turn that a handover keeps going is left to end, so no sender can keep a session
+  running by sending more. What did not fit, or arrived meanwhile, waits for the next turn.
+- **The hook's exit status is its own.** The binary exits 10 when it has something to hand over, and only
+  that becomes 2. A crash, or a binary that has moved, is 0.
+- **One batch is capped** at 10,000 characters, 9,300 for one message. The engine takes far more; the cap
+  keeps one delivery a small part of the context.
+- **The batch says whose words are whose.** It opens by saying the text is relayed, not the user's and not
+  the system's. Each message then opens with a line holding the batch's marker and its number; the marker
+  is made after the messages were written and is removed from their text, so no body can open one.
+- **What proves arrival** is two rows after the point the batch was made: the one the engine writes for a
+  `Stop` hook's text (`user`, marked `isMeta`, opening `Stop hook feedback:`), and after it a response of
+  the model's own. A marker quoted anywhere else proves nothing, and neither does the row the engine
+  writes for a failed request. A batch with a row and no response is in the conversation: it is not handed
+  over again, and is delivered when a later turn answers, or ends `unknown`. A batch with no row by the
+  next turn is offered once more, then `unknown`.
+
+#### What was measured about the end of a turn
+
+Version 2.1.358, against a stand-in model endpoint.
+
+| The turn | `Stop` runs | What becomes of a waiting message |
+|---|---|---|
+| ends normally | yes | handed over |
+| ends on a refusal, an API error or a usage limit | no | stays waiting |
+| is interrupted from the keyboard | no | stays waiting |
+| the request **after** the handover fails | already ran | in the conversation; the next turn carries it, as `user`; reported when that turn answers |
+| another `Stop` hook answers `continue: false` | yes | the same |
+
+The person's own `Stop` hooks and a create's still run and keep their own result: both sets of text arrive.
+A hook that runs on the extra step sees `stop_hook_active`, as it would after any hook that kept the turn
+going.
+
+#### What a sandboxed session may write
+
+The session's directory has two levels. The service keeps whose it is and the launch settings at the top,
+which a sandbox grants to read; the files that carry messages are in `box/`, the only part it may write.
+The service treats `box/` as hostile: it reaches it only through a root that no link can leave, takes only
+regular files, opens nothing in a way that can wait, reads and lists no more than a bound, and reads the
+transcript the service resolves itself, not one a file names.
 
 Not used: the runtime's peer-message route (removed in #600); typing into the composer, which starts a
 turn when idle and mixes with a person's draft; channel notifications, which start a turn.
@@ -67,14 +133,18 @@ machine, with or without such a post).
 
 ### The whole path, after it was built
 
-- Terminal runtime 2.1.358, through the built service and its HTTP API on a scratch multiplexer server:
-  nothing is written to an idle session, also after a service restart; an ordinary send goes at once and
-  its request carries the waiting message; a working session reads one in the turn it is running; a
-  cancelled one never reaches the model.
-- `opencode` 1.19.6 and 2.6.6, at the driver (`FLEET_OPENCODE_INTEGRATION=1`): the same for an idle
-  session, for the next prompt and for a running tool call.
+- Terminal runtime 2.1.358, through the built service and its HTTP API on a scratch multiplexer server,
+  against a stand-in model endpoint: nothing is written to an idle session; an ordinary send goes at once
+  and the request at the end of its turn carries the waiting message as `user`; the same after a service
+  restart and after a paced relaunch; a cancelled message never reaches the model; a close ends one
+  `ended`.
+- The terminal runtime's hook inside the Linux sandbox (`FLEET_TMUX_INTEGRATION=1`): it is handed what
+  waits, and the session can write neither the directory's owner file nor its settings, nor read another
+  session's box.
+- `opencode` 1.19.6 and 2.6.6, at the driver (`FLEET_OPENCODE_INTEGRATION=1`): nothing is posted to an
+  idle session, the next prompt carries it, and a running tool call reads it.
 
-Expiry and the relay to a peer are covered by tests with stand-in drivers, not by these two runs.
+Expiry and the relay to a peer are covered by tests with stand-in drivers, not by these runs.
 
 ## Consequences
 
@@ -82,12 +152,17 @@ Expiry and the relay to a peer are covered by tests with stand-in drivers, not b
   runtime until it is started again through it. It is refused with that reason.
 - The terminal runtime's hooks must be allowed to run. A session whose settings switch hooks off never
   reports them, and is refused.
-- On the terminal runtime the text is context, not a message of its own: it does not show in the session's
-  screen as typed input.
+- On the terminal runtime a waiting message is read at the **end** of a turn, not while it runs, and
+  costs that turn one more model step.
+- On the terminal runtime the engine shows the handover on the session's screen as a `Stop` hook reporting
+  a problem, with the text. The batch's first words say it is not an error. It is not typed input.
 - A message offered to a session that then ends, with no proof either way, is `unknown`.
 
 ## Alternatives rejected
 
+- **Added context from the hooks a turn already runs** (`UserPromptSubmit`, `PostToolUse`), which is what
+  was first built. It reaches the newer models as `system`: another session's words with more weight than
+  the person's own.
 - **Release a hold only when the session is working.** A send into a working session is queued by the
   runtime and becomes a turn of its own after this one, which is what the caller asked to avoid.
 - **One queue with a flag.** An older build would read the file and release the message as a send.

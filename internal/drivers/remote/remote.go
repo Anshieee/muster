@@ -959,6 +959,16 @@ func (d *Driver) requireStatusLinePlanLimits(ctx context.Context, req fleet.Requ
 	return nil
 }
 
+// RequireNextTurn implements driver.NextTurnRelayer. The peer is asked each
+// time: it decides who may read another caller's held sends, so a cached answer
+// from a build it has since been moved off is not enough.
+func (d *Driver) RequireNextTurn(ctx context.Context, req fleet.Request) error {
+	d.mu.Lock()
+	d.supportsNextTurn = nil
+	d.mu.Unlock()
+	return d.requireNextTurn(ctx, req)
+}
+
 // requireNextTurn refuses relaying a message that must not start a turn to a
 // peer that would not know that (muster #749): it could deliver it as an
 // ordinary send, which is what the caller asked for it not to be. Only a
@@ -973,7 +983,7 @@ func (d *Driver) requireNextTurn(ctx context.Context, req fleet.Request) error {
 	}
 	h, err := d.peerHealth(ctx, req)
 	if err != nil {
-		return fmt.Errorf("remote: could not confirm %s carries turn \"next\", so the message was not sent: %w", d.machine, err)
+		return fmt.Errorf("remote: could not confirm %s carries turn \"next\", so nothing was sent to it: %w", d.machine, err)
 	}
 	d.mu.Lock()
 	d.learnHealthLocked(h)
@@ -2639,7 +2649,10 @@ func (d *Driver) CancelHold(ctx context.Context, req fleet.Request, ref fleet.Se
 	return out, nil
 }
 
-var _ driver.HoldRelayer = (*Driver)(nil)
+var (
+	_ driver.HoldRelayer     = (*Driver)(nil)
+	_ driver.NextTurnRelayer = (*Driver)(nil)
+)
 
 // Respond answers a prompt on a session belonging to the peer (§3).
 //

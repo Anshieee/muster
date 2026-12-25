@@ -66,7 +66,7 @@ func TestIntegration_AWaitingMessageJoinsATurnAndStartsNone(t *testing.T) {
 				}
 			}
 			queued := func(id string) bool {
-				results, err := d.NextTurnPoll(ctx, ref)
+				results, err := d.NextTurnPoll(ctx, ref, "")
 				if err != nil {
 					t.Fatal(err)
 				}

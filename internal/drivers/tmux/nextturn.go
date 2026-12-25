@@ -3,11 +3,12 @@ package tmux
 // Messages that wait for a session's next turn (muster #749, docs/adr/749):
 // this driver's half.
 //
-// Nothing is typed. The session is started with three of the engine's hooks
-// pointing at this service's own binary, and a directory of its own; the hook
-// takes what waits there and hands it to the model as added context, inside a
-// turn that something else started. internal/nextturn holds both the handover
-// and what was measured about the engine.
+// Nothing is typed. The session is started with two of the engine's hooks
+// pointing at this service's own binary, and a directory of its own; at the end
+// of a turn that something else started, the `Stop` hook takes what waits there
+// and hands it to the model as hook feedback, which arrives with role `user`.
+// internal/nextturn holds both the handover and what was measured about the
+// engine.
 //
 // Only a session this driver started carries the hooks. Any other is refused,
 // never typed into.
@@ -35,16 +36,22 @@ const (
 	nextTurnDirName = "nextturn"
 	// nextTurnSessionFile names the session a directory belongs to. The
 	// directory's own name never changes, because the hooks carry its path for
-	// the session's whole life; a rename rewrites this file.
+	// the session's whole life, and it is what says which run of a name a
+	// message was kept for; a rename rewrites this file. It is beside the box a
+	// sandboxed session writes, never in it.
 	nextTurnSessionFile = "session"
+	// nextTurnRetiredFile marks a directory whose run of the name is over while
+	// it still holds something the service has to read.
+	nextTurnRetiredFile = "retired"
+	// nextTurnInstancePrefix opens a directory's name.
+	nextTurnInstancePrefix = "n-"
 	// nextTurnHookTimeout is what the engine gives one hook call, in seconds.
 	nextTurnHookTimeout = 10
 )
 
 // nextTurnHookEvents are the engine's hooks a session is started with: the one
-// that proves hooks run, the start of a turn a prompt opens, and every tool
-// result of a turn already running.
-var nextTurnHookEvents = []string{"SessionStart", "UserPromptSubmit", "PostToolUse"}
+// that proves hooks run, and the end of a turn.
+var nextTurnHookEvents = []string{"SessionStart", "Stop"}
 
 // WithNextTurnHook names the service's own binary, which a session's hooks run
 // as `exe next-turn-hook` (muster #749). Without it this driver cannot deliver
@@ -65,7 +72,7 @@ func (d *Driver) nextTurnRoot() string {
 	return filepath.Join(d.store.Dir(), nextTurnDirName)
 }
 
-// nextTurnDirs lists the directories that name session.
+// nextTurnDirs lists the directories of the run that now carries session's name.
 func (d *Driver) nextTurnDirs(session string) []string {
 	root := d.nextTurnRoot()
 	if root == "" {
@@ -78,31 +85,63 @@ func (d *Driver) nextTurnDirs(session string) []string {
 	var out []string
 	for _, e := range entries {
 		dir := filepath.Join(root, e.Name())
-		if raw, err := os.ReadFile(filepath.Join(dir, nextTurnSessionFile)); err == nil && string(raw) == session {
+		if raw, err := os.ReadFile(filepath.Join(dir, nextTurnSessionFile)); err == nil && string(raw) == session && !nextTurnRetired(dir) {
 			out = append(out, dir)
 		}
 	}
 	return out
 }
 
-func (d *Driver) nextTurnSpool(session string) (nextturn.Spool, bool) {
-	dirs := d.nextTurnDirs(session)
-	if len(dirs) == 0 {
-		return nextturn.Spool{}, false
-	}
-	return nextturn.Spool{Dir: dirs[0]}, true
+func nextTurnRetired(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, nextTurnRetiredFile))
+	return err == nil
 }
 
-// dropNextTurn removes a session's directory: it has no reader left.
+// nextTurnSpool is the directory of one run of session. ok is false when that run
+// has none: it was dropped, or the name belongs to another run now. The error is
+// a directory that could not be looked at, which is neither.
+func (d *Driver) nextTurnSpool(session, instance string) (nextturn.Spool, bool, error) {
+	root := d.nextTurnRoot()
+	if root == "" || instance != filepath.Base(instance) || !strings.HasPrefix(instance, nextTurnInstancePrefix) {
+		return nextturn.Spool{}, false, nil
+	}
+	dir := filepath.Join(root, instance)
+	raw, err := os.ReadFile(filepath.Join(dir, nextTurnSessionFile))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nextturn.Spool{}, false, nil
+	case err != nil:
+		return nextturn.Spool{}, false, err
+	case string(raw) != session:
+		return nextturn.Spool{}, false, nil
+	}
+	return nextturn.Spool{Dir: dir}, true, nil
+}
+
+// dropNextTurn ends a session's directory: it has no reader left. One that still
+// holds a message or a result is retired instead, so the service can read what
+// became of it, and the sweep removes it later.
 func (d *Driver) dropNextTurn(session string) {
+	now := d.now()
 	for _, dir := range d.nextTurnDirs(session) {
+		if (nextturn.Spool{Dir: dir}).Unsettled(now) {
+			if err := os.WriteFile(filepath.Join(dir, nextTurnRetiredFile), nil, 0o600); err == nil {
+				continue
+			}
+		}
 		_ = os.RemoveAll(dir)
 	}
 }
 
-// renameNextTurn moves a session's directory to its new name.
+// renameNextTurn moves a session's directory to its new name. Whatever an earlier
+// run left under that name is over.
 func (d *Driver) renameNextTurn(from, to string) {
-	for _, dir := range d.nextTurnDirs(from) {
+	if from == to {
+		return
+	}
+	moving := d.nextTurnDirs(from)
+	d.dropNextTurn(to)
+	for _, dir := range moving {
 		_ = os.WriteFile(filepath.Join(dir, nextTurnSessionFile), []byte(to), 0o600)
 	}
 }
@@ -137,8 +176,13 @@ func (d *Driver) sweepNextTurns(rows []paneRow) {
 		if err != nil || now.Sub(info.ModTime()) < statusLineDirGrace {
 			continue
 		}
+		// What a session that just ended was handed, or was still to be handed,
+		// is kept for the service's next pass to read.
+		if (nextturn.Spool{Dir: dir}).Unsettled(now) {
+			continue
+		}
 		raw, err := os.ReadFile(filepath.Join(dir, nextTurnSessionFile))
-		if err == nil && live[string(raw)] {
+		if err == nil && live[string(raw)] && !nextTurnRetired(dir) {
 			continue
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -170,7 +214,7 @@ func (d *Driver) prepareNextTurn(name string, built *fleet.SessionSpec, relay *s
 	}
 	// A directory left by an earlier session of this name is not this one's.
 	d.dropNextTurn(name)
-	dir := filepath.Join(root, nextturn.NewID("n-"))
+	dir := filepath.Join(root, nextturn.NewID(nextTurnInstancePrefix))
 	drop := func() { _ = os.RemoveAll(dir) }
 	prep, err := func() (*nextTurnPrep, error) {
 		if err := (nextturn.Spool{Dir: dir}).Prepare(); err != nil {
@@ -215,9 +259,28 @@ func (d *Driver) prepareNextTurn(name string, built *fleet.SessionSpec, relay *s
 }
 
 func nextTurnCommand(exe, dir string) string {
-	// `|| true`: a hook that fails shows the person an error, or blocks their
-	// prompt. A binary that has moved must do neither.
-	return strings.Join([]string{shQuote(exe), "next-turn-hook", "--dir", shQuote(dir), "||", "true"}, " ")
+	// The binary answers HandoverExit when it has something to hand over, and
+	// only then does the hook exit 2, which is how a `Stop` hook hands text to
+	// the model. Every other ending, a moved binary and a crash among them, is 0:
+	// a hook that fails shows the person an error, and a `Stop` hook that exits 2
+	// by accident keeps the turn going.
+	return fmt.Sprintf("%s next-turn-hook --dir %s; test $? -ne %d || exit 2",
+		shQuote(exe), shQuote(dir), nextturn.HandoverExit)
+}
+
+// withNextTurnGrant lets a sandboxed session run the hook: it reads the binary
+// and its directory, and writes only the box in it.
+func withNextTurnGrant(sb *fleet.SandboxSpec, exe, dir string) *fleet.SandboxSpec {
+	out := *sb
+	out.ReadPaths = slices.Clone(sb.ReadPaths)
+	out.WritePaths = slices.Clone(sb.WritePaths)
+	for _, p := range []string{exe, dir} {
+		if !slices.Contains(out.ReadPaths, fleet.AbsolutePath(p)) {
+			out.ReadPaths = append(out.ReadPaths, fleet.AbsolutePath(p))
+		}
+	}
+	out.WritePaths = append(out.WritePaths, fleet.AbsolutePath((nextturn.Spool{Dir: dir}).Box()))
+	return &out
 }
 
 // withNextTurnHooks adds the hooks to a launch settings document, after any
@@ -281,63 +344,93 @@ func (d *Driver) liveSession(ctx context.Context, id string) error {
 }
 
 // NextTurnCheck implements driver.NextTurnDeliverer.
-func (d *Driver) NextTurnCheck(ctx context.Context, ref fleet.SessionRef) (int, string, error) {
+func (d *Driver) NextTurnCheck(ctx context.Context, ref fleet.SessionRef) (driver.NextTurnTarget, string, error) {
+	var none driver.NextTurnTarget
 	if d.nextTurnRoot() == "" {
-		return 0, "this service cannot deliver a message that waits for a next turn here: it has no binary for the session's hooks to run, or no state directory", nil
+		return none, "this service cannot deliver a message that waits for a next turn here: it has no binary for the session's hooks to run, or no state directory", nil
 	}
 	if err := d.liveSession(ctx, ref.ID); err != nil {
-		return 0, "", err
+		return none, "", err
 	}
-	s, ok := d.nextTurnSpool(ref.ID)
-	if !ok {
-		return 0, "this session was started without the hook that delivers a waiting message (before this service had it, or not by this service); it can take one once it is started again through this service", nil
+	dirs := d.nextTurnDirs(ref.ID)
+	if len(dirs) == 0 {
+		return none, "this session was started without the hook that delivers a waiting message (before this service had it, or not by this service); it can take one once it is started again through this service", nil
 	}
-	if !s.Ready() {
-		return 0, "this session has not run the hook that delivers a waiting message yet: it is still starting, or hooks are switched off in its settings", nil
+	target := driver.NextTurnTarget{MaxChars: nextturn.MaxMessageChars, Instance: filepath.Base(dirs[0])}
+	if !(nextturn.Spool{Dir: dirs[0]}).Ready() {
+		return target, "this session has not run the hook that delivers a waiting message yet: it is still starting, or hooks are switched off in its settings", nil
 	}
-	return nextturn.MaxMessageChars, "", nil
+	return target, "", nil
 }
 
 // StageNextTurn implements driver.NextTurnDeliverer. It reads no listing: the
 // pass has just asked NextTurnPoll whether the session is there.
-func (d *Driver) StageNextTurn(ctx context.Context, ref fleet.SessionRef, msg driver.NextTurnMessage) error {
-	s, ok := d.nextTurnSpool(ref.ID)
-	if !ok {
-		if err := d.liveSession(ctx, ref.ID); err != nil {
-			return err
-		}
-		return &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: d.machine,
-			Message: "this session no longer has the hook that delivers a waiting message"}
+func (d *Driver) StageNextTurn(_ context.Context, ref fleet.SessionRef, msg driver.NextTurnMessage) error {
+	s, ok, err := d.nextTurnSpool(ref.ID, msg.Instance)
+	if err != nil {
+		return err
+	}
+	if !ok || nextTurnRetired(s.Dir) {
+		return fmt.Errorf("%w: the run of %q this message was sent to has ended", fleet.ErrNoSuchSession, ref.ID)
 	}
 	return s.Stage(nextturn.Message{ID: msg.ID, Seq: msg.Seq, Text: msg.Text,
 		ExpiresAt: time.Time(msg.ExpiresAt), Delivery: msg.Delivery})
 }
 
 // WithdrawNextTurn implements driver.NextTurnDeliverer.
-func (d *Driver) WithdrawNextTurn(ref fleet.SessionRef, id string) bool {
-	s, ok := d.nextTurnSpool(ref.ID)
-	if !ok {
-		return true // nothing was ever staged
+func (d *Driver) WithdrawNextTurn(ref fleet.SessionRef, instance, id string) bool {
+	s, ok, err := d.nextTurnSpool(ref.ID, instance)
+	if err != nil || !ok {
+		return false // what was in it cannot be told any more
 	}
 	return s.Withdraw(id)
 }
 
 // NextTurnPoll implements driver.NextTurnDeliverer. A directory outlives its
 // session until a sweep, so the listing is what says the session is there.
-func (d *Driver) NextTurnPoll(ctx context.Context, ref fleet.SessionRef) ([]driver.NextTurnResult, error) {
+//
+// What the box says arrived is checked here against the transcript this driver
+// resolves for the session itself: a session that may write the box names no file
+// the service opens.
+func (d *Driver) NextTurnPoll(ctx context.Context, ref fleet.SessionRef, instance string) ([]driver.NextTurnResult, error) {
+	s, ok, err := d.nextTurnSpool(ref.ID, instance)
+	if err != nil {
+		return nil, err
+	}
+	lctx, cancel := d.bounded(ctx)
+	defer cancel()
+	rows, listErr := d.enumerateRows(lctx, driver.PassHold)
+	var row *paneRow
+	for i := range rows {
+		if rows[i].session == ref.ID {
+			row = &rows[i]
+			break
+		}
+	}
+	current := ok && !nextTurnRetired(s.Dir)
 	var out []driver.NextTurnResult
-	if s, ok := d.nextTurnSpool(ref.ID); ok {
-		s.Confirm()
+	if ok {
+		if current && row != nil && len(s.Claimed()) > 0 {
+			if src, found := d.resolveTranscriptSource(lctx, ref, row); found {
+				s.Confirm(src.path)
+			}
+		}
 		for _, r := range s.Results() {
 			out = append(out, driver.NextTurnResult{ID: r.ID, Outcome: r.Outcome, Reason: r.Reason})
 		}
 	}
-	return out, d.liveSession(ctx, ref.ID)
+	if listErr != nil {
+		return out, listErr
+	}
+	if row == nil || !current {
+		return out, fmt.Errorf("%w: %q", fleet.ErrNoSuchSession, ref.ID)
+	}
+	return out, nil
 }
 
 // ForgetNextTurn implements driver.NextTurnDeliverer.
-func (d *Driver) ForgetNextTurn(ref fleet.SessionRef, id string) {
-	if s, ok := d.nextTurnSpool(ref.ID); ok {
+func (d *Driver) ForgetNextTurn(ref fleet.SessionRef, instance, id string) {
+	if s, ok, _ := d.nextTurnSpool(ref.ID, instance); ok {
 		s.Forget(id)
 	}
 }

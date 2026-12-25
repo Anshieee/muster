@@ -2530,15 +2530,6 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			svc.clearDoneOnAcceptedInput(machine, resolvedRuntime, id, nil)
 		}
 	}
-	if waits {
-		current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
-		if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson, proof.repeatLapsed(), replyTo, current); ok {
-			svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
-			noteAuditOutcome(w, string(fleet.OutcomeDeferred))
-			writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
-			return
-		}
-	}
 	if deferrable {
 		// A repeat while its hold is open is the same send: it gets that hold's
 		// receipt and nothing is queued twice.
@@ -2593,8 +2584,8 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	if proof.Forward {
 		forwardProof = proof.Header
 	}
-	keep := func(queue *holdStore, turn, reason string) fleet.DeliveryReceipt {
-		h := queue.add(holdRecord{
+	record := func(turn, reason string) holdRecord {
+		return holdRecord{
 			Turn:    turn,
 			Runtime: resolvedRuntime, Session: id, Principal: holdPrincipal, Key: holdKey,
 			Text: body.Text, SHA256: auditRec.SHA256, Bytes: auditRec.Bytes,
@@ -2602,28 +2593,52 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 			ReplyTo: replyTo, SenderHandle: senderHandle, TargetHandle: sr.target, Reply: sr.reply,
 			Route: route, HumanRelay: humanRelay, HumanRelayPerson: humanRelay && humanRelayByPerson,
 			RemoteControl: svc.remoteControl(r), Audit: auditRec, Reason: reason,
-		}, began)
+		}
+	}
+	// kept is the receipt of a message a queue has taken in.
+	kept := func(h holdRecord, reason string) fleet.DeliveryReceipt {
 		svc.inputAudit.finishHeld(auditID, string(fleet.OutcomeDeferred), h.ID)
 		svc.publishHold(h, fleet.EventDeliveryDeferred, fleet.HoldOpen, "", reason)
 		svc.kickHolds()
 		noteAuditOutcome(w, string(fleet.OutcomeDeferred))
 		return fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: reason, HoldID: h.ID}
 	}
-	hold := func(reason string) fleet.DeliveryReceipt { return keep(svc.holds, "", reason) }
+	hold := func(reason string) fleet.DeliveryReceipt {
+		return kept(svc.holds.add(record("", reason), began), reason)
+	}
 	var receipt fleet.DeliveryReceipt
 	var err error
 	if waits {
 		// muster #749: nothing is written, whatever the session is doing. It is
 		// kept once the driver says this session can take it.
 		ref := fleet.SessionRef{Machine: machine, ID: id}
-		refusal, cerr := svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
-		switch {
-		case cerr != nil:
+		instance, refusal, cerr := svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
+		if cerr != nil {
 			err = cerr
-		case refusal != "":
-			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: refusal}
-		default:
-			receipt = keep(svc.waiting, turnNext, waitingReason)
+		} else {
+			// A repeat of a message already waiting for this run is the same
+			// send; one kept for an earlier run of the name is not.
+			current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
+			dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
+				proof.repeatLapsed(), replyTo, current,
+				func(h holdRecord) bool { return h.Carrying || h.Instance == instance })
+			switch {
+			case ok:
+				svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
+				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
+				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
+				return
+			case refusal != "":
+				receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: refusal}
+			default:
+				rec := record(turnNext, waitingReason)
+				rec.Instance = instance
+				if h, full := svc.waiting.addWaiting(rec, began); full != "" {
+					receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: full}
+				} else {
+					receipt = kept(h, waitingReason)
+				}
+			}
 		}
 	} else if deferrable && svc.holds.openFor(id) {
 		// FIFO: an earlier send of this session is waiting, so this one goes
@@ -2886,10 +2901,20 @@ func handleClose(svc *Service) http.HandlerFunc {
 		// grabs the same name the instant Close returns, End must not take the
 		// new session's credential. The earlier time spares it.
 		closedAt := svc.history.now()
+		// muster #749: what waits for this session is taken back while the driver
+		// still knows what it had taken.
+		var waiting *closingWaiting
 		if via != resolvedPeer {
-			svc.settleWaiting(ctx, d, id)
+			waiting = svc.closeWaiting(ctx, d, id)
 		}
 		ack, err := d.Close(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
+		if waiting != nil {
+			if err != nil {
+				waiting.abort()
+			} else {
+				defer waiting.ended()
+			}
+		}
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return
@@ -2930,6 +2955,19 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 // service itself (the closer, muster #694), through the same driver call and the
 // same bookkeeping as the API's close.
 func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
+	return s.closeLocal(ctx, req, id, runtimeHint, (*closingWaiting).ended, (*closingWaiting).abort)
+}
+
+// closeForRelaunch closes a session a paced relaunch is about to start again
+// (muster #714): what waits for its next turn is kept for the run that replaces
+// it (muster #749), also when the close reports an error, since the row then
+// settles whether the session is still there.
+func (s *Service) closeForRelaunch(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId) error {
+	return s.closeLocal(ctx, req, id, runtimeHint, (*closingWaiting).carried, (*closingWaiting).carried)
+}
+
+func (s *Service) closeLocal(ctx context.Context, req fleet.Request, id string, runtimeHint fleet.RuntimeId,
+	closed, refused func(*closingWaiting)) error {
 	d, runtime, via, rerr := s.resolveSessionDriver(ctx, req, s.self, id, runtimeHint, 0)
 	if rerr != nil {
 		return rerr
@@ -2942,11 +2980,13 @@ func (s *Service) closeLocalSession(ctx context.Context, req fleet.Request, id s
 	// Read the time before the driver acts, the same rule afterLocalClose's own
 	// doc records (muster #637).
 	closedAt := s.history.now()
-	s.settleWaiting(cctx, d, id)
+	waiting := s.closeWaiting(cctx, d, id)
 	if _, err := d.Close(cctx, req, fleet.SessionRef{Machine: s.self, ID: id}); err != nil {
+		refused(waiting)
 		return err
 	}
 	s.afterLocalClose(d, runtime, id, closedAt)
+	closed(waiting)
 	return nil
 }
 

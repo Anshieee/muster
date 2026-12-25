@@ -103,7 +103,16 @@ type holdRecord struct {
 	Reason string      `json:"reason,omitempty"`
 	// Turn is "next" for a message that waits for the session's next turn
 	// (muster #749, waiting.go), empty for a deferred send.
-	Turn      string    `json:"turn,omitempty"`
+	Turn string `json:"turn,omitempty"`
+	// Instance names the run of the session a waiting message was accepted for
+	// (driver.NextTurnTarget); a later session of the same name is not it.
+	Instance string `json:"instance,omitempty"`
+	// Staged is set, durably, before a driver is first given a waiting message:
+	// until then it was certainly never written.
+	Staged bool `json:"staged,omitempty"`
+	// Carrying marks a waiting message kept through a paced relaunch, for the
+	// run that replaces the one it was accepted for.
+	Carrying  bool      `json:"carrying,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 	ExpiresAt time.Time `json:"expiresAt"`
 	// Attempting is set, durably, before the driver is asked to deliver this
@@ -273,12 +282,13 @@ func (h holdRecord) personLapsed() bool {
 // of the first would lose it while telling its sender it was accepted. It also
 // requires the same session where the hold is bound to one: target is the handle
 // of the session now under this name.
-func (hs *holdStore) duplicate(session, principal, sha, key, personID string, lapsed bool, replyTo, target string) (holdRecord, bool) {
+func (hs *holdStore) duplicate(session, principal, sha, key, personID string, lapsed bool, replyTo, target string, among ...func(holdRecord) bool) (holdRecord, bool) {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	var best *holdRecord
 	for _, r := range hs.recs {
-		if r.Session != session || r.Principal != principal {
+		if r.Session != session || r.Principal != principal ||
+			slices.ContainsFunc(among, func(f func(holdRecord) bool) bool { return !f(*r) }) {
 			continue
 		}
 		keyMatch := key != "" && r.Key == key
@@ -395,11 +405,19 @@ func (hs *holdStore) unbind(h holdRecord, reason string) holdRecord {
 func (hs *holdStore) add(r holdRecord, began time.Time) holdRecord {
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
+	return hs.addLocked(hs.followRenamesLocked(r, began))
+}
+
+func (hs *holdStore) followRenamesLocked(r holdRecord, began time.Time) holdRecord {
 	for _, m := range hs.renames {
 		if m.at.After(began) && r.Session == m.from && (r.Runtime == m.runtime || r.Runtime == "") {
 			r.Session = m.to
 		}
 	}
+	return r
+}
+
+func (hs *holdStore) addLocked(r holdRecord) holdRecord {
 	hs.seq++
 	r.Seq = hs.seq
 	r.ID = newHoldID()
@@ -835,7 +853,6 @@ func (s *Service) endSessionHolds(session string) {
 	for _, h := range s.holds.queueOf(session) {
 		s.endHold(h, fleet.HoldEnded, "", "the session was closed")
 	}
-	s.endSessionWaiting(session)
 }
 
 // holdWire renders a record for the wire, without the text.
@@ -868,6 +885,13 @@ func (s *Service) SetHoldExpiry(d time.Duration) {
 		hs.expiry = d
 		hs.mu.Unlock()
 	}
+}
+
+// callerIsSession reports whether the call is a session's own, by its
+// credential.
+func callerIsSession(r *http.Request) bool {
+	p, ok := principalOf(r)
+	return ok && strings.HasPrefix(p.Name, sessionPrincipalPrefix)
 }
 
 // isHoldPath reports whether path is a held send's own route
@@ -920,6 +944,20 @@ func handleListHolds(svc *Service) http.HandlerFunc {
 			deadline := effectiveDeadline(d.Capabilities().DeadlineMs, parseDeadline(r))
 			ctx, cancel := context.WithTimeout(r.Context(), deadline)
 			defer cancel()
+			// muster #749: a session reads this list through a relay only from a
+			// peer that keeps it to that session's own sends.
+			if callerIsSession(r) {
+				nr, ok := d.(driver.NextTurnRelayer)
+				if !ok {
+					writeError(w, &fleet.Error{Kind: fleet.ErrorUnsupported, Machine: machine,
+						Message: "this peer cannot say it keeps a session's held sends to that session, so none are read"})
+					return
+				}
+				if err := nr.RequireNextTurn(ctx, req); err != nil {
+					writeDriverError(w, machine, deadline, err)
+					return
+				}
+			}
 			out, err := hr.Holds(ctx, req, fleet.SessionRef{Machine: machine, ID: id})
 			if err != nil {
 				writeDriverError(w, machine, deadline, err)
@@ -937,19 +975,29 @@ func handleListHolds(svc *Service) http.HandlerFunc {
 			writeJSON(w, http.StatusOK, out)
 			return
 		}
+		// muster #749: a session is told only where a send stands among its own:
+		// the place among everybody's would say how much others have sent.
+		own := 0
 		for i, h := range svc.holds.queueOf(id) {
 			if h.Principal != principal {
 				continue
 			}
-			out.Holds = append(out.Holds, holdWire(svc.Self(), h, i+1))
+			own++
+			position := i + 1
+			if callerIsSession(r) || strings.HasPrefix(r.Header.Get(onBehalfOfHeader), sessionPrincipalPrefix) {
+				position = own
+			}
+			out.Holds = append(out.Holds, holdWire(svc.Self(), h, position))
 		}
-		// muster #749: the waiting messages, numbered in their own queue, and the
-		// ones that ended lately, so a sender can read how.
-		for i, h := range svc.waiting.queueOf(id) {
+		// muster #749: the waiting messages, numbered among the caller's own, and
+		// the ones that ended lately, so a sender can read how.
+		own = 0
+		for _, h := range svc.waiting.queueOf(id) {
 			if h.Principal != principal {
 				continue
 			}
-			out.Holds = append(out.Holds, holdWire(svc.Self(), h, i+1))
+			own++
+			out.Holds = append(out.Holds, holdWire(svc.Self(), h, own))
 		}
 		out.Holds = append(out.Holds, svc.waiting.endedOf(id, principal)...)
 		writeJSON(w, http.StatusOK, out)
