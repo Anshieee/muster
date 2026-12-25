@@ -2014,6 +2014,17 @@ its own service credential. The key is remembered for 30 minutes from the last
 unanswered call. A start the multiplexer clearly refused frees the key at once,
 as before, unless an earlier call under it is still unanswered.
 
+**What the listing says about confinement after an unanswered create (muster
+#834).** The `sandbox` a session is listed with is kept under its name, so it is
+withheld wherever it could describe an unconfined session. While an unanswered
+call under a name asked for no sandbox, a later confined call's report is not
+kept unless that call is answered; adopting the confined session puts it back.
+A repeat that finds the name held by a session its key did not start forgets the
+report its own call wrote, and leaves another create's. So a confined session can
+read as unconfined until a repeat adopts it. One case remains until a repeat: a
+session made by hand under the name of an unanswered confined create is listed
+with that create's `sandbox`.
+
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
 checks in the same order — with two values of the create's own. `verb` is
@@ -2043,7 +2054,9 @@ call's text reached it, and a missing session id is a smaller error than a
 session recorded as proven when a create without a proof delivered it. A repeat
 that asked the runtime for nothing (`create-outcome-unknown` before any new
 start, or one that gave up waiting for the first call) leaves no record and does
-not use up the first create's decision. Every
+not use up the first create's decision, unless the record it holds is the key's
+first (a first call that was overtaken and only waited): that record stays, with
+outcome `error`. Every
 proof is judged before the driver answers, so a valid one is spent even when the
 call turns out to be a replay. One case takes an earlier decision instead of
 "the proof's id is spent": an **exact retry** of the key's first create (same
@@ -4642,7 +4655,14 @@ streamable HTTP transport, for a session to use from inside its own runtime.
   with kind `unauthorized`, reason `not-loopback`. This is the one refusal whose
   status departs from its kind's. It adds no listener.
 - **A live session credential only.** Any other valid credential is `401`,
-  reason `session-only`.
+  reason `session-only`. **One exception (muster #639):** a token minted for a
+  session that has no id yet may `initialize`, `ping`, `tools/list` and notify,
+  and every `tools/call` with it is a tool result of kind `unreachable`. A
+  runtime connects its tool servers as it starts and does not try a failed one
+  again, and some name their session only afterwards. It reaches no other route.
+- **While the service is starting**, a machine that gives sessions this tool
+  answers the handshake on its loopback listeners and drops every other request
+  without an answer (muster #639).
 - Each request is one JSON-RPC 2.0 message and each answer one
   `application/json` body; there is no stream and no `Mcp-Session-Id`, and `GET`
   and `DELETE` are `405`. Protocol revisions `2025-06-18` and `2025-11-25` are
@@ -4659,6 +4679,14 @@ credential and `Fleet-Deadline-Ms` are carried over: no header of the MCP reques
 can assert a person or a relayed caller. A delivery receipt of any outcome is an
 ordinary tool result; an error answer is a tool result with `isError`, carrying
 `kind`, `reason`, `message` and `machine`.
+
+**Interim bound (muster #639, replaced by #750).** The machine that owns the
+receiving session accepts at most 30 submitted sends and replies an hour into it
+from senders that are sessions, local or relayed. One over the bound is a receipt
+of outcome `refused` with the reason; it is not held, so it is not delivered
+later. The hour slides, so a send made after older ones have aged out of it is
+accepted again. A send that was not accepted is not counted. The count is kept in
+memory.
 
 ### 3.5 The paced relaunch (muster #714)
 

@@ -188,6 +188,14 @@ func (d *Driver) adoptEngine(ctx context.Context, rec *sessionRecord) (*server, 
 	if !d.adopt || !adoptSupported || d.shared != nil || d.store == nil || rec.Pid <= 1 || rec.Port == 0 || rec.Parked != nil {
 		return nil, nil, false
 	}
+	// muster #639: a 1.x runtime that was still being asked about its tool servers
+	// had that request cut off when the earlier service stopped, and such a
+	// runtime cannot run a turn again. A new one is started.
+	if rec.MessagingTool != nil && rec.MessagingTool.Reason == messagingPending {
+		d.say("opencode: session %s: the runtime an earlier service left running (pid %d) is not adopted: "+
+			"it was still connecting its tool servers when that service stopped; a new one is started", rec.ID, rec.Pid)
+		return nil, nil, false
+	}
 	// A posture this driver would not start the session in is not one it takes over.
 	if d.checkRelaunchable(rec) != nil {
 		return nil, nil, false

@@ -1,0 +1,19 @@
+{
+  "name": "linux-api-overloaded-retry",
+  "for": "The API answering 529: the retry row drawn in place of the spinner line. It opens with a digit, so it was no status line and the session read unknown, then idle (#835).",
+  "source": "#835",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run on a private multiplexer server against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

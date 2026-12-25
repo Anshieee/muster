@@ -1,0 +1,24 @@
+
+           [redacted]
+ [redacted]
+[redacted]
+ [redacted]
+
+[redacted]
+  [redacted]
+
+❯ <input>
+
+● [redacted]
+
+
+
+
+
+✻ Waiting for API response · will retry
+  in 3m 51s · check your network
+
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  ⏸ manual mode on · esc to interrupt

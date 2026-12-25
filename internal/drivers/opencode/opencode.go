@@ -424,6 +424,17 @@ type Driver struct {
 	// #466): the definitions are fixed here, each is judged again against a session on
 	// every create and relaunch. Empty means the machine defines none.
 	toolServers OperatorToolServers
+	// messaging is the service's own messaging tool, when the driver gives it
+	// (WithMessagingTool, muster #639).
+	messaging messagingOffer
+	// The questions about that tool a 1.x runtime has not answered yet
+	// (messagingtool.go): the context they are asked on, made on first use under
+	// mu, and what Shutdown waits for. messagingWait is how long a start waits for
+	// an answer, messagingToolWait when zero; a test seam.
+	asking        context.Context
+	stopAsking    context.CancelFunc
+	asks          sync.WaitGroup
+	messagingWait time.Duration
 	// plugins are the operator's plugin files by name (muster #631), loaded only
 	// by a session whose definition names one.
 	plugins OperatorPlugins
@@ -1155,6 +1166,7 @@ func (d *Driver) Shutdown() error {
 		}(s)
 	}
 	wg.Wait()
+	d.stopMessagingAsks() // muster #639: their servers are gone or let go
 	return nil
 }
 
