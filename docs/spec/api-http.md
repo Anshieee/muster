@@ -4322,6 +4322,30 @@ is `unknown`. Accepting the highlighted row (no `choice`) while it is the filled
 field sends Enter alone, so nothing is added to the text; while it is the empty
 field the call is `refused`, as is `choice` naming that empty row from there.
 
+**Two dialogs have text rows of their own** (muster issue #837): a
+tool-permission dialog after a person pressed `Tab` on `Yes` or `No`, and the
+plan approval dialog's `Tell Claude what to change` row. Neither reports
+`freeText`, so `text` is refused on both. While the highlight is on such a row:
+
+- accepting the highlighted row (no `choice`) is `refused`, whether the row is
+  empty or filled: somebody is typing there. No key is sent.
+- `choice` moves the highlight off the row first, reading each step back, and
+  then sends the digit; the receipt says it did. If it does not read back, no
+  digit is sent and the receipt is `unknown`.
+- `choice` naming the row itself answers with it. A permission row hands in the
+  words it holds, or is a plain `Yes`/`No` while empty. The plan row rejects the
+  plan with its words, and while empty the call is `refused`, wherever the
+  highlight is.
+- `cancel` dismisses the dialog and hands in no words.
+
+The runtime's own behaviour, which the driver does not change: on the plan
+dialog, the words in the row go along with an answer chosen elsewhere (an
+approval included), and accepting a listed option takes them along too.
+
+No receipt repeats what a row holds. A permission dialog's first and last rows
+are named by their opening word alone (`Yes`, `No`), because a row a person
+typed behind looks like any other once the highlight leaves it.
+
 The receipt for a `choice`, or for accepting the highlighted row, is not
 `submitted` while the screen still shows the
 same question with only one row's words changed.

@@ -48,10 +48,12 @@ under `tmux.pass` with the **reason** as the principal. The `tmux.pass` rows add
 up to the `tmux.enumerate` row, in passes (`count`) and in panes (`panes`).
 
 `panes` is how many pane screens the passes read from the multiplexer in the
-window. A pass that only needed the listing adds 0 (#727), a read of one session
-adds at most 1 through a listing by id or a state read (#729), and a screen served
-from the capture cache (#449) is not counted. A verb's own capture of one pane
-outside a pass is not a pass and is not counted here.
+window. A pass that only needed the listing adds 0 (#727); a pass about one
+session adds at most 1, whether it is a listing by id, a state read (#729), or
+delivering input to it, polling a new session for readiness, a key, a dialog
+answer, a discard or a composer read (#767); and a screen served from the capture
+cache (#449) is not counted. A verb's own capture of one pane outside a pass is
+not a pass and is not counted here.
 
 The set of reasons is closed:
 
@@ -62,6 +64,7 @@ The set of reasons is closed:
 | `stream` | the event stream: attaching, and every listing it diffs |
 | `hold` | the loop that delivers held messages |
 | `closer` | the auto-closer |
+| `sweep` | the service's own listing for sessions that ended unobserved: once at start-up, and when an event stream reports a session gone. It was counted under `list` before #769 |
 | `probe` | finding which driver, or which process, is a session's. A holder probe that finds the session asks about that one session and reads no screen, so it is no pane pass: this row counts only the probes that missed (answered by a state read) and the process identity checks |
 | `record` | reading a session's conversation record (turns, record, media) |
 | `send` | delivering input, and every read made for that delivery |
@@ -76,6 +79,13 @@ The set of reasons is closed:
 The outermost caller names the pass: a state read made by the hold loop is `hold`,
 not `state`. A reason does not cross to a peer: a relayed read is counted on the
 peer under the peer's own reason for it.
+
+A pass about one session reads no other pane, so it also leaves another session
+that has died where it is: its last screen has not been read (#729). That session
+is noticed at the next listing of the whole fleet, and the exit time recorded for
+it is the moment of that listing, not of its death. An event subscriber lists the
+fleet repeatedly, and so does any client that asks for all sessions; with neither,
+and only one-session reads, the recorded time can be much later than the death.
 
 ## Reading it
 

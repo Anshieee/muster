@@ -3,6 +3,8 @@ package tmux
 import (
 	"context"
 	"fmt"
+	"maps"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strings"
@@ -33,11 +35,30 @@ type reuseRig struct {
 	// next capture: what happens to a pane between a listing and the read that
 	// follows it.
 	beforeRead func()
+
+	// old, when set, is the default multiplexer server beside f, which is then the
+	// driver's own (muster #545). seenOld is its half of seen; oldGone makes its
+	// listing answer the way a server that has exited does.
+	old     *fakeMux
+	seenOld int
+	oldGone bool
 }
 
 func newReuseRig(t *testing.T, f *fakeMux, opts ...Option) *reuseRig {
 	t.Helper()
-	r := &reuseRig{t: t, f: f, now: reuseBase}
+	return startReuseRig(t, &reuseRig{t: t, f: f, now: reuseBase}, opts...)
+}
+
+// newTwoServerRig is newReuseRig over two multiplexer servers: named is the
+// driver's own, old the default server that still holds sessions.
+func newTwoServerRig(t *testing.T, named, old *fakeMux) *reuseRig {
+	t.Helper()
+	return startReuseRig(t, &reuseRig{t: t, f: named, old: old, now: reuseBase},
+		WithServer("muster-x"), WithCaptureReuse(testIdleAfter, testMaxAge))
+}
+
+func startReuseRig(t *testing.T, r *reuseRig, opts ...Option) *reuseRig {
+	t.Helper()
 	all := append([]Option{
 		withExec(func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if slices.Contains(args, "capture-pane") {
@@ -49,7 +70,21 @@ func newReuseRig(t *testing.T, f *fakeMux, opts ...Option) *reuseRig {
 					hook()
 				}
 			}
-			return f.exec(ctx, name, args...)
+			mux := r.f
+			if r.old != nil {
+				if len(args) > 2 && args[0] == "-L" {
+					args = args[2:]
+				} else {
+					mux = r.old
+					r.mu.Lock()
+					gone := r.oldGone
+					r.mu.Unlock()
+					if gone && len(args) > 0 && args[0] == "list-panes" {
+						return nil, &exec.ExitError{Stderr: []byte("no server running on /tmp/tmux-501/default\n")}
+					}
+				}
+			}
+			return mux.exec(ctx, name, args...)
 		}),
 		withNonce(func() string { return testNonce }),
 		withClock(func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.now }),
@@ -65,7 +100,8 @@ func (r *reuseRig) advance(d time.Duration) {
 }
 
 // list takes one listing and returns the sessions by id, and the panes whose
-// screen the multiplexer was asked to read during it.
+// screen the multiplexer was asked to read during it. A pane of the default server
+// is named as the driver names it ("%d1").
 func (r *reuseRig) list() (map[string]fleet.Session, []string) {
 	r.t.Helper()
 	col, err := r.d.List(context.Background(), testCaller, driver.ListFilter{})
@@ -79,6 +115,13 @@ func (r *reuseRig) list() (map[string]fleet.Session, []string) {
 	calls := r.f.callsSnapshot()
 	read := panesRead(calls[r.seen:])
 	r.seen = len(calls)
+	if r.old != nil {
+		calls = r.old.callsSnapshot()
+		for _, id := range panesRead(calls[r.seenOld:]) {
+			read = append(read, qualifyDefaultPane(id))
+		}
+		r.seenOld = len(calls)
+	}
 	return out, read
 }
 
@@ -645,5 +688,160 @@ func TestCaptureReuse_AMostlyIdleFleetCostsOnlyItsActivePanes(t *testing.T) {
 	}
 	if n := r.d.Counters()[counterCaptureReused]; n != 5*69 {
 		t.Errorf("capture.reused = %d, want %d", n, 5*69)
+	}
+}
+
+// Two servers (muster #768). A listing reads the driver's own server and then the
+// default one, each with its own pane ids, so what one server's rows say must not
+// touch what is remembered of the other's panes. Both fleets number their panes
+// from %1: the driver's "%d1" is the default server's "%1".
+
+// cached is the pane ids the cache holds a screen for.
+func (r *reuseRig) cached() []string {
+	r.d.reuse.mu.Lock()
+	defer r.d.reuse.mu.Unlock()
+	return slices.Sorted(maps.Keys(r.d.reuse.entries))
+}
+
+// oldFleet is idleFleet with session names of its own, as two servers hold.
+func oldFleet(n int) *fakeMux {
+	f := idleFleet(n)
+	for i := range f.sessions {
+		f.sessions[i].name = "old" + f.sessions[i].name
+	}
+	return f
+}
+
+func TestCaptureReuse_AnIdlePaneOnEitherServerIsReadOnce(t *testing.T) {
+	r := newTwoServerRig(t, idleFleet(2), oldFleet(2))
+	if _, read := r.list(); !sameSet(read, []string{"%1", "%2", "%d1", "%d2"}) {
+		t.Fatalf("the first listing read %v, want every pane of both servers", read)
+	}
+	for i := 0; i < 4; i++ {
+		r.advance(time.Second)
+		got, read := r.list()
+		if len(read) != 0 {
+			t.Fatalf("listing %d read %v, want nothing: every pane is idle", i+2, read)
+		}
+		if len(got) != 4 {
+			t.Fatalf("listing %d has %d sessions, want 4", i+2, len(got))
+		}
+	}
+}
+
+func TestCaptureReuse_APaneGoneFromEitherServerIsForgotten(t *testing.T) {
+	r := newTwoServerRig(t, idleFleet(2), oldFleet(2))
+	r.list()
+	drop := func(f *fakeMux) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.sessions = f.sessions[:len(f.sessions)-1]
+	}
+
+	drop(r.f)
+	r.advance(time.Second)
+	r.list()
+	if got, want := r.cached(), []string{"%1", "%d1", "%d2"}; !slices.Equal(got, want) {
+		t.Errorf("after a pane closed on the driver's own server: cached %v, want %v", got, want)
+	}
+	drop(r.old)
+	r.advance(time.Second)
+	r.list()
+	if got, want := r.cached(), []string{"%1", "%d1"}; !slices.Equal(got, want) {
+		t.Errorf("after a pane closed on the default server: cached %v, want %v", got, want)
+	}
+}
+
+// A server that lists no session has no rows to forget by, and its panes are gone
+// all the same. The default server is never listed again after that answer, so it
+// is that answer or never.
+func TestCaptureReuse_AnEmptiedServerHasItsPanesForgotten(t *testing.T) {
+	empty := func(f *fakeMux) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.sessions = nil
+	}
+	cases := map[string]struct {
+		change func(*reuseRig)
+		want   []string
+	}{
+		"the default server lists nothing": {
+			func(r *reuseRig) { empty(r.old) }, []string{"%1"}},
+		"the default server has exited": {
+			func(r *reuseRig) { r.oldGone = true }, []string{"%1"}},
+		"the driver's own server lists nothing": {
+			func(r *reuseRig) { empty(r.f) }, []string{"%d1"}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newTwoServerRig(t, idleFleet(1), oldFleet(1))
+			r.list()
+			c.change(r)
+			r.advance(time.Second)
+			r.list()
+			if got := r.cached(); !slices.Equal(got, c.want) {
+				t.Errorf("cached %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// A verb's pass reuses nothing, but it can be the one that sees the default server
+// empty, after which no listing asks that server again.
+func TestCaptureReuse_AVerbThatFindsTheDefaultServerEmptyForgetsItsPanes(t *testing.T) {
+	r := newTwoServerRig(t, idleFleet(1), oldFleet(1))
+	r.list()
+	r.old.mu.Lock()
+	r.old.sessions = nil
+	r.old.mu.Unlock()
+	if _, err := r.d.State(context.Background(), testCaller,
+		fleet.SessionRef{Machine: "testbox", ID: "idle1", Name: "idle1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := r.cached(), []string{"%1"}; !slices.Equal(got, want) {
+		t.Errorf("cached %v, want %v", got, want)
+	}
+}
+
+// A suspect is settled by the next listing of its own server: the other server's
+// listing, which comes between the two, must leave it standing (muster #472).
+func TestCaptureReuse_ASuspectOnEitherServerIsJudged(t *testing.T) {
+	captureLog(t)
+	r := newTwoServerRig(t, idleFleet(2), oldFleet(2))
+	r.settle()
+
+	r.screenChanges("%1")
+	r.old.mu.Lock()
+	r.old.captures["%1"] = fixtureUnsent
+	r.old.mu.Unlock()
+	r.list() // past every ceiling: all read, both differ, both suspected
+
+	r.advance(time.Second)
+	_, read := r.list()
+	if n := r.d.Counters()[counterCaptureReuseMissed]; n != 2 {
+		t.Fatalf("capture.reuse_missed = %d, want 2 (one pane on each server)", n)
+	}
+	r.advance(time.Second)
+	if _, read = r.list(); !sameSet(read, []string{"%1", "%d1"}) {
+		t.Fatalf("read %v, want the two distrusted panes and nothing else", read)
+	}
+}
+
+// #769: a narrowed read reads one pane, and still settles the suspects of every
+// pane its listing fingerprinted: a suspicion on another pane is not dropped
+// unjudged.
+func TestCaptureReuse_ANarrowedReadJudgesASuspectOnAnotherPane(t *testing.T) {
+	captureLog(t)
+	r := newReuseRig(t, idleFleet(3), WithCaptureReuse(testIdleAfter, testMaxAge))
+	r.settle()
+	r.screenChanges("%1")
+	r.list() // %1 is suspected
+
+	r.advance(time.Second)
+	if _, err := r.d.List(context.Background(), testCaller, driver.ListFilter{ID: "idle2"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := r.d.Counters()[counterCaptureReuseMissed]; n != 1 {
+		t.Fatalf("capture.reuse_missed = %d after a read of another pane, want 1", n)
 	}
 }

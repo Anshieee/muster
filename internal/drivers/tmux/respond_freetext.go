@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -428,4 +430,183 @@ func (d *Driver) answeredPromptCleared(ctx context.Context, paneID string, befor
 		return promptPending
 	})
 	return verdict == promptArrived
+}
+
+// # Text rows that are not on a question card (muster#837)
+//
+// Two dialogs take typed text on a numbered row: the permission dialog after
+// Tab on "Yes" or "No", and the plan approval dialog's "Tell Claude what to
+// change". Measured on 2.1.358 (stub model):
+//
+//   - the row that has the highlight draws a one-cell cursor in reverse video,
+//     on a continuation row when the text wraps; no other row does (same in the
+//     dark, light and both ANSI themes);
+//   - a digit sent then is typed into the row;
+//   - one Up leaves it, also over several lines (from the first row it wraps to
+//     the last), and the digit then answers;
+//   - Escape cancels the dialog and hands in nothing;
+//   - the plan dialog's words go along with an approval chosen elsewhere. That
+//     is the runtime's own behaviour.
+
+// textCursorOnHighlight reports whether the highlighted row of a numbered menu
+// is drawing a text cursor. It reads from that row to the dialog's end, because
+// the cursor sits on a continuation row once the text wraps.
+func textCursorOnHighlight(s screen, p *fleet.SessionPrompt, shape menuShape) bool {
+	if shape.unnumbered || shape.preview || p.Selected < 1 {
+		return false
+	}
+	// The live menu is the lowest one on the screen.
+	from := -1
+	for i := len(s.lines) - 1; i >= 0 && from < 0; i-- {
+		rest, marked := strings.CutPrefix(strings.TrimSpace(s.lines[i]), composerRuneMarker)
+		if n, _, numbered := numberedOption(strings.TrimSpace(rest)); marked && numbered && n == p.Selected {
+			from = i
+		}
+	}
+	for i := from; i >= 0 && i < len(s.lines) && i < len(s.raw) && !isRule(s.lines[i]); i++ {
+		if drawsCursor(s.raw[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// drawsCursor reports whether a raw row has a run of reverse video at most one
+// character wide, which is how the runtime paints its text cursor. A longer run
+// is something painted, not a cursor. The run may show no character at all: a
+// cursor after the last word is a space, which the capture trims.
+func drawsCursor(raw string) bool {
+	var st sgrState
+	run := 0
+	for i := 0; i < len(raw); {
+		if raw[i] == sgrEscape && i+1 < len(raw) && raw[i+1] == '[' {
+			j := i + 2
+			for j < len(raw) && raw[j] >= 0x20 && raw[j] <= 0x3f {
+				j++
+			}
+			if j < len(raw) {
+				if raw[j] == 'm' {
+					was := st.reverse
+					st.apply(raw[i+2 : j])
+					switch {
+					case was && !st.reverse && run <= 1:
+						return true
+					case !was && st.reverse:
+						run = 0
+					}
+				}
+				i = j + 1
+				continue
+			}
+		}
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		if st.reverse && !unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) {
+			run++
+		}
+		i += size
+	}
+	return st.reverse && run <= 1
+}
+
+const (
+	// planNotesHint is the line the plan dialog paints under its text row, and
+	// planNotesPlaceholder is that row while nothing is typed in it.
+	planNotesHint        = "shift+tab to approve with this feedback"
+	planNotesPlaceholder = "Tell Claude what to change"
+)
+
+// planNotesRow is the 1-based option of the plan approval dialog that takes
+// typed text, or 0. It is found by the hint under it, because its label becomes
+// whatever was typed; lines of a longer text are read before the hint.
+func planNotesRow(p *fleet.SessionPrompt) int {
+	for i, o := range p.OptionDetails {
+		if strings.HasSuffix(o.Description, planNotesHint) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func isPlanNotesPlaceholder(label string) bool {
+	return strings.EqualFold(strings.TrimSpace(label), planNotesPlaceholder)
+}
+
+// receiptLabel is what a receipt may call option n, or "" for nothing.
+//
+// A permission dialog's first row is "Yes" and its last is "No", and a person
+// who pressed Tab can have typed behind either. Once the highlight is elsewhere
+// that row looks like any other, so only its opening word is ever repeated. A
+// row that was taking text when the call arrived is not quoted at all.
+func receiptLabel(p *fleet.SessionPrompt, n int, typed bool) string {
+	last := len(p.Options)
+	if (p.Kind == "" || p.Kind == fleet.PromptToolPermission) && last >= 2 &&
+		(n == 1 || n == last) && opensWith(p.Options[0], "Yes") && opensWith(p.Options[last-1], "No") {
+		word, _, _ := strings.Cut(p.Options[n-1], ",")
+		return word
+	}
+	if typed {
+		return ""
+	}
+	return p.Options[n-1]
+}
+
+// opensWith reports whether label is word, alone or followed by a comma.
+func opensWith(label, word string) bool {
+	head, _, _ := strings.Cut(strings.TrimSpace(label), ",")
+	return head == word
+}
+
+// leaveTextRow presses Up until the highlighted row is no longer taking text.
+// One key per call, each read back. rcpt is non-nil when it did not get there;
+// no digit has been sent then.
+func (d *Driver) leaveTextRow(ctx context.Context, paneID string, before *fleet.SessionPrompt) (now *fleet.SessionPrompt, rcpt *fleet.DeliveryReceipt, err error) {
+	cur := before
+	// Both of a permission dialog's rows can be fields at once, so more than
+	// one press can be needed.
+	for range before.Options {
+		if _, err := d.run(ctx, d.bin, "send-keys", "-t", paneID, "Up"); err != nil {
+			return nil, nil, fmt.Errorf("respond: %w", err)
+		}
+		prev, stillTyping := cur, false
+		verdict, next := d.awaitPromptShape(ctx, paneID, func(now *fleet.SessionPrompt, shape menuShape) promptVerdict {
+			switch {
+			case now == nil:
+				return promptPending
+			case !sameMenuBut(prev, now, prev.Selected, now.Selected):
+				return promptDiverged
+			case now.Selected == prev.Selected:
+				return promptPending
+			}
+			stillTyping = shape.typing
+			return promptArrived
+		})
+		if verdict != promptArrived {
+			break
+		}
+		if !stillTyping {
+			return next, nil, nil
+		}
+		cur = next
+	}
+	return nil, &fleet.DeliveryReceipt{
+		Outcome: fleet.OutcomeUnknown,
+		Reason: "the highlight was on a row that is taking typed text, where a digit is typed rather " +
+			"than choosing, and pressing Up to leave it did not read back on another row; no digit " +
+			"was sent and nothing was confirmed. Read the state again",
+	}, nil
+}
+
+// sameMenuBut reports whether b is still the menu a was, with the rows the
+// highlight was on and is on set aside: a text row's words change as the
+// highlight comes and goes.
+func sameMenuBut(a, b *fleet.SessionPrompt, x, y int) bool {
+	if a == nil || b == nil || len(a.Options) != len(b.Options) || a.Question != b.Question {
+		return false
+	}
+	for i := range a.Options {
+		if i != x-1 && i != y-1 && a.Options[i] != b.Options[i] {
+			return false
+		}
+	}
+	return true
 }

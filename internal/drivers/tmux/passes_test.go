@@ -7,6 +7,7 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -393,6 +394,39 @@ func TestNarrowedReadLeavesADeadSessionItsExitCapture(t *testing.T) {
 	}
 }
 
+// #769: with another session dead beside the one asked about, a one-session read
+// reaps the one it was asked about and leaves the other for a full listing.
+func TestNarrowedReadReapsOnlyTheDeadSessionItAskedAbout(t *testing.T) {
+	f := threeSessions()
+	for i, status := range []int{7, 9} { // alpha💬 and beta
+		f.sessions[i].dead, f.sessions[i].deadStatus, f.sessions[i].managed = true, status, true
+	}
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	d := countedDriver(f, telemetry.New(), WithState(st))
+	ctx := context.Background()
+
+	if _, err := d.List(ctx, testCaller, driver.ListFilter{ID: "beta"}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	exits := d.DrainExits()
+	if len(exits) != 1 || exits[0].ID != "beta" || exits[0].Exit.ScreenPath == "" {
+		t.Fatalf("a read of beta reaped %+v, want beta alone, with its screen", exits)
+	}
+	// The multiplexer no longer lists what was killed; the fake has to be told.
+	f.sessions = slices.DeleteFunc(f.sessions, func(s fakeSession) bool { return s.name == "beta" })
+
+	if _, err := d.List(ctx, testCaller, driver.ListFilter{}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	exits = d.DrainExits()
+	if len(exits) != 1 || exits[0].ID != "alpha💬" || exits[0].Exit.Status != 7 || exits[0].Exit.ScreenPath == "" {
+		t.Errorf("the full listing's exits = %+v, want alpha's with its screen", exits)
+	}
+}
+
 // #729: with capture reuse on, a one-session read keeps the other panes' cached
 // screens, so the next full listing does not read them again.
 func TestNarrowedReadKeepsTheOtherCachedScreens(t *testing.T) {
@@ -408,5 +442,153 @@ func TestNarrowedReadKeepsTheOtherCachedScreens(t *testing.T) {
 	r.advance(time.Second)
 	if _, read := r.list(); !slices.Equal(read, []string{"%2"}) {
 		t.Errorf("the full listing after a one-session read read %v, want only the busy pane", read)
+	}
+}
+
+// #767: a call that acts on one session captures that session's pane only, on
+// every pass it makes, the repeated ones included.
+func TestActingOnOneSessionCapturesOnlyItsPane(t *testing.T) {
+	ref := fleet.SessionRef{Machine: "testbox", ID: "beta"}
+	ctx := context.Background()
+	var keyDigest string
+	cases := map[string]struct {
+		// screen is what beta shows; repaint lets a key redraw it.
+		screen  string
+		repaint bool
+		// prepare runs before the calls are counted.
+		prepare func(t *testing.T, d *Driver)
+		act     func(t *testing.T, d *Driver)
+		// passes is the least number of screen passes the call must make for
+		// the count to prove anything.
+		passes int
+		// closesAfter, when set, holds the clock still until that many passes
+		// were made and then lets every confirmation window close.
+		closesAfter int
+	}{
+		"delivering input": {screen: idleFixtureFor("beta"), passes: 1,
+			act: func(t *testing.T, d *Driver) {
+				if _, err := d.Send(ctx, testCaller, ref, "hello", driver.SendOptions{Submit: true}); err != nil {
+					t.Fatalf("Send: %v", err)
+				}
+			}},
+		"create readiness poll": {screen: idleFixtureFor("beta"), passes: 2,
+			act: func(t *testing.T, d *Driver) {
+				for range 2 {
+					if r := d.promptReadiness(ctx, ref.ID); !r.ready {
+						t.Fatalf("promptReadiness = %+v, want ready", r)
+					}
+				}
+			}},
+		"stalled check": {screen: fixtureWorking, passes: 1,
+			// A state read remembers the working screen; backdating it makes the
+			// session look stalled.
+			prepare: func(t *testing.T, d *Driver) {
+				digestOf(t, d, ref.ID)
+				o := d.observed[ref.ID]
+				o.digestSince = o.digestSince.Add(-time.Hour)
+				o.statusSince = o.statusSince.Add(-time.Hour)
+				d.observed[ref.ID] = o
+			},
+			act: func(t *testing.T, d *Driver) {
+				if _, stalled := d.stalledOnSend(ctx, ref); !stalled {
+					t.Fatal("stalledOnSend did not find beta stalled")
+				}
+			}},
+		"module write refusal": {screen: idleFixtureFor("beta"), passes: 1,
+			act: func(t *testing.T, d *Driver) {
+				if r := d.laneWriteRefusal(ctx, ref); r != nil {
+					t.Fatalf("laneWriteRefusal = %+v, want none", r)
+				}
+			}},
+		// The dialog does not redraw, so the confirmation loop reads again and
+		// again until its window closes.
+		"raw key": {screen: fixtureOpaqueDialog, passes: 4, closesAfter: 4,
+			prepare: func(t *testing.T, d *Driver) { keyDigest = digestOf(t, d, ref.ID) },
+			act: func(t *testing.T, d *Driver) {
+				if _, err := d.Keys(ctx, testCaller, ref, fleet.KeyDown, keyDigest); err != nil {
+					t.Fatalf("Keys: %v", err)
+				}
+			}},
+		"dialog answer": {screen: fixturePermissionDialog, repaint: true, passes: 1, closesAfter: 1,
+			act: func(t *testing.T, d *Driver) {
+				p := parsePrompt(newScreen(fixturePermissionDialog))
+				if p == nil {
+					t.Fatal("setup: fixture is not a prompt")
+				}
+				got, err := d.Respond(ctx, testCaller, ref, fleet.Response{Choice: 3, Nonce: p.Nonce})
+				if err != nil || got.Outcome == fleet.OutcomeRefused {
+					t.Fatalf("Respond = %+v, %v", got, err)
+				}
+			}},
+		// The read that fetches the digest is one pass, the discard another.
+		"discard": {screen: fixtureUnsent, passes: 2,
+			act: func(t *testing.T, d *Driver) {
+				read, err := d.Composer(ctx, testCaller, ref)
+				if err != nil {
+					t.Fatalf("Composer: %v", err)
+				}
+				if _, err := d.Discard(ctx, testCaller, ref, read.ComposerDigest, driver.DiscardOptions{}); err != nil {
+					t.Fatalf("Discard: %v", err)
+				}
+			}},
+		"composer read": {screen: fixtureUnsent, passes: 1,
+			act: func(t *testing.T, d *Driver) {
+				read, err := d.Composer(ctx, testCaller, ref)
+				if err != nil || read.ComposerDigest == "" {
+					t.Fatalf("Composer = %+v, %v", read, err)
+				}
+			}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := threeSessions()
+			f.captures["%2"] = c.screen
+			f.keyRepaint = map[string]bool{"%2": c.repaint}
+			// Time moves on every look at the clock, so a confirmation window
+			// closes without the test waiting it out in full. It starts at
+			// the real time: a call's deadline is counted from this clock, and
+			// one in the past would cut every confirmation loop short.
+			var mu sync.Mutex
+			now := time.Now()
+			before := 0
+			d := New("testbox", withExec(f.exec), withNonce(func() string { return testNonce }),
+				withClock(func() time.Time {
+					mu.Lock()
+					defer mu.Unlock()
+					switch {
+					case c.closesAfter == 0:
+						now = now.Add(100 * time.Millisecond)
+					case batchedCaptures(f.callsSnapshot()[before:]) >= c.closesAfter:
+						now = now.Add(time.Hour)
+					}
+					return now
+				}), WithStallAfter(time.Minute))
+			if c.prepare != nil {
+				c.prepare(t, d)
+			}
+			mu.Lock()
+			before = len(f.callsSnapshot())
+			mu.Unlock()
+			c.act(t, d)
+
+			passes := 0
+			for _, call := range f.callsSnapshot()[before:] {
+				read := panesRead([][]string{call})
+				if batchedCaptures([][]string{call}) == 1 {
+					passes++
+					if !slices.Equal(read, []string{"%2"}) {
+						t.Errorf("a pass read panes %v, want only %%2", read)
+					}
+				}
+				for _, pane := range read {
+					if pane != "%2" {
+						t.Errorf("read pane %s, which is not the session's: %v", pane, call)
+					}
+				}
+			}
+			if passes < c.passes {
+				t.Errorf("%d screen pass(es), want at least %d", passes, c.passes)
+			}
+		})
 	}
 }

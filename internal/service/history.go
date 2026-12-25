@@ -1207,6 +1207,7 @@ func (s *Service) SetClosedRetention(d time.Duration) { s.history.setRetention(d
 // start-up (sessions that ended while the service was down); requestSweep
 // calls it when a local event stream reports a session gone.
 func (s *Service) SweepLocal(ctx context.Context) {
+	ctx = driver.WithPassReason(ctx, driver.PassSweep) // #730
 	_, _ = s.ListSessions(ctx, fleet.SystemRequest(), ScopeLocal, driver.ListFilter{}, 0)
 }
 
