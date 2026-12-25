@@ -7,6 +7,12 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session made by hand is no longer listed as confined** (muster #838,
+  terminal runtime): after a confined session ended by itself, a session opened
+  by hand under its name was listed with its `sandbox`. The listing now says so
+  only for the session the sandbox was made for. Sessions already running are
+  recognised as before. **What to do:** nothing; upgrade the machines.
+
 - **The service is no longer listed at nice 19 on Linux** (muster #761): a
   background task (deleting a closed session's directory, measuring scratch
   space) could lower the process's main thread, which then stayed lowered for the

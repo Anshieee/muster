@@ -33,12 +33,16 @@ import (
 // than the driver, but one that would have made every subscription test
 // quietly untrustworthy.
 type fakeMux struct {
-	mu         sync.Mutex
-	calls      [][]string
-	sessions   []fakeSession
-	captures   map[string]string
-	failList   bool
-	failCreate bool
+	mu       sync.Mutex
+	calls    [][]string
+	sessions []fakeSession
+	captures map[string]string
+	failList bool
+	// startReads counts the listings that asked for start commands, and
+	// startReadErr, when set, is what they fail with (muster #838).
+	startReads   int
+	startReadErr error
+	failCreate   bool
 	// buffers/pasted make the fake behave like a terminal: text delivered
 	// through the paste buffer becomes visible in a later capture. Without
 	// that, send() can never confirm its own delivery and the confirmation
@@ -450,6 +454,11 @@ type fakeSession struct {
 	// account models accountOption (muster #792): the account folder the session
 	// was started on, "" when none was recorded. Emitted as the twelfth field.
 	account string
+	// startCmd is #{pane_start_command} of the session's active pane, and
+	// otherCmds that of its other panes: what says which private directory a
+	// session was started under (muster #838).
+	startCmd  string
+	otherCmds []string
 	// activity is #{window_activity} (muster #449): the epoch second of the pane's
 	// last output. Zero models a multiplexer that does not report it, and leaves the
 	// fingerprint fields empty. cursorX, cursorY and history stand for the rest of
@@ -570,6 +579,23 @@ func (f *fakeMux) exec(ctx context.Context, name string, args ...string) ([]byte
 			return nil, errors.New("multiplexer server not running")
 		}
 		sep := testNonce + "F"
+		if format := args[len(args)-1]; strings.Contains(format, "#{pane_start_command}") {
+			// muster #838: every pane's start command, in the form asked for.
+			f.startReads++
+			if f.startReadErr != nil {
+				return nil, f.startReadErr
+			}
+			_, rest, _ := strings.Cut(format, "#{session_name}")
+			sep, _, _ := strings.Cut(rest, "#{session_created}")
+			_, end, _ := strings.Cut(format, "#{pane_start_command}")
+			var b strings.Builder
+			for _, s := range f.sessions {
+				for _, cmd := range append([]string{s.startCmd}, s.otherCmds...) {
+					b.WriteString(s.name + sep + itoa64(s.created) + sep + cmd + end + "\n")
+				}
+			}
+			return []byte(b.String()), nil
+		}
 		// The targeted listing of one session (ProbeSession, #728): only that
 		// session's row, in the fields it asks for, and the real multiplexer's
 		// refusal when there is none.
