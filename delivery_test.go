@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -355,5 +356,57 @@ func TestOutcome_AcceptedIsTheDoneClearingSet(t *testing.T) {
 		if o.Accepted() {
 			t.Errorf("%q: Accepted() = true, want false", o)
 		}
+	}
+}
+
+// muster #756: the receipt decodes through its own field list, so a field
+// missing from that list is silently lost on a relayed send. Every field that
+// crosses the wire is filled here. A field added to the receipt and left out of
+// this literal fails the first check; one the decoder drops fails the second.
+func TestDeliveryReceipt_EveryWireFieldRoundTrips(t *testing.T) {
+	want := DeliveryReceipt{
+		Outcome:    OutcomeRefused,
+		Reason:     "a reason",
+		Delivery:   &DeliveryPath{Route: RouteModule, Module: "a-module"},
+		SessionIds: []string{"alpha", "beta"},
+		HoldID:     "hold-1",
+		Reply:      &ReplyReceipt{Request: "request-1", Number: 3, Reason: "why not"},
+	}
+	requireWireFieldsFilled(t, "DeliveryReceipt", reflect.ValueOf(want))
+
+	b, err := json.Marshal(want)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var got DeliveryReceipt
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("Unmarshal(%s): %v", b, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip lost a field\n got: %+v\nwant: %+v\nwire: %s", got, want, b)
+	}
+}
+
+// requireWireFieldsFilled fails for every serialised field of the struct v
+// (or the struct v points to), nested ones included, that holds its zero value.
+func requireWireFieldsFilled(t *testing.T, path string, v reflect.Value) {
+	t.Helper()
+	if v.Kind() == reflect.Pointer {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	for i := 0; i < v.NumField(); i++ {
+		field := v.Type().Field(i)
+		if !field.IsExported() || field.Tag.Get("json") == "-" {
+			continue
+		}
+		name := path + "." + field.Name
+		if v.Field(i).IsZero() {
+			t.Errorf("%s is serialised but not filled: give it a value so the round trip covers it", name)
+			continue
+		}
+		requireWireFieldsFilled(t, name, v.Field(i))
 	}
 }
