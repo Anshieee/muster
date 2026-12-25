@@ -3,6 +3,7 @@ package tmux
 import (
 	"hash/fnv"
 	"log"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +81,16 @@ import (
 // saving. Only reuseDistrustLimit panes shown to miss switch it off for the
 // host, because several distinct panes disagreeing is what a multiplexer that
 // does not report output looks like.
+//
+// # One server's listing speaks for its own panes only
+//
+// While sessions remain on the default server a pass lists two servers, one after
+// the other (muster #545, server.go), and each listing is split and remembered on
+// its own. So what a listing does not show is forgotten, and a suspect is
+// settled, only among the panes of the server it listed (serverTag.ownsPane).
+// Judged against one server's rows, every pane of the other looks closed: each
+// pass dropped what the one before had cached and nothing was ever reused
+// (muster #768).
 //
 // Off unless the composition root asks (WithCaptureReuse): a driver built for a
 // test reads every pane every time, as it always did.
@@ -191,14 +202,15 @@ type reuseDecision struct {
 }
 
 // split decides, for every row want selects, whether its screen is read or reused.
-// now is the time the listing was taken, not the time of this call. The suspects
-// are settled from every listed row, selected or not: the listing fingerprinted
-// them all, and a narrowed read must not drop another pane's suspicion unjudged.
-func (c *captureReuse) split(rows []paneRow, want paneSelect, now time.Time) reuseDecision {
+// now is the time the listing was taken, not the time of this call, and server is
+// the one it listed. That server's suspects are settled from every listed row,
+// selected or not: the listing fingerprinted them all, and a narrowed read must
+// not drop another pane's suspicion unjudged.
+func (c *captureReuse) split(rows []paneRow, want paneSelect, now time.Time, server serverTag) reuseDecision {
 	dec := reuseDecision{reused: map[string]paneCapture{}, verify: map[string]cachedCapture{}}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.resolveSuspects(rows, &dec)
+	c.resolveSuspects(rows, server, &dec)
 	for _, r := range selectRows(rows, want) {
 		e, have := c.entries[r.paneID]
 		switch {
@@ -218,34 +230,16 @@ func (c *captureReuse) split(rows []paneRow, want paneSelect, now time.Time) reu
 	return dec
 }
 
-// remember stores what a pass read, drops what it could not, and forgets panes the
-// listing no longer has. captured is the whole answer for the pass (read and reused
-// together); read is the rows this pass actually read.
-func (c *captureReuse) remember(rows, read []paneRow, captured map[string]paneCapture, now time.Time) {
+// remember stores what a pass read, drops what it could not, and forgets the panes
+// of the listed server that its listing no longer has. captured is the whole answer
+// for the pass (read and reused together); read is the rows this pass actually read.
+func (c *captureReuse) remember(rows, read []paneRow, captured map[string]paneCapture, now time.Time, server serverTag) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = map[string]cachedCapture{}
 	}
-	live := make(map[string]bool, len(rows))
-	for _, r := range rows {
-		live[r.paneID] = true
-	}
-	for id := range c.entries {
-		if !live[id] {
-			delete(c.entries, id)
-		}
-	}
-	for id := range c.distrusted {
-		if !live[id] {
-			delete(c.distrusted, id)
-		}
-	}
-	for id := range c.suspects {
-		if !live[id] {
-			delete(c.suspects, id)
-		}
-	}
+	c.forgetUnlisted(rows, server)
 	for _, r := range read {
 		cap, ok := captured[r.paneID]
 		if !ok || r.sig == "" {
@@ -260,6 +254,31 @@ func (c *captureReuse) remember(rows, read []paneRow, captured map[string]paneCa
 			safe:     r.activity > 0 && r.activity < now.Unix(),
 		}
 	}
+}
+
+// emptied forgets every pane of a server that listed no session. It is for any
+// pass, reusing or not: the default server is never listed again after that answer
+// (server.go), so there is no later listing to forget its panes by.
+func (c *captureReuse) emptied(server serverTag) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forgetUnlisted(nil, server)
+}
+
+// forgetUnlisted drops everything held about the panes of server that rows, its
+// listing, does not have. Called with c.mu held.
+func (c *captureReuse) forgetUnlisted(rows []paneRow, server serverTag) {
+	live := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		live[r.paneID] = true
+	}
+	gone := func(id string) bool { return server.ownsPane(id) && !live[id] }
+	maps.DeleteFunc(c.entries, func(id string, _ cachedCapture) bool { return gone(id) })
+	maps.DeleteFunc(c.distrusted, func(id string, _ bool) bool { return gone(id) })
+	maps.DeleteFunc(c.suspects, func(id string, _ string) bool { return gone(id) })
 }
 
 // forget drops the cached screen of a pane after input was sent to it. A target
@@ -298,13 +317,14 @@ func (c *captureReuse) noteInput(args []string) {
 	}
 }
 
-// resolveSuspects settles the suspects the previous pass recorded, against the
-// fingerprints of this listing. Called with c.mu held. A pane whose fingerprint
-// moved had output the previous pass could not have seen (it raced the listing);
-// one whose fingerprint is still the cached one changed with nothing to explain
-// it, so its signal is not trusted any more. A suspect with no signal this time,
-// or whose pane is gone, is dropped unjudged.
-func (c *captureReuse) resolveSuspects(rows []paneRow, dec *reuseDecision) {
+// resolveSuspects settles the suspects the previous pass recorded on server,
+// against the fingerprints of this listing of it; the other server's wait for its
+// own. Called with c.mu held. A pane whose fingerprint moved had output the
+// previous pass could not have seen (it raced the listing); one whose fingerprint
+// is still the cached one changed with nothing to explain it, so its signal is not
+// trusted any more. A suspect with no signal this time, or whose pane is gone, is
+// dropped unjudged.
+func (c *captureReuse) resolveSuspects(rows []paneRow, server serverTag, dec *reuseDecision) {
 	if len(c.suspects) == 0 {
 		return
 	}
@@ -325,7 +345,7 @@ func (c *captureReuse) resolveSuspects(rows []paneRow, dec *reuseDecision) {
 			dec.confirmed = append(dec.confirmed, r.paneID)
 		}
 	}
-	c.suspects = nil
+	maps.DeleteFunc(c.suspects, func(id string, _ string) bool { return server.ownsPane(id) })
 	if len(c.distrusted) >= reuseDistrustLimit && !c.off {
 		c.off = true
 		c.entries = nil

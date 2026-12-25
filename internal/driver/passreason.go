@@ -17,6 +17,7 @@ const (
 	PassList      PassReason = "list"      // a session listing
 	PassState     PassReason = "state"     // one session's state read
 	PassStream    PassReason = "stream"    // the event stream
+	PassSweep     PassReason = "sweep"     // the service's own sweep for sessions that ended unobserved
 	PassHold      PassReason = "hold"      // the loop that delivers held messages
 	PassCloser    PassReason = "closer"    // the auto-closer
 	PassProbe     PassReason = "probe"     // finding which driver or process is a session's
@@ -35,7 +36,7 @@ var passReasons = map[PassReason]bool{
 	PassList: true, PassState: true, PassStream: true, PassHold: true,
 	PassCloser: true, PassProbe: true, PassRecord: true, PassSend: true,
 	PassVerb: true, PassLane: true, PassCreate: true, PassReconcile: true,
-	PassRelaunch: true, PassResume: true, PassOther: true,
+	PassRelaunch: true, PassResume: true, PassSweep: true, PassOther: true,
 }
 
 type passReasonKey struct{}

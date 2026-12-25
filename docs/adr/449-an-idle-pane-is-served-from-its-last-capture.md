@@ -130,3 +130,13 @@ pass on it; the others are counted by the next listing that reads them.
 
 How many passes and screens each caller costs is on `GET /v1/metrics`
 (`tmux.pass`, #730).
+
+## Amendment (#768) — a server's listing speaks for its own panes only
+
+While sessions remain on the default server a pass lists both servers in turn, and
+the cache is consulted and updated once per listing. So a pane is forgotten, and a
+suspect settled, only among the panes of the server that listing is of: "all the
+rows it listed" above means that server's. Judged against one server's rows, every
+pane of the other looked closed, and nothing was ever reused while both held
+sessions. A server that lists no session has its panes forgotten at once, by any
+pass, because the default server is not listed again after that answer.
