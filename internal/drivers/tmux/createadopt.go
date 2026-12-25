@@ -374,6 +374,8 @@ func (d *Driver) replayOf(ref fleet.SessionRef, rec idemRecord, spec fleet.Sessi
 		// muster #743: this call started nothing and delivered nothing, so its
 		// prompt and proof must not be attributed to this session.
 		Replayed: true,
+		// muster #751: whose prompt it was, if any call's was handed over.
+		DeliveredBy: rec.DeliveredBy,
 	}
 }
 
@@ -409,8 +411,14 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 		d.forgetServerContext()
 		d.noteStartFacts(name, cwd, a, rec.PromptCarried, fleet.OutcomeRefused, renamed)
 	}
-	if err := d.idem.complete(key, ref); err != nil {
+	// An adopted session's prompt is never typed, so no call delivered it.
+	if err := d.idem.complete(key, ref, ""); err != nil {
 		return fleet.Session{}, fmt.Errorf("create: recording result: %w", err)
+	}
+	// muster #751: the call that started it was answered before anyone knew
+	// what became of its prompt. It is known now.
+	if marked && a.PromptCarried {
+		d.reportPrompt(a.Delivery, fleet.OutcomeRefused)
 	}
 	// The boot questions were consented to by the create that started the
 	// session; an answer is bound to the live screen's nonce. No prompt.

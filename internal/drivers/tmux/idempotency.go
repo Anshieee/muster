@@ -94,6 +94,10 @@ type idemRecord struct {
 	Labels  map[string]string `json:"labels,omitempty"`
 	// Attempts are the start calls a pending key has made, oldest first.
 	Attempts []idemAttempt `json:"attempts,omitempty"`
+	// DeliveredBy is, on a completed record, the Request.DeliveryID of the call
+	// whose prompt the session was handed (muster #751). Empty when no call's
+	// was: none carried one, or the session was adopted, which types none.
+	DeliveredBy string `json:"deliveredBy,omitempty"`
 }
 
 // idemRecordVersion is the Version this build writes.
@@ -103,6 +107,9 @@ const idemRecordVersion = 1
 // adopting that session needs. Nothing here holds a prompt or a variable's
 // value.
 type idemAttempt struct {
+	// Delivery is this call's Request.DeliveryID, so that an adoption can say
+	// that its prompt will never be typed (muster #751).
+	Delivery string `json:"delivery,omitempty"`
 	// Mark is a string only this attempt's start command holds. Empty for an
 	// attempt recorded by an older build, which is matched by name and
 	// directory instead.
@@ -306,7 +313,7 @@ func (s *idemStore) unknown(key, mark string) {
 }
 
 // complete records what the create produced.
-func (s *idemStore) complete(key string, ref fleet.SessionRef) error {
+func (s *idemStore) complete(key string, ref fleet.SessionRef, deliveredBy string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := s.keys[key]
@@ -315,6 +322,7 @@ func (s *idemStore) complete(key string, ref fleet.SessionRef) error {
 		Name: ref.Name, At: s.now(),
 		Cwd: rec.Cwd, Version: rec.Version, PromptCarried: rec.PromptCarried,
 		FirstAt: rec.FirstAt, Labels: rec.Labels, BodyDigest: rec.BodyDigest,
+		DeliveredBy: deliveredBy,
 	}
 	return s.saveLocked()
 }
