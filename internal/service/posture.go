@@ -62,13 +62,21 @@ func (s *Service) PostureDryRun(r *http.Request, p fleet.Posture) ([]PostureDryR
 	return rows, nil
 }
 
+// postureDryRunBody and postureDryRunAnswer are POST /v1/posture/dry-run's body
+// and answer.
+type postureDryRunBody struct {
+	Posture *fleet.Posture `json:"posture"`
+}
+
+type postureDryRunAnswer struct {
+	Runtimes []PostureDryRunRow `json:"runtimes"`
+}
+
 // handlePostureDryRun answers POST /v1/posture/dry-run: `{"posture": {...}}` in,
 // one row per runtime out. Nothing is started, claimed or recorded.
 func handlePostureDryRun(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Posture *fleet.Posture `json:"posture"`
-		}
+		var body postureDryRunBody
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&body); err != nil {
@@ -88,6 +96,6 @@ func handlePostureDryRun(svc *Service) http.HandlerFunc {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"runtimes": rows})
+		writeJSON(w, http.StatusOK, postureDryRunAnswer{Runtimes: rows})
 	}
 }

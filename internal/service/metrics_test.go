@@ -27,7 +27,7 @@ func metricsRig(t *testing.T, ps ...Principal) (*Service, *httptest.Server, *tim
 		cfg.Token = "tok"
 	}
 	m := buildMux(svc, cfg)
-	srv := httptest.NewServer(m.ServeMux)
+	srv := httptest.NewServer(m)
 	t.Cleanup(srv.Close)
 	return svc, srv, m
 }

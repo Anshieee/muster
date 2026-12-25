@@ -124,7 +124,7 @@ func newPeerRig(t *testing.T, twoGrants []Grant, peerOpts ...remote.Option) *pee
 		t.Fatal(err)
 	}
 	oneMux := buildMux(oneSvc, Config{Token: testToken, AllowLocalMutations: true, AllowPeerRelay: true})
-	oneSrv := httptest.NewServer(oneMux.ServeMux)
+	oneSrv := httptest.NewServer(oneMux)
 	t.Cleanup(oneSrv.Close)
 
 	return &peerRig{oneSrv: oneSrv, twoSrv: twoSrv, store: store, log: log}

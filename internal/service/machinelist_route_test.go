@@ -72,7 +72,7 @@ func (c *countingBody) Close() error { return nil }
 // listMux is machine "owner" with a key principal "entry" and token principals
 // whose grants the test chooses.
 type listFixture struct {
-	mux    *http.ServeMux
+	mux    http.Handler
 	holder *fakeHolder
 	key    *keyPeer
 }
