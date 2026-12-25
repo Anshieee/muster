@@ -1,0 +1,14 @@
+{
+  "name": "linux-reduced-motion-tool-running",
+  "for": "A tool running with reduced motion on: the tool's row and the status line both open with a filled circle, and only the second is a status (#832).",
+  "source": "#832",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux with reduced motion on, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

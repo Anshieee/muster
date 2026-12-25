@@ -75,6 +75,10 @@ type idemRecord struct {
 	// first create wrote.
 	Cwd string    `json:"cwd,omitempty"`
 	At  time.Time `json:"at"`
+	// BodyDigest is the FIRST create's Request.BodyDigest (muster #758). A
+	// repeat carrying another one is refused. Empty on a record an older build
+	// wrote, which is answered as before.
+	BodyDigest string `json:"bodyDigest,omitempty"`
 
 	// Version marks a record written by a build that stores the facts below.
 	// A record without it comes from an older build, which did not say whether
@@ -134,6 +138,10 @@ type idemAttempt struct {
 	// Confined is whether this attempt asked for a sandbox, and so wrote its
 	// report under Name.
 	Confined bool `json:"confined,omitempty"`
+	// Report is that report as this attempt wrote it. It tells this attempt's
+	// report from another create's, and puts it back on a session later proven
+	// to be this attempt's (muster #834). Nil on a record an older build wrote.
+	Report *sandboxRecord `json:"report,omitempty"`
 }
 
 // unknownSince is when the last outcome of a pending record became unknown.
@@ -229,7 +237,7 @@ func (s *idemStore) lookup(key string) (fleet.SessionRef, idemRecord, bool) {
 // attempt records the intent to make one start call, immediately before it is
 // made. A write that fails leaves the table as it was, and the call must then
 // not be made.
-func (s *idemStore) attempt(key, cwd string, labels map[string]string, a idemAttempt) error {
+func (s *idemStore) attempt(key, cwd, bodyDigest string, labels map[string]string, a idemAttempt) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, had := s.keys[key]
@@ -237,7 +245,7 @@ func (s *idemStore) attempt(key, cwd string, labels map[string]string, a idemAtt
 	if !had || rec.Phase != idemPending {
 		rec = idemRecord{
 			Phase: idemPending, Name: a.Name, Cwd: cwd, Version: idemRecordVersion,
-			FirstAt: a.At, Labels: fleet.CopyLabels(labels),
+			FirstAt: a.At, Labels: fleet.CopyLabels(labels), BodyDigest: bodyDigest,
 		}
 	}
 	rec.At = a.At
@@ -308,7 +316,7 @@ func (s *idemStore) complete(key string, ref fleet.SessionRef) error {
 		Phase: idemComplete, Machine: string(ref.Machine), ID: ref.ID,
 		Name: ref.Name, At: s.now(),
 		Cwd: rec.Cwd, Version: rec.Version, PromptCarried: rec.PromptCarried,
-		FirstAt: rec.FirstAt, Labels: rec.Labels,
+		FirstAt: rec.FirstAt, Labels: rec.Labels, BodyDigest: rec.BodyDigest,
 	}
 	return s.saveLocked()
 }

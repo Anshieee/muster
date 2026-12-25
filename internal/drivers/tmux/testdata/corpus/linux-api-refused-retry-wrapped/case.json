@@ -1,0 +1,19 @@
+{
+  "name": "linux-api-refused-retry-wrapped",
+  "for": "A refused connection on an 80-column pane, the size a session is created at: the retry row's countdown wraps onto a second row (#835).",
+  "source": "#835",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run on a private multiplexer server against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

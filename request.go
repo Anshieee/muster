@@ -79,6 +79,14 @@ type Request struct {
 	// again. Nil on every other operation.
 	ActingSession *ParentSession
 	Sender        *Opener
+
+	// BodyDigest identifies the body of the create this call serves, as the
+	// caller sent it — before this machine's policies rewrote anything (muster
+	// #758). The driver stores it with the idempotency key and refuses a repeat
+	// whose digest differs (ReasonIdempotencyKeyReused). Empty means the call
+	// has no body to compare: every operation but create, and a create the
+	// service itself asks for.
+	BodyDigest string
 }
 
 // Expectation is the caller's own observation of the target, supplied so a

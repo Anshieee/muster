@@ -65,8 +65,10 @@ work as gone while it is running fine on an unreachable host.
 
 **`reason` further classifies some bodies beyond what `kind` alone
 distinguishes**, so a caller can branch without parsing `message`. Absent
-unless a case documents one. Two cases do today:
+unless a case documents one. Among them:
 
+- `idempotency-key-reused` on a `conflict` — a create whose `Idempotency-Key`
+  was first used with another body (§3.3, muster #758).
 - `replay-of-ended-session` on a `conflict` — `create`'s own (§3.3). It also
   carries `session` (the ended session's own ref) and `closedAt` (when this
   machine observed the absence, an upper bound on the true end — the same rule
@@ -1220,14 +1222,17 @@ attempt id.
 
 #### The accounts of a runtime
 
-A machine can hold more than one account of one person for a runtime (muster #792). Two
-routes list them and name the default one. The shape is the same for every runtime and names
-nothing of any one.
+A machine can hold more than one account of one person for a runtime (muster #792). The
+routes below list them, name the default one and add one. The shape is the same for every
+runtime and names nothing of any one.
 
 | Method | Path | Grant | Does |
 |---|---|---|---|
 | `GET` | `/v1/runtimes/{runtime}/accounts` | `read` | The accounts this machine holds for the runtime |
 | `PUT` | `/v1/runtimes/{runtime}/accounts/default` | `credentials` | Name the default account |
+| `POST` | `/v1/runtimes/{runtime}/accounts/login` | `credentials` | Start adding an account, or answer the add already waiting (muster #794) |
+| `GET` | `/v1/runtimes/{runtime}/accounts/login/{id}` | `credentials` | Where an add stands |
+| `PUT` | `/v1/runtimes/{runtime}/accounts/login/{id}` | `credentials` | Hand the sign-in page's code to an add |
 
 ```
 RuntimeAccounts {
@@ -1312,6 +1317,51 @@ AccountDefault {
 
 The `credentials` rows of `GET /v1/runtimes` keep their shape; on the terminal runtime they
 now include the account folders' accounts (muster #793).
+
+**Adding an account** (muster #794) is the runtime's own sign-in, run for a new account in the
+sessions' context. Nothing of the machine's own sign-in is read or written by it.
+
+```
+POST …/accounts/login  →  200     (no body)
+{ "id": "…", "state": "pending", "needsCode": true, "url": "https://…", "expiresAt": "…" }
+
+PUT  …/accounts/login/{id}  →  200   {"code": "…"}
+
+GET  …/accounts/login/{id}  →  200
+{ "id": "…", "state": "pending" | "proving" | "approved" | "expired" | "failed",
+  "needsCode"?, "url"?, "expiresAt"?, "account"?: {"email": "…", "plan"?}, "reason"?,
+  "proof"?: {"state": "passed" | "failed", "reason"?, "at"?},
+  "accountId"?: "…" }              // only on approved: the id in the account list
+```
+
+The attempt behaves as the runtime's sign-in of §3.1.3 does: the same code rules, the same
+`400`, `404` and `409` on the `PUT`, one attempt pending at a time (a second `POST` returns
+it), `expired` after 15 minutes. It is a separate attempt: the credentials routes neither
+answer for it nor are changed by it. It differs in this:
+
+- **An account is listed only once it is proved.** It is in the list after `approved`, never
+  before: not while the attempt is pending or proving, and not after a restart, which forgets
+  the attempt (`404 not_found`) and removes what it left.
+- **An abandoned or failed add leaves nothing** — no account, no folder, no session. `reason`
+  says why, and names no address. The proof needs an answer from the model, so an account at its
+  usage limit is expected to fail it.
+- **An address the machine already holds renews that account.** `accountId` is its existing id;
+  its default mark and the sessions on it stay, and no session is moved. Two organisations
+  under one address are one account.
+- **The machine's own address is refused** (`failed`): renewing the machine's own sign-in is
+  the credentials sign-in's job.
+- **`POST` is refused before it starts anything**: `409 conflict` for a variable or a setting
+  that would shadow a subscription sign-in, as in §3.1.3; `501 unsupported` for a runtime
+  that adds no account, and, on macOS, when the sign-in would run outside the Background
+  context (`reason: "unsafe_server_context"`), where it could be stored in the system's
+  keychain. The operator's override of that guard does not apply to an add. A context or a
+  status that cannot be read is a retryable `unreachable`.
+- **Local only**, as above.
+- **The audit lines.** Each request writes
+  `… account=- action=account-login-start|account-login-status|account-login-code outcome=…`,
+  with no attempt id, code or address. An account added or renewed writes one line more,
+  naming who started the add:
+  `audit: actor=… verb=credentials route=POST /v1/runtimes/{runtime}/accounts/login target=<machine>/<runtime> account=<digest> action=add-account outcome=performed`.
 
 ### 3.1.4 The metrics endpoint
 
@@ -1930,7 +1980,8 @@ Idempotency-Key: <caller-supplied, required>
         "identityAssertion": {"asserted": "...", "drifted": null, "evidence": "..."},
         "state": {...} }
 → 200 (same body) if the key was already seen — the existing session
-→ 409 if the key was seen with a different body
+→ 409 { "kind": "conflict", "reason": "idempotency-key-reused" }
+        if the key was seen with a different body
 → 409 { "kind": "conflict", "reason": "replay-of-ended-session",
         "session": {"machine": "...", "id": "...", "name": "..."},
         "closedAt": "..." } if the key was already seen with the SAME body and
@@ -1966,6 +2017,17 @@ its own service credential. The key is remembered for 30 minutes from the last
 unanswered call. A start the multiplexer clearly refused frees the key at once,
 as before, unless an earlier call under it is still unanswered.
 
+**What the listing says about confinement after an unanswered create (muster
+#834).** The `sandbox` a session is listed with is kept under its name, so it is
+withheld wherever it could describe an unconfined session. While an unanswered
+call under a name asked for no sandbox, a later confined call's report is not
+kept unless that call is answered; adopting the confined session puts it back.
+A repeat that finds the name held by a session its key did not start forgets the
+report its own call wrote, and leaves another create's. So a confined session can
+read as unconfined until a repeat adopts it. One case remains until a repeat: a
+session made by hand under the name of an unanswered confined create is listed
+with that create's `sandbox`.
+
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster
 #743).** The header is read and judged exactly as it is on `input` — the same
 checks in the same order — with two values of the create's own. `verb` is
@@ -1995,7 +2057,9 @@ call's text reached it, and a missing session id is a smaller error than a
 session recorded as proven when a create without a proof delivered it. A repeat
 that asked the runtime for nothing (`create-outcome-unknown` before any new
 start, or one that gave up waiting for the first call) leaves no record and does
-not use up the first create's decision. Every
+not use up the first create's decision, unless the record it holds is the key's
+first (a first call that was overtaken and only waited): that record stays, with
+outcome `error`. Every
 proof is judged before the driver answers, so a valid one is spent even when the
 call turns out to be a replay. One case takes an earlier decision instead of
 "the proof's id is spent": an **exact retry** of the key's first create (same
@@ -2006,6 +2070,30 @@ predates #565 refuses a relayed create that carries the header (401, the header
 read as an unauthenticated assertion); a peer that has #565 but not #743 accepts
 it and ignores the header. The owning machine is the caller's to know, and the
 "never fails the create" promise holds only there (§5).
+
+**A key belongs to the body it was first used with (muster #758).** A repeat
+under the same key with a different body is `409` `conflict`, `reason:
+"idempotency-key-reused"`, `retryable: false`: nothing is started and nothing is
+delivered, and the key keeps its first meaning. This holds while the first
+create is still running (the second call waits for it first), while its outcome
+is unsettled (below), and after its session has ended. Send the first body again
+to get the first answer, or mint a fresh key for the new request.
+
+"The same body" is the same request, not the same bytes. Key order and white
+space do not matter; a member this service does not read is ignored; a field
+left out is the same as its zero value or an empty list or object.
+`remoteControl` and `statusLinePlanLimits` keep the difference between absent
+and `false`. The comparison is made on the body as received, before this
+machine's posture lowering and create policies, so a policy that changed between
+two calls does not turn a repeat into another request. Headers are not part of
+the body. On a relayed create the owning machine compares the body the relaying
+machine sent it.
+
+A key stored without a body digest — written by an earlier version, or by a
+create the service issued itself — is answered as a repeat. The terminal runtime
+keeps the digest across a restart; a runtime that keeps its keys in memory only
+forgets both together. Keys are per runtime, so the same key sent to another
+runtime is not compared.
 
 **A replay whose recorded session has since ended is `409`, not the ordinary
 `201` (muster #234).** Before this, a same-key-same-body replay answered
@@ -4195,9 +4283,10 @@ question: its leading options are checkboxes, painted as `[ ] Label` /
 `[✔] Label` in `options` on the one runtime measured, and answering it means
 sending a SET (muster issue #176). A `choice` there would only flip one
 box, so a driver refuses `choice` on a checkbox row, and refuses accepting the
-highlighted row, rather than report a flipped box as an answer. The rows after
-the checkboxes (free text, chat) still take `choice` as before. Absent means
-not recognised as multi-select (§5.7), never "known single-select".
+highlighted row, rather than report a flipped box as an answer. The free-text
+row carries a box too and is refused the same way; `text` fills it. The chat row
+still takes `choice`. Absent means not recognised as multi-select (§5.7), never
+"known single-select".
 
 A multi-select question is recognised whatever its height (muster issue
 #219): a question that wraps over many rows, or options with long descriptions,
@@ -4281,8 +4370,24 @@ sequence was measured — a numbered menu without a preview pane, and on a
 multi-select question the row directly after the boxes — and never on a review
 screen. It is absent again once the row holds text, because the row is found by
 its placeholder: a person's text, or an earlier attempt's, is not typed over. A
-`text` sent to such a prompt is refused, and `choice` (`0` accepts what is in the
-row) or `cancel` answers it.
+`text` sent to such a prompt is refused. On a single-select question `choice` or
+`cancel` answers it: the row's own number hands in what it holds, as does `0` while the highlight is on
+it, and a listed option's number chooses that option. On the second card design
+the runtime passes what the row holds along with a listed choice, as notes.
+
+**The free-text row is a text field, and `choice` allows for the highlight being
+on it** (muster issue #829). A digit sent there is typed into the field, so a
+driver first moves the highlight up to a listed option, reading each step back,
+and only then sends the digit; the receipt says it did. The same holds from the
+rows below the field (the chat row, `Submit`), where a digit does nothing. If the
+highlight does not read back on a listed option, no digit is sent and the receipt
+is `unknown`. Accepting the highlighted row (no `choice`) while it is the filled
+field sends Enter alone, so nothing is added to the text; while it is the empty
+field the call is `refused`, as is `choice` naming that empty row from there.
+
+The receipt for a `choice`, or for accepting the highlighted row, is not
+`submitted` while the screen still shows the
+same question with only one row's words changed.
 
 `state.prompt.tabs` and `state.prompt.tab` report the tab bar of a tabbed dialog
 (muster issue #242). `tabs` is one `{header, state}` per question tab in the
@@ -4632,7 +4737,14 @@ streamable HTTP transport, for a session to use from inside its own runtime.
   with kind `unauthorized`, reason `not-loopback`. This is the one refusal whose
   status departs from its kind's. It adds no listener.
 - **A live session credential only.** Any other valid credential is `401`,
-  reason `session-only`.
+  reason `session-only`. **One exception (muster #639):** a token minted for a
+  session that has no id yet may `initialize`, `ping`, `tools/list` and notify,
+  and every `tools/call` with it is a tool result of kind `unreachable`. A
+  runtime connects its tool servers as it starts and does not try a failed one
+  again, and some name their session only afterwards. It reaches no other route.
+- **While the service is starting**, a machine that gives sessions this tool
+  answers the handshake on its loopback listeners and drops every other request
+  without an answer (muster #639).
 - Each request is one JSON-RPC 2.0 message and each answer one
   `application/json` body; there is no stream and no `Mcp-Session-Id`, and `GET`
   and `DELETE` are `405`. Protocol revisions `2025-06-18` and `2025-11-25` are
@@ -4649,6 +4761,14 @@ credential and `Fleet-Deadline-Ms` are carried over: no header of the MCP reques
 can assert a person or a relayed caller. A delivery receipt of any outcome is an
 ordinary tool result; an error answer is a tool result with `isError`, carrying
 `kind`, `reason`, `message` and `machine`.
+
+**Interim bound (muster #639, replaced by #750).** The machine that owns the
+receiving session accepts at most 30 submitted sends and replies an hour into it
+from senders that are sessions, local or relayed. One over the bound is a receipt
+of outcome `refused` with the reason; it is not held, so it is not delivered
+later. The hour slides, so a send made after older ones have aged out of it is
+accepted again. A send that was not accepted is not counted. The count is kept in
+memory.
 
 ### 3.5 The paced relaunch (muster #714)
 

@@ -328,3 +328,104 @@ func freeTextLanded(option, text string) bool {
 	}
 	return true
 }
+
+// # A choice while the text field has the highlight (muster#829)
+//
+// The free-text row of a question card is a text field, so what a key does there
+// depends on where the highlight is. Measured on both card designs (builds
+// 2.1.330 and 2.1.358, stub model):
+//
+//   - with the highlight on the row, a digit is typed INTO it, empty or not;
+//   - on the rows below it (the chat row, the Submit row) a digit does nothing;
+//   - one Up leaves the field, also when it holds several lines, and the digit
+//     then answers — the row's own digit too, which hands in the text it holds;
+//   - Space, the lead key of "accept the highlighted option", is typed into the
+//     field, so the answer arrives with a trailing space;
+//   - on the second design, a listed option chosen while the row holds text
+//     takes that text along as notes. That is the runtime's own behaviour and
+//     happens wherever the highlight is.
+
+// textFieldRow is the 1-based option of a question card that takes typed text,
+// or 0 on every other prompt. It is found by POSITION, because the row's label
+// stops being a placeholder once somebody has typed: it sits directly above the
+// chat row in the first card design, and is the last row in the second.
+func textFieldRow(p *fleet.SessionPrompt, shape menuShape) int {
+	if p == nil || shape.unnumbered || shape.preview || shape.shortcuts != nil || reviewScreenPrompt(p) {
+		return 0
+	}
+	n := len(p.Options)
+	switch {
+	case n >= 2 && isChatLabel(p.Options[n-1]):
+		return n - 1
+	case shape.ask:
+		return n
+	}
+	return freeTextRow(p)
+}
+
+// emptyTextRow reports whether the text field at row still reads as its
+// placeholder.
+func emptyTextRow(p *fleet.SessionPrompt, row int) bool {
+	label, _, _ := checkboxLabel(p.Options[row-1])
+	return isFreeTextLabel(label)
+}
+
+// leaveTextField moves the highlight up off the text field, and off the rows
+// below it, onto a listed option. One key per call, each read back. rcpt is
+// non-nil when the highlight did not get there; no digit has been sent then.
+func (d *Driver) leaveTextField(ctx context.Context, paneID string, before *fleet.SessionPrompt, field int) (now *fleet.SessionPrompt, rcpt *fleet.DeliveryReceipt, err error) {
+	cur := before
+	for press := 0; cur.Selected < 1 || cur.Selected >= field; press++ {
+		verdict, next := promptPending, (*fleet.SessionPrompt)(nil)
+		if press <= len(before.Options)-field+1 {
+			if _, err := d.run(ctx, d.bin, "send-keys", "-t", paneID, "Up"); err != nil {
+				return nil, nil, fmt.Errorf("respond: %w", err)
+			}
+			prev := cur
+			verdict, next = d.awaitPrompt(ctx, paneID, func(now *fleet.SessionPrompt) promptVerdict {
+				switch {
+				case now == nil:
+					return promptPending
+				case !sameQuestionStill(prev, now, field):
+					return promptDiverged
+				case now.Selected != prev.Selected:
+					return promptArrived
+				}
+				return promptPending
+			})
+		}
+		if verdict != promptArrived {
+			return nil, &fleet.DeliveryReceipt{
+				Outcome: fleet.OutcomeUnknown,
+				Reason: "the highlight was on the question's text field, where a digit is typed rather " +
+					"than choosing, and pressing Up to leave it did not read back on a listed option; " +
+					"no digit was sent and nothing was confirmed. Read the state again",
+			}, nil
+		}
+		cur = next
+	}
+	return cur, nil, nil
+}
+
+// sameQuestionStill reports whether b is still the question a was, on the same
+// tab, with option skip set aside: the row whose text a stray key changes.
+func sameQuestionStill(a, b *fleet.SessionPrompt, skip int) bool {
+	if a == nil || b == nil || (a.Tab == nil) != (b.Tab == nil) || (a.Tab != nil && *a.Tab != *b.Tab) {
+		return false
+	}
+	return sameQuestionAround(a, b, skip)
+}
+
+// answeredPromptCleared is promptCleared for a choice: a prompt whose nonce
+// changed only because one row's own words did is still the same question, not
+// an answered one (muster#829). skip is that row — the text field, or the row
+// the highlight was on.
+func (d *Driver) answeredPromptCleared(ctx context.Context, paneID string, before *fleet.SessionPrompt, skip int) bool {
+	verdict, _ := d.awaitPrompt(ctx, paneID, func(now *fleet.SessionPrompt) promptVerdict {
+		if now == nil || (now.Nonce != before.Nonce && !sameQuestionStill(before, now, skip)) {
+			return promptArrived
+		}
+		return promptPending
+	})
+	return verdict == promptArrived
+}

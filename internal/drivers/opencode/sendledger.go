@@ -462,6 +462,8 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 		// A new turn supersedes the one a restart interrupted (muster #282), and is
 		// one a listing will have to read the end of (muster #426).
 		l.d.turnStarted(e.id)
+	} else if e.probe.mayHaveSent() && !isNotFound(perr) && !isRuntimeRefusal(perr) {
+		l.d.endIdleStretch(e.id) // muster #733: the runtime may be running it
 	}
 	l.d.invalidateStatus(known.srv)
 	release()

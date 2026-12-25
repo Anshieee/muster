@@ -1888,6 +1888,7 @@ func parseMenuShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 		p.Nonce = promptNonce(p)
 	}
 	shape.closed, shape.onClosing = closing, onClosing
+	shape.ask = askCard
 	p.MultiSelect = (tabBar || closing) && multiSelectBoxes(p, closing) > 0
 	p.FreeText = freeTextOffered(p, shape)
 	preview := ""
@@ -2538,8 +2539,14 @@ func usageLimit(s screen) (resetHint string, blocked bool) {
 			continue
 		}
 		seen++
+		// The reduced-motion status line opens with ● (muster#832). It is the
+		// runtime's row, not agent output, and never a notice.
+		if reducedMotionStatus(s, i) {
+			running = true
+			continue
+		}
 		// Read as painted: statusLine keys on the verb's capital.
-		if busy, ok := statusLine(strings.TrimSpace(s.lines[i])); ok && busy {
+		if busy, ok := statusLine(strings.TrimSpace(s.lines[i])); (ok && busy) || retryStatus(s, i) {
 			running = true
 		}
 		// The runtime's response bullet means the agent produced output after
@@ -3011,6 +3018,11 @@ func spinner(s screen) (running bool, found bool) {
 		if isTitleRow(s, i) {
 			continue
 		}
+		// Before statusLine, which reads one retry row as a finished turn and
+		// can read the note under it as one too (muster#835).
+		if reducedMotionStatus(s, i) || underRetryStatus(s, i) {
+			return true, true
+		}
 		if running, ok := statusLine(strings.TrimSpace(s.lines[i])); ok {
 			return running, true
 		}
@@ -3051,6 +3063,130 @@ func statusLine(line string) (running bool, ok bool) {
 		return false, true
 	}
 	return false, false
+}
+
+// reducedMotionStatus reports whether row i is the running status line as the
+// runtime draws it with reduced motion on: a filled circle in the first column,
+// `● Nucleating…`, in place of an animation frame (muster#832, measured on
+// 2.1.358 on Linux). The finished line keeps its own glyph and is statusLine's.
+//
+// statusLine cannot take this row by admitting one more glyph: ● is also the
+// response bullet on Linux (muster#827), so a tool call and an answer open the
+// same way, and an answer can be worded exactly like a status,
+// `● Done, now checking…`. What tells them apart is paint. The status line's
+// words are drawn in the glyph's own colour; a row the agent wrote has its
+// bullet in one colour and its words in another.
+//
+// With no colour on the bullet (colour switched off, or a redacted capture) only
+// the words are left, and then only the shapes the runtime's own words take are
+// read: one word and its ellipsis, or a phrase with the elapsed time after it.
+func reducedMotionStatus(s screen, i int) bool {
+	rest, ok := strings.CutPrefix(s.lines[i], linuxResponseBullet+" ")
+	if !ok {
+		return false
+	}
+	if first, _ := utf8.DecodeRuneInString(rest); !unicode.IsUpper(first) {
+		return false
+	}
+	phrase, meter, ok := strings.Cut(rest, runningSuffixMarker)
+	if !ok || (meter != "" && !strings.HasPrefix(meter, " (")) {
+		return false
+	}
+	if glyph, words := bulletPaint(s, i); glyph != "" {
+		return words == glyph
+	}
+	if meter == "" {
+		return !strings.Contains(phrase, " ")
+	}
+	return elapsedMeter.MatchString(meter)
+}
+
+// elapsedMeter is what follows a status line's ellipsis once the runtime counts
+// the turn's time: ` (5s)`, ` (1m 2s · ↓ 3.1k tokens)`.
+var elapsedMeter = regexp.MustCompile(`^ \((?:\d+[dhms] ?)+(?:\)| ·)`)
+
+// bulletPaint is the foreground of row i's first visible rune and of the next
+// one, "" for the terminal's default.
+func bulletPaint(s screen, i int) (glyph, words string) {
+	seen := 0
+	paintRows(s.raw, i, func(row int, r rune, p paint) {
+		if row != i || unicode.IsSpace(r) {
+			return
+		}
+		switch seen {
+		case 0:
+			glyph = p.fg
+		case 1:
+			words = p.fg
+		}
+		seen++
+	})
+	return glyph, words
+}
+
+// retryStatus reports whether row i opens the status row the runtime draws in
+// place of its spinner line while a turn waits on the API (muster#835, measured
+// on 2.1.358 on Linux, the same with reduced motion off and on):
+//
+//	✻ 529 Overloaded · retrying in 3s · attempt 4/10
+//	✻ Waiting for API response · will retry in 4m 11s · check your network
+//
+// The turn is still running: the runtime retries by itself. statusLine reads
+// neither. The first opens with a digit, and the second carries " for ", which
+// made it a finished turn. The words before the countdown say what failed and
+// vary with it, so only the countdown is read.
+//
+// Those words can be long enough to wrap on an 80-column pane, the size a
+// session is created at, so the row is read together with the rows it wrapped
+// onto.
+func retryStatus(s screen, i int) bool {
+	head := s.lines[i]
+	if !opensRetryStatus(head) {
+		return false
+	}
+	for j := i + 1; j < len(s.lines) && j <= i+retryStatusRows && continuesRow(s.lines[j]); j++ {
+		if strings.HasPrefix(strings.TrimSpace(s.lines[j]), toolResultMarker) {
+			break // the runtime's note under the row, not the row's own words
+		}
+		head += " " + strings.TrimSpace(s.lines[j])
+	}
+	return retryCountdown.MatchString(head)
+}
+
+// underRetryStatus reports whether row i belongs to a retry status row: it is
+// that row, or one of the indented rows under it, which are its wrapped words and
+// the runtime's `⎿` note. An upward scan meets those first, and the note opens
+// with a symbol and a capital, so statusLine could read it as a turn status.
+func underRetryStatus(s screen, i int) bool {
+	for n := 0; n < retryStatusRows && i > 0 && continuesRow(s.lines[i]); n++ {
+		i--
+	}
+	return retryStatus(s, i)
+}
+
+// retryStatusRows bounds how many rows under a retry status row are read as
+// part of it.
+const retryStatusRows = 8
+
+// retryCountdown is what the runtime appends to a status row while it waits to
+// try the request again.
+var retryCountdown = regexp.MustCompile(
+	` · (?:retrying in (?:\d+[dhms] ?)+ · attempt \d+/\d+|will retry in (?:\d+[dhms] ?)+ · )`)
+
+// opensRetryStatus reports whether a row can be the first row of a retry status:
+// a status glyph in the first column. The composer's marker and the response
+// bullet are symbols too, and what follows them is somebody's words.
+func opensRetryStatus(row string) bool {
+	if !hasSpinnerGlyph(row) || strings.HasPrefix(row, composerRuneMarker) {
+		return false
+	}
+	_, _, bullet := cutResponseBullet(row)
+	return !bullet
+}
+
+// continuesRow reports whether a row is indented under the one above it.
+func continuesRow(row string) bool {
+	return indentOf(row) >= 2 && strings.TrimSpace(row) != ""
 }
 
 // hasSpinnerGlyph reports whether a line begins with the status line's leading

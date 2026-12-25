@@ -34,7 +34,11 @@ import (
 // Every answer is one application/json body. There is no stream, no server-sent
 // message and no Mcp-Session-Id: the credential is the only state a call needs.
 
-const mcpPattern = "POST /v1/mcp"
+// MCPPath is where the tool endpoint is served. The service's start hands it to
+// the drivers as part of the loopback URL a session's runtime connects to.
+const MCPPath = "/v1/mcp"
+
+const mcpPattern = "POST " + MCPPath
 
 // The protocol revisions this endpoint speaks. Both open with `initialize`.
 const (
@@ -129,6 +133,10 @@ type mcpServer struct {
 	svc *Service
 	// mux serves the requests tool calls stand for: the service's own.
 	mux http.Handler
+	// handshakeOnly answers what a client asks when it connects and refuses
+	// every tool call (muster #639): the caller's session is not known yet, or
+	// this service is not serving yet.
+	handshakeOnly bool
 }
 
 func handleMCP(svc *Service, mux http.Handler) http.HandlerFunc {
@@ -136,9 +144,60 @@ func handleMCP(svc *Service, mux http.Handler) http.HandlerFunc {
 	return m.serve
 }
 
+// mcpEndpoint is POST /v1/mcp: a session's own credential gets the tools, and a
+// token minted for a session that has no id yet gets the handshake alone.
+//
+// muster #639: a runtime connects its tool servers as soon as its process is up
+// and never tries a failed one again, and on some runtimes the session is named
+// only after that. Refusing the connection then would leave the session without
+// the tool for its whole life, while the handshake and the tool list are the
+// same for every session and say nothing about any.
+func mcpEndpoint(svc *Service, cfg Config, mux http.Handler) http.HandlerFunc {
+	full := withAuth(svc, cfg, handleMCP(svc, mux))
+	early := &mcpServer{svc: svc, handshakeOnly: true}
+	return loopbackOnly(func(w http.ResponseWriter, r *http.Request) {
+		if svc.sessionCredentialStore().Unbound(bearerOf(r)) {
+			early.serve(w, r)
+			return
+		}
+		full(w, r)
+	})
+}
+
+// StartupHandler serves this machine's loopback address before the service is
+// ready (muster #639). The runtimes of the sessions it starts again at its own
+// start connect the messaging tool then, and a tool server that could not be
+// reached is never tried again.
+//
+// It answers the tool endpoint's handshake to a session credential and nothing
+// else. Every other request is dropped without an answer, so that a probe reads
+// "not up yet" exactly as it does of a port that is not open: an answer with a
+// status would read as some other service on the address.
+func (svc *Service) StartupHandler() http.Handler {
+	early := &mcpServer{svc: svc, handshakeOnly: true}
+	mux := http.NewServeMux()
+	mux.HandleFunc(mcpPattern, loopbackOnly(func(w http.ResponseWriter, r *http.Request) {
+		store := svc.sessionCredentialStore()
+		token := bearerOf(r)
+		if _, ok := store.Lookup(token); !ok && !store.Unbound(token) {
+			panic(http.ErrAbortHandler)
+		}
+		early.serve(w, r)
+	}))
+	// Everything else is dropped, the mux's own 404 and 405 included. A GET of
+	// the endpoint is the client's probe for a stream, and gets the answer it
+	// gets once the service is up.
+	mux.HandleFunc("/", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	mux.HandleFunc("GET "+MCPPath, loopbackOnly(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	return mux
+}
+
 func (m *mcpServer) serve(w http.ResponseWriter, r *http.Request) {
 	p := principalOrZero(r)
-	if !p.isSession() {
+	if !m.handshakeOnly && !p.isSession() {
 		writeError(w, &fleet.Error{Kind: fleet.ErrorUnauthorized, Reason: fleet.ReasonSessionOnly,
 			Message: "this endpoint serves a session acting as itself: present the session's own credential, " +
 				"from the file named by MUSTER_SESSION_TOKEN_FILE"})
@@ -204,6 +263,11 @@ func (m *mcpServer) serve(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		writeRPCResult(w, msg.ID, map[string]any{"tools": mcpTools})
 	case "tools/call":
+		if m.handshakeOnly {
+			writeRPCResult(w, msg.ID, toolResult(toolError{Kind: fleet.ErrorUnreachable,
+				Message: "the session is still starting: nothing was done, try again"}, true))
+			return
+		}
 		m.call(w, r, msg)
 	default:
 		writeRPCError(w, http.StatusOK, msg.ID, rpcNoSuchMethod, "unknown method "+strconv.Quote(msg.Method))

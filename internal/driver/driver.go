@@ -1416,6 +1416,27 @@ type AccountManager interface {
 	SetDefaultAccount(ctx context.Context, id string) (digest string, err error)
 }
 
+// AccountAdder is another OPTIONAL capability, beside AccountManager: a driver
+// that can add an account by running its runtime's own sign-in (muster #794). A
+// driver without it has no way to add one through this service.
+//
+// An account is listed only once its sign-in has been proved, and a sign-in that
+// is abandoned or fails leaves nothing behind. Signing in an address the machine
+// already holds renews that account and moves no session. Errors are
+// *fleet.Error; none may carry an address, a code or a path.
+type AccountAdder interface {
+	// StartAccountLogin starts an add, or returns the one already waiting. added
+	// is called once, from the driver, with the account's opaque credential
+	// digest, when an account has been listed or renewed; only the added of the
+	// call that started the attempt is kept.
+	StartAccountLogin(added func(digest string)) (fleet.CredentialLogin, error)
+	// AccountLoginStatus reports the attempt id names.
+	AccountLoginStatus(id string) (fleet.CredentialLogin, error)
+	// SubmitAccountLoginCode hands the sign-in page's code to that attempt.
+	// code is the driver's to zero.
+	SubmitAccountLoginCode(id string, code []byte) (fleet.CredentialLogin, error)
+}
+
 // CapabilityRefresher is a driver that can re-probe its peer on demand —
 // what GET /v1/machines?verify=1 asks for, instead of the cached cycle.
 type CapabilityRefresher interface {

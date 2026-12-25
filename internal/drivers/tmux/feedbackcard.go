@@ -513,6 +513,8 @@ func liveFeedbackCard(s screen) (feedbackCard, bool) {
 			break
 		}
 		_, _, said := cutResponseBullet(s.lines[j])
+		// The reduced-motion status line is the runtime's row, not the agent's.
+		said = said && !reducedMotionStatus(s, j)
 		if said || isRule(line) || strings.HasPrefix(line, "│") || strings.HasPrefix(line, "╭") {
 			return feedbackCard{}, false
 		}

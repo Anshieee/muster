@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -91,6 +92,7 @@ func RedactCapture(raw string) string {
 	if hasCard {
 		cardRows = redactCardRows(stripped, card)
 	}
+	retries := retryRows(stripped)
 	for i, line := range lines {
 		if hasCard && i > card.top && i < card.bottom {
 			out[i] = cardRows[i-card.top-1]
@@ -103,6 +105,8 @@ func RedactCapture(raw string) string {
 			continue
 		}
 		switch {
+		case retries[i]:
+			out[i] = stripped[i]
 		case titles[i]:
 			out[i] = redactTitleRow(line)
 		case closings[i]:
@@ -234,6 +238,44 @@ func placeholderCardRow(stripped string, col int) string {
 // function does not recognise as structural chrome.
 const placeholderToken = "[redacted]"
 
+// reducedMotionKept is a reduced-motion status row made of the runtime's words
+// only: one built-in verb, or the compaction line, then at most the meter.
+var reducedMotionKept = regexp.MustCompile(`^● (?:\p{Lu}[\p{L}'-]*|Compacting conversation)…` +
+	`(?: \((?:\d+[dhms] ?)+(?: · [↓↑] [\d.]+k? tokens)?(?: · (?:still )?thinking)?\))?$`)
+
+// retryKept is a retry status row made of the runtime's words only, joined back
+// from the rows it wrapped onto (muster#835). The words before the countdown can
+// be an endpoint's own error text, so only the measured ones are kept.
+var retryKept = regexp.MustCompile(`^\S (?:Waiting for API response|529 Overloaded|500 Internal server error|` +
+	`Rate limited|Connection dropped \(ECONNRESET\)|` +
+	`Connection refused — a firewall or proxy may be blocking it \(ECONNREFUSED\))` +
+	` · (?:retrying in (?:\d+[dhms] ?)+ · attempt \d+/\d+|will retry in (?:\d+[dhms] ?)+ · check your network)$`)
+
+// retryRows marks every row of a retry status that retryKept accepts. The `⎿`
+// note under it is not part of it: it can name a host.
+func retryRows(stripped []string) map[int]bool {
+	kept := map[int]bool{}
+	for i, row := range stripped {
+		if !opensRetryStatus(row) {
+			continue
+		}
+		joined := row
+		for j := i; ; {
+			if retryKept.MatchString(joined) {
+				for k := i; k <= j; k++ {
+					kept[k] = true
+				}
+				break
+			}
+			if j++; j >= len(stripped) || j > i+retryStatusRows || !continuesRow(stripped[j]) {
+				break
+			}
+			joined += " " + strings.TrimSpace(stripped[j])
+		}
+	}
+	return kept
+}
+
 // inputPlaceholder replaces composer text: what a human typed, submitted
 // history the TUI echoes back, or a selected menu item's own composer-style
 // marker line. The classifier never needs the words, only whether the
@@ -268,6 +310,14 @@ func redactRow(raw string, afterRule bool) string {
 	// as one on replay — and discards anything else riding along with them.
 	if isRule(stripped) {
 		return redactRuleLine(stripped)
+	}
+
+	// The one status line that opens with a bullet: with reduced motion the
+	// running line is `● Verb…` (muster#832). It is kept only when the whole row
+	// is the runtime's own words, so nothing the agent wrote behind the same
+	// bullet rides along. A multi-word verb a user configured is discarded.
+	if reducedMotionKept.MatchString(trimmed) {
+		return trimmed
 	}
 
 	// The response bullet comes BEFORE the status line, and is never one. A tool

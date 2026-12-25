@@ -443,6 +443,14 @@ func main() {
 		}
 		return
 	}
+	// human-proof (muster #742) edits humanProof.trust in the config file.
+	if handled, err := runHumanProof(args, os.Getenv, os.Stdout); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
+	}
 	// Anything else on the command line is refused here, before any startup
 	// work (muster #177). The service is configured by its environment
 	// alone, so the only way to start it is with no arguments at all; a
@@ -911,6 +919,46 @@ func main() {
 	// does, instead of staying out until the next restart.
 	var opencodeDriver atomic.Pointer[opencode.Driver]
 	stopOpencode := func() {}
+
+	// --- listeners ------------------------------------------------------
+	//
+	// Bind narrowly by default (§6.1: "Default to loopback. Exposure
+	// beyond it is explicit configuration, never a side effect of
+	// enabling federation.") No specific host or port is hardcoded here —
+	// the fleet's actual port assignment is an operational fact, not a
+	// specification one. Loopback is always among them (see withLoopback).
+	//
+	// They are made here and, for most of a start, bound far below. muster #639:
+	// with the opencode runtime and per-session credentials both on, the loopback
+	// ones are bound now, because the runtimes that driver starts — the sessions
+	// it starts again as it is built — connect the messaging tool as they come
+	// up and never try a failed connection again. Until the service is ready
+	// they answer that handshake and nothing else (service.StartupHandler).
+	addrs := withLoopback(splitList(getenv("FLEET_ADDR", "127.0.0.1:0")))
+	serving := &handlerSwitch{}
+	srv := &http.Server{Handler: serving}
+	announceListening := func(addr string) {
+		log.Printf("muster: listening on %s (machine=%s runtime=%s)", addr, self, runtimeLabel(runtimeID))
+	}
+	var ready atomic.Bool
+	listeners := newListenerSet(srv, func(ln net.Listener) {
+		if !ready.Load() {
+			log.Printf("muster: startup: %s is bound for the sessions' messaging tool only until the service is ready (#639)", ln.Addr())
+			return
+		}
+		announceListening(ln.Addr().String())
+	})
+	// The messaging tool's address, empty when a session is not given it.
+	messagingURL := ""
+	if sessionCreds != nil && getenv("FLEET_RUNTIME_OPENCODE", "") == "1" {
+		first, rest := splitLoopback(addrs)
+		serving.use(svc.StartupHandler())
+		if err := listeners.start(first); err != nil {
+			log.Fatalf("muster: %v", err)
+		}
+		addrs = rest
+		messagingURL = loopbackURL(listeners.status(), service.MCPPath)
+	}
 	// muster #451: the one refresher of this machine's ChatGPT sign-in. It idles —
 	// one small file read every half minute — until someone runs `muster grant
 	// login`, so a machine that never does behaves exactly as it did before. It is
@@ -1010,6 +1058,9 @@ func main() {
 					// #637: the credential a session acts as itself with, minted at
 					// create and handed over in MUSTER_SESSION_TOKEN_FILE.
 					opencode.WithSessionCredentials(sessionCreds),
+					// muster #639: and the messaging tool that credential authenticates,
+					// written into every session's own configuration.
+					opencode.WithMessagingTool(messagingURL),
 					// muster #280: opencode sessions run in a process of their own with a
 					// BUILT environment. The machine's sessionEnv reaches them too, and
 					// FLEET_OPENCODE_PATH (comma-separated, absolute, none under the
@@ -1317,18 +1368,12 @@ func main() {
 	// retryably, until the result is applied (service.SetReconciling).
 	reconciles := takeBaseline(svc, localDriver)
 
-	// Bind narrowly by default (§6.1: "Default to loopback. Exposure
-	// beyond it is explicit configuration, never a side effect of
-	// enabling federation.") No specific host or port is hardcoded here —
-	// the fleet's actual port assignment is an operational fact, not a
-	// specification one.
-	addrs := splitList(getenv("FLEET_ADDR", "127.0.0.1:0"))
-	for _, a := range addrs {
+	// Said of the whole configured list, loopback entries already bound included.
+	for _, a := range splitList(getenv("FLEET_ADDR", "127.0.0.1:0")) {
 		if strings.HasPrefix(a, "0.0.0.0:") {
 			log.Print("muster: WARNING binding 0.0.0.0 — this service can read paths and (when mutations are enabled) start processes; bind a specific interface instead")
 		}
 	}
-	addrs = withLoopback(addrs)
 
 	// Listen on every configured address, and always on loopback (see
 	// withLoopback). Each entry is wanted, not required (#335): one whose
@@ -1338,10 +1383,16 @@ func main() {
 	// fatal at startup: a service that came up on some of its addresses
 	// because the rest were misconfigured is a service whose reachability
 	// depends on which client you ask, and that is the ambiguity F36 was about.
-	srv := &http.Server{Handler: mux}
-	listeners := newListenerSet(srv, func(ln net.Listener) {
-		log.Printf("muster: listening on %s (machine=%s runtime=%s)", ln.Addr(), self, runtimeLabel(runtimeID))
-	})
+	//
+	// The baseline is read and the record store held: everything is served from
+	// here on, by the listeners bound early as well as by the rest.
+	serving.use(mux)
+	ready.Store(true)
+	for _, st := range listeners.status() {
+		if st.Listening != "" {
+			announceListening(st.Listening)
+		}
+	}
 	if err := listeners.start(addrs); err != nil {
 		log.Fatalf("muster: %v", err)
 	}
@@ -1647,10 +1698,12 @@ func runTrustSeedLoop(d *tmux.Driver, interval time.Duration) {
 }
 
 // runAccountAnswersLoop keeps the one-time answers of the account folders in
-// step on the same interval as the trust seed (muster #790). With no account
-// folder a pass reads nothing.
+// step on the same interval as the trust seed (muster #790), and removes what an
+// unfinished add left among them, at start and on each pass (muster #794). With
+// no account folder a pass reads nothing.
 func runAccountAnswersLoop(d *tmux.Driver, interval time.Duration) {
 	for {
+		d.SweepAccountLogins()
 		got, err := d.SyncAccountAnswers()
 		if err != nil {
 			log.Printf("muster: account answers: %v", err)
@@ -1669,8 +1722,9 @@ func usageTop() string {
 		"usage: muster serve                    start the service (configured by FLEET_* environment only)",
 		"       muster doctor [--json] ...      read-only installation check (muster doctor --help)",
 		"       muster compat --claude|--opencode PATH   check a candidate runtime build (muster compat --help)",
-		"       muster service install|status|uninstall  set up this binary as a per-user service (muster service -h)",
+		"       muster service " + strings.Join(svcSubcommands, "|") + "  set up this binary as a per-user service (muster service -h)",
 		"       muster principal add|list|grant|revoke   enrol, list or re-grant clients (muster principal)",
+		"       muster human-proof trust|untrust|list    the key lists whose signed human proofs are believed (muster human-proof -h)",
 		"       muster key init|show|rotate     this machine's signing key for peers that authenticate by key (muster key -h)",
 		"       muster machine-list keygen|create|sign|verify|show|push|fetch   the owner-signed machine list (muster machine-list -h)",
 		"       muster grant login|import|status|logout   sign this machine in to a ChatGPT subscription once (muster grant -h)",

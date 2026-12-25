@@ -66,6 +66,15 @@ func (d *Driver) ProbeSession(ctx context.Context, _ fleet.Request, ref fleet.Se
 func (d *Driver) noteSighting(id string, created time.Time, cwd string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.noteRunLocked(id, created, cwd)
+}
+
+// noteRunLocked makes what is remembered under id describe the run that started
+// at created. The same run keeps what was seen of it; anything remembered of
+// another run under the name is dropped, so none of it (its status and since,
+// its screen's age, its prompt) is read as the new session's (muster #771).
+// Every read calls this before it reads the memory. Caller holds d.mu.
+func (d *Driver) noteRunLocked(id string, created time.Time, cwd string) {
 	if prior, ok := d.observed[id]; ok && prior.created.Equal(created) {
 		prior.cwd = cwd
 		d.observed[id] = prior

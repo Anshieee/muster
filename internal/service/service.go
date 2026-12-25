@@ -146,6 +146,9 @@ type Service struct {
 	// waitClosing counts, under waitMu, the closes now taking a session's
 	// waiting messages back.
 	waitClosing map[string]int
+	// sessionRate bounds the messages a session takes from other sessions
+	// (muster #639, until #750).
+	sessionRate sessionRate
 	// relaunch holds the paced relaunch runs and the sessions they hold (muster #714).
 	relaunch *relaunchRunner
 	// requests keeps what a session's sends asked to have answered, and the

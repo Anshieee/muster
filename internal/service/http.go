@@ -134,11 +134,15 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginStatus(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/credentials/{provider}/subscription/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleLoginCode(svc))))
 	mux.HandleFunc("DELETE /v1/runtimes/{runtime}/credentials/{provider}/subscription", withAuth(svc, cfg, credentialsGate(svc, handleSignOut(svc))))
-	// The accounts of a runtime (muster #792). The list is a read; naming the
-	// default decides what new sessions bill, so it is behind the credentials
-	// grant. Local to this machine, never relayed.
+	// The accounts of a runtime (muster #792, #794). The list is a read; naming
+	// the default decides what new sessions bill, and adding an account signs
+	// this machine in, so both are behind the credentials grant. Local to this
+	// machine, never relayed.
 	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts", withAuth(svc, cfg, reading(handleAccounts(svc))))
 	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/default", withAuth(svc, cfg, credentialsGate(svc, handleDefaultAccount(svc))))
+	mux.HandleFunc("POST /v1/runtimes/{runtime}/accounts/login", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginStart(svc))))
+	mux.HandleFunc("GET /v1/runtimes/{runtime}/accounts/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginStatus(svc))))
+	mux.HandleFunc("PUT /v1/runtimes/{runtime}/accounts/login/{id}", withAuth(svc, cfg, credentialsGate(svc, handleAccountLoginCode(svc))))
 	// A read in every sense but the verb: it carries a body and changes nothing,
 	// so it needs only the read grant (grantForVerb, #344).
 	mux.HandleFunc("POST /v1/posture/dry-run", withAuth(svc, cfg, reading(handlePostureDryRun(svc))))
@@ -200,7 +204,7 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// The MCP endpoint (muster #638): a session's tools for listing, sending and
 	// replying, on loopback only and under its own credential. Every tool call is
 	// served through this same mux as the request it stands for.
-	mux.HandleFunc(mcpPattern, loopbackOnly(withAuth(svc, cfg, handleMCP(svc, mux.ServeMux))))
+	mux.HandleFunc(mcpPattern, mcpEndpoint(svc, cfg, mux.ServeMux))
 	// Latency of every route and loop, per caller (#555).
 	mux.HandleFunc("GET /v1/metrics", withAuth(svc, cfg, reading(handleMetrics(svc))))
 
@@ -1544,6 +1548,14 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
 			return
 		}
+		// muster #758: taken here, before the posture lowering and this
+		// machine's policies rewrite the body, so an exact repeat reads the
+		// same even when a policy changed between the two calls.
+		bodyDigest, err := createBodyDigest(body)
+		if err != nil {
+			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "request body: " + err.Error(), Machine: machine})
+			return
+		}
 
 		if ferr := rejectOverLength("prompt", body.Prompt, machine, svc.MaxInputBytes()); ferr != nil {
 			writeError(w, ferr)
@@ -1809,6 +1821,7 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 		// header is the owner's to judge, and dropping it on a replay would deny
 		// a legitimate retry its person's own turn.
 		req := requestFrom(r)
+		req.BodyDigest = bodyDigest
 		if haveRelay && relayProof.Forward {
 			req.HumanProof = relayProof.Header
 		}
@@ -1842,7 +1855,9 @@ func handleCreateSession(svc *Service) http.HandlerFunc {
 				// stays. Any other failure may have delivered.
 				var fe *fleet.Error
 				switch {
-				case errors.As(err, &fe) && fe.AskedNothing:
+				case errors.As(err, &fe) && fe.Reason == fleet.ReasonIdempotencyKeyReused:
+					svc.inputAudit.refuseClaim(ownClaim)
+				case fe != nil && fe.AskedNothing:
 					svc.inputAudit.dropClaim(ownClaim)
 				default:
 					ended := fe != nil && fe.Reason == fleet.ReasonReplayOfEndedSession
@@ -2608,36 +2623,57 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 	}
 	var receipt fleet.DeliveryReceipt
 	var err error
+	// muster #749: what a waiting message needs to know before it is counted or
+	// kept. A repeat of one already waiting is the same send, answered here so it
+	// takes no place in the hourly bound below.
+	var (
+		instance, cannot string
+		cerr             error
+	)
 	if waits {
-		// muster #749: nothing is written, whatever the session is doing. It is
-		// kept once the driver says this session can take it.
 		ref := fleet.SessionRef{Machine: machine, ID: id}
-		instance, refusal, cerr := svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
-		if cerr != nil {
-			err = cerr
-		} else {
-			// A repeat of a message already waiting for this run is the same
-			// send; one kept for an earlier run of the name is not.
+		instance, cannot, cerr = svc.nextTurnCheck(ctx, d, ref, driver.LabelledBlock(body.Text, from, person, sr.number))
+		if cerr == nil {
+			// One kept for an earlier run of the name is not this send.
 			current, _ := svc.sessionCredentialStore().HandleOf(resolvedRuntime, id)
-			dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
+			if dup, ok := svc.waiting.duplicate(id, holdPrincipal, textSHA256(body.Text), holdKey, repeatPerson,
 				proof.repeatLapsed(), replyTo, current,
-				func(h holdRecord) bool { return h.Carrying || h.Instance == instance })
-			switch {
-			case ok:
+				func(h holdRecord) bool { return h.Carrying || h.Instance == instance }); ok {
 				svc.replyAccepted(r, machine, replyTo, fleet.OutcomeDeferred, via)
 				noteAuditOutcome(w, string(fleet.OutcomeDeferred))
 				writeJSON(w, http.StatusOK, fleet.DeliveryReceipt{Outcome: fleet.OutcomeDeferred, Reason: dup.Reason, HoldID: dup.ID, Reply: dup.Reply})
 				return
-			case refusal != "":
-				receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: refusal}
-			default:
-				rec := record(turnNext, waitingReason)
-				rec.Instance = instance
-				if h, full := svc.waiting.addWaiting(rec, began); full != "" {
-					receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: full}
-				} else {
-					receipt = kept(h, waitingReason)
-				}
+			}
+		}
+	}
+	// muster #639, until #750: a session takes only so many messages from
+	// sessions within an hour. Counted by the machine that owns the receiver,
+	// when the send is taken, so a held send is counted once and its release
+	// not again.
+	release, limited := func() {}, false
+	// A proven person is a human relay too (above), so one flag exempts both.
+	if caller.Kind == fleet.OpenerSession && submit && !humanRelay && via != resolvedPeer {
+		var ok bool
+		release, ok = svc.sessionRate.reserve(svc.sessionRateKey(resolvedRuntime, id))
+		limited = !ok
+	}
+	if limited {
+		receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: sessionRateRefusal()}
+	} else if waits {
+		// muster #749: nothing is written, whatever the session is doing. It is
+		// kept once the driver says this session can take it.
+		switch {
+		case cerr != nil:
+			err = cerr
+		case cannot != "":
+			receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: cannot}
+		default:
+			rec := record(turnNext, waitingReason)
+			rec.Instance = instance
+			if h, full := svc.waiting.addWaiting(rec, began); full != "" {
+				receipt = fleet.DeliveryReceipt{Outcome: fleet.OutcomeRefused, Reason: full}
+			} else {
+				receipt = kept(h, waitingReason)
 			}
 		}
 	} else if deferrable && svc.holds.openFor(id) {
@@ -2652,6 +2688,11 @@ func (svc *Service) serveSend(w http.ResponseWriter, r *http.Request, cfg Config
 		case deferrable && errors.Is(err, driver.ErrSessionNotReady):
 			receipt, err = hold("the session is not ready to take input yet: its delivery lane is still coming up"), nil
 		}
+	}
+	// A message that did not arrive is not counted. `unknown` may have
+	// arrived, so it stays counted.
+	if err != nil || !(receipt.Outcome.Accepted() || receipt.Outcome == fleet.OutcomeUnknown) {
+		release()
 	}
 	if err != nil {
 		svc.inputAudit.finish(auditID, inputOutcomeError)

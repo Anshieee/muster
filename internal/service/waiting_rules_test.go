@@ -274,3 +274,50 @@ func TestNextTurn_ASessionBehindAnUntrustedRelayIsShownNone(t *testing.T) {
 		t.Fatalf("list = %d %s", code, raw)
 	}
 }
+
+// A waiting message counts against what one session takes from other sessions
+// within an hour (muster #639): once, when it is kept, and not again when it is
+// handed over. A refused one and a repeat of a waiting one are not counted.
+func TestNextTurn_CountsOnceAgainstTheHourlyBound(t *testing.T) {
+	one, _ := waitingRig(t)
+	alice := one.join(t, "alice")
+	one.join(t, "bob")
+	accepted := func(text string) fleet.DeliveryReceipt {
+		t.Helper()
+		r := one.waitFor(t, alice, one, "bob", text)
+		if r.Outcome != fleet.OutcomeDeferred {
+			t.Fatalf("%s: %+v", text, r)
+		}
+		return r
+	}
+
+	one.d.turns.set(func() { one.d.turns.refusal = "not now" })
+	for i := range sessionMessagesPerHour {
+		if r := one.waitFor(t, alice, one, "bob", fmt.Sprintf("refused %d", i)); r.Outcome != fleet.OutcomeRefused {
+			t.Fatalf("%+v", r)
+		}
+	}
+	one.d.turns.set(func() { one.d.turns.refusal = "" })
+
+	half := sessionMessagesPerHour / 2
+	for i := range half {
+		accepted(fmt.Sprintf("a%d", i))
+	}
+	holdWait(t, "staged", staged(one.d, "bob", half))
+	one.d.turn(t, "bob")
+	holdWait(t, "all reported", func() bool { return !one.svc.openWaiting() })
+
+	var first fleet.DeliveryReceipt
+	for i := range sessionMessagesPerHour - half {
+		if r := accepted(fmt.Sprintf("b%d", i)); i == 0 {
+			first = r
+		}
+	}
+	over := one.waitFor(t, alice, one, "bob", "one too many")
+	if over.Outcome != fleet.OutcomeRefused || over.Reason != sessionRateRefusal() {
+		t.Fatalf("over the bound = %+v", over)
+	}
+	if again := accepted("b0"); again.HoldID != first.HoldID {
+		t.Fatalf("a repeat at the bound = %+v", again)
+	}
+}

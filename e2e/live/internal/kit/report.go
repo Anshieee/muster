@@ -247,7 +247,7 @@ func (r *Report) Markdown(san *Sanitizer) string {
 		}
 	}
 	writeGrid(&b, s, r.Cases)
-	writeCoverage(&b, s, r.Cases)
+	writeCoverage(&b, s, r.Tier, r.Cases)
 	writeUsage(&b, s, r.Sessions)
 	if len(r.Preflight) > 0 {
 		fmt.Fprintf(&b, "\n## preflight\n\n")
@@ -396,9 +396,42 @@ func writeGrid(b *strings.Builder, san func(string) string, cases []CaseReport) 
 	}
 }
 
+// disruptiveCoverage are the disruptive tier's cases that show something was
+// restarted and survived. D0 only compares what a restart left alone.
+var disruptiveCoverage = map[string]bool{"D1": true, "D1t": true, "D2": true, "D3": true}
+
+// DisruptiveCovered reports whether a disruptive run exercised anything: at
+// least one of its cases passed. A run where every row skipped is not green.
+func DisruptiveCovered(cases []CaseReport) bool {
+	for _, c := range cases {
+		if disruptiveCoverage[c.ID] && c.Kind == string(KindPass) {
+			return true
+		}
+	}
+	return false
+}
+
+// DisruptiveCoverageGap is the COVERAGE failure a disruptive run records when
+// no case passed, so an unconfigured run is never green.
+func DisruptiveCoverageGap(cases []CaseReport) (CaseReport, bool) {
+	if DisruptiveCovered(cases) {
+		return CaseReport{}, false
+	}
+	return CaseReport{ID: "COVERAGE", Kind: string(KindFail),
+		Reason: "nothing was tested: no disruptive case passed"}, true
+}
+
 // writeCoverage lists each cell and whether it really passed the lifecycle.
-func writeCoverage(b *strings.Builder, san func(string) string, cases []CaseReport) {
+func writeCoverage(b *strings.Builder, san func(string) string, tier string, cases []CaseReport) {
 	fmt.Fprintf(b, "## coverage\n\n")
+	if tier == tierDisruptive {
+		if DisruptiveCovered(cases) {
+			fmt.Fprintf(b, "- at least one disruptive case passed\n\n")
+		} else {
+			fmt.Fprintf(b, "_no disruptive case passed_\n\n")
+		}
+		return
+	}
 	cov := Coverage(cases)
 	if len(cov) == 0 {
 		fmt.Fprintf(b, "_none_\n\n")

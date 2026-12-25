@@ -431,6 +431,17 @@ type Driver struct {
 	// #466): the definitions are fixed here, each is judged again against a session on
 	// every create and relaunch. Empty means the machine defines none.
 	toolServers OperatorToolServers
+	// messaging is the service's own messaging tool, when the driver gives it
+	// (WithMessagingTool, muster #639).
+	messaging messagingOffer
+	// The questions about that tool a 1.x runtime has not answered yet
+	// (messagingtool.go): the context they are asked on, made on first use under
+	// mu, and what Shutdown waits for. messagingWait is how long a start waits for
+	// an answer, messagingToolWait when zero; a test seam.
+	asking        context.Context
+	stopAsking    context.CancelFunc
+	asks          sync.WaitGroup
+	messagingWait time.Duration
 	// plugins are the operator's plugin files by name (muster #631), loaded only
 	// by a session whose definition names one.
 	plugins OperatorPlugins
@@ -638,6 +649,8 @@ type knownSession struct {
 	// turn is what this driver has learned of how the session's newest turn ended
 	// (muster #426; lastturn.go), kept so a listing can say so without asking.
 	turn turnRecord
+	// since is what state.since is measured from (muster #733; since.go).
+	since sinceMemo
 
 	// contextRef is the file the create named as the session's context, and
 	// context the text it held when this driver read it (muster #371). The path is
@@ -656,6 +669,9 @@ type knownSession struct {
 type idemEntry struct {
 	ref     fleet.SessionRef
 	created time.Time
+	// bodyDigest is the create's Request.BodyDigest; a repeat carrying another
+	// one is refused (muster #758).
+	bodyDigest string
 }
 
 // idempotencyRetention mirrors the tmux driver's window: long enough to
@@ -1158,6 +1174,7 @@ func (d *Driver) Shutdown() error {
 		}(s)
 	}
 	wg.Wait()
+	d.stopMessagingAsks() // muster #639: their servers are gone or let go
 	return nil
 }
 
@@ -1371,20 +1388,20 @@ func matchesFilter(s fleet.Session, f driver.ListFilter) bool {
 
 // idemLookup returns a previously-created session for key, if the record
 // has not expired.
-func (d *Driver) idemLookup(key string) (fleet.SessionRef, bool) {
+func (d *Driver) idemLookup(key string) (idemEntry, bool) {
 	d.idemMu.Lock()
 	defer d.idemMu.Unlock()
 	e, ok := d.idem[key]
 	if !ok || d.now().Sub(e.created) > idempotencyRetention {
-		return fleet.SessionRef{}, false
+		return idemEntry{}, false
 	}
-	return e.ref, true
+	return e, true
 }
 
-func (d *Driver) idemStore(key string, ref fleet.SessionRef) {
+func (d *Driver) idemStore(key string, ref fleet.SessionRef, bodyDigest string) {
 	d.idemMu.Lock()
 	defer d.idemMu.Unlock()
-	d.idem[key] = idemEntry{ref: ref, created: d.now()}
+	d.idem[key] = idemEntry{ref: ref, created: d.now(), bodyDigest: bodyDigest}
 }
 
 // markSeen records what this driver knows about id — see the package doc's

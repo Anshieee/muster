@@ -833,9 +833,10 @@ func (d *Driver) restartWedged(srv *server, cause string) {
 	}
 	nsrv.touch(d.now())
 	d.announceRevived(nsrv, cur, ref)
-	st := classify(false, wireStatus{})
+	st := d.stampSince(ref.ID, classify(false, wireStatus{})) // muster #733
 	st.LastTurn = interrupted
 	st.Sandbox, st.PermissionMode = nsrv.sandbox, nsrv.permission
+	st.MessagingTool = nsrv.messagingTool()
 	d.publish(cur, ref, fleet.Event{
 		Machine: d.machine,
 		Kind:    fleet.EventSessionState,
@@ -879,7 +880,7 @@ func (d *Driver) listWedged(id string, srv *server, ref fleet.SessionRef, cause 
 	d.publish(cur, ref, fleet.Event{
 		Machine: d.machine,
 		Kind:    fleet.EventSessionState,
-		Payload: fleet.SessionStatePayload{Ref: ref, State: fleet.UnknownState(fleet.ConfidenceObserved, msg)},
+		Payload: fleet.SessionStatePayload{Ref: ref, State: d.stampSince(id, fleet.UnknownState(fleet.ConfidenceObserved, msg))},
 	})
 }
 

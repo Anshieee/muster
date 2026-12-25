@@ -1,0 +1,14 @@
+{
+  "name": "linux-reduced-motion-finished-answer",
+  "for": "A finished turn with reduced motion on: the answer opens with a filled circle and the finished line keeps its own glyph, so the session is idle (#832).",
+  "source": "#832",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux with reduced motion on, run in a private multiplexer against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "idle"
+    }
+  ]
+}

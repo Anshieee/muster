@@ -32,6 +32,9 @@ Two layers, both reported:
   process *trying and failing*, every runtime on every machine in each of the
   four sandbox columns, plus the four create refusals. See
   [Sandbox matrix](#sandbox-matrix-full-only) below.
+- **Disruptive** (`D0`–`D3`) — restarts an installed service and shows what
+  survives. It runs in a tier of its own, never beside the cells above. See
+  [Disruptive](#disruptive-its-own-tier) below.
 
 Tiers:
 
@@ -39,6 +42,7 @@ Tiers:
 |---|---|
 | `smoke` (default) | `L1` `L2` `L3` `L8` for each runtime on the entry machine and through each peer |
 | `full` | all of the lifecycle cells, plus `FX1`, the federation cells `F1`–`F10`, the cross-runtime cells `X1`–`X7`, and the sandbox matrix `S1`–`S14` |
+| `disruptive` | preflight and `D0`–`D3` only. It **restarts services**, so it also needs `MUSTER_E2E_DISRUPTIVE` |
 
 ## Federation (full only)
 
@@ -186,6 +190,80 @@ address to bind, `S6` skips.
 **Full-tier only.** `S1`–`S14` create a session per runtime per column and (for
 `S9`) hold a package cache, which the smoke budget does not carry.
 
+## Disruptive (its own tier)
+
+Restarting the service is how every change reaches a machine, and it is where the
+worst failures have shown up. This tier restarts an installed service through its
+own service manager and checks what is still there afterwards. A person runs it,
+by hand, on a fleet they are willing to restart.
+
+| Case | What it proves |
+|---|---|
+| `D1` | A session open across a restart is still listed, with the same id and start time, and the runtime processes it had before are the same processes (pid and start time). Once per runtime, on the entry and on one peer. |
+| `D1t` | The turn that was running finishes, and the session does not report it `interrupted`. Skipped as `the turn ended before the restart` when the turn was too short to be restarted under. |
+| `D2` | A session the restart left `unknown` comes back with `POST …/revive`: the case ends the engine of **its own** session, restarts, and revives it with the caller environment it was created with. A wrong variable name is refused, a second revive answers `not-revivable`, and the new engine holds the variable. Only for a runtime that declares `capabilities.revives`, on the entry. |
+| `D3` | A peer restarts while the entry streams its events: the stream stays open, the peer reads `unreachable` and then `ok`, the gap is announced once, and nothing is delivered twice. |
+| `D0` | Sessions this run did not create are still there after each restart. Only under `shared`. |
+
+There are three rounds, one restart each: a peer (`D3` and `D1`), the entry
+(`D1`), the entry again (`D2`). With several peers listed, the first one fully
+configured is restarted. A round's sessions are closed before the next one, and
+nothing runs beside a restart.
+
+### Opting in
+
+```sh
+MUSTER_E2E_LIVE=1 MUSTER_E2E_TIER=disruptive MUSTER_E2E_DISRUPTIVE=1 \
+MUSTER_E2E_<ENTRY>_RESTART='systemctl --user restart muster.service' \
+MUSTER_E2E_<PEER>_RESTART='launchctl kickstart -k user/$(id -u)/com.futurelastic.muster' \
+MUSTER_E2E_<PEER>_URL=… MUSTER_E2E_<PEER>_TOKEN_FILE=… MUSTER_E2E_<PEER>_SSH=… \
+go test -tags live -count=1 -v -timeout 60m ./e2e/live/
+```
+
+`MUSTER_E2E_DISRUPTIVE` takes two values:
+
+- `1` — restart a machine only when every session on it belongs to this run.
+  A machine that holds anyone else's session is skipped, with the count.
+- `shared` — restart it anyway, and check those sessions afterwards (`D0`). Use
+  it only where adoption is on (`FLEET_OPENCODE_ADOPT`, and a state directory):
+  without adoption the **first restart ends other sessions' engines**. A machine
+  is not restarted again once `D0`, or `D1` for a server runtime, has failed on
+  it.
+
+Either way a machine is not restarted while it holds another run's sessions.
+
+### What a machine needs
+
+- **A restart command**, `MUSTER_E2E_<ID>_RESTART`, that restarts the installed
+  service through its service manager. It runs in a shell on that machine: here
+  for the entry, over `ssh` for a peer. A command that signals processes by hand
+  or addresses the terminal multiplexer is refused before anything runs.
+- **A peer also needs** `_URL`, `_TOKEN_FILE` and `_SSH`, so the harness can
+  prove the restart on the peer's own service.
+- **The service manager reachable from that shell.** `systemctl --user` over
+  `ssh` needs the user's manager running (`loginctl enable-linger`).
+- **`ps`, and `/proc` or `lsof`**, to find a session's processes.
+
+The restart is proved by the service reporting a later start time, not by the
+command's exit status. A command that fails is run once more, to leave the
+service up, and the case still fails. A service that comes back as another build
+fails too: the run measured an update, not a restart.
+
+### When a service stays down
+
+No further restart is issued. The restart command and the ids of the run's open
+sessions are printed to the terminal (never into the report). Start the service
+with that command, or however the machine is normally started; the next run
+sweeps the sessions that were left.
+
+`MUSTER_E2E_RESTART_WAIT` (default `5m`) is how long one restart may take to
+come back. `-timeout` must be at least 45m, more with a longer wait, and the
+harness keeps the wait plus three minutes back for teardown. An interrupt
+(Ctrl-C) does not stop a restart command halfway.
+
+A runtime that only registers some time after its service is back announces the
+gap a second time, which `D3` reports as a failure that says so.
+
 ## Prerequisites
 
 The run is an operator's act, not the build's. Before a run, on the entry
@@ -200,6 +278,7 @@ machine:
   - `interrupt`, `model` and `effort` are needed for `L7`, `L6` and the switch
     cases in `full`; a missing one skips just that case.
   - `record`, `rename` and `label` are needed for `L4`, `L5a` and `L5b`.
+  - The disruptive tier needs the core four, and `relay` for the peer round.
 - **The peer's principals.** The entry reads each peer's `grantsToMe` and only
   trusts it when it is not `assumed`. An `assumed` peer is one the entry could
   not vouch for — not one that refused — so it skips nothing: the peer's calls
@@ -223,7 +302,10 @@ machine:
 | `MUSTER_E2E_URL` | The entry machine's own service | required |
 | `MUSTER_E2E_TOKEN_FILE` | The suite principal's token file | `~/.config/muster/agents/muster-e2e.token` |
 | `MUSTER_E2E_REPORT_DIR` | Where the report is written | the user cache's `muster-e2e/<run id>` |
-| `MUSTER_E2E_TIER` | `smoke` or `full` | `smoke` |
+| `MUSTER_E2E_TIER` | `smoke`, `full` or `disruptive` | `smoke` |
+| `MUSTER_E2E_DISRUPTIVE` | `1` or `shared`; required by the `disruptive` tier, ignored by the others | unset |
+| `MUSTER_E2E_RESTART_WAIT` | How long a restart may take to come back (`disruptive`) | `5m` |
+| `MUSTER_E2E_<ID>_RESTART` | The command that restarts that machine's service (`disruptive`) | unset |
 | `MUSTER_E2E_EXPECT` | Comma-separated peer ids to require; empty means all | empty |
 | `MUSTER_E2E_SWEEP_AGE` | Age at which a leftover session is swept | `90m` |
 | `MUSTER_E2E_<ID>_CWD` | An existing, writable scratch base on that machine | the service user's cache |
@@ -248,6 +330,8 @@ MUSTER_E2E_LIVE=1 go test -tags live -count=1 -v -timeout 20m ./e2e/live/
 ```
 
 `full` is the same command with `MUSTER_E2E_TIER=full` and `-timeout 90m`.
+`disruptive` also needs its opt-in and `-timeout 60m`; see
+[Opting in](#opting-in).
 
 Both flags are load-bearing:
 

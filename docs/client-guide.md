@@ -701,6 +701,13 @@ session started without it, and an old peer all refuse rather than deliver it as
 an ordinary message. A send past the queue's bounds (50 messages or 256 KiB for
 one session, 100 or 512 KiB from you) is `refused` too.
 
+**Whether a session can message others is in its state:** `messagingTool`
+(`opencode` sessions, muster #639), with the reason when it cannot. On the 1.x
+line the reason can be that the runtime has not answered yet, and a later
+`session.state` event replaces it. And a session
+takes at most 30 messages an hour from other sessions: a send over that bound is
+`refused`, with the reason, and is not kept.
+
 **The message goes in `text`, and only `text` — a body that gets this wrong is
 a `400` and nothing is delivered.** `input` does not take `prompt`, the field
 `create` uses. A body with no `text`, an empty or `null` `text`, or any field
@@ -1203,7 +1210,11 @@ create response — requested, not yet resolved.
 rejected with `invalid` before any driver is consulted. A federated create that
 times out and gets retried without one produces two agents in the same working
 directory, and nothing afterwards can detect it. Same key + same body returns
-the original session; same key + different body is a `409`.
+the original session; same key + different body is a `409` with `reason:
+"idempotency-key-reused"` (muster #758): nothing was started and your prompt was
+not delivered. Send the first body again, or mint a fresh key for the new
+request. "Same body" means the same request: key order and white space do not
+matter.
 
 **A `504` with `reason: "create-outcome-unknown"` means: repeat the same call**
 (muster #757, terminal runtime). The start got no answer and the session may
@@ -2096,7 +2107,7 @@ open; one that does not must not be handed a guess.
 | `invalid` | 400 | malformed request |
 | `unauthorized` | 401/403 | you lack the grant for this verb on this machine |
 | `not_found` | 404 | the machine answered; no such session |
-| `conflict` | 409 | idempotency key reused differently; reused against a since-ended session (`reason: "replay-of-ended-session"`, §7); or `startedAt` disagrees |
+| `conflict` | 409 | idempotency key reused differently (`reason: "idempotency-key-reused"`, §7); reused against a since-ended session (`reason: "replay-of-ended-session"`, §7); or `startedAt` disagrees |
 | `unsupported` | 501 | the driver cannot do this |
 | `unreachable` | 504 | **the machine did not answer** |
 
