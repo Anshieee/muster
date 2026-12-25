@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -502,5 +503,15 @@ func TestRelayedCreate_AnEntryThatSendsNoDeliveryID(t *testing.T) {
 	}
 	if got := rig.entryRecords(t, "old entry"); len(got) != 1 || got[0].Session != "" {
 		t.Errorf("entry records = %+v, want no session", got)
+	}
+}
+
+// The entry machine's record id is kept in the log for that peer alone, so the
+// API description must not offer it as part of a record.
+func TestCreateAudit_APIDescriptionOmitsThePeersRecordID(t *testing.T) {
+	for _, f := range jsonFields(reflect.TypeFor[InputRecord]()) {
+		if f.name == "relayedId" {
+			t.Fatal("relayedId is described as a field of an input record")
+		}
 	}
 }

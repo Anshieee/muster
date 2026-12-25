@@ -202,7 +202,7 @@ type InputRecord struct {
 	// the entry machine gave its own record of the call (muster #751). It lets a
 	// later replay tell that peer which of its records delivered. The
 	// input-audit route does not return it.
-	RelayedID string `json:"relayedId,omitempty"`
+	RelayedID string `json:"relayedId,omitempty" openapi:"-"`
 }
 
 // The values of InputRecord.Via (muster #566). They name the path that made a
