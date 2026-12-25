@@ -1316,6 +1316,79 @@ func TestKeptFilesNeverSayAnUnconfinedSessionIsConfined(t *testing.T) {
 		}
 		r.notConfined(t, "gamma")
 	})
+	// muster #834, A: two unanswered attempts, the unconfined one arrives and
+	// nobody repeats the call. A restart reads the report file, not the memory.
+	t.Run("an unanswered confined attempt and the unconfined one arrives unrepeated", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever, startNever}, plain)
+		_, err := r.create("k", confined(r))
+		unknownOutcome(t, err)
+		r.addStarted(r.startArgs(0))
+		r.notConfined(t, "gamma")
+		r.restart()
+		r.notConfined(t, "gamma")
+	})
+	// muster #834, A: the same, and a third attempt is refused.
+	t.Run("a third confined attempt is refused and the unconfined one arrives", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever, startNever, startRefused}, plain)
+		_, err := r.create("k", confined(r))
+		unknownOutcome(t, err)
+		r.advance(pastQuiet)
+		if _, err := r.create("k", confined(r)); err == nil {
+			t.Fatal("setup: the third start was to be refused")
+		}
+		r.addStarted(r.startArgs(0))
+		r.notConfined(t, "gamma")
+		r.restart()
+		r.notConfined(t, "gamma")
+	})
+	// muster #834, B: a session made by hand takes the name, and the repeat
+	// moves on to a numbered one.
+	t.Run("a stranger takes the name and the repeat moves on", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever}, confined)
+		r.stranger("gamma")
+		got, err := r.create("k", confined(r))
+		if err != nil || got.ID != "gamma-2" {
+			t.Fatalf("retry = %+v, %v", got, err)
+		}
+		r.notConfined(t, "gamma")
+		r.restart()
+		r.notConfined(t, "gamma")
+	})
+	t.Run("a stranger takes the name inside the quiet period", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startNever}
+		_, err := r.create("k", confined(r))
+		unknownOutcome(t, err)
+		r.stranger("gamma")
+		_, err = r.create("k", confined(r))
+		unknownOutcome(t, err)
+		r.notConfined(t, "gamma")
+	})
+	// The later attempt took a numbered name, and a stranger has that one.
+	t.Run("a stranger takes a numbered attempt's name", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever, startNever}, confined)
+		r.stranger("gamma")
+		_, err := r.create("k", confined(r))
+		unknownOutcome(t, err)
+		r.remove("gamma")
+		r.stranger("gamma-2")
+		r.advance(pastQuiet)
+		if _, err := r.create("k", confined(r)); err != nil {
+			t.Fatal(err)
+		}
+		r.notConfined(t, "gamma-2")
+	})
+	// The repeat adopts under the new name, without starting anything.
+	t.Run("the session was renamed and a stranger has its old name before the repeat", func(t *testing.T) {
+		r := lost(t, []startPlan{startNever}, confined)
+		r.addStarted(r.startArgs(0))
+		r.rename("gamma", "delta")
+		r.stranger("gamma")
+		if got, err := r.create("k", confined(r)); err != nil || got.ID != "delta" {
+			t.Fatalf("adoption = %+v, %v", got, err)
+		}
+		r.notConfined(t, "gamma")
+	})
 	t.Run("the name is taken and who holds it cannot be read", func(t *testing.T) {
 		r := lost(t, []startPlan{startNever}, confined)
 		atSecondStart(r, func() {
@@ -1353,5 +1426,83 @@ func TestAnAdoptedConfinedSessionIsStillReportedConfined(t *testing.T) {
 				t.Error("the confined session is reported as not confined")
 			}
 		})
+	}
+}
+
+// muster #834: two attempts under one name, one of them unconfined. The report
+// is not kept while either may be the session, and comes back once the confined
+// one is known to be it.
+func TestAConfinedSessionBesideAnUnconfinedAttemptIsReportedConfined(t *testing.T) {
+	type starts struct {
+		plans           []startPlan
+		first, second   func(*retryEnv) fleet.SessionSpec
+		arrives, repeat int // the attempt that arrives, and the spec repeated
+	}
+	plain := func(r *retryEnv) fleet.SessionSpec { return plainSpec(r, "gamma") }
+	confined := func(r *retryEnv) fleet.SessionSpec { return r.spec("gamma") }
+	for name, c := range map[string]starts{
+		"the confined second arrives": {
+			plans: []startPlan{startNever, startNever}, first: plain, second: confined, arrives: 1,
+		},
+		"the confined first arrives": {
+			plans: []startPlan{startNever, startNever}, first: confined, second: plain, arrives: 0,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRetryEnv(t)
+			r.plans = c.plans
+			_, err := r.create("k", c.first(r))
+			unknownOutcome(t, err)
+			r.advance(pastQuiet)
+			_, err = r.create("k", c.second(r))
+			unknownOutcome(t, err)
+			r.addStarted(r.startArgs(c.arrives))
+			r.restart()
+			if got, err := r.create("k", confined(r)); err != nil || got.ID != "gamma" {
+				t.Fatalf("adoption = %+v, %v", got, err)
+			}
+			if r.d.sandboxStateFor("gamma") == nil {
+				t.Error("the adopted confined session is reported as not confined")
+			}
+			r.restart()
+			if r.d.sandboxStateFor("gamma") == nil {
+				t.Error("after a restart the adopted confined session is reported as not confined")
+			}
+		})
+	}
+	t.Run("the confined second is answered", func(t *testing.T) {
+		r := newRetryEnv(t)
+		r.plans = []startPlan{startNever}
+		_, err := r.create("k", plain(r))
+		unknownOutcome(t, err)
+		r.advance(pastQuiet)
+		got, err := r.create("k", confined(r))
+		if err != nil || got.ID != "gamma" {
+			t.Fatalf("retry = %+v, %v", got, err)
+		}
+		r.restart()
+		if r.d.sandboxStateFor("gamma") == nil {
+			t.Error("the confined session is reported as not confined")
+		}
+	})
+}
+
+// muster #834: a repeat forgets only what its own key's attempts wrote. Another
+// key's confined session under the name keeps its report.
+func TestARepeatLeavesAnotherKeysConfinedReport(t *testing.T) {
+	r := newRetryEnv(t)
+	r.plans = []startPlan{startNever}
+	_, err := r.create("a", r.spec("gamma"))
+	unknownOutcome(t, err)
+	r.advance(time.Second)
+	if _, err := r.create("b", r.spec("gamma")); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(pastQuiet)
+	if got, err := r.create("a", r.spec("gamma")); err != nil || got.ID != "gamma-2" {
+		t.Fatalf("retry = %+v, %v", got, err)
+	}
+	if r.d.sandboxStateFor("gamma") == nil {
+		t.Error("another key's confined session is reported as not confined")
 	}
 }
