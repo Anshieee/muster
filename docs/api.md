@@ -265,10 +265,22 @@ stamps say.
 
 ### `GET /v1/machines`
 
-`{items: [{machine, self, status, observedAt, build, maxInputBytes, peer}],
-sources, complete}`. Always probes peers; there is no `scope` here. A principal
-pinned to this machine (`"scope": "local"`, see *Scope* under *Grants*) is
-answered with the `self` item alone and no peer is probed.
+`{items: [{machine, self, status, observedAt, build, maxInputBytes,
+maxInputBytesObservedAt, peer}], sources, complete}`. Always probes peers; there
+is no `scope` here. A principal pinned to this machine (`"scope": "local"`, see
+*Scope* under *Grants*) is answered with the `self` item alone and no peer is
+probed.
+
+An item's `observedAt` dates its `status` only. A peer's `build` and
+`maxInputBytes` were learned by an earlier probe and say when:
+`build.observedAt` and `maxInputBytesObservedAt` (this machine's clock; the time
+of the read for `self`; absent when nothing was learned). **To check a rollout,
+compare `build` and read `build.observedAt`**: an old build with a time from
+before the restart has not been read again yet. A restarted peer is read again
+when a run of failed calls ends, when the event stream reconnects, or on a call
+more than 5 s after its health was last read, so polling this route shows the
+new build within seconds. `?verify=1` alone is not the check: a probe that fails
+leaves the old values, with their old times.
 
 `peer` is this service's own standing on each machine:
 `{listsMeBack, grantsToMe, source, observedAt?, auth}` — `auth` is `"key"` when

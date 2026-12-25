@@ -7,6 +7,16 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The machine list says when a peer's values were learned, and a restarted
+  peer is read again at once** (muster #592): for up to five minutes after a
+  peer restarted onto a new build, `GET /v1/machines` could show the old build
+  beside a fresh `observedAt`. `build.observedAt` and
+  `maxInputBytesObservedAt` are new, and the entry's `observedAt` dates only its
+  `status`. A peer is now read again within seconds of answering, while there is
+  traffic or an event subscriber. **What to do:** upgrade the machine that
+  answers the list; nothing is needed on the peer. A rollout check should read
+  `build.observedAt`.
+
 - **A create's audit record shows what became of its prompt** (muster #751): it
   read `pending` on the terminal runtime and `unknown` on `opencode` whatever
   happened to the prompt, and a relayed create left less on the machine it

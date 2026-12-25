@@ -789,7 +789,7 @@ func TestRefreshCapabilitiesAdoptsPeerMaxInputBytes(t *testing.T) {
 	if err := d.RefreshCapabilities(context.Background(), caller); err != nil {
 		t.Fatal(err)
 	}
-	if got := d.MaxInputBytes(); got != 4096 {
+	if got, _ := d.MaxInputBytes(); got != 4096 {
 		t.Errorf("MaxInputBytes() = %d, want 4096 (#130 — learned on the same /v1/health probe as build)", got)
 	}
 }

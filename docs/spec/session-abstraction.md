@@ -3299,6 +3299,22 @@ never receives an operation still degrades to `assumed` on the schedule
 above; a peer under real traffic reconverges for free, off the round trips
 that were happening anyway.
 
+**A peer that restarted is read again, whatever the age of the cache (muster
+#592).** The cache describes one process, and the peer says which process it is:
+`startedAt` in its `GET /v1/health`, compared only for equality, never with a
+clock of the reading machine. The driver asks when something suggests the
+process may have changed: a run of failures ended; its event stream to the peer
+reconnected, which is not a session operation and is the only sign there is
+where there is a subscriber and no other traffic; or ordinary traffic reached
+the peer more than five seconds after health was last read. None of these is
+proof, because a network blip looks the same. A changed `startedAt` re-reads
+the capabilities; an unchanged one costs that single health read. A check the
+peer does not answer yet is retried three times, after 0.5, 1 and 2 seconds,
+and then left to later traffic. There is still no periodic refresh: a peer with
+no traffic and no subscriber is not asked. So each value learned this way is
+reported with the time it was learned (`api-http.md` §3.1), and one not yet
+read again is visibly old.
+
 A driver must never silently emulate a capability it lacks.
 
 > **Partly resolved (D3).** `source` now separates "nobody has told me" from
@@ -4360,6 +4376,10 @@ degrades on its own past a fixed staleness window (closing the first), and
 every ordinary operation that reaches the peer opportunistically re-probes
 capabilities that are unseen or past that window (closing the second, and in
 the common case pre-empting the first). See Appendix A, F58.
+
+A third case came later (muster #592): a peer whose process identity changed is
+read again whatever the age of the cache, and a reconnecting event stream, which
+is not an operation, also prompts that check. See §4.3.
 
 The proposed fix above is not this — capability discovery is still a cached
 property read, not a fallible, context-taking operation a caller can invoke
