@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A create that reuses a name keeps its marker and asserted name** (muster
+  #843): when a session had ended and no listing had run since, a create taking
+  its name merged into the old record, and the first listing then dropped the new
+  session's marker and identity assertion, on this and every later read. **What
+  to do:** nothing beyond upgrading. A session that already lost them does not
+  get them back.
+
 - **A working session no longer flickers out of `working` on one frame of the
   spinner** (muster #839): on Linux one frame of the runtime's spinner is an
   ASCII `*`, which was not read. About one read in eight of a running turn then
