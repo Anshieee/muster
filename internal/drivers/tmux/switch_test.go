@@ -23,7 +23,7 @@ func switchCtx(t *testing.T) context.Context {
 func TestSwitchModelIsConfirmedByTheTranscriptAndRemembered(t *testing.T) {
 	d, _, ref, recordOnSubmit := transcriptSession(t)
 	d.buildsClaudeArgv = true
-	recordOnSubmit(localCommandEcho("model", "sonnet"))
+	recordApplied(recordOnSubmit, "model", "sonnet")
 
 	got, err := d.SwitchModel(switchCtx(t), testCaller, ref, "sonnet")
 	if err != nil {
@@ -44,7 +44,7 @@ func TestSwitchModelIsConfirmedByTheTranscriptAndRemembered(t *testing.T) {
 func TestSwitch_RunChangedMeanwhileIsNotConfirmed(t *testing.T) {
 	d, f, ref, recordOnSubmit := transcriptSession(t)
 	d.buildsClaudeArgv = true
-	recordOnSubmit(localCommandEcho("model", "sonnet"))
+	recordApplied(recordOnSubmit, "model", "sonnet")
 	run := d.run
 	d.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		out, err := run(ctx, name, args...)
@@ -66,6 +66,10 @@ func TestSwitch_RunChangedMeanwhileIsNotConfirmed(t *testing.T) {
 	if got.SwitchedRun != nil {
 		t.Fatalf("SwitchedRun = %v for a session replaced while the command ran", got.SwitchedRun)
 	}
+	// muster #775: nor is it kept, to be recorded later.
+	if got.TypedSwitch != nil {
+		t.Fatalf("TypedSwitch = %+v for a session replaced while the command ran", got.TypedSwitch)
+	}
 }
 
 func TestSwitchEffortNeedsADeclaredSetAndIsRemembered(t *testing.T) {
@@ -82,7 +86,7 @@ func TestSwitchEffortNeedsADeclaredSetAndIsRemembered(t *testing.T) {
 	}
 
 	WithEfforts([]string{"low", "high"})(d)
-	recordOnSubmit(localCommandEcho("effort", "high"))
+	recordApplied(recordOnSubmit, "effort", "high")
 	got, err := d.SwitchEffort(switchCtx(t), testCaller, ref, "high")
 	if err != nil {
 		t.Fatal(err)

@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A model or effort switch the runtime applies later is now recorded** (muster
+  #775, terminal runtime): one made before the first turn, or accepted by a
+  person at the runtime's own prompt, left `model` / `effort` on the old value.
+  A switch declined within the call is no longer recorded as applied. **What to
+  do:** nothing; upgrade the machines. Read the session again after a `queued`
+  or `unknown` switch.
+
 - **`respond` no longer types into the text row of a permission or plan dialog**
   (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on
   `Tell Claude what to change`, `choice` typed its digit into the row, and

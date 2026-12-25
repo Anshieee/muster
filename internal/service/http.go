@@ -2163,6 +2163,7 @@ func handleGetSession(svc *Service) http.HandlerFunc {
 			if s, ok := listedSession(col.Items(), id, peerHint); ok {
 				if via != resolvedPeer {
 					s.Labels = svc.labels.get(resolvedRuntime, s.ID, s.StartedAt)
+					svc.settleSwitches(ctx, resolvedRuntime, d, id, []fleet.Session{s}) // muster #775
 					svc.history.describe(resolvedRuntime, &s)
 				}
 				writeJSON(w, http.StatusOK, s)
@@ -2885,6 +2886,9 @@ func (s *Service) afterLocalClose(d driver.Driver, runtime fleet.RuntimeId, id s
 	if fr, ok := d.(driver.FinalUsageReporter); ok {
 		s.history.stashFinal(runtime, fr.DrainFinalUsage())
 	}
+	// muster #775: the record the runtime wrote outlives the session, so an
+	// answer not yet read still reaches the closed record.
+	s.settleSwitches(context.Background(), runtime, d, id, nil)
 	s.history.closedByRequest(runtime, id, at)
 	s.endSessionHolds(id)
 }
@@ -3153,6 +3157,7 @@ func handleLabels(svc *Service) http.HandlerFunc {
 		// (muster #613), so a session that ends later still reads with the
 		// labels it was last written with.
 		svc.history.relabel(resolvedRuntime, *live, began)
+		svc.settleSwitches(ctx, resolvedRuntime, d, id, []fleet.Session{*live}) // muster #775
 		svc.history.describe(resolvedRuntime, live)
 		svc.publishLabels(machine, *live)
 		writeJSON(w, http.StatusOK, *live)
@@ -3329,20 +3334,34 @@ func handleSwitch(svc *Service, kind switchKind) http.HandlerFunc {
 			receipt fleet.DeliveryReceipt
 			err     error
 		)
+		// muster #775: an earlier switch is read before a new one can replace it.
+		if via != resolvedPeer {
+			svc.settleSwitches(ctx, resolvedRuntime, d, id, nil)
+		}
 		began := svc.history.now()
 		if kind == switchModel {
 			receipt, err = sw.SwitchModel(ctx, req, ref, value)
 		} else {
 			receipt, err = sw.SwitchEffort(ctx, req, ref, value)
 		}
+		// muster #611: a confirmed value is kept with the session's record, by
+		// the machine that holds the session; one typed and not yet answered is
+		// kept there too, a failed call's included (muster #775).
+		if via != resolvedPeer {
+			switch typed := receipt.TypedSwitch; {
+			case err == nil && receipt.SwitchedRun != nil:
+				var typedAt time.Time
+				if typed != nil {
+					typedAt = typed.TypedAt
+				}
+				svc.restoreLabels(svc.history.switchedAt(resolvedRuntime, id, receipt.SwitchedRun, kind, value, typedAt, began))
+			case typed != nil:
+				svc.restoreLabels(svc.history.awaitSwitch(resolvedRuntime, id, *typed, began))
+			}
+		}
 		if err != nil {
 			writeDriverError(w, machine, deadline, err)
 			return
-		}
-		// muster #611: a confirmed value is kept with the session's record, by
-		// the machine that holds the session.
-		if via != resolvedPeer && receipt.SwitchedRun != nil {
-			svc.restoreLabels(svc.history.switched(resolvedRuntime, id, receipt.SwitchedRun, kind, value, began))
 		}
 		writeJSON(w, http.StatusOK, receipt)
 	}
