@@ -510,12 +510,39 @@ type RemoteControlSetter interface {
 // refused (with a reason) when the session was busy or a prompt was showing.
 // A confirmed switch carries DeliveryReceipt.SwitchedRun, the start time of the
 // session it was confirmed on; the service records the value against that run
-// and reports it (Session.Model, Session.Effort; muster #611). A driver keeps
-// no memory of it.
+// and reports it (Session.Model, Session.Effort; muster #611). A command it
+// typed and did not see answered it names in DeliveryReceipt.TypedSwitch
+// instead (SwitchSettler, muster #775). A driver keeps no memory of either.
 type Switcher interface {
 	SwitchModel(ctx context.Context, req fleet.Request, ref fleet.SessionRef, model string) (fleet.DeliveryReceipt, error)
 	SwitchEffort(ctx context.Context, req fleet.Request, ref fleet.SessionRef, effort string) (fleet.DeliveryReceipt, error)
 }
+
+// SwitchSettler is an OPTIONAL capability beside Switcher: reading, after the
+// call has returned, what the runtime answered a switch command (muster #775) —
+// one typed before the runtime had written a record, or one that opened the
+// runtime's own prompt for a person. The service keeps the TypedSwitch and
+// passes it back on a read; the driver keeps nothing between calls.
+//
+// Only the runtime's own answer decides: the command handed over, a prompt that
+// closed, or the model the runtime is seen to run are not evidence. cwd and
+// conversation are what the service knows of the session now, used only when p
+// names no record. The returned TypedSwitch is p with its read position moved.
+type SwitchSettler interface {
+	SettleSwitch(ctx context.Context, p fleet.TypedSwitch, cwd fleet.AbsolutePath, conversation string) (SwitchVerdict, fleet.TypedSwitch)
+}
+
+// SwitchVerdict is what SwitchSettler read.
+type SwitchVerdict int
+
+const (
+	// SwitchUndecided: the runtime has not answered the command.
+	SwitchUndecided SwitchVerdict = iota
+	// SwitchApplied: it answered that the value is set.
+	SwitchApplied
+	// SwitchNotApplied: it answered anything else, a person's "no" included.
+	SwitchNotApplied
+)
 
 // ReviveSpec is what a caller hands POST …/revive (muster #427): the
 // environment the session was created with, which no restart keeps, and the

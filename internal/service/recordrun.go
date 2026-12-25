@@ -4,6 +4,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 )
 
 // One record, one run — muster #611.
@@ -342,6 +343,29 @@ func (h *historyStore) resume(rt fleet.RuntimeId, id string, startedAt *fleet.Ti
 // started at startedAt. It goes to that run's record or nowhere: a newer session
 // under the id inherits nothing.
 func (h *historyStore) switched(rt fleet.RuntimeId, id string, startedAt *fleet.Timestamp, kind switchKind, value string, began time.Time) *revivedRun {
+	return h.switchedAt(rt, id, startedAt, kind, value, time.Time{}, began)
+}
+
+// switchedAt is switched for a command whose typing time is known (muster #775).
+func (h *historyStore) switchedAt(rt fleet.RuntimeId, id string, startedAt *fleet.Timestamp, kind switchKind, value string, typedAt, began time.Time) *revivedRun {
+	return h.onRun(rt, id, startedAt, began, func(r *seenRecord) { r.setSwitch(kind, value, typedAt) })
+}
+
+// awaitSwitch keeps a switch that was typed into a run and not answered yet, on
+// that run's record or nowhere (muster #775).
+func (h *historyStore) awaitSwitch(rt fleet.RuntimeId, id string, p fleet.TypedSwitch, began time.Time) *revivedRun {
+	return h.onRun(rt, id, &p.StartedAt, began, func(r *seenRecord) {
+		_, setAt, pending := r.switchSlots(switchKind(p.Kind))
+		if p.TypedAt.Before(*setAt) || (*pending != nil && p.TypedAt.Before((*pending).TypedAt)) {
+			return
+		}
+		*pending = &p
+	})
+}
+
+// onRun applies write to the record of the run that started at startedAt, for an
+// operation that began at began.
+func (h *historyStore) onRun(rt fleet.RuntimeId, id string, startedAt *fleet.Timestamp, began time.Time, write func(*seenRecord)) *revivedRun {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
@@ -363,13 +387,96 @@ func (h *historyStore) switched(rt fleet.RuntimeId, id string, startedAt *fleet.
 			h.seen[k] = r
 		}
 	}
-	if kind == switchModel {
-		r.SetModel = value
-	} else {
-		r.SetEffort = value
-	}
+	write(r)
 	h.saveLocked(now)
 	return back
+}
+
+// switchSlots is where a record keeps what it knows about one kind of switch.
+func (r *seenRecord) switchSlots(kind switchKind) (set *string, setAt *time.Time, pending **fleet.TypedSwitch) {
+	if kind == switchModel {
+		return &r.SetModel, &r.SetModelAt, &r.PendingModel
+	}
+	return &r.SetEffort, &r.SetEffortAt, &r.PendingEffort
+}
+
+// setSwitch stores a confirmed value. It replaces an unanswered command typed no
+// later than this one, and is dropped itself when a later-typed one has already
+// answered. typedAt zero means unknown: the value is the newest.
+func (r *seenRecord) setSwitch(kind switchKind, value string, typedAt time.Time) {
+	set, setAt, pending := r.switchSlots(kind)
+	if *pending != nil && (typedAt.IsZero() || !(*pending).TypedAt.After(typedAt)) {
+		*pending = nil
+	}
+	if !typedAt.IsZero() {
+		if typedAt.Before(*setAt) {
+			return
+		}
+		*setAt = typedAt
+	}
+	*set = value
+}
+
+// unansweredSwitch is one kept command and what the service knows of its session.
+type unansweredSwitch struct {
+	id           string
+	cwd          fleet.AbsolutePath
+	conversation string
+	typed        fleet.TypedSwitch
+}
+
+// unanswered lists the commands this runtime's live records still wait on, of
+// the session id only unless it is empty.
+func (h *historyStore) unanswered(rt fleet.RuntimeId, id string) []unansweredSwitch {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []unansweredSwitch
+	for k, r := range h.seen {
+		if k.runtime != rt || (id != "" && k.id != id) {
+			continue
+		}
+		for _, p := range []*fleet.TypedSwitch{r.PendingModel, r.PendingEffort} {
+			if p == nil {
+				continue
+			}
+			w := unansweredSwitch{id: k.id, cwd: r.Cwd, typed: *p}
+			if r.Conversation != nil {
+				w.conversation = r.Conversation.ID
+			}
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// answered stores what a read found for the command was; now is it with its read
+// position moved. It does nothing when the record no longer waits on that very
+// command, and reports whether what the record says about the session changed.
+func (h *historyStore) answered(rt fleet.RuntimeId, id string, was, now fleet.TypedSwitch, v driver.SwitchVerdict) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	r := h.seen[labelKey{rt, id}]
+	if r == nil {
+		return false
+	}
+	kind := switchKind(was.Kind)
+	_, _, pending := r.switchSlots(kind)
+	if *pending == nil || !(*pending).TypedAt.Equal(was.TypedAt) || !(*pending).StartedAt.Equal(was.StartedAt) {
+		return false
+	}
+	switch v {
+	case driver.SwitchApplied:
+		r.setSwitch(kind, was.Value, was.TypedAt)
+	case driver.SwitchNotApplied:
+		*pending = nil
+	default:
+		// Only the read position moved: kept in memory, written with whatever
+		// is saved next. A restart reads again from the stored one.
+		*pending = &now
+		return false
+	}
+	h.saveLocked(h.now())
+	return true
 }
 
 // describe fills what the service keeps about a local session into a row it is

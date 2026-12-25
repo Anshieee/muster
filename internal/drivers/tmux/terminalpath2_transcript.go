@@ -1209,7 +1209,6 @@ func uuidShaped(s string) bool {
 }
 
 // transcriptRecordedText is the start of the evidence a receipt carries when the
-// runtime's own transcript recorded the text sent. The model and effort switches
-// (muster #526) read it to tell a command the runtime recorded from one that was
-// only handed over, so it is one constant, not two copies of a sentence.
+// runtime's own transcript recorded the text sent. The tests read it to tell a
+// send the record confirmed from one that was only handed over.
 const transcriptRecordedText = "the runtime's own transcript recorded this exact text as a turn"

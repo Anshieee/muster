@@ -3543,11 +3543,17 @@ allow-list; a peer on a build without the route answers with its router's
 The reply is the receipt `input` answers: `outcome` is what the driver saw
 (`queued`, or `submitted` where the runtime can say so, with the evidence in
 `reason`), `unknown` when the runtime answered with a prompt (which is left for a
-person, never answered here), and `refused` with a reason when the session was
-busy or a prompt was already open — nothing was typed.
-Once the runtime's own record confirms the command, the session reports the value as `model` / `effort`
-(session-abstraction.md §2.12a). The service keeps it for the life of the session, across its own
-restarts and renames, and on the closed record. A switch that was not confirmed changes neither.
+person, never answered here) or answered the command without setting the value, and `refused`
+with a reason when the session was busy or a prompt was already open — nothing was typed.
+Once the runtime's own record answers that it set the value, the session reports it as `model` /
+`effort` (session-abstraction.md §2.12a). The service keeps it for the life of the session, across its
+own restarts and renames, and on the closed record. The answer may come after the call has returned: a
+switch made before the runtime had written any record, or one that opened the runtime's own prompt
+which a person then accepted, is read on the next read of the session and reported from then on; no
+event announces it, and a list can lag by up to 5 seconds. A command the runtime answered any other
+way (a person said no), or has not answered, changes neither, and nor does a command typed into a
+session that has since been replaced under the same id. Where the record holds no answer the command
+is waited on for as long as that run lives, so the same command later typed by hand is recorded too.
 
 ```
 POST /v1/machines/{machine}/sessions/{id}/revive?runtime=
