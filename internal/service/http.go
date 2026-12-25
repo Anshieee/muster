@@ -102,8 +102,8 @@ type Config struct {
 // enforcement, and error-envelope construction; none of them implement a
 // working driver behind it — that boundary is the task's, and it is drawn
 // here, not faked by half-real handlers.
-func NewMux(svc *Service, cfg Config) *http.ServeMux {
-	return buildMux(svc, cfg).ServeMux
+func NewMux(svc *Service, cfg Config) http.Handler {
+	return buildMux(svc, cfg)
 }
 
 func buildMux(svc *Service, cfg Config) *timedMux {
@@ -204,9 +204,13 @@ func buildMux(svc *Service, cfg Config) *timedMux {
 	// The MCP endpoint (muster #638): a session's tools for listing, sending and
 	// replying, on loopback only and under its own credential. Every tool call is
 	// served through this same mux as the request it stands for.
-	mux.HandleFunc(mcpPattern, mcpEndpoint(svc, cfg, mux.ServeMux))
+	mux.HandleFunc(mcpPattern, mcpEndpoint(svc, cfg, mux))
 	// Latency of every route and loop, per caller (#555).
 	mux.HandleFunc("GET /v1/metrics", withAuth(svc, cfg, reading(handleMetrics(svc))))
+	// The description of the routes above (muster #744). It needs a token and no
+	// grant: it is the same text on every machine running this build and says
+	// nothing about this one. Never relayed.
+	mux.HandleFunc("GET "+openAPIPath, withAuth(svc, cfg, handleOpenAPI()))
 
 	return mux
 }
@@ -773,10 +777,42 @@ func parseDeadline(r *http.Request) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+// healthAnswer is GET /v1/health's answer. A peer reads the PRESENCE of several of
+// these keys as "this build has that feature" (internal/drivers/remote), so a
+// key that is always written here stays without omitempty, and the four that are
+// written only when there is something to say keep it.
+type healthAnswer struct {
+	Epoch                        string            `json:"epoch"`
+	Cursor                       int64             `json:"cursor"`
+	StartedAt                    string            `json:"startedAt"`
+	Build                        fleet.Build       `json:"build"`
+	MaxInputBytes                int               `json:"maxInputBytes"`
+	Labels                       fleet.LabelLimits `json:"labels"`
+	SupportsConversationId       bool              `json:"supportsConversationId"`
+	SupportsIsolateEnvironment   bool              `json:"supportsIsolateEnvironment"`
+	SupportsIsolateConfiguration bool              `json:"supportsIsolateConfiguration"`
+	SupportsSandbox              bool              `json:"supportsSandbox"`
+	SupportsLaunchSettings       bool              `json:"supportsLaunchSettings"`
+	SupportsStatusLinePlanLimits bool              `json:"supportsStatusLinePlanLimits"`
+	// SupportsNextTurn says this service honours a send's `turn: "next"` (muster
+	// #749). A peer asks before it relays one, so an older build is never handed
+	// a message it would deliver as an ordinary send.
+	SupportsNextTurn            bool                                 `json:"supportsNextTurn"`
+	LaunchSettingsOutsideBypass []string                             `json:"launchSettingsOutsideBypass"`
+	Drivers                     []driverSummary                      `json:"drivers"`
+	QuotaResume                 fleet.QuotaResumeHealth              `json:"quotaResume"`
+	Counters                    map[fleet.RuntimeId]map[string]int64 `json:"counters"`
+	ListSnapshot                map[string]int64                     `json:"listSnapshot"`
+	Modules                     *DeliveryModulesStatus               `json:"modules,omitempty"`
+	NeedsRecreation             map[fleet.RuntimeId]recreationHealth `json:"needsRecreation,omitempty"`
+	StateBehind                 map[string]behindHealth              `json:"stateBehind,omitempty"`
+	Closer                      *CloserReport                        `json:"closer,omitempty"`
+}
+
 func handleHealth(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body := map[string]any{
-			"epoch": svc.epoch,
+		body := healthAnswer{
+			Epoch: svc.epoch,
 			// The event plane is real now, so this reports the actual
 			// high-water mark. It used to be a hardcoded 0 with a comment
 			// explaining that no event bus existed — true when written, and
@@ -784,25 +820,25 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			// constant is worse than one that omits the field: a subscriber
 			// comparing its cursor against this would conclude it had run
 			// ahead of the service.
-			"cursor":    svc.events.currentCursor(),
-			"startedAt": svc.startedAt.Format(time.RFC3339Nano),
+			Cursor:    svc.events.currentCursor(),
+			StartedAt: svc.startedAt.Format(time.RFC3339Nano),
 			// Which code this is. See fleet.Build for the incident that
 			// added it; the short version is that two services disagreeing
 			// is a different problem from two services being different
 			// vintages, and nothing could previously tell them apart.
-			"build": svc.build,
+			Build: svc.build,
 			// This machine's effective limit on `prompt` (create) and
 			// `text` (input) — muster #130, the ask-do-not-infer
 			// move #121 already made for build above. It is what
 			// GET /v1/machines' per-entry maxInputBytes for self reports,
 			// and what internal/drivers/remote's peerHealth reads to learn
 			// a PEER's own value the same way it already learns build.
-			"maxInputBytes": svc.MaxInputBytes(),
+			MaxInputBytes: svc.MaxInputBytes(),
 			// The bounds this machine enforces on session labels
 			// (muster #153). Its presence is also how a relaying peer
 			// learns this service carries labels at all, so a labelled
 			// create is refused there rather than silently stripped here.
-			"labels": fleet.SelfLabelLimits(),
+			Labels: fleet.SelfLabelLimits(),
 			// Whether this service's create endpoint understands
 			// conversationId (muster #224) — the same reason `labels`
 			// is reported one line up: this is a wire-protocol fact, learned
@@ -810,50 +846,47 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			// build and labels, so a create carrying the field is refused
 			// against an older peer rather than silently forwarded and
 			// dropped there.
-			"supportsConversationId": true,
+			SupportsConversationId: true,
 			// Whether the create endpoint understands `isolateEnvironment`
 			// (muster #280) — the same wire-protocol fact, for the same reason:
 			// a relaying peer asks before forwarding, so a create that REQUIRES an
 			// isolated environment is refused against an older build rather than
 			// forwarded and silently started with the service's own environment.
-			"supportsIsolateEnvironment": true,
+			SupportsIsolateEnvironment: true,
 			// Whether the create endpoint understands `isolateConfiguration`
 			// (muster #392): the same wire-protocol fact. A build that predates it
 			// would drop the field and start the session loading the account's own
 			// settings and tool servers, so a relaying peer asks first.
-			"supportsIsolateConfiguration": true,
+			SupportsIsolateConfiguration: true,
 			// Whether the create endpoint understands `sandbox` (muster #281):
 			// a relaying peer asks before forwarding, because a build that predates
 			// the field would drop it, answer 201 and start the session unconfined.
 			// Whether THIS machine can enforce one is a different fact, and is the
 			// driver's capability.
-			"supportsSandbox": true,
+			SupportsSandbox: true,
 			// Whether the create endpoint understands `settings` (muster
 			// #247) — the same wire-protocol fact, for the same reason: a relaying
 			// peer asks before forwarding, so a create carrying launch settings
 			// is refused against an older build rather than forwarded and
 			// silently dropped there.
-			"supportsLaunchSettings": true,
+			SupportsLaunchSettings: true,
 			// Whether the create endpoint understands `statusLinePlanLimits` (muster
 			// #577, #594): a relaying peer asks before forwarding an explicit true, because
 			// a build that predates the field would drop it and start the session with no
 			// relay, which reads as the opt-in being off. Whether THIS machine's driver can
 			// relay is a different fact, and is the driver's own refusal.
-			"supportsStatusLinePlanLimits": true,
-			// muster #749: this service honours a send's `turn: "next"`. A peer
-			// asks before it relays one, so an older build is never handed a
-			// message it would deliver as an ordinary send.
-			"supportsNextTurn": true,
+			SupportsStatusLinePlanLimits: true,
+			SupportsNextTurn:             true,
 			// The keys a session NOT in bypass mode may carry in `settings`
 			// (muster #254). Absent on a peer that carries only #247, whose
 			// `settings` is bypass-only, so a relaying peer reads absence as
 			// "refuse a non-bypass create" rather than forwarding it into a
 			// 400 — or, worse, into an older build that drops the field.
-			"launchSettingsOutsideBypass": fleet.LaunchSettingsOutsideBypass(),
-			"drivers":                     svc.driverSummaries(r.Context()),
+			LaunchSettingsOutsideBypass: fleet.LaunchSettingsOutsideBypass(),
+			Drivers:                     svc.driverSummaries(r.Context()),
 			// Whether this service resumes cut-off sessions itself, and its latest
 			// runs (muster #623): another scheduler reads it to stand aside.
-			"quotaResume": svc.quotaResumeHealth(),
+			QuotaResume: svc.quotaResumeHealth(),
 			// counters is the read path #9 asked for onto the registry #44
 			// built (internal/drivers/tmux/counters.go): an integer per
 			// named fact, keyed by runtime. It is deliberately read here
@@ -871,12 +904,12 @@ func handleHealth(svc *Service) http.HandlerFunc {
 			// one who does not is the reader #9's regression scenario
 			// describes — looking at a healthy-looking number that is
 			// actually just recent.
-			"counters": svc.counterSnapshot(),
+			Counters: svc.counterSnapshot(),
 			// How the list snapshot is doing (muster #464): reads served from it,
 			// builds it ran, and reads that could not use it (nobody watching, a
 			// fleet read with peers, a runtime the watch does not cover). Like
 			// every count here it resets on restart, so read it against startedAt.
-			"listSnapshot": svc.lists.counters(),
+			ListSnapshot: svc.lists.counters(),
 		}
 		// muster #414: which external delivery modules the operator enabled and
 		// which of them were found. Present only when one was configured, so a
@@ -884,7 +917,7 @@ func handleHealth(svc *Service) http.HandlerFunc {
 		// that is configured and skipped leaves everything else here ok; this is
 		// the one place a poller can see it.
 		if modules := svc.deliveryModulesStatus(); modules != nil {
-			body["modules"] = modules
+			body.Modules = modules
 		}
 		// muster #510: the sessions the last start left needing re-creation for want of
 		// their callers' environment, and how many of those still wait (POST …/revive
@@ -892,17 +925,17 @@ func handleHealth(svc *Service) http.HandlerFunc {
 		// only a count per runtime: no id, name or variable name. A monitor that polls
 		// health sees what an upgrade cost without the restart log or the doctor.
 		if left := svc.recreationSnapshot(); left != nil {
-			body["needsRecreation"] = left
+			body.NeedsRecreation = left
 		}
 		// muster #776: the state documents whose last save failed, and since when.
 		// Present only while one is behind; what it lacks is lost at a restart. No
 		// error text: that names paths, and it is in the log.
 		if behind := svc.stateBehind(); behind != nil {
-			body["stateBehind"] = behind
+			body.StateBehind = behind
 		}
 		// muster #694: the closer's mode and, in a dry run, what it would close.
 		if rep := svc.closerReport(); rep != nil {
-			body["closer"] = rep
+			body.Closer = rep
 		}
 		writeJSON(w, http.StatusOK, body)
 	}
@@ -1339,6 +1372,37 @@ func envelopeOf(ev fleet.Event) eventEnvelope {
 		Cursor: ev.Cursor, Epoch: ev.Epoch, Machine: ev.Machine,
 		Kind: ev.Kind, Payload: ev.Payload, Origin: ev.Origin,
 	}
+}
+
+// renameBody is POST …/rename's body.
+type renameBody struct {
+	Name string `json:"name"`
+}
+
+// labelsBody is POST …/labels's body: a null value deletes its key.
+type labelsBody struct {
+	Labels map[string]*string `json:"labels"`
+}
+
+// remoteControlBody is POST …/remote-control's body.
+type remoteControlBody struct {
+	Enabled *bool `json:"enabled"`
+}
+
+// keysBody is POST …/keys's body.
+type keysBody struct {
+	Key fleet.KeyName `json:"key"`
+}
+
+// switchModelBody and switchEffortBody describe POST …/model and …/effort.
+// handleSwitch decodes a raw map, so these two are for the API description
+// (openapi.go) and nothing else.
+type switchModelBody struct {
+	Model string `json:"model"`
+}
+
+type switchEffortBody struct {
+	Effort string `json:"effort"`
 }
 
 type createSessionBody struct {
@@ -3069,9 +3133,7 @@ func handleRename(svc *Service) http.HandlerFunc {
 		id := r.PathValue("id")
 		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
 
-		var body struct {
-			Name string `json:"name"`
-		}
+		var body renameBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
 			return
@@ -3174,9 +3236,7 @@ func handleLabels(svc *Service) http.HandlerFunc {
 		id := r.PathValue("id")
 		runtimeHint := fleet.RuntimeId(r.URL.Query().Get("runtime"))
 
-		var body struct {
-			Labels map[string]*string `json:"labels"`
-		}
+		var body labelsBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
 			return
@@ -3306,9 +3366,7 @@ func handleRemoteControl(svc *Service) http.HandlerFunc {
 		machine := fleet.MachineId(r.PathValue("machine"))
 		id := r.PathValue("id")
 
-		var body struct {
-			Enabled *bool `json:"enabled"`
-		}
+		var body remoteControlBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, &fleet.Error{Kind: fleet.ErrorInvalid, Message: "malformed JSON body", Machine: machine})
 			return
@@ -3491,9 +3549,7 @@ func handleKeys(svc *Service) http.HandlerFunc {
 		machine := fleet.MachineId(r.PathValue("machine"))
 		id := r.PathValue("id")
 
-		var body struct {
-			Key fleet.KeyName `json:"key"`
-		}
+		var body keysBody
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			// The decoder rejects an unknown key name itself (fleet.KeyName's
 			// UnmarshalJSON), which is why this message names the vocabulary:

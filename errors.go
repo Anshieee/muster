@@ -328,6 +328,18 @@ const ReasonSwitchValueNotOffered = "switch-value-not-offered"
 // session. A client that read capabilities.switch never reaches it.
 const ReasonSwitchUnsupported = "switch-unsupported"
 
+// ReasonNoSuchRoute marks the not_found (404) this service answers a request for
+// a path it has no route for, and ReasonMethodNotAllowed the invalid (405) it
+// answers a path it serves, asked with a method it does not (muster #744). Both
+// are the ROUTER's answer and never a session's or a machine's: nothing was
+// read or changed. A caller that addresses a peer reads either one as "that
+// build has no such endpoint", as it reads the bare answer of a build that
+// predates the envelope.
+const (
+	ReasonNoSuchRoute      = "no-such-route"
+	ReasonMethodNotAllowed = "method-not-allowed"
+)
+
 // The reasons a machine-list route gives (api-http.md §3.1, muster #352). The
 // Kind says whose fault it is (invalid: the list; unsupported: this machine's
 // setup; conflict: a list no newer than the one this machine has accepted); the

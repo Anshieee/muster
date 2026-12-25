@@ -1455,14 +1455,19 @@ type bodyReader interface {
 const noEnvelopeFormat = "peer returned %d with no error envelope"
 
 // routeMissing reports whether err is a peer's router answering that it has
-// no such route at all — a bare 404 or 405 with no error envelope, which is
-// what a build that predates an endpoint answers. Every route this service
-// defines answers failures WITH an envelope, so a bare one on a known route
-// is not "no such session".
+// no such route at all. A peer says so in one of two forms, and both are read
+// the same way: the envelope reason fleet.ReasonNoSuchRoute or
+// fleet.ReasonMethodNotAllowed (muster #744), or a bare 404 or 405 with no
+// error envelope, which is what a build that predates those reasons answers.
+// Every route this service defines answers its own failures with an envelope
+// that carries neither reason, so no other answer is read as a missing route.
 func routeMissing(err error) bool {
 	var fe *fleet.Error
 	if !errors.As(err, &fe) {
 		return false
+	}
+	if fe.Reason == fleet.ReasonNoSuchRoute || fe.Reason == fleet.ReasonMethodNotAllowed {
+		return true
 	}
 	return fe.Message == fmt.Sprintf(noEnvelopeFormat, http.StatusNotFound) ||
 		fe.Message == fmt.Sprintf(noEnvelopeFormat, http.StatusMethodNotAllowed)
@@ -1596,7 +1601,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 // has; the caller bounds the merged list itself, so that is slower, never
 // wrong.
 //
-// A peer on a build that predates the route answers with its router's bare
+// A peer on a build that predates the route answers with its router's
 // 404. That is reported as a source that cannot answer this question, never
 // as a peer with nothing closed: an empty list from it would be a claim it
 // never made.
@@ -2429,7 +2434,7 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 // #153), corroborated by startedAt the way Rename is. Implements
 // driver.LabelRelayer.
 //
-// A peer that predates the route answers with its router's bare 404, which
+// A peer that predates the route answers with its router's 404, which
 // decodeError alone would read as "no such session". It is reported as
 // unsupported instead: the session may be perfectly alive, and the peer
 // simply cannot store labels.
@@ -2471,7 +2476,7 @@ var _ driver.LabelRelayer = (*Driver)(nil)
 // create's does and is held nowhere here: it is in the one request this call makes,
 // whose body no log line of this driver prints.
 //
-// A peer that predates the route answers with its router's bare 404, which decodeError
+// A peer that predates the route answers with its router's 404, which decodeError
 // alone would read as "no such session": it is reported as unsupported instead,
 // because the session may be perfectly alive and the peer simply has no such verb.
 func (d *Driver) Revive(ctx context.Context, req fleet.Request, ref fleet.SessionRef, spec driver.ReviveSpec) (fleet.Session, error) {
@@ -2507,7 +2512,7 @@ var _ driver.Reviver = (*Driver)(nil)
 //
 // The peer applies its own grant and its own capability check, so a refusal for
 // either arrives as the peer's own typed error and is adopted as it is. A peer
-// that predates the route answers with its router's bare 404, which decodeError
+// that predates the route answers with its router's 404, which decodeError
 // alone would read as "no such session": it is reported as unsupported instead,
 // because the session may be perfectly alive and the peer simply has no such
 // verb.
@@ -2540,7 +2545,7 @@ var _ driver.RemoteControlSetter = (*Driver)(nil)
 // SwitchModel asks the peer to switch a session's model (POST …/model, muster
 // #526). The peer applies its own grant and checks the value against its own
 // advertised set; a refusal arrives as the peer's own typed error. A peer that
-// predates the route answers with its router's bare 404, reported as
+// predates the route answers with its router's 404, reported as
 // unsupported for the same reason SetRemoteControl does.
 func (d *Driver) SwitchModel(ctx context.Context, req fleet.Request, ref fleet.SessionRef, model string) (fleet.DeliveryReceipt, error) {
 	return d.switchVia(ctx, req, ref, "model", model)
@@ -2582,7 +2587,7 @@ var _ driver.Switcher = (*Driver)(nil)
 // (GET …/composer, muster #276).
 //
 // The peer applies its own grant to the asserted caller. A peer that predates the
-// route answers with its router's bare 404, which decodeError alone would read as
+// route answers with its router's 404, which decodeError alone would read as
 // "no such session"; it is reported as unsupported instead, because the session
 // may be perfectly alive and the peer simply has no such read.
 func (d *Driver) Composer(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.ComposerRead, error) {

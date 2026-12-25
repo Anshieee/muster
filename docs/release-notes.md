@@ -22,6 +22,25 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing; sessions started before the upgrade refuse
   `turn: "next"` until they are started again.
 
+- **`respond` no longer types into the text row of a permission or plan dialog**
+  (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on
+  `Tell Claude what to change`, `choice` typed its digit into the row, and
+  accepting the row handed in half-typed words and copied them into the receipt.
+  `choice` now moves the highlight off the row first; accepting such a row, or
+  choosing the empty plan row, is `refused`. **What to do:** upgrade the
+  machines. A client that accepted the highlighted row on these two dialogs
+  while the highlight was on a text row must send `choice`.
+
+- **The service describes its API, and an unknown route answers in the error
+  envelope** (muster #744): `GET /v1/openapi.json` lists every route with its
+  parameters, bodies and answers. An unknown path is now
+  `404 {"error":{"kind":"not_found","reason":"no-such-route",…}}` and a wrong
+  method `405 {"error":{"kind":"invalid","reason":"method-not-allowed",…}}` with
+  `Allow`, where both were plain text. **What to do:** a client that read a plain
+  `404` as "this build has no such endpoint" must accept the two reasons too.
+  Machines that relay need nothing: a build that calls a route added after this
+  one already reads both forms.
+
 - **A relayed receipt keeps `sessionIds`** (muster #756): a send addressed by a
   conversation id to a session on a peer was refused without the field, so the
   caller had only the prose in `reason` to find the ids to use. A send to a

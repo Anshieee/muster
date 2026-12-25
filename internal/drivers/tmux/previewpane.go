@@ -433,6 +433,10 @@ type menuShape struct {
 	// ask: the card is the second question-card design (muster#822), whose
 	// last numbered row is its text field (muster#829).
 	ask bool
+	// typing: the highlighted row is drawing a text cursor, so a key sent now
+	// is typed into it rather than read by the menu (muster#837). See
+	// textCursorOnHighlight.
+	typing bool
 	// headerAt is the 1-based screen row of the dialog's header (its tab bar or
 	// chip), or 0 when none was found. It is what pendingAgentText measures
 	// from: the header sits directly under the dialog's opening rule, so the

@@ -281,12 +281,15 @@ func handleDefaultAccount(svc *Service) http.HandlerFunc {
 	}
 }
 
+// defaultAccountBody is PUT …/accounts/default's body.
+type defaultAccountBody struct {
+	ID *string `json:"id"`
+}
+
 // readAccountBody reads {"id": "..."} from the body, bounded.
 func readAccountBody(svc *Service, w http.ResponseWriter, r *http.Request) (string, bool) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxCredentialBody+1))
-	var body struct {
-		ID *string `json:"id"`
-	}
+	var body defaultAccountBody
 	if err == nil && len(raw) <= maxCredentialBody {
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.DisallowUnknownFields()

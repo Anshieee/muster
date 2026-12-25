@@ -56,7 +56,7 @@ func sessionCredRig(t *testing.T, d driver.Driver) (*Service, *httptest.Server, 
 		t.Fatal(err)
 	}
 	m := buildMux(svc, tokenCfg())
-	srv := httptest.NewServer(m.ServeMux)
+	srv := httptest.NewServer(m)
 	t.Cleanup(srv.Close)
 	return svc, srv, store, m
 }
@@ -340,11 +340,14 @@ func TestSessionCredential_EveryOtherRouteIsRefused(t *testing.T) {
 	// The routes a session credential exists for, by the pattern the mux registered
 	// them under. A session may only list, send, ask its own name, and use the MCP
 	// endpoint, whose tools are those same requests (#638). The reply route is not
-	// here: it admits only a session holding the request it names.
+	// here: it admits only a session holding the request it names. The API
+	// description is the one more (#744): static text the router's refusals
+	// point every caller at.
 	allowed := map[string]bool{
-		"GET /v1/sessions": true,
-		"GET /v1/whoami":   true,
-		"POST /v1/mcp":     true,
+		"GET /v1/sessions":     true,
+		"GET /v1/whoami":       true,
+		"GET /v1/openapi.json": true,
+		"POST /v1/mcp":         true,
 		"POST /v1/machines/{machine}/sessions/{id}/input": true,
 		// muster #749: its own held and waiting sends, never their text.
 		"GET /v1/machines/{machine}/sessions/{id}/holds": true,

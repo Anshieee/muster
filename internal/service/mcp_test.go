@@ -162,7 +162,7 @@ type chatMachine struct {
 	d      *chatDriver
 	cfg    Config
 	srv    *httptest.Server
-	mux    atomic.Pointer[http.ServeMux]
+	mux    atomic.Pointer[timedMux]
 	peer   *chatMachine
 	signer *peerkey.Signer
 	// holdsLater leaves the release loop for the test to start.
@@ -222,7 +222,7 @@ func (m *chatMachine) start(t *testing.T) {
 		svc.StartHolds()
 	}
 	m.svc, m.store = svc, store
-	m.mux.Store(NewMux(svc, m.cfg))
+	m.mux.Store(buildMux(svc, m.cfg))
 	t.Cleanup(func() { _ = svc.Close() })
 }
 

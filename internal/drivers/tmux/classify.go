@@ -1308,6 +1308,7 @@ func parsePromptMenu(s screen) (*fleet.SessionPrompt, bool) {
 // what stands between a caller and the composer — see feedbackCard.answerable.
 func parsePromptShape(s screen) (p *fleet.SessionPrompt, shape menuShape) {
 	if p, shape = parseMenuShape(s); p != nil {
+		shape.typing = textCursorOnHighlight(s, p, shape)
 		return p, shape
 	}
 	if c, ok := liveFeedbackCard(s); ok && c.answerable() {
