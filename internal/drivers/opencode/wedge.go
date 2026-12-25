@@ -836,6 +836,7 @@ func (d *Driver) restartWedged(srv *server, cause string) {
 	st := d.stampSince(ref.ID, classify(false, wireStatus{})) // muster #733
 	st.LastTurn = interrupted
 	st.Sandbox, st.PermissionMode = nsrv.sandbox, nsrv.permission
+	st.MessagingTool = nsrv.messagingTool()
 	d.publish(cur, ref, fleet.Event{
 		Machine: d.machine,
 		Kind:    fleet.EventSessionState,

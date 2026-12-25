@@ -135,6 +135,9 @@ var specFieldTypes = map[string]any{
 	// #535: the resident memory a session's runtime process group holds.
 	"ResidentMemory": ResidentMemory{},
 
+	// #639: whether a session was started with the messaging tool.
+	"MessagingTool": MessagingTool{},
+
 	// #400: the models block of a GET /v1/runtimes row.
 	"RuntimeModels": RuntimeModels{},
 

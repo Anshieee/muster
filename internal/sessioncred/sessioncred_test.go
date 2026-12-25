@@ -623,3 +623,46 @@ func TestTokenFileIsNotWorldReadableOnUnix(t *testing.T) {
 		t.Fatalf("mode = %v, want 0600", info.Mode().Perm())
 	}
 }
+
+// muster #639: a runtime that names its session only after its process is up
+// reads the token before Bind has run, so the token is known as minted and
+// unbound until Bind, Keep, Leave or Drop.
+func TestUnbound(t *testing.T) {
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, end := range map[string]func(*Pending){
+		"bind":  func(p *Pending) { _ = p.Bind("s1") },
+		"keep":  (*Pending).Keep,
+		"leave": (*Pending).Leave,
+		"drop":  (*Pending).Drop,
+	} {
+		p, err := s.Mint("fake")
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := os.ReadFile(p.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.Unbound(string(token)) {
+			t.Fatalf("%s: a minted token is not known as unbound", name)
+		}
+		if _, ok := s.Lookup(string(token)); ok {
+			t.Fatalf("%s: an unbound token resolved to a session", name)
+		}
+		end(p)
+		if s.Unbound(string(token)) {
+			t.Errorf("%s: the token is still unbound", name)
+		}
+	}
+	var none *Store
+	if s.Unbound("something-else") || none.Unbound(tokenPrefix+"x") {
+		t.Error("a token that was never minted is known")
+	}
+}

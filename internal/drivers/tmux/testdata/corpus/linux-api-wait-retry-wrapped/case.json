@@ -1,0 +1,19 @@
+{
+  "name": "linux-api-wait-retry-wrapped",
+  "for": "The API-wait row wrapped on a narrow pane: its first row still carries \" for \" and its countdown is on the next one (#835).",
+  "source": "#835",
+  "redactedFrom": "real capture of runtime 2.1.358 on Linux, run on a private multiplexer server against a local stand-in API, redacted by corpus-redact",
+  "alive": true,
+  "observations": [
+    {
+      "afterSeconds": 0,
+      "young": false,
+      "want": "working"
+    },
+    {
+      "afterSeconds": 5,
+      "young": false,
+      "want": "working"
+    }
+  ]
+}

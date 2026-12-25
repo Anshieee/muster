@@ -136,7 +136,8 @@ func (d *Driver) stalledOnSend(ctx context.Context, ref fleet.SessionRef) (fleet
 			continue
 		}
 		c, captured := captures[r.paneID]
-		if r.dead || !captured || screenDigest(c.text) != o.digest {
+		// Another start time is another session under the name (muster #771).
+		if r.dead || !captured || !r.created.Equal(o.created) || screenDigest(c.text) != o.digest {
 			return fleet.DeliveryReceipt{}, false
 		}
 		quiet := now.Sub(since)

@@ -62,7 +62,7 @@ The set of reasons is closed:
 | `stream` | the event stream: attaching, and every listing it diffs |
 | `hold` | the loop that delivers held messages |
 | `closer` | the auto-closer |
-| `probe` | finding which driver, or which process, is a session's |
+| `probe` | finding which driver, or which process, is a session's. A holder probe that finds the session asks about that one session and reads no screen, so it is no pane pass: this row counts only the probes that missed (answered by a state read) and the process identity checks |
 | `record` | reading a session's conversation record (turns, record, media) |
 | `send` | delivering input, and every read made for that delivery |
 | `verb` | another action on a session: respond, key, discard, composer read, interrupt, close, rename, title sync, switch, remote control |

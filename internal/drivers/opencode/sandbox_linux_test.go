@@ -210,3 +210,26 @@ func TestLinuxPrivateCacheCopyIsReportedAsACopy(t *testing.T) {
 		t.Fatalf("copyTree = %q, %v; want copy", how, err)
 	}
 }
+
+// muster #639: a sandboxed session whose credential file is gone is still
+// started again, without the messaging tool.
+func TestLinuxSandboxedRelaunchWithoutTheCredentialFileStillStarts(t *testing.T) {
+	_, creds := credentialStoreForTest(t)
+	d, _ := linuxSandboxDriver(t, WithStateDir(t.TempDir()), WithSessionCredentials(creds), WithMessagingTool(messagingTestURL))
+	sess, _ := sandboxedSession(t, d, "k1", fleet.SandboxSpec{Network: fleet.SandboxNetworkOpen})
+	if err := os.Remove(creds.PathFor(d.runtime, sess.ID)); err != nil {
+		t.Fatal(err)
+	}
+	rec := d.store.load(sess.ID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	srv, _, err := d.relaunch(ctx, rec)
+	if err != nil {
+		t.Fatalf("relaunch: %v", err)
+	}
+	t.Cleanup(srv.teardown)
+	want := fleet.MessagingTool{Reason: messagingNoTokenFile}
+	if got := srv.messagingTool(); got == nil || *got != want {
+		t.Errorf("messagingTool = %+v, want %+v", got, want)
+	}
+}

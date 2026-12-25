@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/logtext"
 	"github.com/futurelastic/muster/internal/sandbox"
 )
 
@@ -761,18 +763,83 @@ func (d *Driver) sandboxStateFor(session string) *fleet.SandboxState {
 		d.sandboxStates = map[string]*fleet.SandboxState{}
 	}
 	var st *fleet.SandboxState
-	if root, why := d.sandboxRoot(); why == "" {
-		if b, err := os.ReadFile(newSandboxLayout(root, session).report); err == nil {
-			var rec sandboxRecord
-			// The session name is inside the record: two names that hashed alike
-			// would otherwise read each other's.
-			if json.Unmarshal(b, &rec) == nil && rec.Session == session {
-				st = rec.State
-			}
-		}
+	if rec := d.readSandboxReport(session); rec != nil {
+		st = rec.State
 	}
 	d.sandboxStates[session] = st
 	return copySandboxState(st)
+}
+
+// readSandboxReport is the report kept on disk for session, or nil when there
+// is none that can be read.
+func (d *Driver) readSandboxReport(session string) *sandboxRecord {
+	root, why := d.sandboxRoot()
+	if why != "" {
+		return nil
+	}
+	b, err := os.ReadFile(newSandboxLayout(root, session).report)
+	if err != nil {
+		return nil
+	}
+	var rec sandboxRecord
+	// The session name is inside the record: two names that hashed alike would
+	// otherwise read each other's.
+	if json.Unmarshal(b, &rec) != nil || rec.Session != session {
+		return nil
+	}
+	return &rec
+}
+
+// restoreSandboxReport puts back the report a create wrote for its session,
+// once that session is known to be the one running (muster #834). A failed
+// write is logged: the session then reads as not confined after a restart.
+func (d *Driver) restoreSandboxReport(rec *sandboxRecord) {
+	if d.sandboxCfg == nil || rec == nil || rec.State == nil {
+		return
+	}
+	d.sandboxMu.Lock()
+	if d.sandboxStates == nil {
+		d.sandboxStates = map[string]*fleet.SandboxState{}
+	}
+	d.sandboxStates[rec.Session] = copySandboxState(rec.State)
+	d.sandboxMu.Unlock()
+	root, why := d.sandboxRoot()
+	if why != "" {
+		return
+	}
+	layout := newSandboxLayout(root, rec.Session)
+	b, err := json.Marshal(rec)
+	if err == nil {
+		err = os.MkdirAll(layout.dir, 0o700)
+	}
+	if err == nil {
+		err = os.WriteFile(layout.report, b, 0o600)
+	}
+	if err != nil {
+		log.Printf("tmux: create %q: could not restore its sandbox report: %s", rec.Session, logtext.Text(err.Error(), logErrorMax))
+	}
+}
+
+// forgetTakenReports drops the report an open attempt of rec wrote under a name
+// that a live session now holds. Only for a look that found nothing of rec's, so
+// that session is not this key's (muster #834). Another create's report under
+// the name is left: it describes that create's session.
+func (d *Driver) forgetTakenReports(ctx context.Context, rec idemRecord) {
+	if d.sandboxCfg == nil {
+		return
+	}
+	for _, a := range rec.Attempts {
+		if !a.Confined {
+			continue
+		}
+		on := d.readSandboxReport(a.Name)
+		if on == nil || (a.Report != nil && !on.Created.Equal(a.Report.Created)) {
+			continue
+		}
+		if live, err := d.sessionLive(ctx, a.Name); err == nil && live {
+			d.dropSandboxReport(a.Name)
+		}
+	}
 }
 
 func copySandboxState(st *fleet.SandboxState) *fleet.SandboxState {

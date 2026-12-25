@@ -566,6 +566,12 @@ SessionState {
   usage?         : Usage           // what the session has spent, as its RUNTIME reports it (#285): summed over every request; absent = not yet known, never zero
   scratch?       : ScratchUsage    // how much the session's scratch directory holds (#419, #431); absent = no such directory, or not measured yet — never zero
   memory?        : ResidentMemory  // the resident memory the session's runtime process group holds (#535); Linux only; absent = no process of the session's own to measure, or not measured yet — never zero
+  messagingTool? : MessagingTool   // whether the session was started with the service's messaging tool (#639); absent = the driver does not say, never "it has none"
+}
+
+MessagingTool {
+  available : boolean      // the session's runtime reported the tool connected when it started
+  reason?   : string       // why the tool is not available, in words for a person; absent when it is
 }
 
 ScratchUsage {
@@ -5673,6 +5679,17 @@ not enough, because an answer can be worded exactly like a status,
 drawn in the glyph's own colour, and a row the agent wrote is not. Where the
 bullet has no colour, only one word and its ellipsis, or a phrase with the
 elapsed time after it, is read.
+
+**While a request is retried, a countdown stands where the status line was**
+(muster#835): `✻ 529 Overloaded · retrying in 3s · attempt 4/10`, or `✻ Waiting
+for API response · will retry in 4m 11s · check your network`. The turn is still
+running. Neither is a status line by shape: the first opens with a digit, and the
+second carries " for ", which read it as a finished turn and the session as
+`idle`. The countdown is what is read, not the words before it, which say what
+failed. The row wraps on a narrow pane, 80 columns being the size a session is
+created at, so it is read together with the indented rows under it, and before
+any of them: the runtime's note under the row opens with a symbol and a capital
+too.
 
 **And the same corroboration must run in reverse.** A notice sits on screen long
 after the limit lifts, because nobody types into a session that refused them, so

@@ -110,6 +110,11 @@ type Store struct {
 	dir string
 	// recs is every record this machine holds, in no particular order.
 	recs []*record
+	// unbound holds the hashes of tokens minted and not yet bound to a session
+	// (muster #639): a runtime that only names its session after its process is
+	// up reads the token before Bind has run. In memory only; a create that did
+	// not survive a restart has no credential to keep.
+	unbound map[string]struct{}
 }
 
 // record is one minted token. It is persisted as-is; the open flag is
@@ -259,7 +264,27 @@ func (s *Store) Mint(rt fleet.RuntimeId) (*Pending, error) {
 	if err := privfs.WriteFile(path, []byte(token)); err != nil {
 		return nil, fmt.Errorf("sessioncred: writing token file: %w", err)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unbound == nil {
+		s.unbound = map[string]struct{}{}
+	}
+	s.unbound[hashToken(token)] = struct{}{}
 	return &Pending{store: s, rt: rt, token: token, file: file, path: path}, nil
+}
+
+// Unbound reports whether token was minted here and is not yet bound to a
+// session (muster #639). Such a token names no session, so it authorises
+// nothing that acts on one: the caller may only let it through what is the same
+// for every session, the opening handshake of the tool endpoint.
+func (s *Store) Unbound(token string) bool {
+	if s == nil || !IsToken(token) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.unbound[hashToken(token)]
+	return ok
 }
 
 // Path is the owner-only file the session reads. It is empty for a nil Pending.
@@ -299,6 +324,7 @@ func (p *Pending) Bind(id string) error {
 		p.store.removeRecordLocked(r)
 		return fmt.Errorf("sessioncred: saving a record: %w", err)
 	}
+	delete(p.store.unbound, r.Hash)
 	return nil
 }
 
@@ -310,6 +336,7 @@ func (p *Pending) Keep() {
 	}
 	p.store.mu.Lock()
 	defer p.store.mu.Unlock()
+	delete(p.store.unbound, hashToken(p.token))
 	now := time.Now()
 	if p.rec != nil {
 		p.rec.open = false
@@ -329,6 +356,7 @@ func (p *Pending) Leave() {
 	}
 	p.store.mu.Lock()
 	defer p.store.mu.Unlock()
+	delete(p.store.unbound, hashToken(p.token))
 	now := time.Now()
 	if p.rec != nil {
 		p.rec.open = false
@@ -347,6 +375,7 @@ func (p *Pending) Drop() {
 	}
 	p.store.mu.Lock()
 	defer p.store.mu.Unlock()
+	delete(p.store.unbound, hashToken(p.token))
 	if p.rec != nil {
 		p.store.removeRecordLocked(p.rec)
 	}

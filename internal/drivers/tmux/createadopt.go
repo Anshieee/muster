@@ -365,8 +365,17 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 	if marked {
 		// A later attempt under the same name may have left its sandbox report,
 		// which this session does not run under.
-		if !a.Confined {
+		switch {
+		case !a.Confined:
 			d.dropSandbox(name)
+		case renamed:
+			// muster #834: whoever holds the recorded name now is not this
+			// session, and must not be read by its report.
+			d.forgetTakenReports(ctx, idemRecord{Attempts: []idemAttempt{a}})
+		default:
+			// It may have been dropped while another attempt could have been
+			// the one holding the name (muster #834).
+			d.restoreSandboxReport(a.Report)
 		}
 		d.finishStarted(ctx, name, a)
 		if hit.latest {
@@ -441,6 +450,9 @@ func (d *Driver) settlePending(ctx context.Context, req fleet.Request, key strin
 		s, err := d.adoptStarted(ctx, req, key, rec, hit, spec)
 		return s, nil, true, err
 	}
+	// muster #834: a name an attempt wrote a report under may now be another
+	// session's, and this call may answer or start under a different name.
+	d.forgetTakenReports(ctx, rec)
 	if wait := createSettleQuiet - d.now().Sub(rec.unknownSince()); wait > 0 {
 		return fleet.Session{}, nil, true, d.createOutcomeUnknown(
 			"an earlier call with this key got no answer from the multiplexer and may still start its session",
