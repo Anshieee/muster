@@ -7,6 +7,17 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A renamed session keeps its private directories** (muster #755, terminal
+  runtime): after a `rename`, the session's sandbox, agent-definition and
+  status-line directories were removed about ten minutes later while it still
+  ran, it was listed without its `sandbox`, and a new session under its old name
+  took them over. A directory now belongs to the session started with it,
+  whatever it is called. **What to do:** upgrade the machines. Sessions already
+  running keep their directories where they are; one whose directories were
+  already removed does not get them back. **On a rollback,** an older build
+  removes, after its grace period, the directories of a session renamed since it
+  started, and of one started under a name that still had a directory.
+
 - **A session made by hand is no longer listed as confined** (muster #838,
   terminal runtime): after a confined session ended by itself, a session opened
   by hand under its name was listed with its `sandbox`. The listing now says so
