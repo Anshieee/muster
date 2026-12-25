@@ -19,11 +19,34 @@ The rules a new per-session directory must follow:
 - **Read every pane** of the session, on its own server.
 - **Match the directory's own name**, not the whole path: the multiplexer quotes
   and escapes the command it gives back.
-- **Remove only on a complete answer.** Every server read, every listed session
-  in it. A close reads **before** the kill: afterwards the command is gone, and
-  the name may already be another create's.
-- **Hold the id until the create returns.** The directory is written before the
-  session exists, so nothing names it yet.
+- **Hold the id for as long as the directory has no name of its own**: a create
+  from before it writes the directory until it returns, since nothing names it
+  yet.
+- **Remove only on a complete answer.** Every server read, every row ending in
+  its mark, every listed session in it. A close reads **before** the kill:
+  afterwards the command is gone, and the name may already be another create's.
+- **Whoever removes holds the id too**, from before it asks what names it until
+  the removal is done (`holdDirLocked`). A sweep and a close both run the
+  multiplexer between deciding and removing. Without the hold the directory goes,
+  the id reads as free, a create takes it, and the second removal takes the new
+  session's files. A party that finds an id held leaves it.
+
+## "Names it" and "runs under it" are two questions
+
+A start command also carries the working directory, and a confined agent makes
+working directories inside its own private temporary directory.
+
+- **Names it** (`all`) is loose on purpose: any mention keeps the directory.
+- **Runs under it** (`confined`) must be exact, because it is what a listing
+  reports: the command names the directory's policy file, ending an argument. A
+  path below the directory, the temporary directory included, is not enough.
+
+A new kind of directory that says anything about its session needs its own exact
+test of the second kind; reading `all` for it reports another session's facts.
+
+A report also has to be older than the session it describes. Under a build that
+named directories by session name, a create wrote over the report of a renamed
+session whose old name it took.
 
 A pane closed with another window left open takes its start command with it, and
 the directories are swept with it.

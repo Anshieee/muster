@@ -25,7 +25,10 @@ func statusLineDirFor(root, session string) string { return filepath.Join(root, 
 // sandboxStateFor is the report kept under the name's own id. A test of what a
 // session is listed with lists it instead.
 func (d *Driver) sandboxStateFor(session string) *fleet.SandboxState {
-	return d.sandboxStateOf(nameDirID(session))
+	if rec := d.sandboxReportOf(nameDirID(session)); rec != nil {
+		return copySandboxState(rec.State)
+	}
+	return nil
 }
 
 // sweepListed runs the sweep over what the multiplexer lists now, as List does.

@@ -416,17 +416,18 @@ type Driver struct {
 	// nil unless the composition root enabled it (WithSandbox); whether it is
 	// then OFFERED is the host's answer, measured and cached in sandboxMeasured.
 	// sandboxHost is the host probe, a field so a test needs no real host.
-	// sandboxStates is the report of each private directory, by its id, filled by
+	// sandboxReports is the report of each private directory, by its id, filled by
 	// Create and, after a restart, from the report file.
 	sandboxCfg      *SandboxOptions
 	sandboxHost     func() (*fleet.SandboxSupport, string)
 	sandboxGo       func(func()) // runs a background refresh; nil means a goroutine
 	sandboxMeasured sandboxMeasurement
 	sandboxMu       sync.Mutex
-	sandboxStates   map[string]*fleet.SandboxState
+	sandboxReports  map[string]*sandboxRecord
 	// sessionRuns is the directories each listed pane's session is started with,
-	// dirsHeld the ids of the creates now running, and dirsSwept the last sweep
-	// of the per-session directories: all muster #755 (#838), under sandboxMu.
+	// dirsHeld the ids a running create, sweep or close has (holdDirLocked), and
+	// dirsSwept the last sweep of the per-session directories: all muster #755
+	// (#838), under sandboxMu.
 	sessionRuns map[string]sessionRun
 	dirsHeld    map[string]bool
 	dirsSwept   time.Time
@@ -5618,6 +5619,7 @@ func (d *Driver) Rename(ctx context.Context, req fleet.Request, ref fleet.Sessio
 func (d *Driver) killCorroborated(ctx context.Context, ref fleet.SessionRef) (fleet.Ack, error) {
 	// muster #755: which directories are this session's is read before it goes.
 	dirs := d.closingDirs(ctx, ref.ID)
+	defer d.releaseDirs(dirs) // held until they are removed, or the kill fails
 	if _, err := d.run(ctx, d.bin, "kill-session", "-t", ref.ID); err != nil {
 		return fleet.Ack{}, fmt.Errorf("close: %w", err)
 	}

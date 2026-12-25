@@ -2046,8 +2046,11 @@ own, which the command the session was started with names. `sandbox` is listed
 only for a session started that way. So it stays listed through a `rename`
 (§4) and a restart of the service, and a session made by hand under an earlier
 session's name is listed without it. A create never reads or writes what an
-earlier session or an unanswered create left, whatever name it takes. Where the
-start commands cannot be read, `sandbox` is left out of that answer and read
+earlier session or an unanswered create left, whatever name it takes. A working
+directory inside another session's private directory does not make a session one
+of its kind. Where two sessions started by an earlier build share a directory,
+the one that started before the report in it was written is listed without
+`sandbox`. Where the start commands cannot be read, `sandbox` is left out of that answer and read
 again for the next one.
 
 **A `prompt` may carry a signed human proof (`Fleet-Human-Proof`, muster

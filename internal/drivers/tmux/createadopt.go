@@ -198,8 +198,14 @@ func (d *Driver) startCommands(ctx context.Context) ([]startedPane, error) {
 		}
 		return nil, err
 	}
+	rows := strings.Split(string(out), end)
+	// Every row ends in the mark, so anything after the last one is a row cut
+	// short: the answer is not all of it, and a session may be missing.
+	if strings.TrimSpace(rows[len(rows)-1]) != "" {
+		return nil, errors.New("the listing was cut short")
+	}
 	var panes []startedPane
-	for _, row := range strings.Split(string(out), end) {
+	for _, row := range rows {
 		fields := strings.SplitN(strings.TrimLeft(row, "\r\n"), sep, 3)
 		if len(fields) != 3 {
 			if strings.TrimSpace(row) != "" {

@@ -34,6 +34,10 @@ import (
 //
 // Nothing here removes a directory on the strength of a name, and nothing
 // removes one while the start commands cannot be read.
+//
+// A sweep and a close decide on an id before they remove it, and they run the
+// multiplexer in between. They hold the ids for that whole span (dirsHeld, as a
+// create does), so no create is given one of them again in the middle.
 
 const (
 	dirIDPrefix = "s-"
@@ -63,11 +67,19 @@ func isDirID(s string) bool {
 	return true
 }
 
+// policyFileNames are what a sandbox's launcher is given to read, by mechanism
+// (sandbox.Plan.ProfileFileName).
+var policyFileNames = []string{"/profile.sb", "/policy.json"}
+
 // dirMentions is the directory ids one session's start commands name.
 type dirMentions struct {
-	// all is every id named in any way: its directories are in use.
+	// all is every id named in any way: its directories are in use. Loose on
+	// purpose: a working directory inside one counts, and only keeps it.
 	all []string
-	// confined is the ids whose work/tmp is the session's TMPDIR.
+	// confined is the ids whose policy file the command names, which is what
+	// running under that sandbox looks like. Nothing less counts: a working
+	// directory below another session's private temporary directory names that
+	// session's id too.
 	confined []string
 	// relayed is the ids whose settings file the session was given.
 	relayed []string
@@ -94,13 +106,25 @@ func (m *dirMentions) add(command string) {
 		}
 		id, rest := command[start:end], command[end:]
 		m.all = appendOnce(m.all, id)
-		if strings.HasPrefix(rest, "/work/tmp") {
+		if namesPolicyFile(rest) {
 			m.confined = appendOnce(m.confined, id)
 		}
 		if strings.HasPrefix(rest, "/settings.json") {
 			m.relayed = appendOnce(m.relayed, id)
 		}
 	}
+}
+
+// namesPolicyFile is whether rest, what follows a directory id, is a policy file
+// that ends its argument: the end of the command, a space or a closing quote.
+func namesPolicyFile(rest string) bool {
+	for _, name := range policyFileNames {
+		after, ok := strings.CutPrefix(rest, name)
+		if ok && (after == "" || strings.IndexByte(" \"'\n", after[0]) >= 0) {
+			return true
+		}
+	}
+	return false
 }
 
 func isNameByte(c byte) bool {
@@ -176,15 +200,30 @@ func (d *Driver) claimDirID(name string) (id string, release func(), err error) 
 		}
 		id = dirIDPrefix + hex.EncodeToString(b[:])
 	}
+	d.holdDirLocked(id)
+	return id, func() { d.releaseDirs([]string{id}) }, nil
+}
+
+// holdDirLocked takes the hold on id, and is false when another party has it.
+// Caller holds d.sandboxMu.
+func (d *Driver) holdDirLocked(id string) bool {
+	if d.dirsHeld[id] {
+		return false
+	}
 	if d.dirsHeld == nil {
 		d.dirsHeld = map[string]bool{}
 	}
 	d.dirsHeld[id] = true
-	return id, func() {
-		d.sandboxMu.Lock()
-		defer d.sandboxMu.Unlock()
+	return true
+}
+
+// releaseDirs gives up the holds the caller took.
+func (d *Driver) releaseDirs(ids []string) {
+	d.sandboxMu.Lock()
+	defer d.sandboxMu.Unlock()
+	for _, id := range ids {
 		delete(d.dirsHeld, id)
-	}, nil
+	}
 }
 
 // dirIDFreeLocked is whether nothing is kept under id and no session this
@@ -352,7 +391,15 @@ func (d *Driver) sweepSessionDirs(ctx context.Context, rows []paneRow) {
 			sandboxRoot = root
 		}
 	}
+	listed := make(map[string]paneRow, len(rows))
+	for _, r := range rows {
+		listed[r.paneID] = r
+	}
 	old := map[string][]string{} // id -> its directories past the grace period
+	var probes, mine []string
+	// Read under the lock a create claims its id under: a directory seen as old
+	// here is not one a create makes after this.
+	d.sandboxMu.Lock()
 	for _, root := range d.dirRoots() {
 		entries, err := os.ReadDir(root)
 		if err != nil {
@@ -376,18 +423,12 @@ func (d *Driver) sweepSessionDirs(ctx context.Context, rows []paneRow) {
 			}
 			dir := filepath.Join(root, e.Name())
 			if probe {
-				_ = os.RemoveAll(dir) // no session is ever started in one
+				probes = append(probes, dir)
 				continue
 			}
 			old[e.Name()] = append(old[e.Name()], dir)
 		}
 	}
-
-	listed := make(map[string]paneRow, len(rows))
-	for _, r := range rows {
-		listed[r.paneID] = r
-	}
-	d.sandboxMu.Lock()
 	for pane, run := range d.sessionRuns {
 		if r, ok := listed[pane]; !ok || !run.is(r) {
 			delete(d.sessionRuns, pane)
@@ -397,10 +438,20 @@ func (d *Driver) sweepSessionDirs(ctx context.Context, rows []paneRow) {
 			delete(old, id)
 		}
 	}
-	for id := range d.dirsHeld {
-		delete(old, id)
+	// What is left may be removed, so it is held until it has been: a close
+	// leaves a held id, and a create is not given one.
+	for id := range old {
+		if !d.holdDirLocked(id) {
+			delete(old, id)
+			continue
+		}
+		mine = append(mine, id)
 	}
 	d.sandboxMu.Unlock()
+	defer d.releaseDirs(mine)
+	for _, dir := range probes {
+		_ = os.RemoveAll(dir) // no session is ever started in one
+	}
 	if len(old) == 0 {
 		return
 	}
@@ -439,7 +490,7 @@ func (d *Driver) sweepSessionDirs(ctx context.Context, rows []paneRow) {
 func (d *Driver) forgetDirID(id string) {
 	d.sandboxMu.Lock()
 	defer d.sandboxMu.Unlock()
-	delete(d.sandboxStates, id)
+	delete(d.sandboxReports, id)
 	for pane, run := range d.sessionRuns {
 		for _, have := range run.dirs.all {
 			if have == id {
@@ -450,9 +501,11 @@ func (d *Driver) forgetDirID(id string) {
 	}
 }
 
-// closingDirs is the ids only the session about to be closed is started with. It
-// is read BEFORE the kill, so a create that takes the name right after cannot
-// have its own directories removed. Empty when that cannot be read.
+// closingDirs is the ids only the session about to be closed is started with,
+// held: the caller releases them once it has removed them (releaseDirs). It is
+// read BEFORE the kill, so a create that takes the name right after cannot have
+// its own directories removed. An id another party holds is left to it. Empty
+// when the start commands cannot be read.
 func (d *Driver) closingDirs(ctx context.Context, session string) []string {
 	if !d.anySessionDir() {
 		return nil
@@ -490,9 +543,11 @@ func (d *Driver) closingDirs(ctx context.Context, session string) []string {
 			}
 		}
 	}
+	d.sandboxMu.Lock()
+	defer d.sandboxMu.Unlock()
 	var ids []string
 	for _, id := range mine.all {
-		if len(appendOnce(others.all, id)) != len(others.all) {
+		if len(appendOnce(others.all, id)) != len(others.all) && d.holdDirLocked(id) {
 			ids = append(ids, id)
 		}
 	}
