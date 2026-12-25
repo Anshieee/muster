@@ -66,6 +66,14 @@ func (b *turnBox) set(f func()) {
 	f()
 }
 
+// alive asks the runtime whether it has the session. A test may replace how.
+func (b *turnBox) alive(id string) bool {
+	b.mu.Lock()
+	live := b.live
+	b.mu.Unlock()
+	return live(id)
+}
+
 func (b *turnBox) run(id string) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -88,7 +96,7 @@ func (d *chatDriver) has(id string) bool {
 }
 
 func (b *turnBox) NextTurnCheck(_ context.Context, ref fleet.SessionRef) (driver.NextTurnTarget, string, error) {
-	if !b.live(ref.ID) {
+	if !b.alive(ref.ID) {
 		return driver.NextTurnTarget{}, "", fleet.ErrNoSuchSession
 	}
 	b.mu.Lock()
@@ -131,7 +139,7 @@ func (b *turnBox) NextTurnPoll(_ context.Context, ref fleet.SessionRef, instance
 	err := b.pollErr
 	current := b.runs[ref.ID] == instance
 	b.mu.Unlock()
-	if err == nil && (!current || !b.live(ref.ID)) {
+	if err == nil && (!current || !b.alive(ref.ID)) {
 		err = fleet.ErrNoSuchSession
 	}
 	return out, err
