@@ -1576,12 +1576,16 @@ func (d *Driver) enumerateRows(ctx context.Context, def driver.PassReason) ([]pa
 // has those panes re-read in smaller chunks, down to one pane, under a bounded
 // share of the call's budget (recoverUnreadPanes, muster#428), instead of reading
 // every unread pane as a driver malfunction from that one answer.
+//
+// Every pane, so only a reader of the whole fleet wants it. A call that acts on
+// one session takes enumerateScreenOf (muster #767).
 func (d *Driver) enumerateScreens(ctx context.Context, def driver.PassReason) ([]paneRow, map[string]paneCapture, error) {
 	return d.enumerateWith(ctx, def, nil, false)
 }
 
 // enumerateScreenOf is enumerateScreens for a caller that asked about one
-// session: every row, and the screen of that session's pane only (muster #729).
+// session, or acts on one: every row, and the screen of that session's pane only
+// (muster #729, #767).
 func (d *Driver) enumerateScreenOf(ctx context.Context, def driver.PassReason, id string) ([]paneRow, map[string]paneCapture, error) {
 	return d.enumerateWith(ctx, def, onlySession(id), false)
 }
@@ -3532,7 +3536,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx, driver.PassSend)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassSend, ref.ID)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
@@ -4669,7 +4673,7 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return fleet.Ack{}, err
 	}
@@ -4857,7 +4861,7 @@ func (d *Driver) Composer(ctx context.Context, req fleet.Request, ref fleet.Sess
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return fleet.ComposerRead{}, err
 	}
@@ -6813,7 +6817,7 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
@@ -7726,7 +7730,7 @@ type readinessCheck struct {
 func (d *Driver) promptReadiness(ctx context.Context, id string) readinessCheck {
 	callCtx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, captures, err := d.enumerateScreens(callCtx, driver.PassCreate)
+	rows, captures, err := d.enumerateScreenOf(callCtx, driver.PassCreate, id)
 	if err != nil {
 		return readinessCheck{}
 	}
