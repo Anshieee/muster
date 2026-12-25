@@ -813,7 +813,7 @@ func TestV2Wire_EffortReachesTheProvider(t *testing.T) {
 // ---- 7. a switched-off provider does not delay the create --------------------
 
 // TestV2Wire_DeniedProviderDoesNotDelayCreate is the rework's two slow rows
-// (muster #710), through the driver's own Create against a REAL 2.6.6: a
+// (muster #710) and the pattern row (muster #748), through the driver's own Create against a REAL 2.6.6: a
 // configuration with two providers, one switched off, used to make every create
 // wait the whole warm-up window (measured 3.95 s / 3.96 s), because the runtime
 // never lists a provider its policy denies and the read waited for it anyway.
@@ -836,6 +836,13 @@ func TestV2Wire_DeniedProviderDoesNotDelayCreate(t *testing.T) {
 			name: "one provider in disabled_providers",
 			env: func(t *testing.T, rec *v2RecModel) map[string]string {
 				return v2RecEnvTwoProviders(t, rec, map[string]any{"disabled_providers": []string{"other"}})
+			},
+		},
+		{
+			// muster #748: the runtime reads the entry as a pattern.
+			name: "one provider switched off by a pattern",
+			env: func(t *testing.T, rec *v2RecModel) map[string]string {
+				return v2RecEnvTwoProviders(t, rec, map[string]any{"disabled_providers": []string{"oth*"}})
 			},
 		},
 		{
