@@ -13,6 +13,7 @@ import (
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/state"
 )
 
@@ -62,6 +63,12 @@ type modelRig struct {
 // time.
 func (r *modelRig) boot() {
 	r.t.Helper()
+	r.bootWith(r.d)
+}
+
+// bootWith is boot with another driver in the rig's place.
+func (r *modelRig) bootWith(d driver.Driver) {
+	r.t.Helper()
 	st, err := state.Open(r.dir)
 	if err != nil {
 		r.t.Fatal(err)
@@ -70,7 +77,7 @@ func (r *modelRig) boot() {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	if err := r.svc.RegisterLocalDriver("fake", r.d); err != nil {
+	if err := r.svc.RegisterLocalDriver("fake", d); err != nil {
 		r.t.Fatal(err)
 	}
 	r.srv = httptest.NewServer(NewMux(r.svc, tokenCfg()))

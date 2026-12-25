@@ -1,6 +1,8 @@
 package fleet
 
 import (
+	"time"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -150,6 +152,25 @@ func (o *Outcome) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// TypedSwitch is a model or effort command a driver typed into a session, kept
+// until the runtime's own record answers it (muster #775). The service stores it
+// with the run's record; it is never part of an API answer.
+type TypedSwitch struct {
+	// Kind is "model" or "effort"; Value what was asked for.
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+	// StartedAt names the run the command was typed into.
+	StartedAt Timestamp `json:"startedAt"`
+	// TypedAt is read before the command is typed, cut to the millisecond: an
+	// entry older than it is not the answer.
+	TypedAt time.Time `json:"typedAt"`
+	// Record and Offset are the driver's own: where the answer will be written,
+	// and how far that has been read. Record is empty when the driver could not
+	// name it yet.
+	Record string `json:"record,omitempty"`
+	Offset int64  `json:"offset,omitempty"`
+}
+
 // DeliveryReceipt is the result of send() (§2.4). Reason is populated on
 // OutcomeRefused explaining why (e.g. "prompt holds unsent input") and is
 // otherwise informational.
@@ -169,6 +190,12 @@ type DeliveryReceipt struct {
 	// nothing was confirmed. Never serialised: a relayed switch is recorded by
 	// the machine that holds the session.
 	SwitchedRun *Timestamp `json:"-"`
+
+	// TypedSwitch is set by a driver on a model or effort switch whose command
+	// it typed, confirmed or not (muster #775). With SwitchedRun nil, the
+	// service keeps it and asks the driver later what the runtime answered. Never
+	// serialised, for the same reason as SwitchedRun.
+	TypedSwitch *TypedSwitch `json:"-"`
 
 	// Delivery names the path that made this receipt (#184). Nil means the
 	// receipt names no path — an early refusal that never reached one, a
