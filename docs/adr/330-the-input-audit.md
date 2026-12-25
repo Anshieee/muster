@@ -114,7 +114,9 @@ record of that finding.
    the service gave it with the create: the id of the call's own record
    (`driver.PromptOutcomes`). Session events were not used: they are keyed on the
    session and name no call. A report replaces `pending`, `error` or `unknown`,
-   never a settled outcome, and never touches the session. Nothing new is kept
+   never a settled outcome, and never touches the session. So `refused` must be
+   true when said: on `opencode`, once a post has begun only the post reports how
+   it ended, since a create can be answered first by the session being ended. Nothing new is kept
    across a restart: a record still pending reads `unknown`.
 9. **A record is linked after the fact only when the driver names its call
    (#751).** A create that failed or timed out after possible delivery keeps its
@@ -123,8 +125,10 @@ record of that finding.
    recorded sessions as proven that a proofless create had delivered, and a false
    `proof` is worse than a missing session id. The driver now keeps, with the
    key, the delivery id of the call whose prompt it handed over, and returns it on
-   a replay. That record, if it has no session and its prompt was not refused,
-   gets this one. Matching by text hash or session name was rejected as unsafe.
+   a replay. That record, if it has no session and its prompt is not known to
+   be refused, gets this one. A replay made while the prompt is in flight can
+   therefore link a record that reads `refused` afterwards; waiting for a settled
+   prompt would leave the usual retry unlinked. Matching by text hash or session name was rejected as unsafe.
    An adopted session (§10) was handed no prompt, so no call is named for it.
 10. **A relayed create is recorded on both ends (#751).** The entry machine claims
     and settles its own record as for any create. The owner says on the answer
@@ -132,7 +136,8 @@ record of that finding.
     peer's records delivered: response headers, since they are facts about the
     call. The delivery id travels in a header that signs itself, so an older peer
     ignores it. With an older owner nothing says whether a call was a replay, and
-    the entry machine adds a session only to a key's first record there; no
+    the entry machine adds a session only to a key's first record there, read from
+    the log so that a restart changes nothing; no
     capability check refuses the create, because an audit detail must not fail
     one. `Fleet-Human-Relay` now crosses on a create as on a send, for the record
     only. Not covered: the entry machine of a relayed create learns no outcome

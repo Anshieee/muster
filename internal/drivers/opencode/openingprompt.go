@@ -21,14 +21,25 @@ const (
 
 // openingReport is one create's opening prompt: the call that carried it, and
 // how its post ended.
+//
+// Once a post has begun, only the post says how it ended: the create can be
+// answered first, by somebody closing the session under it, while the runtime
+// already holds the text.
 type openingReport struct {
 	// deliveryID is the create call's Request.DeliveryID, empty when the service
 	// keeps no record of it.
 	deliveryID string
 
 	mu       sync.Mutex
-	outcome  fleet.Outcome // empty while the post runs
+	posting  bool          // the prompt is about to be, or has been, sent
+	outcome  fleet.Outcome // empty while nothing has said how it ended
 	evidence string
+}
+
+func (r *openingReport) markPosting() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.posting = true
 }
 
 func (r *openingReport) set(outcome fleet.Outcome, evidence string) {
@@ -80,14 +91,14 @@ func (d *Driver) openingSettled(r *openingReport, outcome fleet.Outcome, evidenc
 	}
 }
 
-// openingFailedToStart notes that opening failed with an error that means the
-// runtime was handed nothing, when no post has said so already: the failures
-// from before a post ran report nothing of their own.
+// openingFailedToStart notes that opening failed. When no post had begun, the
+// runtime was handed nothing and nobody else will say so. When one had, this says
+// nothing: openingPosted reports how it ended.
 func (d *Driver) openingFailedToStart(r *openingReport) {
 	r.mu.Lock()
-	said := r.outcome != ""
+	posting := r.posting
 	r.mu.Unlock()
-	if !said {
+	if !posting {
 		d.openingSettled(r, fleet.OutcomeRefused, openingRefused)
 	}
 }

@@ -464,11 +464,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// session (just written), not from local variables here.
 		rec, err := d.sends.opening(ctx, req.Caller, sess.ID, spec.Prompt, opening)
 		if err != nil {
-			// Every error but the runtime's own failure means it was handed
-			// nothing, including those from before any post ran (#751).
-			if !isRuntimeFailure(err) {
-				d.openingFailedToStart(opening)
-			}
+			// Refused only if no post began; a post that did reports itself
+			// (muster #751).
+			d.openingFailedToStart(opening)
 			// The session exists but could not be started. Reported as a
 			// failure of THIS create — a caller retrying with the same
 			// idempotency key gets the session back (see below) and may

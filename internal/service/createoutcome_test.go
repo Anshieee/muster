@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/futurelastic/muster/internal/driver"
 	"github.com/futurelastic/muster/internal/drivers/remote"
 	"github.com/futurelastic/muster/internal/drivers/stub"
+	"github.com/futurelastic/muster/internal/humanproof"
 	"github.com/futurelastic/muster/internal/peerkey"
 	"github.com/futurelastic/muster/internal/state"
 )
@@ -512,6 +514,97 @@ func TestCreateAudit_APIDescriptionOmitsThePeersRecordID(t *testing.T) {
 	for _, f := range jsonFields(reflect.TypeFor[InputRecord]()) {
 		if f.name == "relayedId" {
 			t.Fatal("relayedId is described as a field of an input record")
+		}
+	}
+}
+
+// muster #751. A record left at "error" by a lost answer is not linked by a
+// replay that says the prompt was refused.
+func TestCreateDelivery_AReplayOfARefusedPromptLinksNothing(t *testing.T) {
+	a := newInputAuditStore()
+	c := a.claimCreate("owner", "k", "h", "", a.now(), InputRecord{Machine: "owner"}, func() proofDecision { return proofDecision{} })
+	a.settleCreate(c, "", inputOutcomeError, false)
+	a.linkDelivery(c.id, "", "owner", "s1", fleet.PromptDelivered(fleet.OutcomeRefused, "e"))
+	if r := a.byID[c.id]; r.Session != "" || r.Outcome != inputOutcomeError {
+		t.Errorf("record = %+v, want it unchanged", r)
+	}
+}
+
+// With an owner that sends no mark, the entry service restarts between a failed
+// call and its retry: the retry's record is kept, as without the restart.
+func TestRelayedCreate_AnOwnerThatSendsNoMark_RetryAfterARestart(t *testing.T) {
+	for name, firstSession := range map[string]string{"the key has no session": "", "the key has a session": "s1"} {
+		dir := t.TempDir()
+		open := func() *Service {
+			st, err := state.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewWithState("entry", st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		}
+		claim := func(s *Service) createClaim {
+			return s.inputAudit.claimCreate("owner", "k", "h", "", s.inputAudit.now(),
+				InputRecord{Machine: "owner", SHA256: "h"}, func() proofDecision { return proofDecision{} })
+		}
+		s := open()
+		s.inputAudit.settleUnmarked(claim(s), firstSession, inputOutcomeError)
+		s.Close()
+		s = open()
+		s.inputAudit.settleUnmarked(claim(s), "s1", "queued")
+
+		want := []string{"", ""}
+		if firstSession != "" {
+			want = []string{"s1"}
+		}
+		var got []string
+		for _, r := range s.inputAudit.recs {
+			got = append(got, r.Session)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: record sessions = %q, want %q", name, got, want)
+		}
+		if last := s.inputAudit.recs[len(s.inputAudit.recs)-1]; firstSession == "" && last.Outcome != inputOutcomeUnknown {
+			t.Errorf("%s: the retry's record reads %q, want unknown", name, last.Outcome)
+		}
+		s.Close()
+	}
+}
+
+// An exact retry takes the key's first decision. What was already reported about
+// the retry's own prompt stays.
+func TestCreateAudit_ALentDecisionKeepsTheReportedOutcome(t *testing.T) {
+	a := newInputAuditStore()
+	claim := func(d proofDecision) createClaim {
+		return a.claimCreate("owner", "k", "h", "header", a.now(), InputRecord{Machine: "owner", SHA256: "h"}, func() proofDecision { return d })
+	}
+	first := claim(proofDecision{Valid: true, Claims: humanproof.Claims{Person: "p", Iss: "i"}})
+	a.settleCreate(first, "", inputOutcomeError, false)
+	retry := claim(proofDecision{Refused: humanproof.CodeReplayed})
+	a.PromptSettled(retry.id, fleet.OutcomeQueued)
+	a.settleCreate(retry, "s1", inputOutcomePending, false)
+
+	r := a.byID[retry.id]
+	if r.Via != inputViaProof || r.Session != "s1" || r.Outcome != string(fleet.OutcomeQueued) {
+		t.Errorf("record = %+v, want the proof, s1 and queued", r)
+	}
+}
+
+// The owner names a peer's record only for the session that record is of, and
+// only to the peer it came from.
+func TestCreateDelivery_TheOwnerChecksSessionAndPeerBeforeNamingARecord(t *testing.T) {
+	a := newInputAuditStore()
+	c := a.claimCreate("owner", "k", "h", "", a.now(), InputRecord{Machine: "owner", RelayedID: "entrybox/d1"},
+		func() proofDecision { return proofDecision{} })
+	a.settleCreate(c, "s1", inputOutcomePending, false)
+	for _, tc := range []struct{ peer, session, want string }{
+		{"entrybox", "s1", "d1"}, {"entrybox", "s2", ""}, {"entrybox", "", ""}, {"otherbox", "s1", ""},
+	} {
+		if got := a.relayedDelivery(c.id, tc.peer, tc.session); got != tc.want {
+			t.Errorf("relayedDelivery(%s, %q) = %q, want %q", tc.peer, tc.session, got, tc.want)
 		}
 	}
 }

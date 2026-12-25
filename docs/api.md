@@ -1103,8 +1103,9 @@ created, replaced by what became of the prompt if that was settled later (muster
 it can wait at a dialog — then the delivery's outcome, and `unknown` if the
 service restarts first. On `opencode` it is `queued` once the runtime accepts the
 prompt, `refused` when the runtime refused it or was handed nothing, and
-`unknown` when it did not answer; a failure the runtime answered after reading
-the text stays `error`. And — because a create has no
+`unknown` when it did not answer, or when the session was ended while the runtime
+still had the prompt; a failure the runtime answered after reading the text stays
+`error`. And — because a create has no
 session id yet — a proof it carries names `verb: "create"` and targets the
 request's `Idempotency-Key`, not a session. A create's record is written before
 its prompt is handed to the driver and completed with the new session's id once
@@ -1119,11 +1120,14 @@ session id. A later replay links it to the session only when the driver names
 that very call as the one whose prompt the session was handed: a replay alone
 says which session the key has, not which call's text reached it, and a missing
 session id is better than a session wrongly recorded as proven. So a record is
-never linked when its call delivered nothing, when its prompt was `refused`, or
+never linked when its call delivered nothing, when its prompt is already known to
+be `refused`, or
 when the session was adopted (below, *Idempotency*): an adopted create types no
 prompt, and on the terminal runtime the record of the call that started it then
 reads `refused`. A query by `session` does not find an unlinked record; query by
-the text's `sha256`. A repeat that asked the runtime for nothing (it answered
+the text's `sha256`. A retry made while the prompt is still in flight can link
+its record; if the runtime then refuses the prompt, that record reads `refused`
+with the session. A repeat that asked the runtime for nothing (it answered
 `create-outcome-unknown` before any new start, or gave up waiting for the first
 call) leaves no record either, and does not use up the first create's decision.
 One case keeps a record: a call that asked for nothing but holds the key's first
@@ -1184,8 +1188,8 @@ service, and not once the header has expired.
   in the answer is settled only on the owner, so ask the owner what became of it.
   An owner built before this says none of that: the entry machine records the
   session against a create only when it had no record for the key, adds nothing
-  for a key it has seen with a session, and after calls that only failed keeps
-  the record with outcome `unknown` and no session. An entry machine built before
+  when the key's first record there has a session, and otherwise keeps a repeat's
+  record with outcome `unknown` and no session. An entry machine built before
   it records as it did then.
 - **`holdId`** (#588) is on the record of a call answered `deferred`, and on the
   record the service writes when it releases that hold (`direction: "released"`,

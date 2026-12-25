@@ -1808,9 +1808,11 @@ controls any label in the text.
   key hands nothing over and leaves no record of its own. It changes an earlier
   one only when the driver names that call as the one whose prompt the session
   was handed: a record with no session id then gets it, and the replay's settled
-  outcome if it had none. A record whose prompt was `refused`, a call that
-  delivered nothing, and any call behind an adopted session (§3.3) are never
-  linked, and a session id once set never changes. A create refused for its own
+  outcome if it had none. A record whose prompt is already known to be `refused`
+  (by the record or by the replay), a call that delivered nothing, and any call
+  behind an adopted session (§3.3) are never linked, and a session id once set
+  never changes. A replay made while the prompt is still in flight can link a
+  record that reads `refused` later. A create refused for its own
   shape (a missing `Idempotency-Key`, a prompt over the cap, an unresolvable
   runtime) never reaches a driver and leaves none.
 - **A relayed create is recorded on both ends, as a relayed `input` is** (muster
@@ -1821,8 +1823,8 @@ controls any label in the text.
   answer said, as for an `input`: a prompt still `pending` there is settled only
   on the owner. An owner built before this says neither: the entry machine then
   records the session against a create only when it had no record for the key,
-  adds nothing for a key it has seen with a session, and after calls that only
-  failed keeps the record with outcome `unknown` and no session id. An entry
+  adds nothing when the key's first record there has a session, and otherwise
+  keeps a repeat's record with outcome `unknown` and no session id. An entry
   machine built before it records as it did: once, on success.
 - `coveredFrom` is the earliest instant the record is complete for. An empty
   answer to a window that begins before it is **not** an absence proof. It moves

@@ -228,9 +228,17 @@ func outcomeOpen(outcome string) bool {
 // The record holds the proof judged for its own call's text, and the driver says
 // that call's text is what the session was given, so the rule at the head of
 // this file holds. Nothing is matched by name or text, a session already there
-// is never changed, and a prompt that was refused links nothing.
+// is never changed, and a prompt already known to be refused, by the record or
+// by the replay, links nothing.
 func (a *inputAuditStore) linkDelivery(by, own string, machine fleet.MachineId, session string, prompt *fleet.PromptDelivery) {
 	if by == "" || by == own || session == "" {
+		return
+	}
+	said := ""
+	if prompt != nil && prompt.Outcome != nil {
+		said = string(*prompt.Outcome)
+	}
+	if said == string(fleet.OutcomeRefused) {
 		return
 	}
 	a.mu.Lock()
@@ -240,8 +248,8 @@ func (a *inputAuditStore) linkDelivery(by, own string, machine fleet.MachineId, 
 		return
 	}
 	r.Session = session
-	if prompt != nil && prompt.Outcome != nil && outcomeOpen(r.Outcome) {
-		r.Outcome = string(*prompt.Outcome)
+	if said != "" && outcomeOpen(r.Outcome) {
+		r.Outcome = said
 	}
 	a.appendLocked(*r, false, a.now())
 }
@@ -265,18 +273,26 @@ func (a *inputAuditStore) relayedDelivery(id, peer, session string) string {
 
 // settleUnmarked finishes the claim of a create relayed to a peer that does not
 // say whether it was a replay (built before muster #751). The record takes the
-// session only when it is the only one this log has for the key; a repeat of a
-// key already seen with a session adds nothing, as before; and a repeat after
-// calls that only failed keeps its record without a session.
+// session only when it is the key's first record here; a repeat of a key whose
+// first record has a session adds nothing, as before; and any other repeat keeps
+// its record without a session. It reads the log, not openCreate, so the answer
+// is the same after a restart.
 func (a *inputAuditStore) settleUnmarked(c createClaim, session, outcome string) {
 	switch {
 	case c.id == c.keyID:
 		a.settleCreate(c, session, outcome, false)
-	case c.open == nil:
+	case a.recordHasSession(c.keyID):
 		a.settleCreate(c, session, outcome, true)
 	default:
 		a.settleCreate(c, "", inputOutcomeUnknown, false)
 	}
+}
+
+func (a *inputAuditStore) recordHasSession(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.byID[id]
+	return ok && r.Session != ""
 }
 
 // dropClaim removes the record of a call that asked the runtime for nothing and

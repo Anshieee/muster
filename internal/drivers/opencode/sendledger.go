@@ -443,7 +443,7 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 	// be set after liveFor, while the lock is held.
 	e.probe.onWritten = release
 
-	if !l.enterPosting(e) {
+	if !l.enterPosting(e, post.opening) {
 		release()
 		return
 	}
@@ -477,7 +477,7 @@ func (l *sendLedger) run(e *sendEntry, text string, post postLink) {
 // enterPosting moves the entry from lockWait to posting, or refuses when the
 // entry was cancelled or interrupted while it waited for the lock. It settles
 // the "nothing was sent" row itself when it refuses.
-func (l *sendLedger) enterPosting(e *sendEntry) bool {
+func (l *sendLedger) enterPosting(e *sendEntry, opening *openingReport) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if e.cancelled || e.interrupted || e.ctx.Err() != nil {
@@ -489,6 +489,10 @@ func (l *sendLedger) enterPosting(e *sendEntry) bool {
 		return false
 	}
 	e.stage = sendPosting
+	if opening != nil {
+		// Under l.mu, so forget and leave see the mark, or the post never starts.
+		opening.markPosting()
+	}
 	return true
 }
 

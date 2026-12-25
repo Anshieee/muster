@@ -117,3 +117,18 @@ func TestAnAdoptedCreateNamesNoDeliverer(t *testing.T) {
 		t.Errorf("second repeat = %+v, %v; want no deliverer", again, err)
 	}
 }
+
+// A session can end before its prompt could be typed. That ends the wait too,
+// and the call is told.
+func TestCreateOutcome_ASessionGoneBeforeItsPromptIsReported(t *testing.T) {
+	d := newTestDriver(twoSessions())
+	log := &outcomeLog{}
+	d.SetPromptOutcomes(log)
+	req := testCaller
+	req.DeliveryID = "d1"
+
+	d.settleNewSession(req, fleet.SessionRef{ID: "never-there"}, fleet.SessionSpec{Prompt: "do the work"})
+	if got := log.of("d1"); len(got) != 1 || got[0] != fleet.OutcomeUnknown {
+		t.Errorf("reported = %v, want unknown", got)
+	}
+}
