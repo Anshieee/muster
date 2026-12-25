@@ -48,10 +48,12 @@ under `tmux.pass` with the **reason** as the principal. The `tmux.pass` rows add
 up to the `tmux.enumerate` row, in passes (`count`) and in panes (`panes`).
 
 `panes` is how many pane screens the passes read from the multiplexer in the
-window. A pass that only needed the listing adds 0 (#727), a read of one session
-adds at most 1 through a listing by id or a state read (#729), and a screen served
-from the capture cache (#449) is not counted. A verb's own capture of one pane
-outside a pass is not a pass and is not counted here.
+window. A pass that only needed the listing adds 0 (#727); a pass about one
+session adds at most 1, whether it is a listing by id, a state read (#729), or
+delivering input to it, polling a new session for readiness, a key, a dialog
+answer, a discard or a composer read (#767); and a screen served from the capture
+cache (#449) is not counted. A verb's own capture of one pane outside a pass is
+not a pass and is not counted here.
 
 The set of reasons is closed:
 
