@@ -1371,6 +1371,9 @@ Request {
   actingSession? : ParentSession  // the session a create was made from, verified where the call entered (muster #612)
   sender?        : Opener         // what the entering machine verified its caller to be; id is the principal's name
   bodyDigest?    : string         // identifies a create's body as the caller sent it, stored with its idempotency key (muster #758, §10)
+  deliveryID?    : string         // the input-audit record of a create's initial prompt (muster #751)
+  humanRelay?    : boolean        // a create's prompt is a person's own message, as the entering machine found (muster #751)
+  humanRelayPerson? : boolean     // ... on the strength of a listed acting person, not of a grant
 }
 
 Caller {
@@ -1445,6 +1448,18 @@ owning machine judges them again (§2.12a).
 before its own policies rewrite anything. A driver stores it with the
 idempotency key and refuses a repeat whose digest differs (§10). It is not
 forwarded to a peer: the owning machine takes its own from the body it receives.
+
+`deliveryID` is set only on a `create` that carries a prompt. It names the
+record the service wrote for that call, and nothing else: it selects nothing and
+grants nothing. A driver that learns what became of the prompt after it has
+answered reports it under this id, and on a replay names the id of the call whose
+prompt the session was handed, or none when it cannot say. A driver keeps it with
+the key; a remote driver sends it to the peer, which only hands it back.
+
+`humanRelay` and `humanRelayPerson` are set only on a `create` forwarded to a
+peer. They are asserted as a send's are ([`api-http.md`](api-http.md) §3.3) and
+judged again by the owning machine. They reach its audit record only: delivery
+of an initial prompt does not change.
 
 **What does not belong here:** deadlines, which the context already carries and
 §4.4 already governs — a second field would be a second source of truth about

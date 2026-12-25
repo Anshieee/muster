@@ -577,6 +577,10 @@ func (s *Service) RegisterLocalDriver(runtime fleet.RuntimeId, d driver.Driver) 
 	if linker, ok := d.(driver.DeliveryLinker); ok {
 		linker.SetDeliveryLinks(s.inputAudit)
 	}
+	// And one that learns a create's prompt outcome late reports it there (#751).
+	if reporter, ok := d.(driver.PromptOutcomeReporter); ok {
+		reporter.SetPromptOutcomes(s.inputAudit)
+	}
 	s.mu.Lock()
 	s.local[runtime] = d
 	delete(s.unavailable, runtime)

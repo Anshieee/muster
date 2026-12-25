@@ -7,6 +7,18 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A create's audit record shows what became of its prompt** (muster #751): it
+  read `pending` on the terminal runtime and `unknown` on `opencode` whatever
+  happened to the prompt, and a relayed create left less on the machine it
+  entered. The record now takes the settled outcome, a relayed create is recorded
+  on both machines, a caller who is human by the `human-relay` grant is recorded
+  so on the owning machine, and a retry links a failed create's record to the
+  session when the driver knows that call delivered. An `opencode` create's `201`
+  now carries `promptDelivery`, as the terminal runtime's does. **What to do:**
+  upgrade the machines; until both ends of a relay run it, the entry machine
+  records as before. A client that took a missing `promptDelivery` on an
+  `opencode` create to mean no prompt was sent already had it wrong.
+
 - **`respond` no longer types into the text row of a permission or plan dialog**
   (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on
   `Tell Claude what to change`, `choice` typed its digit into the row, and

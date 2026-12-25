@@ -359,6 +359,9 @@ type Driver struct {
 	born time.Time
 	// links keeps which transcript line each delivery became (muster #738).
 	links driver.DeliveryLinks
+	// promptOutcomes is told what became of each create's prompt (muster #751),
+	// nil when nothing is listening.
+	promptOutcomes driver.PromptOutcomes
 	// flights are the writes whose sends have not finished (muster #738).
 	flights linkFlights
 
@@ -6388,6 +6391,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		Mark: mark, Name: name, At: d.now(), EnvPath: envPath, RecordPath: recordPath,
 		Agent: string(spec.Agent), Model: spec.Model, Effort: spec.Effort,
 		SurfaceRequested: spec.RemoteControl == nil || *spec.RemoteControl,
+		Delivery:         req.DeliveryID,
 		PromptCarried:    spec.Prompt != "",
 		Resume:           spec.Resume, ConversationId: spec.ConversationId,
 		Marker: sanitizeName(spec.Marker), MarkerApplied: markerApplied,
@@ -6531,10 +6535,16 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// Written before the key is marked complete (muster #757), so a repeat that
 	// finds the key complete finds these.
 	d.noteStartFacts(name, string(spec.Cwd), attempt, attempt.PromptCarried, "", false)
-	if err := d.idem.complete(key, ref); err != nil {
+	// muster #751: the call whose prompt this session is handed, which is what a
+	// later repeat may name as having delivered.
+	deliveredBy := ""
+	if attempt.PromptCarried {
+		deliveredBy = req.DeliveryID
+	}
+	if err := d.idem.complete(key, ref, deliveredBy); err != nil {
 		if attempt.PromptCarried {
 			// Nothing will type it now: the delivery below is never started.
-			d.notePromptDelivered(name, fleet.OutcomeRefused, adoptedPromptEvidence)
+			d.notePromptDelivered(name, req.DeliveryID, fleet.OutcomeRefused, adoptedPromptEvidence)
 		}
 		return fleet.Session{}, fmt.Errorf("create: recording result: %w", err)
 	}
@@ -7263,7 +7273,7 @@ func (d *Driver) settleNewSession(req fleet.Request, ref fleet.SessionRef, spec 
 			// target simply stopped existing first.
 			if spec.Prompt != "" {
 				d.counters.incr(counterInitialPromptSessionGone)
-				d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown,
+				d.notePromptDelivered(ref.ID, req.DeliveryID, fleet.OutcomeUnknown,
 					"the session no longer exists; it ended before this driver "+
 						"could deliver the prompt it was created with")
 			}
@@ -7420,7 +7430,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		// A transport-level error Send itself already wraps and named. #86:
 		// resolved as unknown, not refused — nothing declined this delivery,
 		// the attempt itself failed.
-		d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown, err.Error())
+		d.notePromptDelivered(ref.ID, req.DeliveryID, fleet.OutcomeUnknown, err.Error())
 		return true, readinessCheck{}
 	}
 	if receipt.Outcome == fleet.OutcomeRefused {
@@ -7455,7 +7465,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		if evidence == "" {
 			evidence = "the driver confirmed the agent received the create-time prompt"
 		}
-		d.notePromptDelivered(ref.ID, receipt.Outcome, evidence)
+		d.notePromptDelivered(ref.ID, req.DeliveryID, receipt.Outcome, evidence)
 		return true, readinessCheck{}
 	}
 
@@ -7468,7 +7478,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		d.counters.incr(counterInitialPromptLaneUnconfirmed)
 		log.Printf("tmux: initial prompt written to delivery module %q's lane and not confirmed session=%s machine=%s",
 			module, logSessionID(ref.ID), d.machine)
-		d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown, receipt.Reason)
+		d.notePromptDelivered(ref.ID, req.DeliveryID, fleet.OutcomeUnknown, receipt.Reason)
 		return true, readinessCheck{}
 	}
 
@@ -7488,7 +7498,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 		// #86: delivered on the retry — a different fact from an ordinary
 		// first-attempt submission, worth saying so in the evidence rather
 		// than reporting it identically.
-		d.notePromptDelivered(ref.ID, fleet.OutcomeQueued,
+		d.notePromptDelivered(ref.ID, req.DeliveryID, fleet.OutcomeQueued,
 			"delivered on the second attempt; the first could not be confirmed in time")
 		return true, readinessCheck{}
 	}
@@ -7515,7 +7525,7 @@ func (d *Driver) deliverInitialPrompt(ctx context.Context, req fleet.Request, re
 	case retry.Reason != "":
 		why = "the retry answered " + string(retry.Outcome) + ": " + retry.Reason
 	}
-	d.notePromptDelivered(ref.ID, fleet.OutcomeUnknown,
+	d.notePromptDelivered(ref.ID, req.DeliveryID, fleet.OutcomeUnknown,
 		"the create-time prompt could not be confirmed delivered after one retry. The first "+
 			"attempt answered unknown: "+receipt.Reason+" — and "+why)
 	return true, readinessCheck{}

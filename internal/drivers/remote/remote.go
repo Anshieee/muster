@@ -1830,8 +1830,19 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	}
 	var out fleet.Session
 	path := "/v1/machines/" + url.PathEscape(string(d.machine)) + "/sessions"
-	if err := d.doWithKey(ctx, req, http.MethodPost, path, body, key, &out); err != nil {
+	said, err := d.doWithKey(ctx, req, http.MethodPost, path, body, key, &out)
+	if err != nil {
 		return fleet.Session{}, err
+	}
+	// muster #751: whether the peer replayed the key, and whose delivery the
+	// session has. A peer built before it says neither.
+	switch said.Get(peerkey.CreateDeliveryHeader) {
+	case peerkey.CreateDeliveryOwn:
+	case peerkey.CreateDeliveryReplayed:
+		out.Replayed = true
+		out.DeliveredBy = said.Get(peerkey.CreateDeliveredByHeader)
+	default:
+		out.ReplayUnsaid = true
 	}
 	// muster #84/#85/#86: adopt the peer's own answer whole, the same
 	// §13.2 rule List already follows for a relayed read — this machine never
@@ -1975,21 +1986,21 @@ const (
 )
 
 // doWithKey is do() plus the Idempotency-Key header.
-func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path string, body any, key string, out any) error {
+func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path string, body any, key string, out any) (http.Header, error) {
 	token, behalf, ok := d.bearerFor(req)
 	if !ok {
-		return ErrNoCallerAuthority
+		return nil, ErrNoCallerAuthority
 	}
 	if ferr := d.admit(); ferr != nil {
-		return ferr
+		return nil, ferr
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return fmt.Errorf("remote: encoding request: %w", err)
+		return nil, fmt.Errorf("remote: encoding request: %w", err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, method, d.current()+path, bytes.NewReader(raw))
 	if err != nil {
-		return fmt.Errorf("remote: building request: %w", err)
+		return nil, fmt.Errorf("remote: building request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	if behalf != "" {
@@ -2005,7 +2016,7 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	}
 	if parent := req.ActingSession; parent != nil {
 		if err := setExtension(httpReq, peerkey.ActingSessionHeader, parent); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if from := req.Sender; from != nil {
@@ -2020,7 +2031,7 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 			said.Name = ""
 		}
 		if err := setExtension(httpReq, peerkey.SenderHeader, said); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// muster #743: a proof for a create's initial prompt travels to the owning
@@ -2031,12 +2042,25 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	if req.HumanProof != "" {
 		httpReq.Header.Set("Fleet-Human-Proof", req.HumanProof)
 	}
+	// muster #751: the same human-relay assertion a send carries, for the
+	// owner's audit record, and this machine's record id, which the owner hands
+	// back on a replay. The id is an extension header: an older peer ignores it.
+	if req.HumanRelay {
+		v := "1"
+		if req.HumanRelayPerson {
+			v = "person"
+		}
+		httpReq.Header.Set("Fleet-Human-Relay", v)
+	}
+	if req.DeliveryID != "" {
+		httpReq.Header.Set(peerkey.DeliveryIDHeader, peerkey.EncodeExtension([]byte(req.DeliveryID)))
+	}
 	announceDeadline(ctx, httpReq.Header)
 
 	started := d.now()
 	resp, err := d.roundTrip(httpReq, path)
 	if err != nil {
-		return d.transportFailure(ctx, req, method, path, behalf, started, err)
+		return nil, d.transportFailure(ctx, req, method, path, behalf, started, err)
 	}
 	defer resp.Body.Close()
 	d.noteReached()
@@ -2048,12 +2072,18 @@ func (d *Driver) doWithKey(ctx context.Context, req fleet.Request, method, path 
 	d.noteSuccessfulContact(req)
 
 	if resp.StatusCode >= 400 {
-		return decodeError(resp, d.machine)
+		err := decodeError(resp, d.machine)
+		// muster #751: a fact about the call, so it is not in the body.
+		var ferr *fleet.Error
+		if errors.As(err, &ferr) && resp.Header.Get(peerkey.CreateDeliveryHeader) == peerkey.CreateDeliveryNothing {
+			ferr.AskedNothing = true
+		}
+		return resp.Header, err
 	}
 	if out == nil {
-		return nil
+		return resp.Header, nil
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return resp.Header, json.NewDecoder(resp.Body).Decode(out)
 }
 
 // Send delivers input to a session on the peer.
