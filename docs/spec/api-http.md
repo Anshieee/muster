@@ -210,8 +210,10 @@ GET /v1/machines[?verify=1]
                      "observedAt": "...",
                      "build": { "known": true, "revision": "...",
                                 "modified": false, "time": "...",
-                                "go": "go1.26.5" },
+                                "go": "go1.26.5",
+                                "observedAt": "..." },   ← when this build was learned (#592)
                      "maxInputBytes": 32768,
+                     "maxInputBytesObservedAt": "...",   ← when this limit was learned (#592)
                      "address": "http://...",   ← a peer configured with several only
                      "peer": { "listsMeBack": true,
                                "grantsToMe": ["read", "send"],
@@ -886,6 +888,34 @@ cannot report one, its entry carries the zero value (`known: false`) — that
 means "not yet observed", the same meaning `assumed` carries elsewhere on
 this page, not "running old code."
 
+**An entry's `observedAt` dates its `status`, and nothing else in it** (muster
+#592). A peer's `build` and `maxInputBytes` are read from what an earlier probe
+learned, so each carries its own time: `build.observedAt` and
+`maxInputBytesObservedAt`, on the answering machine's clock, being when the
+health answer carrying the value arrived. A time the peer wrote itself is
+discarded. For self both are the time of the read. They are absent when nothing
+was learned: a peer never reached, or a driver that cannot say. `known: false`
+*with* a time means the peer answered and its build is unstamped. A peer
+reported `unreachable` keeps its last known values with their old times.
+`GET /v1/health` states its own `build` without `observedAt`.
+
+So **a client checking a rollout compares `build` and reads `build.observedAt`,
+not the entry's `observedAt`**: an old build beside a time from before the
+restart means "not read again yet", not "still on the old version".
+
+**A peer that restarts is read again** (muster #592; the rule is
+`session-abstraction.md` §4.3). The service compares the `startedAt` of the
+peer's `GET /v1/health` with the one it last read: when a run of failed calls
+ends, when its event stream to the peer reconnects, and when a call reaches the
+peer more than 5 s after its health was last read. A changed value re-reads
+health and capabilities. With traffic, polling or a live stream, the new build
+therefore shows within seconds of the peer answering again; after an outage long
+enough to mark the peer down, up to one backoff interval more. Where nothing has
+reached the peer since it restarted, the first read may still show the old
+build, with its old time, and that read starts the check. A check the peer does
+not answer is retried after 0.5, 1 and 2 s, and never counts toward marking the
+peer down.
+
 **`maxInputBytes` is this machine's effective limit on `prompt` (create) and
 `text` (input)** (muster #130) — the same ask-do-not-infer move #121
 made for `build`, applied to the length cap §3.3 documents below: a caller
@@ -895,7 +925,8 @@ and can differ across the fleet — a caller talking to two machines cannot
 assume one number. `GET /v1/health` reports this machine's own value
 directly; `/v1/machines` carries it per entry the same way it carries
 `build`: self is always known and positive, a peer is whatever the last
-successful probe learned. Unlike `build`, an unanswered peer's entry needs
+successful probe learned, dated by `maxInputBytesObservedAt` (absent whenever
+`maxInputBytes` is). Unlike `build`, an unanswered peer's entry needs
 no separate `known` flag — a real effective limit is never zero, so the
 zero value is unambiguous on its own as "not yet observed."
 
@@ -950,6 +981,14 @@ machine's own table grants the credential it presents to its peers —
 fact is comparable when read from either machine. `?verify=1` re-probes every
 peer before answering instead of using the cached cycle; concurrent verifies
 are serialized, so a caller holding only `read` cannot multiply probes.
+
+`?verify=1` is **not** by itself a rollout check (muster #592). It is opt-in, so
+whatever polls the plain route does not get it; a probe that fails is not
+reported, so the old build is returned beside a fresh entry `observedAt`; a peer
+whose `/v1/runtimes` fails or lists no available runtime, as one still starting
+may, is not asked for its health by it; and it does not dial a peer marked down.
+It is the one-shot "ask now" read, and `build.observedAt` says whether the answer
+is fresh.
 
 **`labels` on `/v1/health` is the bounds this machine enforces on session
 labels** (muster #153; §3.3's `labels`), and its presence is how a
@@ -1867,6 +1906,8 @@ a peer that went dark is marked down even when every caller gives up sooner
 than the service's bound, while a slow peer that answers inside the service's
 own budget is never marked down, whatever its callers' timeouts. `scope=local`
 never touches a peer in any state. The wire shape is unchanged; only the wait is.
+An answer that ends a run of failures also prompts the service to check whether
+the peer is a new process, and to read it again if it is (#592; §3.1).
 While a peer is marked down, mutations to it are refused the same way, so a
 false positive costs at most one backoff interval.
 

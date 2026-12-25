@@ -131,6 +131,12 @@ carries `build`, a version-control stamp of the running code:
            "version": "v0.1.0-2-g0f0d390" }
 ```
 
+In `/v1/machines`, `build.observedAt` is when that build was learned. A peer's
+entry is built from an earlier probe, so to check a rollout compare `build` and
+read `build.observedAt`, not the entry's `observedAt`, which dates only its
+`status`. A restarted peer is read again within seconds while you poll; until
+then you see the old build with its old time.
+
 Show it somewhere. Two machines running different builds is a normal condition
 during a rollout and an invisible one otherwise — it has already cost one
 debugging session where the symptom made no sense against the source. When
