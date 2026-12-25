@@ -7,6 +7,14 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A working session no longer flickers out of `working` on one frame of the
+  spinner** (muster #839): on Linux one frame of the runtime's spinner is an
+  ASCII `*`, which was not read. About one read in eight of a running turn then
+  said `idle` (under an earlier finished turn) or `unknown`, so a watcher saw the
+  status change back and forth all turn long, and a caller could be told to send
+  work to a busy session. **What to do:** upgrade the machines. A client that
+  debounces these changes can stop doing so.
+
 - **A session on an account folder reports its own folder's credential
   generation** (muster #833): `credentialGeneration` was the modification time
   of the machine's own sign-in store for every session, so a new sign-in to the
