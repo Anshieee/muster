@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	fleet "github.com/futurelastic/muster"
 	"github.com/futurelastic/muster/internal/drivers/stub"
 )
 
@@ -46,6 +47,35 @@ func streamEnds(resp *http.Response, d time.Duration) bool {
 	case <-time.After(d):
 		return false
 	}
+}
+
+// framesEnd reports whether a stream read with sseFrames ends within d. It
+// stands in for streamEnds there: the frame reader already owns the body.
+func framesEnd(frames <-chan fleet.Event, d time.Duration) bool {
+	deadline := time.After(d)
+	for {
+		select {
+		case _, ok := <-frames:
+			if !ok {
+				return true
+			}
+		case <-deadline:
+			return false
+		}
+	}
+}
+
+// boundStreams counts the named principal's long-lived requests the table holds.
+func boundStreams(table *PrincipalTable, name string) int {
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	n := 0
+	for b := range table.streams {
+		if b.p.Name == name {
+			n++
+		}
+	}
+	return n
 }
 
 // #347: a principal added to a running service works at once, and a stream that
@@ -89,8 +119,22 @@ func TestPrincipalTable_RevokeClosesOnlyThatPrincipalsStreams(t *testing.T) {
 	})
 	goneStream := get(t, srv, "/v1/events", "tok-gone")
 	defer goneStream.Body.Close()
+	goneFrames := sseFrames(t, goneStream)
 	staysStream := get(t, srv, "/v1/events", "tok-stays")
 	defer staysStream.Body.Close()
+
+	// The stub driver cannot stream, and the event feed says so once, from a
+	// goroutine the first stream started. Wait for that frame before polling:
+	// published after the poll has parked, it answers the poll with 200 and
+	// leaves nothing for the revoke to close (#831).
+	select {
+	case ev := <-goneFrames:
+		if ev.Kind != fleet.EventSourceStatus {
+			t.Fatalf("first frame = %q, want the feed's %q", ev.Kind, fleet.EventSourceStatus)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the event feed never announced its status")
+	}
 
 	poll := make(chan int, 1)
 	go func() {
@@ -98,7 +142,10 @@ func TestPrincipalTable_RevokeClosesOnlyThatPrincipalsStreams(t *testing.T) {
 		defer resp.Body.Close()
 		poll <- resp.StatusCode
 	}()
-	time.Sleep(150 * time.Millisecond) // let the poll park
+	// The poll counts as open once it is bound to the table; a revoke from then
+	// on closes it, however far the handler has got.
+	waitFor(t, func() bool { return boundStreams(table, "gone") == 2 },
+		"the poll was never bound to the table")
 
 	closed := table.Replace([]Principal{{Name: "stays", Token: "tok-stays", Grants: read}})
 	if closed["gone"] != 2 {
@@ -108,7 +155,7 @@ func TestPrincipalTable_RevokeClosesOnlyThatPrincipalsStreams(t *testing.T) {
 	if resp := get(t, srv, "/v1/health", "tok-gone"); resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("a revoked principal's next request = %d, want 401", resp.StatusCode)
 	}
-	if !streamEnds(goneStream, 2*time.Second) {
+	if !framesEnd(goneFrames, 2*time.Second) {
 		t.Error("the revoked principal's stream is still open")
 	}
 	select {

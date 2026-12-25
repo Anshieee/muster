@@ -201,6 +201,12 @@ func (svc *Service) canSendBack(cfg Config, peer fleet.MachineId) bool {
 	return len(cfg.principals()) > 0 || cfg.AllowPeerRelay
 }
 
+// replyBody is the body of a reply.
+type replyBody struct {
+	Text string             `json:"text"`
+	From *fleet.MessageFrom `json:"from,omitempty"`
+}
+
 // handleReply answers replyPattern: the text goes to the session that sent the
 // request, through the same code as POST …/input. It is always labelled with its
 // sender, records no request of its own, and reads neither the human-relay
@@ -209,10 +215,7 @@ func handleReply(svc *Service, cfg Config) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine := fleet.MachineId(r.PathValue("machine"))
 		request := r.PathValue("request")
-		var body struct {
-			Text string             `json:"text"`
-			From *fleet.MessageFrom `json:"from,omitempty"`
-		}
+		var body replyBody
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&body); err != nil {

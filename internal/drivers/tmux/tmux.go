@@ -424,6 +424,7 @@ type Driver struct {
 	sandboxMeasured sandboxMeasurement
 	sandboxMu       sync.Mutex
 	sandboxStates   map[string]*fleet.SandboxState
+	sandboxRuns     map[string]sandboxRun // muster #838
 	sandboxSwept    time.Time
 	agentSpecSwept  time.Time // muster #509: the last sweep of agent definitions, under sandboxMu
 	// statusLine is the opt-in to relaying the engine's status line (muster #577);
@@ -2639,6 +2640,9 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 	agents, agentsOK := d.processAgents(ctx, rows)
 	driver.NotePhase(ctx, "list.agents", phase)
 	phase = time.Now()
+	// muster #345, #838: nil for a row unless that session is confined. Outside
+	// the lock: a run not seen before reads the multiplexer.
+	confined := d.sandboxStatesFor(ctx, rows, want)
 	d.mu.Lock()
 	for _, r := range rows {
 		// #729: a pane nobody asked about was not read, which is not the same as
@@ -2652,7 +2656,7 @@ func (d *Driver) List(ctx context.Context, req fleet.Request, filter driver.List
 		raw, digest := classifyCaptureRemembering(c, captured, !r.dead, young, d.memoryLocked(r.session), now)
 		st, carried := d.stampSinceLocked(r.session, r.created, raw, now, captured)
 		st.CredentialGeneration = gen
-		st.Sandbox = d.sandboxStateFor(r.session) // muster #345: nil unless this session is confined
+		st.Sandbox = confined[r.paneID]
 		// Published so a caller can quote it back on a raw key (keys.go). It
 		// is already computed for the classifier's own use; empty when the
 		// capture failed, which correctly leaves that session unkeyable rather
@@ -3138,7 +3142,7 @@ func (d *Driver) State(ctx context.Context, req fleet.Request, ref fleet.Session
 		// lookup.
 		st = d.upgradeTurnsFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid)
 		st = d.upgradeUsageFromRecord(ctx, st, r.cwd, r.session, r.created, r.paneID, r.pid) // muster #285
-		st.Sandbox = d.sandboxStateFor(r.session)                                            // muster #345
+		st.Sandbox = d.sandboxStatesFor(ctx, rows, onlySession(r.session))[r.paneID]         // muster #345, #838
 		// Same rewrite List applies, generalised to a one-session read (#10)
 		// — see quotaBlockedState's own comment for why a session's own
 		// state must not be reported as an unqualified "starting"/"idle"/

@@ -10,6 +10,11 @@ func lower() error {
 	return syscall.Setpriority(syscall.PRIO_PROCESS, syscall.Gettid(), 19)
 }
 
+// onMainThread reports whether the calling thread is the process's main thread,
+// whose thread id is the process id. Like lower, it is only meaningful on a
+// goroutine locked to its thread.
+func onMainThread() bool { return syscall.Gettid() == syscall.Getpid() }
+
 // current reports whether the calling thread's nice value is above the default.
 func current() (bool, error) {
 	// getpriority(2) returns 20-nice through the raw call; package syscall hands

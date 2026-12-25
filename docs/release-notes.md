@@ -20,6 +20,19 @@ every entry sits under the release that actually carries it.
   start ending with status 78, read the pane: either its shell startup takes more
   than 20 s, or it holds one of the names read-only.
 
+- **A session made by hand is no longer listed as confined** (muster #838,
+  terminal runtime): after a confined session ended by itself, a session opened
+  by hand under its name was listed with its `sandbox`. The listing now says so
+  only for the session the sandbox was made for. Sessions already running are
+  recognised as before. **What to do:** nothing; upgrade the machines.
+
+- **The service is no longer listed at nice 19 on Linux** (muster #761): a
+  background task (deleting a closed session's directory, measuring scratch
+  space) could lower the process's main thread, which then stayed lowered for the
+  life of the service, so a process listing showed the whole service at nice 19
+  while every working thread ran at 0. **What to do:** nothing; upgrade the
+  machines. A service already showing it keeps it until it restarts.
+
 - **`respond` no longer types into the text row of a permission or plan dialog**
   (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on
   `Tell Claude what to change`, `choice` typed its digit into the row, and
@@ -28,6 +41,16 @@ every entry sits under the release that actually carries it.
   choosing the empty plan row, is `refused`. **What to do:** upgrade the
   machines. A client that accepted the highlighted row on these two dialogs
   while the highlight was on a text row must send `choice`.
+
+- **The service describes its API, and an unknown route answers in the error
+  envelope** (muster #744): `GET /v1/openapi.json` lists every route with its
+  parameters, bodies and answers. An unknown path is now
+  `404 {"error":{"kind":"not_found","reason":"no-such-route",…}}` and a wrong
+  method `405 {"error":{"kind":"invalid","reason":"method-not-allowed",…}}` with
+  `Allow`, where both were plain text. **What to do:** a client that read a plain
+  `404` as "this build has no such endpoint" must accept the two reasons too.
+  Machines that relay need nothing: a build that calls a route added after this
+  one already reads both forms.
 
 - **A relayed receipt keeps `sessionIds`** (muster #756): a send addressed by a
   conversation id to a session on a peer was refused without the field, so the
