@@ -138,6 +138,10 @@ type idemAttempt struct {
 	// Confined is whether this attempt asked for a sandbox, and so wrote its
 	// report under Name.
 	Confined bool `json:"confined,omitempty"`
+	// Report is that report as this attempt wrote it. It tells this attempt's
+	// report from another create's, and puts it back on a session later proven
+	// to be this attempt's (muster #834). Nil on a record an older build wrote.
+	Report *sandboxRecord `json:"report,omitempty"`
 }
 
 // unknownSince is when the last outcome of a pending record became unknown.

@@ -7,6 +7,28 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A relayed receipt keeps `sessionIds`** (muster #756): a send addressed by a
+  conversation id to a session on a peer was refused without the field, so the
+  caller had only the prose in `reason` to find the ids to use. A send to a
+  local session was never affected. **What to do:** nothing; upgrade the
+  machines that relay.
+
+- **A session is no longer listed as confined on a leftover report** (muster
+  #834, terminal runtime): after creates that got no answer under one name, an
+  unconfined session could be listed with another attempt's `sandbox`. The report
+  is now withheld until it is known whose it is, so a confined session among such
+  attempts can be listed without `sandbox` until a repeat of the create adopts
+  it. **What to do:** nothing beyond repeating the call, as for any
+  `create-outcome-unknown`.
+
+- **A turn waiting on the API is read as working** (muster #835): while the
+  runtime retries a request it draws a countdown in place of its spinner line
+  (`529 Overloaded · retrying in 3s · attempt 4/10`, `Waiting for API response ·
+  will retry in 4m 11s · check your network`), which the driver did not read, so
+  the session showed `idle` or `unknown` and could be sent more work (measured on
+  2.1.358 on Linux). **What to do:** nothing; upgrade the machines. Their
+  `status` for those screens changes to `working`.
+
 - **`choice` no longer types into a question card's text field** (muster #829):
   with the highlight on the free-text row, the option's digit was typed into it
   and the receipt read `submitted` while the question stayed up. The driver now
