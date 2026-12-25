@@ -7,6 +7,12 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session made by hand is no longer listed as confined** (muster #838,
+  terminal runtime): after a confined session ended by itself, a session opened
+  by hand under its name was listed with its `sandbox`. The listing now says so
+  only for the session the sandbox was made for. Sessions already running are
+  recognised as before. **What to do:** nothing; upgrade the machines.
+
 - **`respond` no longer types into the text row of a permission or plan dialog**
   (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on
   `Tell Claude what to change`, `choice` typed its digit into the row, and

@@ -222,6 +222,33 @@ echo done > "$R/done"
 		t.Fatalf("state.sandbox = %+v", got.Sandbox)
 	}
 
+	// muster #838: what ties the report to the session is the start command the
+	// real multiplexer keeps, so a restarted service still finds it there, and a
+	// session made by hand under the same name does not have it.
+	restarted := func() *Driver {
+		return New("testbox", WithBinary(wrapper), WithBareExec(), WithState(st),
+			WithRecordRoot(filepath.Join(cfg, agentProjectsDir)), WithSandbox(SandboxOptions{Home: home}))
+	}
+	if after, err := restarted().State(ctx, testCaller, ref.SessionRef); err != nil || after.Sandbox == nil {
+		t.Fatalf("after a restart: state.sandbox = %+v, %v", after.Sandbox, err)
+	}
+	// It ends without Close, so its report stays.
+	if out, err := exec_(wrapper, "kill-session", "-t", "="+ref.ID); err != nil {
+		t.Fatalf("ending the confined session: %v (%s)", err, out)
+	}
+	if out, err := exec_(wrapper, "new-session", "-d", "-s", ref.ID, "-c", work, "sleep", "60"); err != nil {
+		t.Fatalf("a session by hand: %v (%s)", err, out)
+	}
+	if _, err := os.Stat(layout.report); err != nil {
+		t.Fatalf("setup: the report is gone, so this shows nothing: %v", err)
+	}
+	for which, driver := range map[string]*Driver{"the same service": d, "a restarted one": restarted()} {
+		hand, err := driver.State(ctx, testCaller, ref.SessionRef)
+		if err != nil || hand.Sandbox != nil {
+			t.Errorf("%s: a hand-made session reports state.sandbox = %+v, %v", which, hand.Sandbox, err)
+		}
+	}
+
 	if _, err := d.Close(ctx, testCaller, ref.SessionRef); err != nil {
 		t.Logf("close: %v", err) // the weak-guarantee refusal is not this test's subject
 	}
@@ -341,6 +368,12 @@ echo done > "$R/done"
 	}
 	if id.Runtime != DefaultRuntime || id.ID != ref.ID {
 		t.Fatalf("the token reads as %+v, want %s/%s", id, DefaultRuntime, ref.ID)
+	}
+
+	// muster #838: with the login-shell wrap the start command is the shell and
+	// its script with the agent's argv behind them; the directory is found there too.
+	if got, err := d.State(ctx, testCaller, ref.SessionRef); err != nil || got.Sandbox == nil {
+		t.Fatalf("state.sandbox = %+v, %v", got.Sandbox, err)
 	}
 
 	if _, err := d.Close(ctx, testCaller, ref.SessionRef); err != nil {
