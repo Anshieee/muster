@@ -132,3 +132,18 @@ func TestCreateOutcome_ASessionGoneBeforeItsPromptIsReported(t *testing.T) {
 		t.Errorf("reported = %v, want unknown", got)
 	}
 }
+
+// A create that carried no prompt delivered none, whatever id it came with.
+func TestAPromptlessCreateNamesNoDeliverer(t *testing.T) {
+	r := newRetryEnv(t)
+	if _, err := r.createAs("d1", "k", plainSpec(r, "gamma")); err != nil {
+		t.Fatal(err)
+	}
+	again, err := r.createAs("d2", "k", plainSpec(r, "gamma"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Replayed || again.DeliveredBy != "" {
+		t.Errorf("replay = %+v, want no deliverer", again)
+	}
+}
