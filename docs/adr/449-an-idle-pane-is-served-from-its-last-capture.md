@@ -94,7 +94,7 @@ always did; the composition root turns it on.
   listings read nothing; the first listing after it prints reads it once and
   reports what it printed.
 
-## Amendment (#727, #729) — a pass reads only the screens somebody asked for
+## Amendment (#727, #729, #767) — a pass reads only the screens somebody asked for
 
 The listing is still whole: every pass lists every pane, and identity checks,
 dead-pane handling and the drain of the old server read every row. What changed is
@@ -105,6 +105,11 @@ which panes' screens are read.
   attach and the rest used to capture every pane and throw the screens away.
 - A read of one session — a listing filtered by id, or a state read — reads that
   session's pane only (#729).
+- A call that acts on one session reads that session's pane only, on every pass it
+  makes (#767): delivering input, the readiness polls of a create, the stalled
+  check before a send, the refusal check before a module write, a raw key and its
+  confirmation reads, a dialog answer, a discard and a composer read. No verb
+  reads the whole fleet's screens.
 
 This is narrower than "re-read only some panes", which the decision above rejects.
 That path would have answered for panes it had not read, from a second route
@@ -115,7 +120,13 @@ remembers of them is what it was. The next full listing reads them.
 
 The cache keeps its shape: a narrowed listing consults and refreshes the entry of
 the pane it was asked about, keeps every other listed pane's entry, and settles
-the pending suspects from all the rows it listed.
+the pending suspects from all the rows it listed. The passes of a call that acts
+on a session neither read the cache nor write it, before #767 or after.
+
+One thing the whole-fleet read did on the way: another session's pane that could
+not be captured was retried, counted and logged by whatever verb happened to be
+running. A verb now meets only its own pane's failure, and spends its one recovery
+pass on it; the others are counted by the next listing that reads them.
 
 How many passes and screens each caller costs is on `GET /v1/metrics`
 (`tmux.pass`, #730).

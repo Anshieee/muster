@@ -3319,6 +3319,50 @@ produce is not a guarantee — it is a hope. Hence:
 - Exceeding it produces `unreachable` with the elapsed time as evidence.
 - A caller may supply a shorter deadline; never a longer one.
 
+### 4.5 The Agent Client Protocol runtime (decided, not built)
+
+**No build has this driver yet.** The decision is ADR 805 (muster #805); this section says what the
+runtime is and what it may declare, so that nothing built toward it promises more.
+
+One driver, `acp`, drives an agent that speaks the Agent Client Protocol over its standard input and
+output. Further agents come in through it rather than through a driver each, except where an agent's
+own interface is much richer. **Each agent the operator configures is one runtime row** with its own
+declaration, and each needs a **profile** in the driver, written from measurement: how its guard is
+attached and verified, what its environment and home need, which version range was measured. A
+create names a runtime, never a command, and an agent with no profile cannot be configured.
+
+**An agent qualifies only if every tool call can be refused before it runs, and a guard that does
+not answer means refusal.** The protocol has no hook of its own and its permission request is not
+one. The driver proves at every start, before the first prompt, that the guard loaded; a start that
+cannot prove it is refused `unsupported`, never retried without it, and no session on this driver
+runs unguarded.
+
+**What such a runtime may declare.** A profile states the most its agent may declare, and the
+agent's own `initialize` answer can only lower that:
+
+- `observesState` true: every status is read from the protocol or the process's exit, never inferred.
+  `quota_blocked` and `stalled` are not produced (`observesStall` false).
+- `deliversRawKeys`, `observesControlChannel`, `reportsRuntimeSurface`, `isolatesConfiguration`,
+  `confirmsDelivery`, `relaunches`, `supportsAgentSpec` false. `composerDigest`, `discard`, `keys`
+  and `rename` do not exist on it.
+- `isolatesEnvironment` true: one process and one home per session, with a built environment.
+- `createPermissionModes` `default`, `auto`, `bypass`, of which the last two start the same session:
+  nothing asks a person and the guard still judges. `observesPermissionMode` true,
+  `permissionModeChange` `{live: false}`.
+- `respond` `{kinds: ["tool-permission"], unclassified: false}`.
+- `supportsResume` and `revives` only where the agent can resume or load a session.
+- `validatesModel`, `supportsPin` and `switch` only for what the agent lists as config options.
+- `readsTurns`, `readsRecord`, `reportsConversation` true, from the driver's own record of what
+  passed over the protocol, since an agent need not replay.
+- `reportsContext` true where the agent reports context size; `reportsUsage` false unless the
+  profile names a source that counts every request, because the figures are sums (§2.3). With
+  `reportsUsage` false, `usage` carries `context` and omits the sums, which the build has to
+  make optional on the wire.
+- `sandbox` as for any runtime: only where the agent was measured to start under the policy.
+
+A send while a turn is in flight or a permission is pending is held and released by the service
+(`deferred`, §2.4): the driver never writes a second prompt into an unanswered one.
+
 ---
 
 ## 5. Design rules
