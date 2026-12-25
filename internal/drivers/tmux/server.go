@@ -94,6 +94,17 @@ func unqualifyPane(s string) (string, bool) {
 	return s, false
 }
 
+// ownsPane reports whether a listing made under t speaks for this pane: a listing
+// of one server says nothing about the other's. The zero tag is a driver with one
+// server, which speaks for every pane.
+func (t serverTag) ownsPane(id string) bool {
+	if t == 0 {
+		return true
+	}
+	_, onDefault := unqualifyPane(id)
+	return onDefault == (t == tagDefault)
+}
+
 // unqualifiedPaneID is a pane id as the multiplexer printed it, whichever
 // server it came from (used where two records of one pane are compared).
 func unqualifiedPaneID(s string) string {

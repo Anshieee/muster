@@ -393,6 +393,39 @@ func TestNarrowedReadLeavesADeadSessionItsExitCapture(t *testing.T) {
 	}
 }
 
+// #769: with another session dead beside the one asked about, a one-session read
+// reaps the one it was asked about and leaves the other for a full listing.
+func TestNarrowedReadReapsOnlyTheDeadSessionItAskedAbout(t *testing.T) {
+	f := threeSessions()
+	for i, status := range []int{7, 9} { // alpha💬 and beta
+		f.sessions[i].dead, f.sessions[i].deadStatus, f.sessions[i].managed = true, status, true
+	}
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	d := countedDriver(f, telemetry.New(), WithState(st))
+	ctx := context.Background()
+
+	if _, err := d.List(ctx, testCaller, driver.ListFilter{ID: "beta"}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	exits := d.DrainExits()
+	if len(exits) != 1 || exits[0].ID != "beta" || exits[0].Exit.ScreenPath == "" {
+		t.Fatalf("a read of beta reaped %+v, want beta alone, with its screen", exits)
+	}
+	// The multiplexer no longer lists what was killed; the fake has to be told.
+	f.sessions = slices.DeleteFunc(f.sessions, func(s fakeSession) bool { return s.name == "beta" })
+
+	if _, err := d.List(ctx, testCaller, driver.ListFilter{}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	exits = d.DrainExits()
+	if len(exits) != 1 || exits[0].ID != "alpha💬" || exits[0].Exit.Status != 7 || exits[0].Exit.ScreenPath == "" {
+		t.Errorf("the full listing's exits = %+v, want alpha's with its screen", exits)
+	}
+}
+
 // #729: with capture reuse on, a one-session read keeps the other panes' cached
 // screens, so the next full listing does not read them again.
 func TestNarrowedReadKeepsTheOtherCachedScreens(t *testing.T) {
