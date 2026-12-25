@@ -7,6 +7,15 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **`respond` no longer types into the text row of a permission or plan dialog**
+  (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on
+  `Tell Claude what to change`, `choice` typed its digit into the row, and
+  accepting the row handed in half-typed words and copied them into the receipt.
+  `choice` now moves the highlight off the row first; accepting such a row, or
+  choosing the empty plan row, is `refused`. **What to do:** upgrade the
+  machines. A client that accepted the highlighted row on these two dialogs
+  while the highlight was on a text row must send `choice`.
+
 - **A session is no longer listed as confined on a leftover report** (muster
   #834, terminal runtime): after creates that got no answer under one name, an
   unconfined session could be listed with another attempt's `sandbox`. The report
