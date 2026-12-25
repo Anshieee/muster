@@ -139,47 +139,30 @@ func (d *Driver) lookForStarted(ctx context.Context, rec idemRecord) (*startedSe
 	if !marked {
 		return d.lookByName(ctx, rec)
 	}
-	nonce := d.nonce()
-	sep, end := nonce+"F", nonce+"R"
-	// A start command holds newlines, so each row ends in its own separator.
-	format := "#{session_name}" + sep + "#{session_created}" + sep + "#{pane_start_command}" + end
 	// Sessions are only ever made on this driver's own server.
 	if d.server != "" {
 		ctx = withServerTag(ctx, tagNamed)
 	}
-	out, err := d.run(ctx, d.bin, "list-panes", "-a", "-F", format)
+	rows, err := d.startCommands(ctx)
 	if err != nil {
-		if noServerRunning(err) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("looking for the session: %w", err)
 	}
 	best := -1
 	var hit startedSession
-	for _, row := range strings.Split(string(out), end) {
-		fields := strings.SplitN(strings.TrimLeft(row, "\r\n"), sep, 3)
-		if len(fields) != 3 {
-			if strings.TrimSpace(row) != "" {
-				return nil, errors.New("looking for the session: the listing was not in the form asked for")
-			}
-			continue
-		}
+	for _, row := range rows {
 		// The latest attempt whose session is there wins. A grouped view of a
 		// session shows the same start command under another name, so of two
 		// rows for one attempt the one under the attempt's own name is taken.
 		for i := len(rec.Attempts) - 1; i >= 0; i-- {
 			mark := rec.Attempts[i].Mark
-			if mark == "" || !strings.Contains(fields[2], mark) {
+			if mark == "" || !strings.Contains(row.command, mark) {
 				continue
 			}
-			other := fields[0]
-			if i > best || (i == best && fields[0] == rec.Attempts[i].Name) {
+			other := row.session
+			if i > best || (i == best && row.session == rec.Attempts[i].Name) {
 				other = hit.name
 				best = i
-				hit = startedSession{name: fields[0], attempt: rec.Attempts[i], latest: i == len(rec.Attempts)-1}
-				if secs, err := strconv.ParseInt(fields[1], 10, 64); err == nil && secs > 0 {
-					hit.created = time.Unix(secs, 0)
-				}
+				hit = startedSession{name: row.session, created: row.created, attempt: rec.Attempts[i], latest: i == len(rec.Attempts)-1}
 			}
 			if other != "" && other != hit.name {
 				log.Printf("tmux: create: one idempotency key's start also shows under session %q, which is left as it is", other)
@@ -191,6 +174,46 @@ func (d *Driver) lookForStarted(ctx context.Context, rec idemRecord) (*startedSe
 		return nil, nil
 	}
 	return &hit, nil
+}
+
+// startedPane is one pane as a listing of start commands reports it.
+type startedPane struct {
+	session string
+	created time.Time // zero when the multiplexer gave none
+	command string
+}
+
+// startCommands lists every pane of one server, the one ctx is tagged for or the
+// only one there is, with the command it was started with. A server that is not
+// running has none; any other failure is no answer.
+func (d *Driver) startCommands(ctx context.Context) ([]startedPane, error) {
+	nonce := d.nonce()
+	sep, end := nonce+"F", nonce+"R"
+	// A start command holds newlines, so each row ends in its own separator.
+	format := "#{session_name}" + sep + "#{session_created}" + sep + "#{pane_start_command}" + end
+	out, err := d.run(ctx, d.bin, "list-panes", "-a", "-F", format)
+	if err != nil {
+		if noServerRunning(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var panes []startedPane
+	for _, row := range strings.Split(string(out), end) {
+		fields := strings.SplitN(strings.TrimLeft(row, "\r\n"), sep, 3)
+		if len(fields) != 3 {
+			if strings.TrimSpace(row) != "" {
+				return nil, errors.New("the listing was not in the form asked for")
+			}
+			continue
+		}
+		p := startedPane{session: fields[0], command: fields[2]}
+		if secs, err := strconv.ParseInt(fields[1], 10, 64); err == nil && secs > 0 {
+			p.created = time.Unix(secs, 0)
+		}
+		panes = append(panes, p)
+	}
+	return panes, nil
 }
 
 // lookByName is lookForStarted for a record with no mark.

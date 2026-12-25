@@ -726,6 +726,7 @@ func (d *Driver) dropSandbox(session string) {
 	}
 	d.sandboxMu.Lock()
 	delete(d.sandboxStates, session)
+	delete(d.sandboxRuns, session)
 	d.sandboxMu.Unlock()
 	if root, why := d.sandboxRoot(); why == "" {
 		_ = os.RemoveAll(newSandboxLayout(root, session).dir)
@@ -747,9 +748,10 @@ func (d *Driver) dropSandboxReport(session string) {
 	}
 }
 
-// sandboxStateFor reports the profile a session runs under, or nil when it is
-// not sandboxed. The map is filled by Create; after a restart it is filled from
-// the report file, and a session with none is remembered as unsandboxed.
+// sandboxStateFor is the report kept under a session's name, or nil when there
+// is none. It says nothing about which session holds the name: a read of one asks
+// sandboxStatesFor. The map is filled by Create; after a restart it is filled
+// from the report file, and a name with none is remembered as having none.
 func (d *Driver) sandboxStateFor(session string) *fleet.SandboxState {
 	if d.sandboxCfg == nil {
 		return nil
@@ -768,6 +770,102 @@ func (d *Driver) sandboxStateFor(session string) *fleet.SandboxState {
 	}
 	d.sandboxStates[session] = st
 	return copySandboxState(st)
+}
+
+// sandboxRun is one run of the pane a listing shows for a session, and whether
+// that session was found to be started under its name's private directory
+// (muster #838). The start time is in whole seconds and a pane's process can be
+// replaced, so all three are compared.
+type sandboxRun struct {
+	created time.Time
+	paneID  string
+	pid     int
+	under   bool
+}
+
+func (v sandboxRun) is(r paneRow) bool {
+	return v.created.Equal(r.created) && v.paneID == r.paneID && v.pid == r.pid
+}
+
+// sandboxStatesFor is the sandbox each row of want is listed with, by pane id.
+//
+// A report is kept under a session's name and a name is reused, so it is believed
+// only for a session that was started under the report's private directory: the
+// start command of one of its panes names it (muster #838). The call that makes
+// the session sets that command, it stays through a rename and a restart of this
+// service, and a session somebody made by hand does not have it.
+//
+// A run with no verdict yet costs a listing of start commands, one per server for
+// all such rows together. Where that cannot be read, or shows another session
+// than the row's, nothing is claimed and nothing is remembered. It may run the
+// multiplexer, so d.mu must not be held.
+func (d *Driver) sandboxStatesFor(ctx context.Context, rows []paneRow, want paneSelect) map[string]*fleet.SandboxState {
+	if d.sandboxCfg == nil {
+		return nil
+	}
+	states := map[string]*fleet.SandboxState{}
+	ask := map[serverTag][]paneRow{}
+	for _, r := range rows {
+		if !want.selects(r) {
+			continue
+		}
+		st := d.sandboxStateFor(r.session)
+		if st == nil {
+			continue
+		}
+		states[r.paneID] = st
+		d.sandboxMu.Lock()
+		v, seen := d.sandboxRuns[r.session]
+		d.sandboxMu.Unlock()
+		if seen && v.is(r) {
+			if !v.under {
+				delete(states, r.paneID)
+			}
+			continue
+		}
+		tag := tagNamed
+		if strings.HasPrefix(r.paneID, defaultPanePrefix) {
+			tag = tagDefault
+		}
+		ask[tag] = append(ask[tag], r)
+	}
+	for tag, unread := range ask {
+		sctx := ctx
+		if d.server != "" {
+			sctx = withServerTag(ctx, tag)
+		}
+		panes, err := d.startCommands(sctx)
+		if err != nil {
+			log.Printf("tmux: sandbox: the start commands could not be read, so %d session(s) are not listed as confined this time: %s",
+				len(unread), logtext.Text(err.Error(), logErrorMax))
+		}
+		for _, r := range unread {
+			// The directory's own name, which is plain hex: the path before it
+			// may come back quoted or escaped.
+			mark := "/" + newSandboxLayout("", r.session).dir + "/"
+			found, under := false, false
+			for _, p := range panes {
+				if p.session != r.session || !p.created.Equal(r.created) {
+					continue
+				}
+				found = true
+				under = under || strings.Contains(p.command, mark)
+			}
+			if !under {
+				delete(states, r.paneID)
+			}
+			if !found {
+				continue
+			}
+			d.sandboxMu.Lock()
+			if d.sandboxRuns == nil {
+				d.sandboxRuns = map[string]sandboxRun{}
+			}
+			d.sandboxRuns[r.session] = sandboxRun{created: r.created, paneID: r.paneID, pid: r.pid, under: under}
+			d.sandboxMu.Unlock()
+		}
+	}
+	return states
 }
 
 // readSandboxReport is the report kept on disk for session, or nil when there
@@ -909,6 +1007,7 @@ func (d *Driver) sweepSandbox(rows []paneRow) {
 		for name := range d.sandboxStates {
 			if newSandboxLayout(root, name).dir == dir {
 				delete(d.sandboxStates, name)
+				delete(d.sandboxRuns, name)
 			}
 		}
 		d.sandboxMu.Unlock()
