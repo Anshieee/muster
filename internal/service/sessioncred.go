@@ -85,12 +85,16 @@ func (svc *Service) sessionPrincipal(cfg Config, id sessioncred.Identity) Princi
 // route, and a new one has to be added here to be reachable.
 //
 // whoami is allowed although it is neither list nor send: it needs no grant
-// today and reports only the caller itself.
+// today and reports only the caller itself. The API description is allowed on
+// the same footing (muster #744): it needs no grant, is the same on every
+// machine running the build, and is what the router's refusals tell a caller,
+// a session included, to read.
 func (svc *Service) sessionGate(p Principal, r *http.Request) *fleet.Error {
 	switch r.Pattern {
 	case "GET /v1/sessions",
 		"POST /v1/machines/{machine}/sessions/{id}/input",
 		"GET /v1/whoami",
+		"GET " + openAPIPath,
 		mcpPattern:
 		return nil
 	case replyPattern:

@@ -270,15 +270,23 @@ func readKeyBody(svc *Service, w http.ResponseWriter, r *http.Request) ([]byte, 
 	if err != nil || len(raw) > maxCredentialBody {
 		return bad("the body is unreadable or larger than " + strconv.Itoa(maxCredentialBody) + " bytes")
 	}
-	var body struct {
-		Value *string `json:"value"`
-	}
+	var body apiKeyBody
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&body) != nil || body.Value == nil || dec.More() {
 		return bad(`the body must be a JSON object {"value": "<the key>"} and nothing else`)
 	}
 	return []byte(*body.Value), true
+}
+
+// apiKeyBody is PUT …/api-key's body and loginCodeBody is the body of a
+// sign-in code. Both carry a secret: nothing of either is echoed or logged.
+type apiKeyBody struct {
+	Value *string `json:"value"`
+}
+
+type loginCodeBody struct {
+	Code *string `json:"code"`
 }
 
 // zero overwrites b. It does not reach every copy a runtime may have made (a JSON
@@ -424,9 +432,7 @@ func readCodeBody(svc *Service, w http.ResponseWriter, r *http.Request) ([]byte,
 	if err != nil || len(raw) > maxCredentialBody {
 		return bad("the body is unreadable or larger than " + strconv.Itoa(maxCredentialBody) + " bytes")
 	}
-	var body struct {
-		Code *string `json:"code"`
-	}
+	var body loginCodeBody
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&body) != nil || body.Code == nil || dec.More() {

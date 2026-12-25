@@ -1734,6 +1734,7 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 		// already answered, and coupling the verdict to the clock would make
 		// it depend on when it was asked rather than on what was said.
 		if noServerRunning(err) {
+			d.reuse.emptied(serverTagOf(ctx))
 			return nil, map[string]paneCapture{}, nil
 		}
 		return nil, nil, fmt.Errorf("enumerate: listing sessions: %w", err)
@@ -1748,6 +1749,7 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 	// and before any capture, cache or event, so no reader ever sees one.
 	rows = dropReservedRows(rows)
 	if len(rows) == 0 {
+		d.reuse.emptied(serverTagOf(ctx))
 		return nil, map[string]paneCapture{}, nil
 	}
 	if serverTagOf(ctx) == tagDefault {
@@ -1810,7 +1812,7 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 	var decision reuseDecision
 	reusing := reuseIdle && d.reuse.enabled()
 	if reusing {
-		decision = d.reuse.split(rows, want, listedAt)
+		decision = d.reuse.split(rows, want, listedAt, serverTagOf(ctx))
 		d.noteReuseVerdicts(decision)
 		capRows = decision.capture
 	}
@@ -1947,7 +1949,7 @@ func (d *Driver) enumerateServer(ctx context.Context, want paneSelect, reuseIdle
 		}
 		d.counters.add(counterCaptureReused, int64(len(decision.reused)))
 		d.suspectReuseMisses(decision.verify, captures)
-		d.reuse.remember(rows, capRows, captures, listedAt)
+		d.reuse.remember(rows, capRows, captures, listedAt, serverTagOf(ctx))
 	}
 	return rows, captures, nil
 }

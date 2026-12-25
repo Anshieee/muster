@@ -120,6 +120,43 @@ type timedMux struct {
 	registered []string
 }
 
+// openAPIPath is where the service describes itself, and what a refusal from the
+// router points a caller at (muster #744).
+const openAPIPath = "/v1/openapi.json"
+
+// ServeHTTP answers the two refusals the router makes on its own, an unknown
+// path and a wrong method, in the service's error envelope instead of plain text
+// (muster #744). Everything else, redirects included, is the router's as before.
+//
+// No handler runs for either, so neither is authenticated, timed or audited, as
+// the plain-text answers were not: the caller's path never becomes a metrics
+// label.
+func (m *timedMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// "*" is not a path to look up; the router refuses it on its own terms.
+	if r.RequestURI != "*" {
+		// An empty pattern is also what a redirect to an unregistered path
+		// carries, so the router's own answer is read before it is replaced.
+		if h, pattern := m.ServeMux.Handler(r); pattern == "" {
+			probe := &bufferedResponse{header: http.Header{}}
+			h.ServeHTTP(probe, r)
+			switch probe.status {
+			case http.StatusNotFound:
+				writeError(w, &fleet.Error{Kind: fleet.ErrorNotFound, Reason: fleet.ReasonNoSuchRoute,
+					Message: "this service has no such route; GET " + openAPIPath + " describes every route it has"})
+				return
+			case http.StatusMethodNotAllowed:
+				w.Header().Set("Allow", probe.header.Get("Allow"))
+				writeErrorStatus(w, http.StatusMethodNotAllowed, &fleet.Error{Kind: fleet.ErrorInvalid,
+					Reason: fleet.ReasonMethodNotAllowed,
+					Message: "this route does not serve that method; the Allow header names the ones it does, " +
+						"and GET " + openAPIPath + " describes every route"})
+				return
+			}
+		}
+	}
+	m.ServeMux.ServeHTTP(w, r)
+}
+
 func (m *timedMux) HandleFunc(pattern string, h func(http.ResponseWriter, *http.Request)) {
 	m.registered = append(m.registered, pattern)
 	m.ServeMux.HandleFunc(pattern, m.svc.timed(pattern, h))
