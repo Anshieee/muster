@@ -1041,6 +1041,9 @@ func (s *Service) listNarrowed(ctx context.Context, req fleet.Request, only flee
 		for i := range its {
 			its[i].Labels = s.labels.get(rt, its[i].ID, its[i].StartedAt)
 		}
+		// muster #775: before this listing ends the sessions absent from it, so
+		// that a switch answered just before one ended is in its closed record.
+		s.settleSwitches(ctx, rt, d, "", its)
 		// muster #611: a row can show that a session recorded as ended is
 		// alive, and then its labels go back.
 		for _, back := range s.history.observe(rt, its, complete, listedAt, exits) {

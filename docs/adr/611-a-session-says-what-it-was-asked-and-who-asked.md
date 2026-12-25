@@ -58,7 +58,15 @@ sets `kind`, hosts read `unknown` unless they name a person or a session. A
 create repeated after its first answer was lost records none of the requested
 facts.
 
+A switch can be confirmed after its call returned (#775). The runtime writes
+nothing about a command while its own prompt is open, and writes the command for
+a declined one too, so only the first words of its answer decide. The service
+keeps the typed command with the run's record and asks the driver on a read; no
+timer waits on a person. Rule 1 is unchanged: `modelObserved` decides nothing.
+
 ## Known limits
+
+- A switch answered on a run that was replaced before any read is not recorded.
 
 - A close or a rename carries no start time. If a session made here ends unseen
   and another is started under its name from outside before any listing, closing

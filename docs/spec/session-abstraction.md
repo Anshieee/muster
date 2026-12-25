@@ -2219,7 +2219,7 @@ ParentSession {
 
 | field | says |
 |---|---|
-| `model`, `effort` | the last value **set through this service**: a confirmed switch (api-http.md §3.3), else what the create asked. Never filled from an observation: a caller could not then tell a request from a report |
+| `model`, `effort` | the last value **set through this service**: a confirmed switch (api-http.md §3.3; confirmed during the call or read later), else what the create asked. Never filled from an observation: a caller could not then tell a request from a report |
 | `modelObserved` | the model the runtime last named for a request of **this run**. Its spelling can differ from `model` (an alias against a full id). Never filled from a request |
 | `openedBy` | who opened the session: `Opener` |
 | `parent` | the session it was opened from: `ParentSession` |

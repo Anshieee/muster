@@ -2881,9 +2881,13 @@ are the narrow alternative: each is its own grant (`model`, `effort`), neither i
   when the session was busy or a prompt was already open, in which case nothing
   was typed.
 - **The session reports it once confirmed:** `model` and `effort` on the session
-  read the value of a switch the runtime's own record confirmed (the receipt's
-  `reason` says so), and keep it across a restart of the service, a rename and
-  the end of the session. What the runtime was seen to run is `modelObserved`.
+  read the value of a switch the runtime's own record answered that it set, and
+  keep it across a restart of the service, a rename and the end of the session.
+  The answer can come after the call: a switch made before the first turn
+  (`queued`), or one a person accepts at the runtime's prompt (`unknown`), shows
+  on a later read of the session. A declined one never shows. Read the session
+  again rather than decide from the receipt alone. What the runtime was seen to
+  run is `modelObserved`.
 - **Grants:** `model` and `effort`, denied by default and not in the set `muster
   service install` enrols, because they change what a session spends. A call to a
   peer additionally needs `relay`, and the peer applies its own grant.
