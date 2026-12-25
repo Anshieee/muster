@@ -2648,6 +2648,42 @@ func trimToSentence(s string, max int) string {
 	return s
 }
 
+// promptEchoRows returns the rows of the runtime's echo of the user's own
+// prompt, above the composer: the ❯-prefixed first row and the rows that
+// continue it, up to the blank row or the runtime's own gutter row that ends
+// it. A prompt long enough to wrap (or one carrying a line break) is drawn as
+// continuation rows indented by two spaces — `testdata/corpus/
+// numbered-list-echo-over-running-turn` shows it — so leaving out only the ❯
+// row is not enough.
+//
+// muster#821: a human asking "why do I get API Error: 500 here" puts the very
+// words lastTurnFailed reads as a runtime notice into that echo, and the
+// runtime's own refusal is never on an echo row — it is drawn under the result
+// or retry gutter at the left margin. So every echo row must be left out of the
+// window; the refusal below (or above) it is still found.
+func promptEchoRows(s screen, end int) map[int]bool {
+	rows := map[int]bool{}
+	for i := 0; i < end; i++ {
+		if !strings.HasPrefix(strings.TrimSpace(s.lines[i]), composerRuneMarker) {
+			continue
+		}
+		rows[i] = true
+		for j := i + 1; j < end; j++ {
+			// A continuation row is indented by two spaces and carries text. A
+			// blank row, a rule, or a gutter row at the left margin
+			// (⏺/✻/✳) ends the echo.
+			if !strings.HasPrefix(s.lines[j], "  ") {
+				break
+			}
+			if strings.TrimSpace(s.lines[j]) == "" || isRule(s.lines[j]) {
+				break
+			}
+			rows[j] = true
+		}
+	}
+	return rows
+}
+
 // lastTurnFailed reports whether the live region shows the most recent turn
 // ending in an error, and what the runtime said about it.
 //
@@ -2685,11 +2721,22 @@ func lastTurnFailed(s screen) (*fleet.TurnEnd, bool) {
 	if c, ok := liveFeedbackCard(s); ok && c.top < end {
 		end = c.top
 	}
+	echo := promptEchoRows(s, end)
 	const window = 6
 	var seen []string
 	for i := end - 1; i >= 0 && len(seen) < window; i-- {
 		line := strings.TrimSpace(s.lines[i])
 		if line == "" || isRule(s.lines[i]) || isTitleRow(s, i) {
+			continue
+		}
+		// muster#821: the TUI echoes the user's OWN prompt above the
+		// composer, ❯-prefixed, and a human asking "why do I get API Error:
+		// 500" puts the very words this reads as a runtime notice into that
+		// echo. The whole echo is left out — not only its first row — because a
+		// prompt long enough to wrap (or one with a line break) is drawn as
+		// continuation rows, and matching one would call a turn failed before
+		// one had answered, with no runtime record yet to correct it.
+		if echo[i] {
 			continue
 		}
 		seen = append([]string{line}, seen...)
@@ -2711,6 +2758,24 @@ func lastTurnFailed(s screen) (*fleet.TurnEnd, bool) {
 		Reason:    reason,
 		Retryable: retryableWords(lower),
 	}, true
+}
+
+// noteLastTurn adds the failed-turn footnote to a state that would otherwise
+// read as a session merely up and waiting for work, when the live region shows
+// the most recent turn died.
+//
+// muster#821: a turn refused before it painted a spinner — a sign-in refused
+// on its first turn, for one — leaves a screen with no spinner line at all, so
+// the branch that used to be the only caller of lastTurnFailed (a FINISHED
+// spinner line) is never reached and the failed turn goes unrecorded. The
+// footnote is the same one that branch carries; only the evidence differs,
+// because there is no spinner line to name.
+func noteLastTurn(st fleet.SessionState, s screen) fleet.SessionState {
+	if turn, failed := lastTurnFailed(s); failed {
+		st.LastTurn = turn
+		st.Evidence = "turn ended in an error; session is up and will accept input"
+	}
+	return st
 }
 
 // classifyPromptKind recognises which question a prompt is asking (§2.7's
@@ -3836,12 +3901,8 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 		// But a turn that DIED here looks identical to one that finished, and
 		// collapsing those two is how abandoned work goes unnoticed — so the
 		// state carries a footnote when the screen says the last turn failed.
-		st := fleet.InferredState(fleet.StatusIdle, "spinner line in finished form; composer empty", nil)
-		if turn, failed := lastTurnFailed(s); failed {
-			st.LastTurn = turn
-			st.Evidence = "turn ended in an error; session is up and will accept input"
-		}
-		return st, ambNone
+		return noteLastTurn(fleet.InferredState(fleet.StatusIdle,
+			"spinner line in finished form; composer empty", nil), s), ambNone
 
 	case !foundSpinner && clipped:
 		// Same reasoning as the spinner-finished clipped case above, for the
@@ -3860,16 +3921,28 @@ func classifyAgedDetailVisible(raw string, paneHeight int, alive, young bool) (s
 		// actually produce a running agent" needs an answer, and `unknown`
 		// for a session whose interface is visibly painted is the reading
 		// that let a dead spawn look the same as a healthy one.
-		return fleet.InferredState(fleet.StatusIdle,
-			"interface painted, composer empty, no turn yet", nil), ambNone
+		//
+		// muster#821: a turn refused before it painted a spinner leaves
+		// exactly this screen, so the failed turn is noted here too — the
+		// noteLastTurn helper carries the footnote the finished-spinner
+		// branch above would have set.
+		return noteLastTurn(fleet.InferredState(fleet.StatusIdle,
+			"interface painted, composer empty, no turn yet", nil), s), ambNone
 
 	case !foundSpinner && hasComposer && pending == "":
 		// No spinner at all and an empty composer: most likely a session
 		// sitting at a fresh prompt. "Most likely" is not good enough to
 		// claim idle over working — a turn that has just begun may not
 		// have painted a spinner yet.
-		return fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityNoSpinnerComposerEmpty,
-			"no spinner line; composer present and empty"), ambNoSpinnerEmpty
+		//
+		// muster#821: a turn refused before it painted a spinner leaves
+		// this screen as well (the refusal is on the transcript, not in a
+		// spinner line). The footnote is set on the candidate so it survives
+		// resolveAmbiguity, which mutates this state rather than rebuilding
+		// it: a session that failed reads with lastTurn whether or not the
+		// ambiguity has settled by then.
+		return noteLastTurn(fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityNoSpinnerComposerEmpty,
+			"no spinner line; composer present and empty"), s), ambNoSpinnerEmpty
 
 	case !foundSpinner && hasComposer && pending != "":
 		pendingState := fleet.UnknownBecause(fleet.ConfidenceInferred, fleet.AmbiguityNoSpinnerComposerPending,
