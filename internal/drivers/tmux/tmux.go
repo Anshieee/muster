@@ -1568,12 +1568,16 @@ func (d *Driver) enumerateRows(ctx context.Context, def driver.PassReason) ([]pa
 // has those panes re-read in smaller chunks, down to one pane, under a bounded
 // share of the call's budget (recoverUnreadPanes, muster#428), instead of reading
 // every unread pane as a driver malfunction from that one answer.
+//
+// Every pane, so only a reader of the whole fleet wants it. A call that acts on
+// one session takes enumerateScreenOf (muster #767).
 func (d *Driver) enumerateScreens(ctx context.Context, def driver.PassReason) ([]paneRow, map[string]paneCapture, error) {
 	return d.enumerateWith(ctx, def, nil, false)
 }
 
 // enumerateScreenOf is enumerateScreens for a caller that asked about one
-// session: every row, and the screen of that session's pane only (muster #729).
+// session, or acts on one: every row, and the screen of that session's pane only
+// (muster #729, #767).
 func (d *Driver) enumerateScreenOf(ctx context.Context, def driver.PassReason, id string) ([]paneRow, map[string]paneCapture, error) {
 	return d.enumerateWith(ctx, def, onlySession(id), false)
 }
@@ -3525,7 +3529,7 @@ func (d *Driver) deliverViaPane(ctx context.Context, ref fleet.SessionRef, text 
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx, driver.PassSend)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassSend, ref.ID)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
@@ -4662,7 +4666,7 @@ func (d *Driver) Discard(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return fleet.Ack{}, err
 	}
@@ -4850,7 +4854,7 @@ func (d *Driver) Composer(ctx context.Context, req fleet.Request, ref fleet.Sess
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return fleet.ComposerRead{}, err
 	}
@@ -6781,7 +6785,7 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	ctx, cancel := d.bounded(ctx)
 	defer cancel()
 
-	rows, captures, err := d.enumerateScreens(ctx, driver.PassVerb)
+	rows, captures, err := d.enumerateScreenOf(ctx, driver.PassVerb, ref.ID)
 	if err != nil {
 		return fleet.DeliveryReceipt{}, err
 	}
@@ -6975,8 +6979,38 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 	movedOff := false
 	// Taken before the walk moves the highlight: what "accepted" refers to.
 	highlighted := before.Selected
+	// muster#837: the permission and plan dialogs have rows that take text and
+	// are not question cards. typing is read off the screen (the row draws a
+	// cursor); notes is the plan dialog's row, known wherever the highlight is.
+	typing, notes := field == 0 && shape.typing, 0
+	if field == 0 {
+		notes = planNotesRow(before)
+	}
 	switch {
-	case resp.Cancel || field == 0:
+	case resp.Cancel:
+	case typing && resp.Choice == 0:
+		return fleet.DeliveryReceipt{
+			Outcome: fleet.OutcomeRefused,
+			Reason: "the highlight is on a row that is taking typed text (option " +
+				strconv.Itoa(before.Selected) + "), so accepting it would hand in whatever it holds; " +
+				"no key was sent. Answer with choice",
+		}, nil
+	case notes > 0 && resp.Choice == notes && isPlanNotesPlaceholder(before.Options[notes-1]):
+		return fleet.DeliveryReceipt{
+			Outcome: fleet.OutcomeRefused,
+			Reason: "the text row (option " + strconv.Itoa(notes) + ") is empty, so there is nothing " +
+				"there to hand in; no key was sent. Choose another option",
+		}, nil
+	case typing && resp.Choice > 0:
+		now, rcpt, err := d.leaveTextRow(ctx, target.paneID, before)
+		if err != nil {
+			return fleet.DeliveryReceipt{}, err
+		}
+		if rcpt != nil {
+			return *rcpt, nil
+		}
+		before, movedOff = now, true
+	case field == 0:
 	case emptyTextRow(before, field) && ((resp.Choice == 0 && onTextRow) || (resp.Choice == field && offList)):
 		return fleet.DeliveryReceipt{
 			Outcome: fleet.OutcomeRefused,
@@ -7095,8 +7129,14 @@ func (d *Driver) Respond(ctx context.Context, req fleet.Request, ref fleet.Sessi
 		if !resp.Cancel {
 			answered += " (the text already in the free-text row)"
 		}
+	case named > 0 && named == notes:
+		if !isPlanNotesPlaceholder(before.Options[named-1]) && !resp.Cancel {
+			answered += " (the text already in the text row)"
+		}
 	case named > 0 && named <= len(before.Options):
-		answered += " (" + before.Options[named-1] + ")"
+		if words := receiptLabel(before, named, typing && named == highlighted); words != "" {
+			answered += " (" + words + ")"
+		}
 	}
 	if movedOff {
 		answered += "; moved the highlight off the text field first"
@@ -7694,7 +7734,7 @@ type readinessCheck struct {
 func (d *Driver) promptReadiness(ctx context.Context, id string) readinessCheck {
 	callCtx, cancel := d.bounded(ctx)
 	defer cancel()
-	rows, captures, err := d.enumerateScreens(callCtx, driver.PassCreate)
+	rows, captures, err := d.enumerateScreenOf(callCtx, driver.PassCreate, id)
 	if err != nil {
 		return readinessCheck{}
 	}
@@ -9771,12 +9811,18 @@ const (
 // read-after-keypress loop the respond paths share, so every key they send is
 // corroborated the same way rather than each path growing its own timing.
 func (d *Driver) awaitPrompt(ctx context.Context, paneID string, judge func(*fleet.SessionPrompt) promptVerdict) (promptVerdict, *fleet.SessionPrompt) {
+	return d.awaitPromptShape(ctx, paneID, func(p *fleet.SessionPrompt, _ menuShape) promptVerdict { return judge(p) })
+}
+
+// awaitPromptShape is awaitPrompt for a caller that also needs the menu's shape.
+func (d *Driver) awaitPromptShape(ctx context.Context, paneID string, judge func(*fleet.SessionPrompt, menuShape) promptVerdict) (promptVerdict, *fleet.SessionPrompt) {
 	deadline := d.now().Add(promptClearWindow)
 	var last *fleet.SessionPrompt
 	for {
 		if sc, ok := d.captureForClassify(ctx, paneID); ok {
-			last, _ = parsePromptMenu(sc)
-			if v := judge(last); v != promptPending {
+			var shape menuShape
+			last, shape = parsePromptShape(sc)
+			if v := judge(last, shape); v != promptPending {
 				return v, last
 			}
 		}
