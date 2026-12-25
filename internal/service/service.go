@@ -1310,12 +1310,13 @@ func (s *Service) ListMachines(ctx context.Context, req fleet.Request, callerDea
 		}
 		observed := time.Now()
 		// A peer's build is whatever the last successful probe learned —
-		// driver.BuildReporter, not a fresh call on this request's path (the
-		// probe that populates it rides RefreshCapabilities/reconcile, same
-		// as Runtime()). A driver that never implements it — every local
-		// driver, and any peer this service has never reached — reports the
-		// zero value, which is Known: false: muster #121 requires this
-		// read as unknown, never as a default that looks like an answer.
+		// driver.BuildReporter, not a fresh call on this request's path — and
+		// says itself when it was learned (muster #592): `observed` above
+		// dates only the status. A driver that states no time gets none here.
+		// A driver that never implements it — every local driver, and any peer
+		// this service has never reached — reports the zero value, which is
+		// Known: false: muster #121 requires this read as unknown, never as a
+		// default that looks like an answer.
 		build := fleet.Build{}
 		if reporter, ok := d.(driver.BuildReporter); ok {
 			build = reporter.Build()
@@ -1327,8 +1328,9 @@ func (s *Service) ListMachines(ctx context.Context, req fleet.Request, callerDea
 		// marker, because a real effective limit is never zero (see
 		// MachineInfo.MaxInputBytes).
 		var maxInputBytes int
+		var maxInputBytesAt *fleet.Timestamp
 		if reporter, ok := d.(driver.MaxInputBytesReporter); ok {
-			maxInputBytes = reporter.MaxInputBytes()
+			maxInputBytes, maxInputBytesAt = reporter.MaxInputBytes()
 		}
 		// This service's own standing there, learned on the same probe
 		// (muster #154). A driver that cannot report one reads as the
@@ -1345,7 +1347,8 @@ func (s *Service) ListMachines(ctx context.Context, req fleet.Request, callerDea
 		}
 		items = append(items, fleet.MachineInfo{
 			Machine: machine, Self: false, Status: status, ObservedAt: observed,
-			Build: build, MaxInputBytes: maxInputBytes, Address: address, Peer: peer,
+			Build: build, MaxInputBytes: maxInputBytes, MaxInputBytesObservedAt: maxInputBytesAt,
+			Address: address, Peer: peer,
 		})
 		sources = append(sources, fleet.SourceStatus{Machine: machine, Status: status, Error: errText, ObservedAt: observed})
 	}
@@ -1353,11 +1356,16 @@ func (s *Service) ListMachines(ctx context.Context, req fleet.Request, callerDea
 	return fleet.NewCollection(items, sources)
 }
 
-// selfMachineInfo is this machine's own item in GET /v1/machines.
+// selfMachineInfo is this machine's own item in GET /v1/machines. Its build and
+// limit are this process's own, so they are observed now (muster #592); the
+// stamp goes on a copy, because GET /v1/health states s.build without one.
 func (s *Service) selfMachineInfo(now time.Time) fleet.MachineInfo {
+	build, limitAt := s.build, now
+	build.ObservedAt = &now
 	return fleet.MachineInfo{
 		Machine: s.self, Self: true, Status: fleet.SourceOK, ObservedAt: now,
-		Build: s.build, MaxInputBytes: s.MaxInputBytes(), Peer: s.selfStanding(),
+		Build: build, MaxInputBytes: s.MaxInputBytes(), MaxInputBytesObservedAt: &limitAt,
+		Peer: s.selfStanding(),
 	}
 }
 
