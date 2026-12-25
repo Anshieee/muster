@@ -43,6 +43,26 @@ func (d *reasonDriver) Send(ctx context.Context, _ fleet.Request, _ fleet.Sessio
 	return fleet.DeliveryReceipt{Outcome: fleet.OutcomeQueued}, nil
 }
 
+func (d *reasonDriver) List(ctx context.Context, _ fleet.Request, _ driver.ListFilter) (fleet.Collection[fleet.Session], error) {
+	d.mu.Lock()
+	d.seen = append(d.seen, driver.PassReasonOf(ctx, driver.PassList))
+	d.mu.Unlock()
+	return fleet.NewCollection([]fleet.Session(nil), nil)
+}
+
+// #769: the service's own sweep is not a client's listing.
+func TestPassReason_TheSweepHasItsOwn(t *testing.T) {
+	d := &reasonDriver{Driver: stub.Driver{DeadlineMs: 200}}
+	svc := New("test-machine")
+	if err := svc.RegisterLocalDriver("stub", d); err != nil {
+		t.Fatal(err)
+	}
+	svc.SweepLocal(context.Background())
+	if got := d.reasons(); !slices.Equal(got, []driver.PassReason{driver.PassSweep}) {
+		t.Errorf("reasons = %v, want [sweep]", got)
+	}
+}
+
 func TestPassReason_HolderProbeIsAProbe(t *testing.T) {
 	d := &reasonDriver{Driver: stub.Driver{DeadlineMs: 200}}
 	local := map[fleet.RuntimeId]driver.Driver{"one": d}
