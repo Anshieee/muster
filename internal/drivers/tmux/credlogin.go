@@ -662,7 +662,7 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 			_, ran := os.Stat(att.record)
 			dropRecord()
 			if status == envRefusedStatus {
-				d.resolveFailed(ctx, att, "the sign-in did not start: its environment was gone before the login shell read it; start again")
+				d.resolveFailed(ctx, att, "the sign-in did not start: its login shell did not get the whole environment (it was gone, or a name is read-only); start again")
 				return
 			}
 			if status != 0 {

@@ -2445,7 +2445,8 @@ that ignores the setting or shows the screen anyway.
 **`env` is delivered out of band, never on a command line.** Values are staged in
 a 0600 file the session reads and unlinks; nothing reaches an argv, because the
 payload likeliest to be a credential must not be the one exception to §5.3. Names
-must look like variable names, and a value may not contain a newline or NUL — the
+must look like variable names and may not begin `fleet_env_` (the create
+wrapper's own), and a value may not contain a newline or NUL — the
 staging format is line-oriented, and a newline would arrive as a second variable
 invented out of value content. Violations are `invalid`, never truncated. A driver
 with no out-of-band channel refuses the create rather than starting a session
@@ -2458,9 +2459,14 @@ come. A login shell whose startup takes longer than that — a slow startup file
 a loaded machine — finds nothing, and does not start the agent: the pane says why
 and the process ends with exit status 78. Until then it was started with none of
 the variables, which for an account folder meant running on the machine's own
-account. The same holds for one variable the shell will not set — a name its
-startup files hold read-only — where the agent would run on the machine's own
-value: the pane names the variable, never its value, and the status is 78. The
+account. The same holds for one variable the shell will not set, where the agent
+would run on the machine's own value: the pane names the variable, never its
+value, and the status is 78. A shell holds some names read-only itself (bash:
+`UID`, `EUID`, `PPID`, `SHELLOPTS`, `BASHOPTS`, `BASH_VERSINFO`; bash 3.2 also
+`GROUPS` and `FUNCNAME`; other shells have their own, such as `status` in zsh),
+and a startup file can make any name read-only. A create that passes such a name
+is refused this way, so **a client must not copy a whole environment into
+`env`**: pass the variables the session needs. The
 `201` has been answered before the shell runs, so it cannot carry either. A
 caller learns a late shell from the session's environment read below, whose `reason`
 says the environment was withdrawn, and from the session's closed record, whose

@@ -15,6 +15,23 @@ import (
 	fleet "github.com/futurelastic/muster"
 )
 
+// deadPane reads "<dead> <status>" of a scratch session's pane. About one pane
+// in a hundred that ends within milliseconds stays dead with no status until
+// another child of the multiplexer's server ends, with or without the wrapper;
+// `run-shell` gives it one.
+func (r *serverRig) deadPane(session string) string {
+	read := func() string {
+		o, _ := r.mux("-L", r.name, "display-message", "-p", "-t", "="+session+":", "#{pane_dead} #{pane_dead_status}")
+		return strings.TrimSpace(o)
+	}
+	got := read()
+	if got == "1" {
+		_, _ = r.mux("-L", r.name, "run-shell", "true")
+		got = read()
+	}
+	return got
+}
+
 // muster #836, on a real multiplexer: a create whose login shell is slower than
 // the capture window either gives the agent its variables or does not start it,
 // and says which. The create itself has answered either way.
@@ -67,10 +84,7 @@ func TestASlowLoginShellStartsWithItsEnvironmentOrNotAtAllLiveLinux(t *testing.T
 				return
 			}
 
-			pane := func() string {
-				o, _ := r.mux("-L", r.name, "display-message", "-p", "-t", "=slow:", "#{pane_dead} #{pane_dead_status}")
-				return strings.TrimSpace(o)
-			}
+			pane := func() string { return r.deadPane("slow") }
 			want := "1 " + strconv.Itoa(envRefusedStatus)
 			if !cmdWaitFor(20*time.Second, func() bool { return pane() == want }) {
 				t.Fatalf("pane = %q, want a dead pane with status %d", pane(), envRefusedStatus)
@@ -179,10 +193,7 @@ func TestARefusalIsFinalWhateverTheStartupFilesLeftLiveLinux(t *testing.T) {
 			if _, err := d.newSession(context.Background(), "refused", args); err != nil {
 				t.Fatal(err)
 			}
-			pane := func() string {
-				o, _ := r.mux("-L", r.name, "display-message", "-p", "-t", "=refused:", "#{pane_dead} #{pane_dead_status}")
-				return strings.TrimSpace(o)
-			}
+			pane := func() string { return r.deadPane("refused") }
 			want := "1 " + strconv.Itoa(envRefusedStatus)
 			if !cmdWaitFor(20*time.Second, func() bool { return pane() == want }) {
 				screen, _ := r.mux("-L", r.name, "capture-pane", "-p", "-J", "-t", "=refused:")

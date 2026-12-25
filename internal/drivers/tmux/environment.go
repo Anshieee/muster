@@ -134,9 +134,11 @@ func (d *Driver) loginShell() string {
 //     session is made, so a login shell slower than that finds nothing. Started
 //     anyway, the agent runs with none of them — on the machine's own account
 //     when an account folder was among them. The same holds for one variable the
-//     shell will not set, a name the startup files hold read-only: the agent
-//     would run on the machine's own value. Either way the wrapper says why and
-//     exits with envRefusedStatus.
+//     shell will not set — a name it holds read-only itself (bash: UID, EUID,
+//     PPID and others) or one a startup file made so: the agent would run on the
+//     machine's own value. Either way the wrapper says why and exits with
+//     envRefusedStatus. The wrapper's own variables begin
+//     sessionenv.WrapperPrefix, which no caller may use.
 //
 // The file is unlinked BEFORE its lines are applied, from a descriptor already
 // open. The order carries three things. Removing it is the one step that the
@@ -207,7 +209,7 @@ if [ -n "$2" ]; then
     if [ -z "$fleet_env_ok" ]; then
       printf '\nmuster: not starting: the environment this session was created with is gone (a slow login shell, or the file was removed). Create it again.\n' >&2
     else
-      printf '\nmuster: not starting: this login shell could not set%s, which this session was created with. Its startup files may hold the name read-only.\n' "$fleet_env_bad" >&2
+      printf '\nmuster: not starting: this login shell could not set%s, which this session was created with. The shell holds some names itself (UID, for one), and a startup file can make any name read-only.\n' "$fleet_env_bad" >&2
     fi
     exec /bin/sh -c 'exit 78'
     exit 78
@@ -388,6 +390,10 @@ func validateEnv(env map[string]string) error {
 		if !validEnvName(name) {
 			return fmt.Errorf("env: %q is not a usable variable name "+
 				"(letters, digits and underscore, not starting with a digit)", name)
+		}
+		if strings.HasPrefix(name, sessionenv.WrapperPrefix) {
+			return fmt.Errorf("env: %s is reserved: names beginning %s are the create wrapper's own",
+				name, sessionenv.WrapperPrefix)
 		}
 		if strings.ContainsAny(value, "\n\x00") {
 			return fmt.Errorf("env: the value of %s contains a newline or NUL, which the "+

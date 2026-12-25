@@ -17,8 +17,10 @@ while the account list still counted it under the folder it was asked for.
   already open, then applies it. Only one of the wrapper and the service's
   withdrawal can remove it, so the service knows from its own removal that the
   session will not start, and says so on the session's environment read.
-- **One variable that cannot be set is the same refusal.** A name the startup
-  files hold read-only leaves the agent on the machine's own value. Each name is
+- **One variable that cannot be set is the same refusal.** A name the shell
+  holds read-only itself (bash: `UID`, `EUID`, `PPID` and others), or one a
+  startup file made so, leaves the agent on the machine's own value. A client
+  that copies a whole environment into `env` is therefore refused. Each name is
   tried in a subshell before it is set, because in zsh, dash and ash the failed
   set itself ends or strands the shell.
 - **A refusal replaces the shell** (`exec`) instead of asking it to `exit`. The
@@ -56,6 +58,8 @@ while the account list still counted it under the folder it was asked for.
   second guard.
 - The create has already answered `201` when the refusal happens.
 - A variable that cannot be set is told by the exit status and the pane only.
+- Names beginning `fleet_env_` are the wrapper's own, and are refused from a
+  caller and from the operator's `sessionEnv`.
 - Still outside the wrapper's reach: a startup file that ends or replaces the
   shell before the wrapper runs (the session ends or stays in that other program,
   and the file is withdrawn and reported), and one that redefines the shell's own

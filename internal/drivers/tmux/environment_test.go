@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	fleet "github.com/futurelastic/muster"
+	"github.com/futurelastic/muster/internal/sessionenv"
 )
 
 // The record must never contain a VALUE.
@@ -231,6 +233,30 @@ func TestWrapperKeepsItsStatusWhenTheDirectoryCannotBeEntered(t *testing.T) {
 	}
 	if strings.Contains(string(out), "AGENT-RAN") {
 		t.Fatal("the agent ran")
+	}
+}
+
+// The wrapper reads its own variables as its state, and prints one of them, so
+// a caller may not use their names; and it may use no name outside the reserved
+// prefix.
+func TestTheWrappersOwnVariableNamesAreRefused(t *testing.T) {
+	own := regexp.MustCompile(`(?m)(?:^\s*|read -r )([a-z][a-z0-9_]*)(?:=|;)`)
+	found := own.FindAllStringSubmatch(envRecordScript, -1)
+	if len(found) < 3 {
+		t.Fatalf("setup: found only %v in the wrapper", found)
+	}
+	for _, m := range found {
+		if !strings.HasPrefix(m[1], sessionenv.WrapperPrefix) {
+			t.Errorf("the wrapper's variable %q is outside the reserved prefix", m[1])
+		}
+		if err := validateEnv(map[string]string{m[1]: "value"}); err == nil {
+			t.Errorf("a caller may set %q", m[1])
+		} else if strings.Contains(err.Error(), "value") {
+			t.Errorf("the refusal of %q prints the value: %v", m[1], err)
+		}
+	}
+	if err := validateEnv(map[string]string{"FLEET_ENV_BAD": "value"}); err != nil {
+		t.Errorf("a name the shell keeps apart is refused: %v", err)
 	}
 }
 

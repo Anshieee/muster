@@ -13,12 +13,17 @@ every entry sits under the release that actually carries it.
   them, including the account folder, so it ran on the machine's own account and
   nothing said so. It now ends with exit status 78 before the agent starts, the
   pane says why, and the session's environment read reports it. The same holds
-  for one variable the shell will not set, a name its startup files hold
-  read-only: the pane names it. A sign-in behaves the same way and answers
-  `failed`, and a sign-in whose program never started is no longer read as
-  `approved`. **What to do:** upgrade the machines. If sessions on a machine
-  start ending with status 78, read the pane: either its shell startup takes more
-  than 20 s, or it holds one of the names read-only.
+  for one variable the shell will not set: the pane names it. A shell holds some
+  names read-only itself (bash: `UID`, `EUID`, `PPID`, `SHELLOPTS`, `BASHOPTS`,
+  `BASH_VERSINFO`; bash 3.2 also `GROUPS` and `FUNCNAME`), and a startup file can
+  make any name so. A create that passes one used to start without it in bash and
+  is now refused, so a client must not copy a whole environment into `env`. A
+  sign-in behaves the same way and answers `failed`, and a sign-in whose program
+  never started is no longer read as `approved`. Variable names beginning
+  `fleet_env_` are now refused. **What to do:** upgrade the machines, and pass
+  only the variables a session needs. If sessions on a machine start ending with
+  status 78, read the pane: either its shell startup takes more than 20 s, or a
+  name is read-only there.
 
 - **A create's audit record shows what became of its prompt** (muster #751): it
   read `pending` on the terminal runtime and `unknown` on `opencode` whatever
