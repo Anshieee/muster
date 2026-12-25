@@ -1,8 +1,10 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,16 +110,7 @@ func TestWrapperDoesNotRunTheAgentWhenItsStagedEnvironmentIsGone(t *testing.T) {
 	}
 	out, err := cmd.CombinedOutput()
 
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != envRefusedStatus {
-		t.Fatalf("err = %v, want exit status %d (%s)", err, envRefusedStatus, out)
-	}
-	if strings.Contains(string(out), "AGENT-RAN") {
-		t.Fatal("the agent ran without the environment it was given")
-	}
-	if !strings.Contains(string(out), "muster: not starting") {
-		t.Errorf("the pane does not say why: %q", out)
-	}
+	wantRefused(t, out, err, staged)
 	if _, err := os.Stat(record); !os.IsNotExist(err) {
 		t.Errorf("a record was written for a session that did not start: %v", err)
 	}
@@ -145,6 +138,119 @@ func TestWrapperAppliesTheStagedEnvironmentAndRemovesTheFile(t *testing.T) {
 	}
 }
 
+// Removing the file is what decides between the wrapper and the service: a
+// wrapper whose `rm` does not take it must not go on. Here the file goes between
+// the open and the claim, as a withdrawal at that instant would take it.
+func TestWrapperDoesNotRunTheAgentWhenTheServiceTakesTheFileFirst(t *testing.T) {
+	sh := shellForTest(t)
+	staged := filepath.Join(t.TempDir(), "staged")
+	if err := os.WriteFile(staged, []byte("FLEET_TEST_VALUE=given\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claim := strings.Index(envRecordScript, `-- "$2"`)
+	if claim < 0 {
+		t.Fatal("the wrapper no longer removes the staged file by name")
+	}
+	line := strings.LastIndex(envRecordScript[:claim], "\n") + 1
+	script := envRecordScript[:line] + `/bin/rm -- "$2"` + "\n" + envRecordScript[line:]
+
+	out, err := exec.Command(sh, "-c", script, "muster", "", staged, "", "/bin/echo", "AGENT-RAN").CombinedOutput()
+	wantRefused(t, out, err, staged)
+}
+
+// An `rm` of the caller's own PATH is not the one used: one that answers success
+// and removes nothing would leave the service to withdraw a file already applied.
+func TestWrapperRemovesTheStagedFileWithTheSystemsOwnRm(t *testing.T) {
+	sh := shellForTest(t)
+	fake := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fake, "rm"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(t.TempDir(), "staged")
+	if err := os.WriteFile(staged, []byte("FLEET_TEST_VALUE=given\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(sh, "-c", envRecordScript, "muster", "", staged, "", "/bin/echo", "ran")
+	cmd.Env = append(os.Environ(), "PATH="+fake+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper failed: %v (%s)", err, out)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Errorf("the staged file is still there: %v", err)
+	}
+}
+
+// A variable the shell will not set is a refusal: the agent would run on the
+// machine's own value. The preamble stands for what a startup file left.
+func TestWrapperDoesNotRunTheAgentWhenAVariableCannotBeSet(t *testing.T) {
+	for _, name := range []string{"sh", "bash", "dash", "zsh"} {
+		t.Run(name, func(t *testing.T) {
+			sh, err := exec.LookPath(name)
+			if err != nil {
+				t.Skip("no " + name)
+			}
+			staged := filepath.Join(t.TempDir(), "staged")
+			// The probe is a subshell, so what the startup files hang on a
+			// shell's exit, or on a failed command, has to leave it alone.
+			for _, also := range []string{"", "trap 'exit 0' EXIT\n", "set -e\n"} {
+				if err := os.WriteFile(staged, []byte("FLEET_TEST_OTHER=1\nFLEET_TEST_VALUE=given\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				script := also + "readonly FLEET_TEST_VALUE=/machine/own\n" + envRecordScript
+				out, err := exec.Command(sh, "-c", script, "muster", "", staged, "", "/bin/echo", "AGENT-RAN").CombinedOutput()
+				wantRefused(t, out, err, staged)
+				if !strings.Contains(string(out), "could not set FLEET_TEST_VALUE,") {
+					t.Errorf("after %q the refusal does not name the variable: %q", also, out)
+				}
+				if strings.Contains(string(out), "given") {
+					t.Errorf("after %q the refusal prints a value: %q", also, out)
+				}
+			}
+		})
+	}
+}
+
+// Under `set -e` the refusal still says why and ends with its own status.
+func TestWrapperRefusesInFullUnderErrexit(t *testing.T) {
+	sh := shellForTest(t)
+	missing := filepath.Join(t.TempDir(), "gone")
+	out, err := exec.Command(sh, "-e", "-c", envRecordScript, "muster", "", missing, "", "/bin/echo", "AGENT-RAN").CombinedOutput()
+	wantRefused(t, out, err, missing)
+}
+
+// A working directory that cannot be entered ends the session as final as a
+// refusal does: what the startup files hung on exit must not turn it into 0.
+func TestWrapperKeepsItsStatusWhenTheDirectoryCannotBeEntered(t *testing.T) {
+	sh := shellForTest(t)
+	gone := filepath.Join(t.TempDir(), "gone")
+	out, err := exec.Command(sh, "-c", "trap 'exit 0' EXIT\n"+envRecordScript,
+		"muster", "", "", gone, "/bin/echo", "AGENT-RAN").CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("err = %v, want exit status 1 (%s)", err, out)
+	}
+	if strings.Contains(string(out), "AGENT-RAN") {
+		t.Fatal("the agent ran")
+	}
+}
+
+func wantRefused(t *testing.T, out []byte, err error, staged string) {
+	t.Helper()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != envRefusedStatus {
+		t.Fatalf("err = %v, want exit status %d (%s)", err, envRefusedStatus, out)
+	}
+	if strings.Contains(string(out), "AGENT-RAN") {
+		t.Fatal("the agent ran")
+	}
+	if !strings.Contains(string(out), "muster: not starting") {
+		t.Errorf("the pane does not say why: %q", out)
+	}
+	if strings.Contains(string(out), staged) {
+		t.Errorf("the pane names the staged file: %q", out)
+	}
+}
+
 // What the wrapper does not start, the service says: the create has answered by
 // then, so the environment read is where a caller finds out which happened.
 func TestAWithdrawnEnvironmentIsReportedOnTheSession(t *testing.T) {
@@ -168,10 +274,58 @@ func TestAWithdrawnEnvironmentIsReportedOnTheSession(t *testing.T) {
 	if read().Known {
 		t.Error("an environment the session never had is reported as known")
 	}
-	// The record's own wait ends later and knows less.
-	r.d.rememberUnknownEnvironment(s.ID, fleet.SessionEnvironment{Reason: "no record"})
+	// The record's own wait ends later and knows less: run it to its end.
+	r.d.captureEnvironment(s.ID, filepath.Join(t.TempDir(), "never-written"))
 	if got := read().Reason; !strings.Contains(got, "withdrawn") {
 		t.Errorf("reason = %q, want the withdrawal kept", got)
+	}
+}
+
+// Neither the answer nor the log says where the staged file was: it is a path
+// into the service's state directory, and it says nothing a caller can use.
+func TestAWithdrawalDoesNotNameTheStagedFile(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	d := New("testbox", withEnvWindow(shortWindow))
+	staged := filepath.Join(t.TempDir(), "spec-env-private")
+	if err := os.WriteFile(staged, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.beginEnvironment("s", staged)
+	d.withdrawStagedEnv(staged)
+	env, err := d.Environment(context.Background(), testCaller, fleet.SessionRef{ID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(env.Reason, "withdrawn") || !strings.Contains(logged.String(), `session "s"`) {
+		t.Fatalf("setup: reason %q, log %q", env.Reason, logged.String())
+	}
+	for _, said := range []string{env.Reason, logged.String()} {
+		if strings.Contains(said, "spec-env-private") {
+			t.Errorf("the staged file is named: %q", said)
+		}
+	}
+}
+
+// A repeat that adopts an earlier attempt's session reports its withdrawal as
+// the create itself would have.
+func TestAnAdoptedSessionReportsItsWithdrawnEnvironment(t *testing.T) {
+	r := newRetryEnv(t, withEnvWindow(shortWindow))
+	r.plans = []startPlan{startNever}
+	_, err := r.create("k", envSpec(r, "gamma"))
+	unknownOutcome(t, err)
+	r.addStarted(r.startArgs(0))
+	s, err := r.create("k", envSpec(r, "gamma"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env fleet.SessionEnvironment
+	if !cmdWaitFor(5*time.Second, func() bool {
+		env, err = r.d.Environment(context.Background(), testCaller, s.SessionRef)
+		return err == nil && strings.Contains(env.Reason, "withdrawn")
+	}) {
+		t.Fatalf("environment = %+v, %v; want the withdrawal", env, err)
 	}
 }
 
@@ -196,7 +350,7 @@ func TestOnlyAnUnreadEnvironmentOfTheCurrentRunIsReportedWithdrawn(t *testing.T)
 	if err := os.Remove(read); err != nil {
 		t.Fatal(err)
 	}
-	d.withdrawStagedEnv("read", read)
+	d.withdrawStagedEnv(read)
 	if got := reason("read"); got != "" {
 		t.Errorf("a session that read its environment is reported %q", got)
 	}
@@ -205,11 +359,11 @@ func TestOnlyAnUnreadEnvironmentOfTheCurrentRunIsReportedWithdrawn(t *testing.T)
 	first, second := staged(), staged()
 	d.beginEnvironment("name", first)
 	d.beginEnvironment("name", second)
-	d.withdrawStagedEnv("name", first)
+	d.withdrawStagedEnv(first)
 	if got := reason("name"); got != "" {
 		t.Errorf("the later session is reported %q", got)
 	}
-	d.withdrawStagedEnv("name", second)
+	d.withdrawStagedEnv(second)
 	if got := reason("name"); !strings.Contains(got, "withdrawn") {
 		t.Errorf("reason = %q, want the withdrawal", got)
 	}
@@ -217,6 +371,22 @@ func TestOnlyAnUnreadEnvironmentOfTheCurrentRunIsReportedWithdrawn(t *testing.T)
 	d.beginEnvironment("name", "")
 	if got := reason("name"); got != "" {
 		t.Errorf("a new session of the name is reported %q", got)
+	}
+
+	// A session renamed inside the window is reported under the name it has.
+	third := staged()
+	d.beginEnvironment("old", third)
+	d.rekeySessionState("old", "old")
+	d.rekeySessionState("old", "new")
+	d.withdrawStagedEnv(third)
+	if got := reason("new"); !strings.Contains(got, "withdrawn") {
+		t.Errorf("the renamed session reads %q, want the withdrawal", got)
+	}
+	if got := reason("old"); got != "" {
+		t.Errorf("the old name still reads %q", got)
+	}
+	if n := len(d.envRuns); n != 0 {
+		t.Errorf("%d staged files still remembered after every withdrawal", n)
 	}
 }
 

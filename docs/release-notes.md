@@ -12,10 +12,13 @@ every entry sits under the release that actually carries it.
   session is made, and a shell slower than that started the agent with none of
   them, including the account folder, so it ran on the machine's own account and
   nothing said so. It now ends with exit status 78 before the agent starts, the
-  pane says why, and the session's environment read reports it. A sign-in behaves
-  the same way and answers `failed`. **What to do:** upgrade the machines. If
-  sessions on a machine start ending with status 78, its shell startup takes more
-  than 20 s; make the startup files faster.
+  pane says why, and the session's environment read reports it. The same holds
+  for one variable the shell will not set, a name its startup files hold
+  read-only: the pane names it. A sign-in behaves the same way and answers
+  `failed`, and a sign-in whose program never started is no longer read as
+  `approved`. **What to do:** upgrade the machines. If sessions on a machine
+  start ending with status 78, read the pane: either its shell startup takes more
+  than 20 s, or it holds one of the names read-only.
 
 - **`respond` no longer types into the text row of a permission or plan dialog**
   (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on

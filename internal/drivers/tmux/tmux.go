@@ -630,9 +630,10 @@ type Driver struct {
 	// Environment.
 	environments map[string]fleet.SessionEnvironment
 
-	// envRuns names, per session, the staged environment file of the run this
-	// process last started under that name, so what is learned late about an
-	// earlier run is not said of a later one (muster #771, #836).
+	// envRuns names, per staged environment file still to be withdrawn, the
+	// session it was staged for. A later run of the name drops the entry, so
+	// what is learned late about an earlier run is not said of it (muster #771,
+	// #836).
 	envRuns map[string]string
 
 	// futile remembers, per session, that Discard's clear loop already
@@ -6445,7 +6446,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// directory nothing would ever find it again, so it goes as usual.
 			if envPath != "" && !d.keepsStagedEnv(envPath) {
 				d.beginEnvironment(name, envPath)
-				go d.withdrawStagedEnv(name, envPath)
+				go d.withdrawStagedEnv(envPath)
 			}
 			return fleet.Session{}, d.createOutcomeUnknown(
 				"the multiplexer gave no answer, so whether the session started is not known", 0, false)
@@ -6520,7 +6521,7 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		// where it never does — the shell died or is still starting — and a
 		// file of values must not wait for it without end. A shell that arrives
 		// later does not start the agent (muster #836).
-		go d.withdrawStagedEnv(name, envPath)
+		go d.withdrawStagedEnv(envPath)
 	}
 	if prior != nil {
 		for _, a := range prior.Attempts {
@@ -9083,6 +9084,8 @@ func (d *Driver) rekeySessionState(from, to string) {
 	// #622: a cut-off belongs to the process, not the name, like the lane
 	// records above.
 	d.moveCutOffLocked(from, to)
+	// muster #836: so does what its environment was.
+	d.moveEnvironmentLocked(from, to)
 }
 
 // sweepStrandedLocked drops records older than strandedRetention. Caller

@@ -153,6 +153,9 @@ func (c *playedCLI) run(ctx context.Context, args []string) ([]byte, error, bool
 		c.sessions[name] = s
 		fails := login && c.startFails
 		c.mu.Unlock()
+		if login && !fails {
+			wrapperStarted(args)
+		}
 		if fails {
 			return nil, errors.New("exit status 1"), true
 		}
@@ -571,6 +574,15 @@ func TestAccountAddSignsInToTheStagedFolderWithoutTheStagedEnvironment(t *testin
 	defer a.cli.mu.Unlock()
 	if !slices.Contains(a.cli.loginArgs, "BROWSER=true") {
 		t.Errorf("sign-in command = %q", a.cli.loginArgs)
+	}
+	// muster #836: the record that says the CLI was started goes with the
+	// attempt.
+	record := a.cli.loginArgs[slices.Index(a.cli.loginArgs, "muster")+1]
+	if record == "" || !cmdWaitFor(5*time.Second, func() bool {
+		_, err := os.Stat(record)
+		return os.IsNotExist(err)
+	}) {
+		t.Errorf("the sign-in's record %q is left behind", record)
 	}
 }
 

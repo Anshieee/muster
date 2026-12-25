@@ -133,16 +133,33 @@ func (d *Driver) loginShell() string {
 //     #836). The service withdraws a staged file the capture window after the
 //     session is made, so a login shell slower than that finds nothing. Started
 //     anyway, the agent runs with none of them — on the machine's own account
-//     when an account folder was among them. The wrapper says why and exits with
-//     envRefusedStatus instead.
+//     when an account folder was among them. The same holds for one variable the
+//     shell will not set, a name the startup files hold read-only: the agent
+//     would run on the machine's own value. Either way the wrapper says why and
+//     exits with envRefusedStatus.
 //
 // The file is unlinked BEFORE its lines are applied, from a descriptor already
 // open. The order carries three things. Removing it is the one step that the
 // wrapper and the service's withdrawal cannot both succeed at, so whichever
 // removes it first decides, and the service can tell from its own removal that
 // the session will not start. A staged PATH cannot take `rm` away before it is
-// used. And a shell that stops on one of the names leaves no file behind.
-// `command -p` keeps an `rm` alias or function from the startup files out of it.
+// used. And no file is left behind whatever happens next.
+//
+// The startup files have run by now, in an interactive shell, and what they
+// left is what each of these guards against:
+//
+//   - `\command -p \rm`, quoted: an alias, a global alias or a function named
+//     `rm` is not used, and `</dev/null` keeps a prompting one off the staged
+//     lines.
+//   - Each name is tried in a subshell first. Setting a read-only name ends the
+//     whole script in zsh, and drops dash and ash to a prompt that never ends.
+//   - The whole read stands left of `||`, so `set -e` cannot end the shell
+//     inside it with no message.
+//   - A refusal REPLACES the shell. An interactive shell may decline `exit`
+//     while it has jobs — zsh then ends with status 0, bash, dash and ash carry
+//     on and start the agent — and an EXIT trap can turn the status into 0.
+//     `exec` asks neither. `exit` behind it is for a machine without /bin/sh.
+//
 // The message starts on a new line because the multiplexer scrolls a dead pane
 // up by one to draw its own line, which would take the first one out of view.
 //
@@ -173,16 +190,26 @@ const envRecordScript = `# muster #637: this variable names a session's own cred
 unset MUSTER_SESSION_TOKEN_FILE
 if [ -n "$2" ]; then
   fleet_env_ok=
+  fleet_env_bad=
   {
-    command -p rm -- "$2" && {
-      while IFS= read -r fleet_env_line; do
-        [ -n "$fleet_env_line" ] && export "$fleet_env_line"
-      done
-      fleet_env_ok=1
-    }
-  } 2>/dev/null < "$2"
-  if [ -z "$fleet_env_ok" ]; then
-    printf '\nmuster: not starting: the environment this session was created with is gone (a slow login shell, or the file was removed). Create it again.\n' >&2
+    {
+      \command -p \rm -- "$2" </dev/null && {
+        fleet_env_ok=1
+        while IFS= read -r fleet_env_line; do
+          [ -n "$fleet_env_line" ] || continue
+          ( export "$fleet_env_line" ) && export "$fleet_env_line" ||
+            fleet_env_bad="$fleet_env_bad ${fleet_env_line%%=*}"
+        done
+      }
+    } < "$2"
+  } 2>/dev/null || :
+  if [ -z "$fleet_env_ok" ] || [ -n "$fleet_env_bad" ]; then
+    if [ -z "$fleet_env_ok" ]; then
+      printf '\nmuster: not starting: the environment this session was created with is gone (a slow login shell, or the file was removed). Create it again.\n' >&2
+    else
+      printf '\nmuster: not starting: this login shell could not set%s, which this session was created with. Its startup files may hold the name read-only.\n' "$fleet_env_bad" >&2
+    fi
+    exec /bin/sh -c 'exit 78'
     exit 78
   fi
 fi
@@ -194,14 +221,15 @@ fi
 unset TMUX TMUX_PANE
 { printf '%s\n' "$PATH"; env -0 | tr -d '\n' | tr '\0' '\n' | sed 's/=.*//' | sort; } > "$1" 2>/dev/null || true
 if [ -n "$3" ]; then
-  cd -- "$3" || { printf 'muster: cannot enter the working directory %s\n' "$3" >&2; exit 1; }
+  cd -- "$3" || { printf 'muster: cannot enter the working directory %s\n' "$3" >&2; exec /bin/sh -c 'exit 1'; exit 1; }
 fi
 shift 3
 exec "$@"`
 
 // envRefusedStatus is the exit status envRecordScript ends with when the staged
-// environment it was named is not there (muster #836): sysexits' EX_CONFIG, so a
-// closed record tells it from an ordinary failure.
+// environment it was named is not there, or one of its variables cannot be set
+// (muster #836): sysexits' EX_CONFIG, so a closed record tells it from an
+// ordinary failure.
 const envRefusedStatus = 78
 
 // loginWrap wraps the agent argv in a login+interactive shell, and returns the
@@ -280,20 +308,49 @@ func (d *Driver) beginEnvironment(id, envPath string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.environments, id)
+	for path, name := range d.envRuns {
+		if name == id {
+			delete(d.envRuns, path)
+		}
+	}
+	if envPath == "" {
+		return
+	}
 	if d.envRuns == nil {
 		d.envRuns = map[string]string{}
 	}
-	d.envRuns[id] = envPath
+	d.envRuns[envPath] = id
+}
+
+// moveEnvironmentLocked takes what is known of a session's environment to its
+// new name, a withdrawal still to come included. Caller holds d.mu.
+func (d *Driver) moveEnvironmentLocked(from, to string) {
+	if from == to {
+		return
+	}
+	delete(d.environments, to)
+	if env, ok := d.environments[from]; ok {
+		delete(d.environments, from)
+		d.environments[to] = env
+	}
+	for path, name := range d.envRuns {
+		switch name {
+		case to:
+			delete(d.envRuns, path)
+		case from:
+			d.envRuns[path] = to
+		}
+	}
 }
 
 // withdrawStagedEnv is sweepStagedEnv for a created session: when the file was
 // still there, the session will not start, and Environment says so (muster
 // #836). The create has already answered by then, so this and the exit status
-// are how a caller learns which of the two happened.
-func (d *Driver) withdrawStagedEnv(id, envPath string) {
-	if !d.sweepStagedEnv(envPath) {
-		return
-	}
+// are how a caller learns which of the two happened. The session is the one
+// beginEnvironment named for the file, under whatever name it has now; a later
+// run of that name has dropped the file's entry.
+func (d *Driver) withdrawStagedEnv(envPath string) {
+	withheld := d.sweepStagedEnv(envPath)
 	env := fleet.SessionEnvironment{
 		Reason: fmt.Sprintf("the session had not read the environment it was created with within %s, "+
 			"so that environment was withdrawn; the agent is not started without it, and the session "+
@@ -303,13 +360,14 @@ func (d *Driver) withdrawStagedEnv(id, envPath string) {
 		Interactive: true,
 	}
 	env.ServicePath, env.ServiceNames = serviceEnvironment()
-	log.Printf("tmux: session %q: %s", id, env.Reason)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	// A later session of the same name is not the one this is about.
-	if d.envRuns[id] != envPath {
+	id, current := d.envRuns[envPath]
+	delete(d.envRuns, envPath)
+	if !withheld || !current {
 		return
 	}
+	log.Printf("tmux: session %q: %s", id, env.Reason)
 	if d.environments == nil {
 		d.environments = map[string]fleet.SessionEnvironment{}
 	}
@@ -380,7 +438,7 @@ func (d *Driver) envRecordPath() string {
 // file, and blocking a create on a diagnostic would be the wrong trade in the
 // other direction.
 func (d *Driver) captureEnvironment(id, recordPath string) {
-	ctx, cancel := context.WithTimeout(context.Background(), envCaptureWindow)
+	ctx, cancel := context.WithTimeout(context.Background(), d.envWindow)
 	defer cancel()
 	defer os.Remove(recordPath)
 

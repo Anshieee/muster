@@ -164,6 +164,9 @@ type signInAttempt struct {
 	// sign-in; added is told the account's digest once an add has listed it.
 	folder string
 	added  func(digest string)
+	// record is what the sign-in's wrapper writes just before it starts the
+	// CLI (muster #836).
+	record string
 }
 
 // signIn returns this driver's sign-in manager, allocating it on first use.
@@ -571,7 +574,11 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 		// machine's own whatever the file held.
 		command = append([]string{"/usr/bin/env", "BROWSER=true", configDirVar + "=" + att.folder}, command...)
 	}
-	argv := loginWrap(d.loginShell(), "", envPath, cwd, command)
+	// muster #836: the wrapper writes this just before it starts the CLI, so
+	// watchSignIn can tell a CLI that exited 0 from a shell that ended 0 without
+	// ever starting it.
+	att.record = d.envRecordPath()
+	argv := loginWrap(d.loginShell(), att.record, envPath, cwd, command)
 	args := append([]string{"new-session", "-d", "-x", "1000", "-s", att.name, "-c", cwd, "--"}, argv...)
 	args = append(args, ";", "set-option", "-t", att.name, "remain-on-exit", "on")
 	if _, err := d.newSession(ctx, att.name, args); err != nil {
@@ -626,6 +633,7 @@ func (d *Driver) waitForURL(ctx context.Context, att *signInAttempt) string {
 // expires, a vanished session fails.
 func (d *Driver) watchSignIn(att *signInAttempt) {
 	ctx := context.Background()
+	defer os.Remove(att.record)
 	for {
 		m := d.signIn()
 		m.mu.Lock()
@@ -652,6 +660,10 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 			}
 			if status != 0 {
 				d.resolveFailed(ctx, att, "the CLI did not accept the sign-in; start again for a new address")
+				return
+			}
+			if _, err := os.Stat(att.record); err != nil {
+				d.resolveFailed(ctx, att, "the sign-in did not start: the login shell ended without starting the CLI; start again")
 				return
 			}
 			if att.folder != "" {

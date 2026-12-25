@@ -1449,7 +1449,8 @@ not show up at creation, only later, somewhere else.
 **`env`** is how the agent inside identifies itself to your tooling: which
 session it is, where its context is staged, which bridge it is re-attaching to.
 Values are staged in a 0600 file the session reads and unlinks, and a session
-that cannot read it in time does not start its agent (api-http.md, `env`) —
+that cannot read it in time, or cannot set one of them, does not start its agent
+(api-http.md, `env`) —
 **never in a
 command line**, because the payload most likely to be a credential must not be
 the one exception to that rule. Two bounds, both refusals rather than

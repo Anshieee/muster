@@ -1192,7 +1192,9 @@ polling.
   run is in flight. Another method fails the attempt with a reason naming it, and
   `shadowed` (below) carries that `authMethod`. A code the runtime rejects, and a sign-in
   session that ends before the runtime reports anything, are `failed` too — the reason for a
-  rejected code says to start again for a new address. `expired` is 15 minutes. The scratch
+  rejected code says to start again for a new address. So is a sign-in whose login shell
+  ended without starting the runtime's program, whatever status it ended with and whatever
+  the machine's sign-in already was (muster #836). `expired` is 15 minutes. The scratch
   session is ended in every case, and the service never runs the runtime's **sign-out**
   program.
 - **The id-less `GET` never waits for a proof.** A live attempt is answered as it is;
@@ -2421,10 +2423,14 @@ come. A login shell whose startup takes longer than that — a slow startup file
 a loaded machine — finds nothing, and does not start the agent: the pane says why
 and the process ends with exit status 78. Until then it was started with none of
 the variables, which for an account folder meant running on the machine's own
-account. The `201` has been answered before the shell runs, so it cannot carry
-this. A caller learns it from the session's environment read below, whose `reason`
+account. The same holds for one variable the shell will not set — a name its
+startup files hold read-only — where the agent would run on the machine's own
+value: the pane names the variable, never its value, and the status is 78. The
+`201` has been answered before the shell runs, so it cannot carry either. A
+caller learns a late shell from the session's environment read below, whose `reason`
 says the environment was withdrawn, and from the session's closed record, whose
-exit status is 78. "Staged" is everything that travels in the file: the caller's
+exit status is 78; a variable that could not be set is told by that status and the
+pane, and the environment read does not name it. "Staged" is everything that travels in the file: the caller's
 `env`, the operator's `sessionEnv`, an account folder, and what the service adds
 for a session credential or a delivery module. A session with none of these has
 nothing to wait for. A service that restarts inside the window withdraws the file
