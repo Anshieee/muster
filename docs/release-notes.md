@@ -7,6 +7,16 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **A session whose login shell is too slow no longer starts without its
+  environment** (muster #836): the staged variables are withdrawn 20 s after the
+  session is made, and a shell slower than that started the agent with none of
+  them, including the account folder, so it ran on the machine's own account and
+  nothing said so. It now ends with exit status 78 before the agent starts, the
+  pane says why, and the session's environment read reports it. A sign-in behaves
+  the same way and answers `failed`. **What to do:** upgrade the machines. If
+  sessions on a machine start ending with status 78, its shell startup takes more
+  than 20 s; make the startup files faster.
+
 - **A turn waiting on the API is read as working** (muster #835): while the
   runtime retries a request it draws a countdown in place of its spinner line
   (`529 Overloaded · retrying in 3s · attempt 4/10`, `Waiting for API response ·

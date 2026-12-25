@@ -630,6 +630,11 @@ type Driver struct {
 	// Environment.
 	environments map[string]fleet.SessionEnvironment
 
+	// envRuns names, per session, the staged environment file of the run this
+	// process last started under that name, so what is learned late about an
+	// earlier run is not said of a later one (muster #771, #836).
+	envRuns map[string]string
+
 	// futile remembers, per session, that Discard's clear loop already
 	// spent a full pass against a specific composer residue and produced
 	// no movement at all (#87). In memory only, like environments: this is
@@ -6423,7 +6428,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 			// shell: it stays until the key is settled. Outside the state
 			// directory nothing would ever find it again, so it goes as usual.
 			if envPath != "" && !d.keepsStagedEnv(envPath) {
-				go d.sweepStagedEnv(envPath)
+				d.beginEnvironment(name, envPath)
+				go d.withdrawStagedEnv(name, envPath)
 			}
 			return fleet.Session{}, d.createOutcomeUnknown(
 				"the multiplexer gave no answer, so whether the session started is not known", 0, false)
@@ -6489,11 +6495,13 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	// The server may be new; do not let a health read keep reporting "no
 	// server" for the rest of the cache window (muster #336).
 	d.forgetServerContext()
+	d.beginEnvironment(name, envPath)
 	if envPath != "" {
 		// The wrapper unlinks it the moment it has read it. This is the case
-		// where it never does — the shell died, the agent binary was missing —
-		// and a file of values must not outlive the session it was staged for.
-		go d.sweepStagedEnv(envPath)
+		// where it never does — the shell died or is still starting — and a
+		// file of values must not wait for it without end. A shell that arrives
+		// later does not start the agent (muster #836).
+		go d.withdrawStagedEnv(name, envPath)
 	}
 	if prior != nil {
 		for _, a := range prior.Attempts {

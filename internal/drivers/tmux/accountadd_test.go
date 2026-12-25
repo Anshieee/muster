@@ -549,8 +549,10 @@ func TestAccountAddRefusesTheMachinesOwnAddress(t *testing.T) {
 	}
 }
 
-// A login shell slower than the staged environment's life starts the CLI without
-// it. The folder is on the command, so the machine's own sign-in is not touched.
+// The folder is on the command as well as in the staged environment, so a CLI
+// that ran without that environment would still not touch the machine's own
+// sign-in. The wrapper no longer starts it at all (muster #836); this is the
+// second guard.
 func TestAccountAddSignsInToTheStagedFolderWithoutTheStagedEnvironment(t *testing.T) {
 	a := newAddEnv(t)
 	a.cli.envLostTo = a.cfg

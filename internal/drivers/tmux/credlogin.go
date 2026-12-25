@@ -566,8 +566,9 @@ func (d *Driver) startSignInSession(ctx context.Context, att *signInAttempt, env
 	command := d.signInArgv()
 	if att.folder != "" {
 		// The staged file is removed after envCaptureWindow, and a login shell
-		// slower than that starts the CLI without it. An add's folder goes on the
-		// command itself, so its sign-in never lands in the machine's own.
+		// slower than that does not start the CLI (muster #836). An add's folder
+		// goes on the command itself as well, so its sign-in cannot land in the
+		// machine's own whatever the file held.
 		command = append([]string{"/usr/bin/env", "BROWSER=true", configDirVar + "=" + att.folder}, command...)
 	}
 	argv := loginWrap(d.loginShell(), "", envPath, cwd, command)
@@ -645,6 +646,10 @@ func (d *Driver) watchSignIn(att *signInAttempt) {
 			d.resolveFailed(ctx, att, "the sign-in session ended before the CLI reported a result")
 			return
 		case dead:
+			if status == envRefusedStatus {
+				d.resolveFailed(ctx, att, "the sign-in did not start: its environment was gone before the login shell read it; start again")
+				return
+			}
 			if status != 0 {
 				d.resolveFailed(ctx, att, "the CLI did not accept the sign-in; start again for a new address")
 				return

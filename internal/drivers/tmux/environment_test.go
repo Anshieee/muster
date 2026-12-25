@@ -1,11 +1,14 @@
 package tmux
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	fleet "github.com/futurelastic/muster"
 )
@@ -84,6 +87,136 @@ func TestEnvironmentRecordDoesNotInventNamesFromMultilineValues(t *testing.T) {
 	}
 	if !contains(names, "FLEET_TEST_MULTI") {
 		t.Error("the real variable is missing from the record")
+	}
+}
+
+// muster #836: a login shell slower than the capture window finds its staged
+// file withdrawn. The agent must not run without the variables, and the pane
+// must say why.
+func TestWrapperDoesNotRunTheAgentWhenItsStagedEnvironmentIsGone(t *testing.T) {
+	sh := shellForTest(t)
+	dir := t.TempDir()
+	record := filepath.Join(dir, "rec")
+	staged := filepath.Join(dir, "staged")
+	if err := os.WriteFile(staged, []byte("CLAUDE_CONFIG_DIR=/an/account\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Removed after it was named on the command and before the shell reads it.
+	cmd := exec.Command(sh, "-c", envRecordScript, "muster", record, staged, "", "/bin/echo", "AGENT-RAN")
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.CombinedOutput()
+
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != envRefusedStatus {
+		t.Fatalf("err = %v, want exit status %d (%s)", err, envRefusedStatus, out)
+	}
+	if strings.Contains(string(out), "AGENT-RAN") {
+		t.Fatal("the agent ran without the environment it was given")
+	}
+	if !strings.Contains(string(out), "muster: not starting") {
+		t.Errorf("the pane does not say why: %q", out)
+	}
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Errorf("a record was written for a session that did not start: %v", err)
+	}
+}
+
+// The file is removed before its lines are applied, so a staged PATH cannot take
+// `rm` away from the wrapper and turn a good start into a refusal.
+func TestWrapperAppliesTheStagedEnvironmentAndRemovesTheFile(t *testing.T) {
+	sh := shellForTest(t)
+	staged := filepath.Join(t.TempDir(), "staged")
+	body := "FLEET_TEST_VALUE=a b $(echo no) ; \"q\"\nPATH=/nonexistent\n"
+	if err := os.WriteFile(staged, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(sh, "-c", envRecordScript, "muster", "", staged, "",
+		"/bin/sh", "-c", `printf '%s|%s' "$FLEET_TEST_VALUE" "$PATH"`).Output()
+	if err != nil {
+		t.Fatalf("wrapper failed: %v (%s)", err, out)
+	}
+	if want := `a b $(echo no) ; "q"|/nonexistent`; string(out) != want {
+		t.Errorf("the agent saw %q, want %q", out, want)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Errorf("the staged file is still there: %v", err)
+	}
+}
+
+// What the wrapper does not start, the service says: the create has answered by
+// then, so the environment read is where a caller finds out which happened.
+func TestAWithdrawnEnvironmentIsReportedOnTheSession(t *testing.T) {
+	r := newRetryEnv(t, withEnvWindow(shortWindow))
+	s, err := r.create("k", envSpec(r, "gamma"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() fleet.SessionEnvironment {
+		env, err := r.d.Environment(context.Background(), testCaller, s.SessionRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
+	}
+	// Nothing reads the staged file on a fake multiplexer: the shell that never
+	// came in time.
+	if !cmdWaitFor(5*time.Second, func() bool { return strings.Contains(read().Reason, "withdrawn") }) {
+		t.Fatalf("environment = %+v, want the withdrawal", read())
+	}
+	if read().Known {
+		t.Error("an environment the session never had is reported as known")
+	}
+	// The record's own wait ends later and knows less.
+	r.d.rememberUnknownEnvironment(s.ID, fleet.SessionEnvironment{Reason: "no record"})
+	if got := read().Reason; !strings.Contains(got, "withdrawn") {
+		t.Errorf("reason = %q, want the withdrawal kept", got)
+	}
+}
+
+func TestOnlyAnUnreadEnvironmentOfTheCurrentRunIsReportedWithdrawn(t *testing.T) {
+	d := New("testbox", withEnvWindow(shortWindow))
+	staged := func() string {
+		path := filepath.Join(t.TempDir(), "staged")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	reason := func(id string) string {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.environments[id].Reason
+	}
+
+	// The session read it: there is nothing to withdraw and nothing to say.
+	read := staged()
+	d.beginEnvironment("read", read)
+	if err := os.Remove(read); err != nil {
+		t.Fatal(err)
+	}
+	d.withdrawStagedEnv("read", read)
+	if got := reason("read"); got != "" {
+		t.Errorf("a session that read its environment is reported %q", got)
+	}
+
+	// An earlier run's late withdrawal says nothing of the run that took its name.
+	first, second := staged(), staged()
+	d.beginEnvironment("name", first)
+	d.beginEnvironment("name", second)
+	d.withdrawStagedEnv("name", first)
+	if got := reason("name"); got != "" {
+		t.Errorf("the later session is reported %q", got)
+	}
+	d.withdrawStagedEnv("name", second)
+	if got := reason("name"); !strings.Contains(got, "withdrawn") {
+		t.Errorf("reason = %q, want the withdrawal", got)
+	}
+	// And a new run of the name starts with nothing remembered of it.
+	d.beginEnvironment("name", "")
+	if got := reason("name"); got != "" {
+		t.Errorf("a new session of the name is reported %q", got)
 	}
 }
 

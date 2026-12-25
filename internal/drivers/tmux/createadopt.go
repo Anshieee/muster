@@ -378,7 +378,8 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 		if !hit.latest || renamed {
 			d.closeStaleLane(ctx, a.Name, name)
 		}
-		d.adoptStagedFiles(rec, a)
+		d.beginEnvironment(name, a.EnvPath)
+		d.adoptStagedFiles(name, rec, a)
 		if a.RecordPath != "" {
 			go d.captureEnvironment(name, a.RecordPath)
 		}
@@ -458,8 +459,9 @@ func (d *Driver) settlePending(ctx context.Context, req fleet.Request, key strin
 }
 
 // adoptStagedFiles gives the adopted attempt's staged environment the whole
-// capture window, and removes the files of every other attempt.
-func (d *Driver) adoptStagedFiles(rec idemRecord, adopted idemAttempt) {
+// capture window, and removes the files of every other attempt. name is the
+// adopted session's.
+func (d *Driver) adoptStagedFiles(name string, rec idemRecord, adopted idemAttempt) {
 	for _, a := range rec.Attempts {
 		if a.Mark == adopted.Mark {
 			continue
@@ -467,7 +469,7 @@ func (d *Driver) adoptStagedFiles(rec idemRecord, adopted idemAttempt) {
 		d.removeAttemptFiles(a)
 	}
 	if adopted.EnvPath != "" {
-		go d.sweepStagedEnv(adopted.EnvPath)
+		go d.withdrawStagedEnv(name, adopted.EnvPath)
 	}
 }
 

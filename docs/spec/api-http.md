@@ -2401,6 +2401,22 @@ invented out of value content. Violations are `invalid`, never truncated. A driv
 with no out-of-band channel refuses the create rather than starting a session
 missing its identity.
 
+**A session with staged variables does not run without them** (muster #836). The
+terminal runtime keeps the staged file for 20 s after the session is made and then
+withdraws it, so that a file of values does not wait for a shell that may never
+come. A login shell whose startup takes longer than that — a slow startup file, or
+a loaded machine — finds nothing, and does not start the agent: the pane says why
+and the process ends with exit status 78. Until then it was started with none of
+the variables, which for an account folder meant running on the machine's own
+account. The `201` has been answered before the shell runs, so it cannot carry
+this. A caller learns it from the session's environment read below, whose `reason`
+says the environment was withdrawn, and from the session's closed record, whose
+exit status is 78. "Staged" is everything that travels in the file: the caller's
+`env`, the operator's `sessionEnv`, an account folder, and what the service adds
+for a session credential or a delivery module. A session with none of these has
+nothing to wait for. A service that restarts inside the window withdraws the file
+the same way, and the exit status is then the whole report.
+
 **`resume` continues a prior conversation.** Not to be confused with
 `supportsResume` in `/v1/runtimes`, which answers whether sessions survive a
 service restart — a different question with an unfortunately similar name. A
@@ -2645,6 +2661,9 @@ will start normally and fail at its first tool call.
 
 `known: false` is an ordinary 200 (§5.7). "The session had no environment" and
 "we never found out" are opposite answers, and a driver must not collapse them.
+A third is said the same way, with its own `reason`: the session's environment was
+withdrawn before its login shell read it, so the agent does not start (muster
+#836, under `env` on the create above).
 
 ```
 GET /v1/machines/{machine}/sessions/{id}/turns?since=&limit=&startedAt=&runtime=
