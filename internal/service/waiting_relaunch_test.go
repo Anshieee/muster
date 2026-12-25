@@ -239,3 +239,99 @@ func TestNextTurn_ARelaunchThatLosesItsNameGivesTheOtherSessionNothing(t *testin
 		t.Fatalf("%d given to the session that took the name", n)
 	}
 }
+
+func TestNextTurn_ARefusedRelaunchCloseKeepsWhatWaits(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "still here")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	r.d.closeFails = errors.New("the runtime would not close it")
+	run := r.finish(r.start(`{}`).ID)
+	if row := rowOf(t, run, "s01"); row.Closed {
+		t.Fatalf("row = %+v", row)
+	}
+	holdWait(t, "staged again", func() bool { return r.waiting() == 1 })
+	if st, _ := r.hold(got.HoldID); st != fleet.HoldOpen {
+		t.Fatalf("state = %q", st)
+	}
+}
+
+// Between the close and the new run there is no session: what is carried waits
+// for the relaunch to be done with it, and is nobody's staged copy.
+func TestNextTurn_WhatIsCarriedWaitsForTheRelaunch(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "carried")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	looked := false
+	r.d.beforeCreate = func(string) {
+		looked = true
+		time.Sleep(50 * time.Millisecond) // several passes
+		q := r.svc.waiting.queueOf("s01")
+		if len(q) != 1 || !q[0].Carrying || q[0].Staged || q[0].Instance != "" {
+			t.Errorf("between the runs the queue is %+v", q)
+		}
+	}
+	r.finish(r.start(`{}`).ID)
+	if !looked {
+		t.Fatal("the relaunch never created")
+	}
+	holdWait(t, "staged for the resumed session", func() bool { return r.waiting() == 1 })
+	if st, _ := r.hold(got.HoldID); st != fleet.HoldOpen {
+		t.Fatalf("state = %q", st)
+	}
+}
+
+// A restart between the close and the carry leaves the messages bound to the
+// closed run: the create of the row carries them.
+func TestNextTurn_AMessageSurvivesARestartInTheMiddleOfARelaunch(t *testing.T) {
+	r := newRlWaitingRig(t)
+	got := r.sendWaiting(testToken, "over a restart")
+	holdWait(t, "staged", func() bool { return r.waiting() == 1 })
+	var dir string
+	var left *rlDriver
+	r.d.afterClose = func(string) {
+		if dir == "" {
+			dir, left = pictureOf(t, r.rlRig)
+		}
+	}
+	id := r.start(`{}`).ID
+	r.finish(id)
+	if dir == "" {
+		t.Fatal("never closed")
+	}
+
+	turns := r.turns
+	old := turns.run("s01")
+	left.afterCreate = func(string) { turns.set(func() { turns.runs["s01"] = old + "-again" }) }
+	turns.set(func() {
+		turns.live = func(name string) bool {
+			left.mu.Lock()
+			defer left.mu.Unlock()
+			_, ok := left.sessions[name]
+			return ok
+		}
+	})
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewWithState("testbox", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.relaunch.manual = true
+	svc.relaunch.now = r.clock.now
+	svc.setHoldPoll(5 * time.Millisecond)
+	if err := svc.RegisterLocalDriver(rlKind, rlTurnDriver{left, turns}); err != nil {
+		t.Fatal(err)
+	}
+	svc.StartHolds()
+	srv := httptest.NewServer(NewMux(svc, tokenCfg()))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { _ = svc.Close() })
+	again := &rlWaitingRig{turns: turns, rlRig: &rlRig{t: t, dir: dir, svc: svc, d: left, clock: r.clock, srv: srv, cwd: r.cwd}}
+	again.finish(id)
+	holdWait(t, "staged for the resumed session", func() bool { return again.waiting() == 1 })
+	if st, _ := again.hold(got.HoldID); st != fleet.HoldOpen {
+		t.Fatalf("state = %q", st)
+	}
+}

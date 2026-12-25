@@ -26,6 +26,8 @@ type turnBox struct {
 	refusal string
 	max     int
 	pollErr error
+	// onPoll, when set, runs as a poll starts, before it looks.
+	onPoll func(id string)
 	// stageErr, when set, is asked about each message about to be staged.
 	stageErr func(text string) error
 	// runs is the run each name is on: a test changes it to stand for a new
@@ -115,6 +117,12 @@ func (b *turnBox) WithdrawNextTurn(ref fleet.SessionRef, instance, id string) bo
 }
 
 func (b *turnBox) NextTurnPoll(_ context.Context, ref fleet.SessionRef, instance string) ([]driver.NextTurnResult, error) {
+	b.mu.Lock()
+	hook := b.onPoll
+	b.mu.Unlock()
+	if hook != nil {
+		hook(ref.ID)
+	}
 	var out []driver.NextTurnResult
 	for _, r := range b.spoolOf(ref.ID, instance).Results() {
 		out = append(out, driver.NextTurnResult{ID: r.ID, Outcome: r.Outcome, Reason: r.Reason})

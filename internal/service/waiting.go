@@ -58,6 +58,10 @@ const (
 	// session.
 	waitingMaxPerSession      = 50
 	waitingMaxBytesPerSession = 256 << 10
+	// waitingMaxShare and waitingMaxBytesShare bound what one sender has of
+	// that: half, so that one sender cannot shut the others out.
+	waitingMaxShare      = waitingMaxPerSession / 2
+	waitingMaxBytesShare = waitingMaxBytesPerSession / 2
 	// waitingMaxPerSender and waitingMaxBytesPerSender bound what one sender has
 	// waiting, across sessions.
 	waitingMaxPerSender      = 100
@@ -88,10 +92,13 @@ func (hs *holdStore) addWaiting(r holdRecord, began time.Time) (added holdRecord
 	hs.mu.Lock()
 	defer hs.mu.Unlock()
 	r = hs.followRenamesLocked(r, began)
-	var session, sender, sessionBytes, senderBytes int
+	var session, sender, share, sessionBytes, senderBytes, shareBytes int
 	for _, o := range hs.recs {
 		if o.Session == r.Session {
 			session, sessionBytes = session+1, sessionBytes+o.Bytes
+			if o.Principal == r.Principal {
+				share, shareBytes = share+1, shareBytes+o.Bytes
+			}
 		}
 		if o.Principal == r.Principal {
 			sender, senderBytes = sender+1, senderBytes+o.Bytes
@@ -101,6 +108,10 @@ func (hs *holdStore) addWaiting(r holdRecord, began time.Time) (added holdRecord
 		return holdRecord{}, fmt.Sprintf("%s %d %s, the most: nothing was delivered or kept", what, n, unit)
 	}
 	switch {
+	case share >= waitingMaxShare:
+		return over("you would have more messages waiting for this session than one sender's share of", waitingMaxShare, "messages")
+	case shareBytes+r.Bytes > waitingMaxBytesShare:
+		return over("your messages waiting for this session would pass one sender's share of", waitingMaxBytesShare, "bytes")
 	case session >= waitingMaxPerSession:
 		return over("this session would have more waiting messages than", waitingMaxPerSession, "messages")
 	case sessionBytes+r.Bytes > waitingMaxBytesPerSession:
@@ -305,10 +316,20 @@ func (s *Service) passWaitingSession(session string) {
 		marked = s.relaunch.markedID(session)
 	)
 	for _, h := range s.waiting.queueOf(session) {
-		if !s.hasLocalDriver(h.Runtime) {
-			return
-		}
 		now := s.waiting.now()
+		// A runtime that registers late, or is configured no longer, leaves
+		// nobody to ask. The message still expires, and gives up its place.
+		if !s.hasLocalDriver(h.Runtime) {
+			blocked = true
+			switch {
+			case now.Before(h.ExpiresAt):
+			case h.Staged:
+				s.finishUnsure(nil, ref, h, "it was being delivered when it expired and its arrival could not be confirmed")
+			default:
+				s.endHold(h, fleet.HoldExpired, "", "the message expired before the session had another turn; nothing was written")
+			}
+			continue
+		}
 		if h.Carrying {
 			switch {
 			case !now.Before(h.ExpiresAt):
@@ -326,8 +347,9 @@ func (s *Service) passWaitingSession(session string) {
 			h = next
 		}
 		// A numbered message stays with the session it was addressed to,
-		// whatever that session is now called.
-		if h.TargetHandle != "" && !marked {
+		// whatever that session is now called. One that has expired is not
+		// followed: a handle that cannot be verified must not keep it.
+		if h.TargetHandle != "" && !marked && now.Before(h.ExpiresAt) {
 			next, ok := s.followWaitingTarget(ctx, req, h)
 			if !ok {
 				continue
@@ -356,6 +378,12 @@ func (s *Service) passWaitingSession(session string) {
 				return
 			}
 			if p.gone {
+				// A rename since this pass read the queue says nothing about
+				// the session: a later pass finds it under its new name.
+				if s.waiting.now().Before(h.ExpiresAt) && s.movedSince(callCtx, req, h) {
+					blocked = true
+					return
+				}
 				// Already offered to a turn of a run that is now gone: it may
 				// well have arrived, so it is not reported as never sent.
 				if !takeBack(nd, ref, h) {
@@ -393,7 +421,9 @@ func (s *Service) passWaitingSession(session string) {
 			switch {
 			case err == nil:
 			case errors.Is(err, fleet.ErrNoSuchSession):
-				s.endGoneHold(h)
+				if !s.movedSince(callCtx, req, h) {
+					s.endGoneHold(h)
+				}
 				blocked = true
 			case errors.As(err, &ferr) && ferr.Kind == fleet.ErrorUnsupported:
 				s.endHold(h, fleet.HoldRefused, fleet.OutcomeRefused, ferr.Message)
@@ -402,6 +432,25 @@ func (s *Service) passWaitingSession(session string) {
 			}
 		}()
 	}
+}
+
+// movedSince reports whether "no session under this name" is explained by a
+// rename rather than an end: one through this service that is under way or has
+// already moved the record, or, for a message addressed to one session, one made
+// anywhere, which its handle shows. A handle that cannot be resolved right now
+// is not proof of an end either.
+func (s *Service) movedSince(ctx context.Context, req fleet.Request, h holdRecord) bool {
+	if s.waiting.movedOrRenaming(h.ID, h.Session) {
+		return true
+	}
+	if h.TargetHandle == "" || s.sessionCredentialStore() == nil {
+		return false
+	}
+	target, ferr := s.resolveSender(ctx, req, h.TargetHandle, 0)
+	if ferr != nil {
+		return ferr.Reason != fleet.ReasonSenderClosed
+	}
+	return target.ID != h.Session
 }
 
 // landCarried gives a message kept through a relaunch to the run now under the

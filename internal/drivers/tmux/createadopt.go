@@ -388,6 +388,7 @@ func (d *Driver) adoptStarted(ctx context.Context, req fleet.Request, key string
 			d.closeStaleLane(ctx, a.Name, name)
 		}
 		d.adoptStagedFiles(rec, a)
+		d.adoptNextTurn(name, rec, a) // muster #749
 		if a.RecordPath != "" {
 			go d.captureEnvironment(name, a.RecordPath)
 		}

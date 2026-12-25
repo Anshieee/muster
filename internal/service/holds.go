@@ -361,6 +361,15 @@ func (hs *holdStore) move(id, session string) {
 	}
 }
 
+// movedOrRenaming reports whether the hold now sits under another id than
+// attempted, or that id is being renamed away right now.
+func (hs *holdStore) movedOrRenaming(id, attempted string) bool {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	r, ok := hs.recs[id]
+	return ok && (r.Session != attempted || hs.renaming[attempted] > 0)
+}
+
 // removeGone removes a hold whose release found no session under its id, and
 // reports whether it did. It does not when that says nothing about the session:
 // the hold has moved to another id since the attempt read it, or the id is being

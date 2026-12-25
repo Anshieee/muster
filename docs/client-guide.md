@@ -698,8 +698,9 @@ session had no other turn in time and nothing was written. Do not use it for
 anything the receiver must act on now, or at all: a session nobody prompts again
 never reads it. A runtime that cannot do this (`deliversNextTurn` absent), a
 session started without it, and an old peer all refuse rather than deliver it as
-an ordinary message. A send past the queue's bounds (50 messages or 256 KiB for
-one session, 100 or 512 KiB from you) is `refused` too.
+an ordinary message. A send past the queue's bounds (25 messages or 128 KiB from
+you for one session, half of what the session takes; 100 or 512 KiB from you in
+all) is `refused` too.
 
 **Whether a session can message others is in its state:** `messagingTool`
 (`opencode` sessions, muster #639), with the reason when it cannot. On the 1.x

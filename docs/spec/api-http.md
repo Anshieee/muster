@@ -3808,8 +3808,9 @@ no other turn before the message expires, never reads it.
   line, as far as the runtime's room for one delivery reaches; the rest follow
   in order.
 - **The queue is bounded**: at most 50 messages or 256 KiB waiting for one
-  session, and 100 messages or 512 KiB from one sender across sessions. A send
-  past a bound is `refused`, the bound named, and nothing is kept.
+  session, of which one sender has at most 25 messages or 128 KiB, and 100
+  messages or 512 KiB from one sender across sessions. A send past a bound is
+  `refused`, the bound named, and nothing is kept.
 - **It is kept for one run of the session.** A later session under the same name
   is not given it. A paced relaunch (§3.5) carries it to the run it starts,
   with a new reply number where it has one; if the session does not come back it

@@ -386,3 +386,44 @@ func TestSpool_WithdrawWhileAMessageMoves(t *testing.T) {
 		}
 	}
 }
+
+// A transcript that cannot be read, is not there, or has lost the rows proves
+// nothing. One that cannot be read also gives nothing back: what it shows is not
+// known.
+func TestConfirm_ATranscriptThatCannotBeReadIsNeverProof(t *testing.T) {
+	for name, damage := range map[string]func(path string) error{
+		"missing": os.Remove,
+		"unreadable": func(path string) error {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			return os.Mkdir(path, 0o700)
+		},
+		"shortened": func(path string) error { return os.WriteFile(path, []byte("{}\n"), 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.stage(1, "a", "unproven")
+			r.row(answer())
+			r.row(answer())
+			if r.stop() == "" {
+				t.Fatal("setup: nothing handed over")
+			}
+			if err := damage(r.transcript); err != nil {
+				t.Fatal(err)
+			}
+			r.s.Confirm(r.transcript)
+			if got := r.results(); len(got) != 0 {
+				t.Fatalf("it proved something: %v", got)
+			}
+			again := r.stop()
+			if name == "unreadable" && (again != "" || len(r.s.Claimed()) != 1) {
+				t.Fatalf("given back on what cannot be read: %q, claimed %d", again, len(r.s.Claimed()))
+			}
+			r.s.Confirm(r.transcript)
+			if got := r.results(); got["a"] == fleet.OutcomeDelivered {
+				t.Fatalf("results = %v", got)
+			}
+		})
+	}
+}

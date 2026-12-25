@@ -2187,8 +2187,9 @@ waking a session for.
 
 - An ordinary send made after it is not held back by it. Several waiting
   messages arrive together, oldest first, each with its own sender's line.
-- At most 50 messages or 256 KiB wait for one session, and 100 messages or
-  512 KiB from one sender; past that the send is `refused`.
+- At most 50 messages or 256 KiB wait for one session, one sender having at most
+  half of that, and 100 messages or 512 KiB from one sender in all; past that the
+  send is `refused`.
 - It persists, follows a rename, can be cancelled and expires like any hold
   (`deferredExpiryHours`). `GET …/holds` shows the open ones and, for 24 hours,
   how each ended: an `expired` one was never written.

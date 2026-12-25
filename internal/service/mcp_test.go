@@ -44,6 +44,8 @@ type chatDriver struct {
 	// hears of it.
 	onSend   func(id string)
 	onRename func()
+	// closeErr, when set, is what a close answers, with nothing closed.
+	closeErr error
 
 	// lists counts the listings. partial makes one answer incomplete, as an
 	// unread screen or a slow server does, and unlisted leaves that one row

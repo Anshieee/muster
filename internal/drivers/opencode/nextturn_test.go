@@ -116,6 +116,35 @@ func TestNextTurn_APostThatGotNoAnswerIsUnknownAndNotRepeated(t *testing.T) {
 	}
 }
 
+// A post that certainly wrote nothing leaves that message and every later one
+// waiting: none is written ahead of it.
+func TestNextTurn_AFailedPostKeepsTheOrder(t *testing.T) {
+	f, d, ref := nextTurnRig(t)
+	f.mu.Lock()
+	f.promptStatus = http.StatusNotFound
+	f.mu.Unlock()
+	stageWaiting(t, d, ref, "a", 1, "first")
+	stageWaiting(t, d, ref, "b", 2, "second")
+	setBusy(f, ref.ID, true)
+	waitFor(t, "a post", func() bool { return len(f.promptsFor(ref.ID)) > 0 })
+	time.Sleep(100 * time.Millisecond)
+	for _, p := range f.promptsFor(ref.ID) {
+		if p.text != "first" {
+			t.Fatalf("%q was posted ahead of the one that failed", p.text)
+		}
+	}
+	f.mu.Lock()
+	f.promptStatus, f.prompts = 0, nil
+	f.mu.Unlock()
+	setBusy(f, ref.ID, false)
+	setBusy(f, ref.ID, true)
+	waitFor(t, "both", func() bool { return polled(t, d, ref)["b"] == fleet.OutcomeQueued })
+	got := f.promptsFor(ref.ID)
+	if len(got) != 2 || got[0].text != "first" || got[1].text != "second" {
+		t.Fatalf("posted %+v", got)
+	}
+}
+
 func TestNextTurn_AnUnknownSessionIsNotFound(t *testing.T) {
 	_, d, _ := nextTurnRig(t)
 	gone := fleet.SessionRef{ID: "ses_nothing"}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,43 +69,86 @@ func TestNextTurn_AListShowsOnlyTheCallersOwnAndNumbersThemAmongThemselves(t *te
 	}
 }
 
-func TestNextTurn_TheQueueIsBounded(t *testing.T) {
-	one, _ := waitingRig(t)
-	one.join(t, "bob")
-	one.join(t, "carl")
-	one.join(t, "dora")
-	refused := func(r fleet.DeliveryReceipt, limit int) {
+// boundedRig is a machine with sessions to send waiting messages to, and two
+// check functions.
+func boundedRig(t *testing.T, sessions ...string) (one *chatMachine, kept func(token, to, text string), refused func(token, to, text string, limit int)) {
+	t.Helper()
+	one, _ = waitingRig(t)
+	for _, s := range sessions {
+		one.join(t, s)
+	}
+	kept = func(token, to, text string) {
 		t.Helper()
+		if r := one.waitFor(t, token, one, to, text); r.Outcome != fleet.OutcomeDeferred {
+			t.Fatalf("%.20s to %s: %+v", text, to, r)
+		}
+	}
+	refused = func(token, to, text string, limit int) {
+		t.Helper()
+		r := one.waitFor(t, token, one, to, text)
 		if r.Outcome != fleet.OutcomeRefused || r.HoldID != "" || !strings.Contains(r.Reason, fmt.Sprint(limit)) {
 			t.Fatalf("receipt = %+v, want a refusal naming %d", r, limit)
 		}
 	}
+	return one, kept, refused
+}
 
-	// Per receiving session, in messages.
-	for i := range waitingMaxPerSession {
-		if r := one.waitFor(t, "op-token", one, "bob", fmt.Sprintf("n%d", i)); r.Outcome != fleet.OutcomeDeferred {
-			t.Fatalf("message %d: %+v", i, r)
-		}
-	}
-	refused(one.waitFor(t, "op-token", one, "bob", "one too many"), waitingMaxPerSession)
-	// Per sender, across sessions.
-	for i := range waitingMaxPerSender - waitingMaxPerSession {
-		if r := one.waitFor(t, "op-token", one, "carl", fmt.Sprintf("m%d", i)); r.Outcome != fleet.OutcomeDeferred {
-			t.Fatalf("message %d: %+v", i, r)
-		}
-	}
-	refused(one.waitFor(t, "op-token", one, "dora", "one too many"), waitingMaxPerSender)
-
-	// Per receiving session, in bytes.
+// One sender has half of what may wait for a session, so it cannot shut the
+// others out.
+func TestNextTurn_TheQueueIsBounded(t *testing.T) {
+	one, kept, refused := boundedRig(t, "bob", "carl", "dora", "erin", "fred")
 	alice := one.join(t, "alice")
-	big := strings.Repeat("x", 30000)
-	n := waitingMaxBytesPerSession / len(big)
-	for i := range n {
-		if r := one.waitFor(t, alice, one, "dora", fmt.Sprintf("%d%s", i, big)); r.Outcome != fleet.OutcomeDeferred {
-			t.Fatalf("big message %d: %+v", i, r)
+	carol := one.join(t, "carol")
+	for i := range waitingMaxShare {
+		kept("op-token", "bob", fmt.Sprintf("n%d", i))
+	}
+	refused("op-token", "bob", "one too many", waitingMaxShare)
+	// Another sender still gets in, up to what the session takes in all.
+	for i := range waitingMaxPerSession - waitingMaxShare {
+		kept(alice, "bob", fmt.Sprintf("a%d", i))
+	}
+	refused(carol, "bob", "one too many", waitingMaxPerSession)
+	// Per sender, across sessions.
+	n := waitingMaxShare
+	for _, to := range []string{"carl", "dora", "erin"} {
+		for i := range waitingMaxShare {
+			kept("op-token", to, fmt.Sprintf("m%d", i))
+			n++
 		}
 	}
-	refused(one.waitFor(t, alice, one, "dora", "last"+big), waitingMaxBytesPerSession)
+	if n != waitingMaxPerSender {
+		t.Fatalf("setup: %d messages", n)
+	}
+	refused("op-token", "fred", "one too many", waitingMaxPerSender)
+}
+
+func TestNextTurn_TheQueueIsBoundedInBytes(t *testing.T) {
+	one, kept, refused := boundedRig(t, "bob", "carl", "dora", "erin", "fred")
+	alice := one.join(t, "alice")
+	carol := one.join(t, "carol")
+	big := strings.Repeat("x", 30000)
+	share := waitingMaxBytesShare / len(big)
+	for i := range share {
+		kept("op-token", "bob", fmt.Sprintf("%d%s", i, big))
+	}
+	refused("op-token", "bob", "share"+big, waitingMaxBytesShare)
+	for i := range share {
+		kept(alice, "bob", fmt.Sprintf("%d%s", i, big))
+	}
+	refused(carol, "bob", "session"+big, waitingMaxBytesPerSession)
+	// Per sender, across sessions.
+	sent := share
+	for _, to := range []string{"carl", "dora", "erin", "fred"} {
+		for i := range share {
+			if (sent+1)*len(big) > waitingMaxBytesPerSender {
+				refused("op-token", to, "sender"+big, waitingMaxBytesPerSender)
+				return
+			}
+			kept("op-token", to, fmt.Sprintf("%d%s", i, big))
+			sent++
+		}
+	}
+	t.Fatal("the sender's bound was never met")
 }
 
 func TestNextTurn_AFailedStagingKeepsTheOrder(t *testing.T) {
@@ -148,9 +192,8 @@ func TestNextTurn_DoneIsClearedOnDeliveryAndNotOnAcceptance(t *testing.T) {
 	}
 	one.d.turn(t, "bob")
 	stateIs(t, one, "bob", r.HoldID, fleet.HoldReleased+"/delivered")
-	if done() {
-		t.Fatal("done survived the delivery")
-	}
+	// The label goes just after the hold reads released.
+	holdWait(t, "done to go with the delivery", func() bool { return !done() })
 }
 
 func TestNextTurn_ACloseReportsWhatItFindsAlreadyHappened(t *testing.T) {
@@ -319,5 +362,152 @@ func TestNextTurn_CountsOnceAgainstTheHourlyBound(t *testing.T) {
 	}
 	if again := accepted("b0"); again.HoldID != first.HoldID {
 		t.Fatalf("a repeat at the bound = %+v", again)
+	}
+}
+
+// A rename that lands between the pass finding a session and polling it says
+// nothing about the session: the message follows, and is not ended. Settled for
+// a numbered message renamed anywhere and for any message renamed through this
+// service, staged or not.
+func TestNextTurn_ARenameBetweenTheFollowAndThePollEndsNothing(t *testing.T) {
+	for _, staged_ := range []bool{false, true} {
+		for _, numbered := range []bool{true, false} {
+			t.Run(fmt.Sprintf("staged=%v numbered=%v", staged_, numbered), func(t *testing.T) {
+				one, _ := waitingRig(t)
+				alice := one.join(t, "alice")
+				one.join(t, "bob")
+				if !staged_ {
+					one.d.turns.set(func() {
+						one.d.turns.stageErr = func(string) error { return errors.New("not yet") }
+					})
+				}
+				token := "op-token"
+				if numbered {
+					token = alice
+				}
+				sent := one.waitFor(t, token, one, "bob", "follow me")
+				if staged_ {
+					holdWait(t, "staged", staged(one.d, "bob", 1))
+				}
+				var once sync.Once
+				one.d.turns.set(func() {
+					one.d.turns.onPoll = func(id string) {
+						if id != "bob" {
+							return
+						}
+						once.Do(func() {
+							if _, err := one.d.Rename(context.Background(), fleet.Request{}, fleet.SessionRef{ID: "bob"}, "bob2"); err != nil {
+								t.Error(err)
+							}
+							// The service's own rename moves the record too.
+							if !numbered {
+								one.svc.waiting.rekey("fake", "bob", "bob2")
+							}
+						})
+					}
+				})
+				holdWait(t, "the rename", func() bool { return one.d.has("bob2") })
+				time.Sleep(50 * time.Millisecond)
+				one.d.turns.set(func() { one.d.turns.onPoll, one.d.turns.stageErr = nil, nil })
+				holdWait(t, "waiting under the new name", staged(one.d, "bob2", 1))
+				if st := one.holdState(t, token, one, "bob2", sent.HoldID); st != fleet.HoldOpen+"/" {
+					t.Fatalf("state = %q", st)
+				}
+			})
+		}
+	}
+}
+
+// A message for a runtime that is no longer configured still expires, and gives
+// up its sender's place.
+func TestNextTurn_AMessageNobodyCanBeAskedAboutStillExpires(t *testing.T) {
+	for _, was := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staged=%v", was), func(t *testing.T) {
+			one, _ := waitingRig(t)
+			one.join(t, "bob")
+			if !was {
+				one.d.cannotSee(true)
+			}
+			sent := one.waitFor(t, "op-token", one, "bob", "orphan")
+			if was {
+				holdWait(t, "staged", staged(one.d, "bob", 1))
+			}
+			hs := one.svc.waiting
+			hs.mu.Lock()
+			hs.recs[sent.HoldID].Runtime = "removed"
+			hs.recs[sent.HoldID].ExpiresAt = hs.now().Add(100 * time.Millisecond)
+			hs.mu.Unlock()
+			holdWait(t, "it to leave the queue", func() bool { return !one.svc.openWaiting() })
+			hs.mu.Lock()
+			defer hs.mu.Unlock()
+			want := fleet.HoldExpired
+			if was {
+				want = fleet.HoldReleased // it may have been read
+			}
+			if n := len(hs.ended); n != 1 || hs.ended[0].Hold.State != want {
+				t.Fatalf("ended = %+v, want %s", hs.ended, want)
+			}
+		})
+	}
+}
+
+func (d *chatDriver) Close(ctx context.Context, req fleet.Request, ref fleet.SessionRef) (fleet.Ack, error) {
+	if d.closeErr != nil {
+		return fleet.Ack{}, d.closeErr
+	}
+	return d.labelDriver.Close(ctx, req, ref)
+}
+
+// A close that does not happen leaves the messages waiting, and nothing is
+// staged while one is under way.
+func TestNextTurn_AFailedCloseKeepsWhatWaits(t *testing.T) {
+	one, _ := waitingRig(t)
+	one.join(t, "bob")
+	sent := one.waitFor(t, "op-token", one, "bob", "still here")
+	holdWait(t, "staged", staged(one.d, "bob", 1))
+	one.d.closeErr = errors.New("the runtime would not close it")
+	code, raw := labelCall(t, http.MethodDelete, one.srv.URL+"/v1/machines/one/sessions/bob", "op-token", nil, nil)
+	if code < 300 {
+		t.Fatalf("close = %d %s", code, raw)
+	}
+	holdWait(t, "staged again", staged(one.d, "bob", 1))
+	stateIs(t, one, "bob", sent.HoldID, fleet.HoldOpen+"/")
+}
+
+func TestNextTurn_NothingIsStagedWhileACloseIsUnderWay(t *testing.T) {
+	one, _ := waitingRig(t)
+	one.join(t, "bob")
+	closing := one.svc.closeWaiting(context.Background(), one.d, "bob")
+	one.waitFor(t, "op-token", one, "bob", "while closing")
+	time.Sleep(50 * time.Millisecond)
+	if n := one.d.spool("bob").Waiting(); n != 0 {
+		t.Fatalf("%d staged into a session being closed", n)
+	}
+	closing.abort()
+	holdWait(t, "staged once the close is off", staged(one.d, "bob", 1))
+}
+
+// A numbered message whose session cannot be verified is kept, and not for
+// ever: it still expires.
+func TestNextTurn_ANumberedOneThatCannotBeVerifiedStillExpires(t *testing.T) {
+	one, _ := waitingRig(t)
+	alice := one.join(t, "alice")
+	one.join(t, "bob")
+	one.d.cannotSee(true)
+	sent := one.waitFor(t, alice, one, "bob", "for bob")
+	one.d.setPartial(true, "bob")
+	time.Sleep(50 * time.Millisecond)
+	if !one.svc.openWaiting() {
+		t.Fatal("a session that could not be seen was taken to be gone")
+	}
+	hs := one.svc.waiting
+	hs.mu.Lock()
+	hs.recs[sent.HoldID].ExpiresAt = hs.now().Add(100 * time.Millisecond)
+	hs.mu.Unlock()
+	holdWait(t, "it to leave the queue", func() bool { return !one.svc.openWaiting() })
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	if n := len(hs.ended); n != 1 || hs.ended[0].Hold.State != fleet.HoldExpired {
+		t.Fatalf("ended = %+v", hs.ended)
 	}
 }

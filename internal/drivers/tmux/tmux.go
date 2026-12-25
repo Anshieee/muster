@@ -6276,10 +6276,10 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		}
 	}
 	// muster #749: the hooks that deliver a waiting message, in the same one
-	// settings file. The directory is this attempt's alone, so an earlier
-	// attempt still open under this name is no reason to keep it.
+	// settings file. A retry under the same name shares the earlier attempt's
+	// directory, which its drop then leaves alone.
 	nextTurnKept := false
-	waiting := d.prepareNextTurn(name, &built, statusRelay)
+	waiting := d.prepareNextTurn(name, &built, statusRelay, prior)
 	if waiting != nil {
 		defer func() {
 			if !nextTurnKept {
@@ -6426,6 +6426,9 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 		LaunchRemoteControl: launchRC, Credential: credentialIdentity(spec.Env),
 		Confined: spec.Sandbox != nil, Report: report,
 	}
+	if waiting != nil {
+		attempt.NextTurnDir = waiting.id
+	}
 	if account != "" {
 		attempt.Account = filepath.Base(account)
 	}
@@ -6536,6 +6539,8 @@ func (d *Driver) Create(ctx context.Context, req fleet.Request, key string, spec
 	agentSpecKept = true
 	statusRelayKept = true
 	nextTurnKept = true
+	// muster #749: any other directory under this name is another run's.
+	d.keepOnlyNextTurn(name, attempt.NextTurnDir, prior)
 	if openUnconfined {
 		d.restoreSandboxReport(report)
 	}

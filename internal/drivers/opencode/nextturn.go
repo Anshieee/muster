@@ -62,7 +62,7 @@ func (d *Driver) nextTurnSpool(id string) (nextturn.Spool, bool) {
 // still holds a message stays for the service to read what became of it, and goes
 // when the service has finished with the last one (ForgetNextTurn).
 func (d *Driver) dropNextTurn(id string) {
-	if s, ok := d.nextTurnSpool(id); ok && !s.Unsettled(time.Now()) {
+	if s, ok := d.nextTurnSpool(id); ok && !s.Holds() {
 		_ = os.RemoveAll(s.Dir)
 	}
 }

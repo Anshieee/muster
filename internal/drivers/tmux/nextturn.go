@@ -40,9 +40,6 @@ const (
 	// message was kept for; a rename rewrites this file. It is beside the box a
 	// sandboxed session writes, never in it.
 	nextTurnSessionFile = "session"
-	// nextTurnRetiredFile marks a directory whose run of the name is over while
-	// it still holds something the service has to read.
-	nextTurnRetiredFile = "retired"
 	// nextTurnInstancePrefix opens a directory's name.
 	nextTurnInstancePrefix = "n-"
 	// nextTurnHookTimeout is what the engine gives one hook call, in seconds.
@@ -92,9 +89,29 @@ func (d *Driver) nextTurnDirs(session string) []string {
 	return out
 }
 
-func nextTurnRetired(dir string) bool {
-	_, err := os.Lstat(filepath.Join(dir, nextTurnRetiredFile))
-	return err == nil
+func nextTurnRetired(dir string) bool { return nextturn.Spool{Dir: dir}.Retired() }
+
+// nextTurnAttemptDir is the directory a create's attempt recorded, when it is
+// still there.
+func (d *Driver) nextTurnAttemptDir(instance string) (string, bool) {
+	root := d.nextTurnRoot()
+	if root == "" || instance != filepath.Base(instance) || !strings.HasPrefix(instance, nextTurnInstancePrefix) {
+		return "", false
+	}
+	dir := filepath.Join(root, instance)
+	if _, err := os.Stat(filepath.Join(dir, nextTurnSessionFile)); err != nil {
+		return "", false
+	}
+	return dir, true
+}
+
+// openNextTurnDirs are the directories a create with no answer yet points at.
+// None of them is removed: the start may still arrive, and it carries the path.
+func (d *Driver) openNextTurnDirs() map[string]bool {
+	if d.idem == nil {
+		return nil
+	}
+	return d.idem.openNextTurnDirs()
 }
 
 // nextTurnSpool is the directory of one run of session. ok is false when that run
@@ -118,19 +135,66 @@ func (d *Driver) nextTurnSpool(session, instance string) (nextturn.Spool, bool, 
 	return nextturn.Spool{Dir: dir}, true, nil
 }
 
-// dropNextTurn ends a session's directory: it has no reader left. One that still
-// holds a message or a result is retired instead, so the service can read what
-// became of it, and the sweep removes it later.
+// dropNextTurn ends what a name held: it has no reader left. A directory that
+// still holds a message or a result is retired instead, so the service can read
+// what became of it, and the sweep removes it later.
+//
+// A directory an unanswered create points at is never removed. One whose hooks
+// have not run is left as it is, for its start may still arrive; one whose hooks
+// ran belongs to a run that is over, and is retired.
 func (d *Driver) dropNextTurn(session string) {
 	now := d.now()
+	open := d.openNextTurnDirs()
 	for _, dir := range d.nextTurnDirs(session) {
-		if (nextturn.Spool{Dir: dir}).Unsettled(now) {
-			if err := os.WriteFile(filepath.Join(dir, nextTurnRetiredFile), nil, 0o600); err == nil {
+		s := nextturn.Spool{Dir: dir}
+		attempt := open[filepath.Base(dir)]
+		switch {
+		case attempt && !s.Ready():
+			continue
+		case attempt || s.Holds():
+			if err := s.Retire(now); err == nil || attempt {
 				continue
 			}
 		}
 		_ = os.RemoveAll(dir)
 	}
+}
+
+// keepOnlyNextTurn retires every directory under name but keep, the one of the
+// session that now holds it, and those of rec's other attempts.
+func (d *Driver) keepOnlyNextTurn(name, keep string, rec *idemRecord) {
+	now := d.now()
+	others := d.nextTurnDirs(name)
+	if rec != nil {
+		for _, a := range rec.Attempts {
+			if dir, ok := d.nextTurnAttemptDir(a.NextTurnDir); ok {
+				others = append(others, dir)
+			}
+		}
+	}
+	for _, dir := range others {
+		if filepath.Base(dir) == keep {
+			continue
+		}
+		if err := (nextturn.Spool{Dir: dir}).Retire(now); err != nil {
+			log.Printf("tmux: a waiting message of session %q may go unread — an earlier run's directory could not be retired: %v (#749)", name, err)
+		}
+	}
+}
+
+// adoptNextTurn gives name the directory of the attempt whose session was found,
+// which is the one its hooks point at, and retires the others.
+func (d *Driver) adoptNextTurn(name string, rec idemRecord, adopted idemAttempt) {
+	if dir, ok := d.nextTurnAttemptDir(adopted.NextTurnDir); ok {
+		err := (nextturn.Spool{Dir: dir}).Revive()
+		if err == nil {
+			err = os.WriteFile(filepath.Join(dir, nextTurnSessionFile), []byte(name), 0o600)
+		}
+		if err != nil {
+			log.Printf("tmux: a waiting message will be refused for session %q — its directory could not be taken over: %v (#749)", name, err)
+		}
+	}
+	d.keepOnlyNextTurn(name, adopted.NextTurnDir, &rec)
 }
 
 // renameNextTurn moves a session's directory to its new name. Whatever an earlier
@@ -139,7 +203,14 @@ func (d *Driver) renameNextTurn(from, to string) {
 	if from == to {
 		return
 	}
-	moving := d.nextTurnDirs(from)
+	open := d.openNextTurnDirs()
+	var moving []string
+	for _, dir := range d.nextTurnDirs(from) {
+		// One a start has yet to arrive for stays under the old name.
+		if !open[filepath.Base(dir)] || (nextturn.Spool{Dir: dir}).Ready() {
+			moving = append(moving, dir)
+		}
+	}
 	d.dropNextTurn(to)
 	for _, dir := range moving {
 		_ = os.WriteFile(filepath.Join(dir, nextTurnSessionFile), []byte(to), 0o600)
@@ -170,15 +241,14 @@ func (d *Driver) sweepNextTurns(rows []paneRow) {
 	for _, r := range rows {
 		live[r.session] = true
 	}
+	open := d.openNextTurnDirs()
 	for _, e := range entries {
+		if open[e.Name()] {
+			continue
+		}
 		dir := filepath.Join(root, e.Name())
 		info, err := e.Info()
 		if err != nil || now.Sub(info.ModTime()) < statusLineDirGrace {
-			continue
-		}
-		// What a session that just ended was handed, or was still to be handed,
-		// is kept for the service's next pass to read.
-		if (nextturn.Spool{Dir: dir}).Unsettled(now) {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, nextTurnSessionFile))
@@ -188,12 +258,24 @@ func (d *Driver) sweepNextTurns(rows []paneRow) {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			continue // unknown is not "nobody's"
 		}
+		// What a session that just ended was handed, or was still to be handed,
+		// is kept for the service's next pass to read, counted from now.
+		if s := (nextturn.Spool{Dir: dir}); s.Holds() {
+			if !s.Retired() && s.Retire(now) == nil {
+				continue
+			}
+			if s.Unsettled(now) {
+				continue
+			}
+		}
 		_ = os.RemoveAll(dir)
 	}
 }
 
 // nextTurnPrep is one create's directory.
 type nextTurnPrep struct {
+	// id is the directory's name.
+	id   string
 	dir  string
 	args []string
 	drop func()
@@ -205,19 +287,40 @@ type nextTurnPrep struct {
 // otherwise the create's own settings move from the command line into a file
 // here. Either way the session gets exactly one --settings.
 //
+// prior is the record of earlier attempts under the same key that got no answer.
+// Their start may still arrive, and it already names its directory: on its own
+// command line, or in the status line's settings file, which this attempt
+// writes again. So an attempt under the same name uses the same directory.
+//
 // nil means this session starts without the hooks, and a waiting message to it
 // is refused later: never a failed create.
-func (d *Driver) prepareNextTurn(name string, built *fleet.SessionSpec, relay *statusLinePrep) *nextTurnPrep {
+func (d *Driver) prepareNextTurn(name string, built *fleet.SessionSpec, relay *statusLinePrep, prior *idemRecord) *nextTurnPrep {
 	root := d.nextTurnRoot()
 	if root == "" {
 		return nil
 	}
 	// A directory left by an earlier session of this name is not this one's.
 	d.dropNextTurn(name)
-	dir := filepath.Join(root, nextturn.NewID(nextTurnInstancePrefix))
-	drop := func() { _ = os.RemoveAll(dir) }
+	dir, reused := "", false
+	if prior != nil {
+		for i := len(prior.Attempts) - 1; i >= 0 && !reused; i-- {
+			if a := prior.Attempts[i]; a.Name == name {
+				dir, reused = d.nextTurnAttemptDir(a.NextTurnDir)
+			}
+		}
+	}
+	// drop removes only what this attempt alone made.
+	drop := func() {}
+	if !reused {
+		dir = filepath.Join(root, nextturn.NewID(nextTurnInstancePrefix))
+		drop = func() { _ = os.RemoveAll(dir) }
+	}
 	prep, err := func() (*nextTurnPrep, error) {
-		if err := (nextturn.Spool{Dir: dir}).Prepare(); err != nil {
+		s := nextturn.Spool{Dir: dir}
+		if err := s.Prepare(); err != nil {
+			return nil, err
+		}
+		if err := s.Revive(); err != nil {
 			return nil, err
 		}
 		if err := os.WriteFile(filepath.Join(dir, nextTurnSessionFile), []byte(name), 0o600); err != nil {
@@ -243,7 +346,7 @@ func (d *Driver) prepareNextTurn(name string, built *fleet.SessionSpec, relay *s
 		if err := os.WriteFile(path, merged, 0o600); err != nil {
 			return nil, err
 		}
-		p := &nextTurnPrep{dir: dir, drop: drop}
+		p := &nextTurnPrep{id: filepath.Base(dir), dir: dir, drop: drop}
 		if relay == nil {
 			p.args = []string{"--settings", path}
 			built.Settings = nil
@@ -356,8 +459,17 @@ func (d *Driver) NextTurnCheck(ctx context.Context, ref fleet.SessionRef) (drive
 	if len(dirs) == 0 {
 		return none, "this session was started without the hook that delivers a waiting message (before this service had it, or not by this service); it can take one once it is started again through this service", nil
 	}
-	target := driver.NextTurnTarget{MaxChars: nextturn.MaxMessageChars, Instance: filepath.Base(dirs[0])}
-	if !(nextturn.Spool{Dir: dirs[0]}).Ready() {
+	// A create that got no answer can leave a second directory under a name, for
+	// a start that has not arrived: the one whose hooks ran is the session's.
+	dir := dirs[0]
+	for _, c := range dirs {
+		if (nextturn.Spool{Dir: c}).Ready() {
+			dir = c
+			break
+		}
+	}
+	target := driver.NextTurnTarget{MaxChars: nextturn.MaxMessageChars, Instance: filepath.Base(dir)}
+	if !(nextturn.Spool{Dir: dir}).Ready() {
 		return target, "this session has not run the hook that delivers a waiting message yet: it is still starting, or hooks are switched off in its settings", nil
 	}
 	return target, "", nil

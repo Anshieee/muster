@@ -44,6 +44,10 @@ import (
 // show it: after this many the result is unknown, never a further copy.
 const MaxOffers = 2
 
+// retiredName marks a spool whose run is over. It is beside the box, so the
+// session cannot set or clear it, and its time is when the run ended.
+const retiredName = "retired"
+
 // unsettledFor is how long a spool that still holds messages or results is kept
 // after it was made, for the service to read how they ended.
 const unsettledFor = 48 * time.Hour
@@ -386,13 +390,8 @@ func (s Spool) Waiting() int {
 	return len(names)
 }
 
-// Unsettled reports whether the spool still holds a message or a result and is
-// recent enough, at now, to be kept for it.
-func (s Spool) Unsettled(now time.Time) bool {
-	info, err := os.Stat(s.Dir)
-	if err != nil || now.Sub(info.ModTime()) >= unsettledFor {
-		return false
-	}
+// Holds reports whether the spool still has a message or a result in it.
+func (s Spool) Holds() bool {
 	r, err := s.open()
 	if err != nil {
 		return false
@@ -404,4 +403,42 @@ func (s Spool) Unsettled(now time.Time) bool {
 		}
 	}
 	return false
+}
+
+// Retire ends the spool's run at now. One already retired keeps its first time.
+func (s Spool) Retire(now time.Time) error {
+	if s.Retired() {
+		return nil
+	}
+	path := filepath.Join(s.Dir, retiredName)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		return err
+	}
+	return os.Chtimes(path, now, now)
+}
+
+// Retired reports whether the spool's run is over.
+func (s Spool) Retired() bool {
+	_, err := os.Lstat(filepath.Join(s.Dir, retiredName))
+	return err == nil
+}
+
+// Revive takes a retirement back: the run it was for turns out to be the
+// session's.
+func (s Spool) Revive() error {
+	err := os.Remove(filepath.Join(s.Dir, retiredName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// Unsettled reports whether a spool still holds something the service has to
+// read. A retired one is kept for that only for unsettledFor, counted from when
+// its run ended: how old the folder is says nothing about what is in it.
+func (s Spool) Unsettled(now time.Time) bool {
+	if info, err := os.Lstat(filepath.Join(s.Dir, retiredName)); err == nil && now.Sub(info.ModTime()) >= unsettledFor {
+		return false
+	}
+	return s.Holds()
 }

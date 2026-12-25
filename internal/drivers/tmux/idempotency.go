@@ -142,6 +142,10 @@ type idemAttempt struct {
 	// report from another create's, and puts it back on a session later proven
 	// to be this attempt's (muster #834). Nil on a record an older build wrote.
 	Report *sandboxRecord `json:"report,omitempty"`
+	// NextTurnDir names the folder this attempt's hooks point at (muster #749),
+	// empty when it has none. While the key is pending the folder is not
+	// removed: the start may still arrive and read it.
+	NextTurnDir string `json:"nextTurnDir,omitempty"`
 }
 
 // unknownSince is when the last outcome of a pending record became unknown.
@@ -340,6 +344,24 @@ func (s *idemStore) pendingEnvPaths() map[string]bool {
 		for _, a := range r.Attempts {
 			if a.EnvPath != "" {
 				named[a.EnvPath] = true
+			}
+		}
+	}
+	return named
+}
+
+// openNextTurnDirs are the hook folders of the starts no answer has come for.
+func (s *idemStore) openNextTurnDirs() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	named := map[string]bool{}
+	for _, r := range s.keys {
+		if r.Phase != idemPending {
+			continue
+		}
+		for _, a := range r.Attempts {
+			if a.NextTurnDir != "" {
+				named[a.NextTurnDir] = true
 			}
 		}
 	}

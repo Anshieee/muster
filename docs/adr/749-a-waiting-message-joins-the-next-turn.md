@@ -28,9 +28,15 @@ delivers it inside a turn something else starts.
   the caller's own sends and never their text, and numbers them among themselves only; from a relay the
   owner does not trust, a session is shown none, because the holds of every session behind it are kept
   under one name.
-- **The queue is bounded.** At most 50 messages or 256 KiB wait for one session, and 100 messages or
-  512 KiB from one sender across sessions. A send past a bound is refused, naming it.
+- **The queue is bounded.** At most 50 messages or 256 KiB wait for one session, of which one sender has
+  at most half, so that no sender can shut the others out; and one sender has at most 100 messages or
+  512 KiB across sessions. A send past a bound is refused, naming it.
 - **A message is kept for one run of a session.** A later session under the same name is not given it.
+- **A rename is not an end.** A pass that finds no session under a name checks, before ending anything,
+  whether this service is renaming it or has moved the message, and for a numbered message what its
+  handle resolves to.
+- **A message nobody can be asked about still expires.** A runtime that is not configured any more keeps no
+  place in anybody's queue.
 - **A close takes messages back before the runtime closes**, while it still knows which were already
   handed over: those end `unknown`, the rest `ended`. A paced relaunch (muster #714) carries what was not
   handed over to the run it starts, with a new reply number there; if the session does not come back
@@ -72,6 +78,22 @@ session's directory. `SessionStart` only records that the hooks run. At the end 
 takes what waits, writes it to standard error and exits 2; the engine gives it to the model as a `user`
 message, inside its own words saying that what a hook relays is data, and the turn goes on for one more
 step. Nothing is typed.
+
+#### The directory and a create that got no answer
+
+The hooks carry their directory's path from the moment the start is asked, on the command line or in the
+status line's settings file. A start that got no answer may still arrive after the caller has retried
+(muster #757), so:
+
+- each attempt records its directory with the idempotency key, and a retry under the same name uses that
+  directory again;
+- nothing removes a directory that a pending key names;
+- the session found is given its attempt's directory, and every other directory under the name is retired.
+
+A retired directory that still holds something is kept for 48 hours, counted from when it was retired.
+
+On this runtime a rename made outside this service (on the multiplexer itself) does not move the
+directory, so a message waiting for that session ends: `ended`, or `unknown` when it was already staged.
 
 - **Once a turn.** A turn that a handover keeps going is left to end, so no sender can keep a session
   running by sending more. What did not fit, or arrived meanwhile, waits for the next turn.
