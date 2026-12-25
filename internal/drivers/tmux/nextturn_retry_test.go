@@ -6,6 +6,7 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -267,4 +268,41 @@ func TestNextTurn_AnOldDirectoryIsKeptTwoDaysFromItsEnd(t *testing.T) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("still there after its two days: %v", err)
 	}
+}
+
+// The unanswered start arrives, is given a message and ends, and the same key
+// then starts another session. That one is not given the message.
+func TestNextTurn_ASecondRunUnderTheKeyIsNotGivenTheFirstRunsMessage(t *testing.T) {
+	eachRelay(t, func(t *testing.T, r *retryEnv) {
+		ctx := context.Background()
+		r.plans = []startPlan{startNever}
+		_, err := r.create("k", plainSpec(r, "gamma"))
+		unknownOutcome(t, err)
+		first := r.startArgs(0)
+		r.addStarted(first)
+		spool := nextturn.Spool{Dir: hookDirOf(t, first)}
+		spool.Hook(nextturn.HookInput{Event: "SessionStart"}, time.Now())
+		ref := fleet.SessionRef{ID: "gamma"}
+		target, why, err := r.d.NextTurnCheck(ctx, ref)
+		if why != "" || err != nil {
+			t.Fatal(why, err)
+		}
+		msg := driver.NextTurnMessage{ID: "h1", Seq: 1, Text: "for the first run", Instance: target.Instance}
+		if err := r.d.StageNextTurn(ctx, ref, msg); err != nil {
+			t.Fatal(err)
+		}
+		r.remove("gamma")
+		r.advance(pastQuiet)
+		if _, err := r.create("k", plainSpec(r, "gamma")); err != nil {
+			t.Fatal(err)
+		}
+		second := r.startArgs(1)
+		if hookDirOf(t, second) == spool.Dir {
+			t.Fatal("the second run was given the first one's directory")
+		}
+		takesAWaitingMessage(t, r, second, "gamma")
+		if _, err := r.d.NextTurnPoll(ctx, ref, target.Instance); !errors.Is(err, fleet.ErrNoSuchSession) {
+			t.Errorf("the first run is still polled as there: %v", err)
+		}
+	})
 }

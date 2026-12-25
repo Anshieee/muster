@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -509,5 +510,74 @@ func TestNextTurn_ANumberedOneThatCannotBeVerifiedStillExpires(t *testing.T) {
 	defer hs.mu.Unlock()
 	if n := len(hs.ended); n != 1 || hs.ended[0].Hold.State != fleet.HoldExpired {
 		t.Fatalf("ended = %+v", hs.ended)
+	}
+}
+
+// The session is renamed between the poll and the staging, and the runtime
+// answers that it has no session of the old name. The handle says it was a
+// rename: nothing ends.
+func TestNextTurn_NoSessionAtStagingAfterARenameEndsNothing(t *testing.T) {
+	one, _ := waitingRig(t)
+	alice := one.join(t, "alice")
+	one.join(t, "bob")
+	var once sync.Once
+	one.d.turns.set(func() {
+		one.d.turns.stageErr = func(string) error {
+			var err error
+			once.Do(func() {
+				if _, rerr := one.d.Rename(context.Background(), fleet.Request{}, fleet.SessionRef{ID: "bob"}, "bob2"); rerr != nil {
+					t.Error(rerr)
+				}
+				err = fleet.ErrNoSuchSession
+			})
+			return err
+		}
+	})
+	sent := one.waitFor(t, alice, one, "bob", "follow me")
+	holdWait(t, "staged under the new name", staged(one.d, "bob2", 1))
+	if st := one.holdState(t, alice, one, "bob2", sent.HoldID); st != fleet.HoldOpen+"/" {
+		t.Fatalf("state = %q", st)
+	}
+}
+
+// A rename through this service is under way and has not moved the record yet:
+// that the old name has no session is not an end, even for a message a turn has
+// already taken.
+func TestNextTurn_ARenameUnderWayEndsNothing(t *testing.T) {
+	one, _ := waitingRig(t)
+	one.join(t, "bob")
+	sent := one.waitFor(t, "op-token", one, "bob", "taken")
+	holdWait(t, "staged", staged(one.d, "bob", 1))
+	done := one.svc.waiting.beginRename("bob")
+	defer done()
+	one.d.claim("bob")
+	one.d.turns.set(func() { one.d.turns.pollErr = fleet.ErrNoSuchSession })
+	time.Sleep(50 * time.Millisecond)
+	stateIs(t, one, "bob", sent.HoldID, fleet.HoldOpen+"/")
+}
+
+// The runtime says it has no session of that name, and the handle cannot be
+// resolved to say whether it was renamed: unknown is not an end.
+func TestNextTurn_AHandleThatCannotBeResolvedIsNotAnEnd(t *testing.T) {
+	one, _ := waitingRig(t)
+	alice := one.join(t, "alice")
+	one.join(t, "bob")
+	one.d.turns.set(func() { one.d.turns.stageErr = func(string) error { return errors.New("not yet") } })
+	sent := one.waitFor(t, alice, one, "bob", "for bob")
+	var once sync.Once
+	var gone atomic.Bool
+	one.d.turns.set(func() {
+		one.d.turns.onPoll = func(string) {
+			once.Do(func() {
+				one.d.setPartial(true, "bob")
+				one.d.turns.set(func() { one.d.turns.pollErr = fleet.ErrNoSuchSession })
+				gone.Store(true)
+			})
+		}
+	})
+	holdWait(t, "a poll that says it is gone", gone.Load)
+	time.Sleep(50 * time.Millisecond)
+	if !one.svc.openWaiting() {
+		t.Fatalf("message %s ended on a handle that could not be resolved", sent.HoldID)
 	}
 }

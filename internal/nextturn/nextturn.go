@@ -49,7 +49,7 @@ const MaxOffers = 2
 const retiredName = "retired"
 
 // unsettledFor is how long a spool that still holds messages or results is kept
-// after it was made, for the service to read how they ended.
+// after its run ended, for the service to read how they ended.
 const unsettledFor = 48 * time.Hour
 
 const (

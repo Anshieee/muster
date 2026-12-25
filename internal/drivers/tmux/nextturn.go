@@ -290,7 +290,8 @@ type nextTurnPrep struct {
 // prior is the record of earlier attempts under the same key that got no answer.
 // Their start may still arrive, and it already names its directory: on its own
 // command line, or in the status line's settings file, which this attempt
-// writes again. So an attempt under the same name uses the same directory.
+// writes again. So an attempt under the same name uses the same directory,
+// unless a session has run its hooks there: that run is over.
 //
 // nil means this session starts without the hooks, and a waiting message to it
 // is refused later: never a failed create.
@@ -305,7 +306,10 @@ func (d *Driver) prepareNextTurn(name string, built *fleet.SessionSpec, relay *s
 	if prior != nil {
 		for i := len(prior.Attempts) - 1; i >= 0 && !reused; i-- {
 			if a := prior.Attempts[i]; a.Name == name {
+				// One whose hooks ran has had its session, which read its
+				// settings and is over: what waits there is not for this one.
 				dir, reused = d.nextTurnAttemptDir(a.NextTurnDir)
+				reused = reused && !(nextturn.Spool{Dir: dir}).Ready()
 			}
 		}
 	}

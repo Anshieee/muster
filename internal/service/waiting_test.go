@@ -253,6 +253,8 @@ func TestNextTurn_AnIdleSessionIsNotWrittenToAndTheNextTurnReadsIt(t *testing.T)
 	holdWait(t, "the delivery to be reported", func() bool {
 		return one.holdState(t, alice, one, "bob", a.HoldID) == fleet.HoldReleased+"/delivered"
 	})
+	// The ending is recorded before the event goes out.
+	holdWait(t, "the delivery event", func() bool { return len(holdEvents(one.svc, fleet.EventDeliveryReleased)) > 0 })
 	released := holdEvents(one.svc, fleet.EventDeliveryReleased)
 	if len(released) != 1 || released[0].Turn != "next" || released[0].HoldID != a.HoldID {
 		t.Fatalf("events = %+v", released)

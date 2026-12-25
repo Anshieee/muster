@@ -86,14 +86,17 @@ status line's settings file. A start that got no answer may still arrive after t
 (muster #757), so:
 
 - each attempt records its directory with the idempotency key, and a retry under the same name uses that
-  directory again;
+  directory again, unless a session has already run its hooks there: that run is over, and what waits in
+  it is not given to the next one;
 - nothing removes a directory that a pending key names;
 - the session found is given its attempt's directory, and every other directory under the name is retired.
 
 A retired directory that still holds something is kept for 48 hours, counted from when it was retired.
 
 On this runtime a rename made outside this service (on the multiplexer itself) does not move the
-directory, so a message waiting for that session ends: `ended`, or `unknown` when it was already staged.
+directory, so a message waiting for that session ends. It ends `ended`, or `unknown` when it was staged
+and cannot be taken back: a turn had already taken it, or it has a reply number, whose session is then
+looked for under the new name, where the directory is not.
 
 - **Once a turn.** A turn that a handover keeps going is left to end, so no sender can keep a session
   running by sending more. What did not fit, or arrived meanwhile, waits for the next turn.
