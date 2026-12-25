@@ -22,6 +22,19 @@ every entry sits under the release that actually carries it.
   **What to do:** nothing; sessions started before the upgrade refuse
   `turn: "next"` until they are started again.
 
+- **A session made by hand is no longer listed as confined** (muster #838,
+  terminal runtime): after a confined session ended by itself, a session opened
+  by hand under its name was listed with its `sandbox`. The listing now says so
+  only for the session the sandbox was made for. Sessions already running are
+  recognised as before. **What to do:** nothing; upgrade the machines.
+
+- **The service is no longer listed at nice 19 on Linux** (muster #761): a
+  background task (deleting a closed session's directory, measuring scratch
+  space) could lower the process's main thread, which then stayed lowered for the
+  life of the service, so a process listing showed the whole service at nice 19
+  while every working thread ran at 0. **What to do:** nothing; upgrade the
+  machines. A service already showing it keeps it until it restarts.
+
 - **`respond` no longer types into the text row of a permission or plan dialog**
   (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on
   `Tell Claude what to change`, `choice` typed its digit into the row, and

@@ -14,6 +14,11 @@ func lower() error {
 	return syscall.Setpriority(prioDarwinThread, 0, prioDarwinBG)
 }
 
+// onMainThread is always false here: package syscall has no thread id to compare
+// with the process id. The fault it guards against was reported on Linux; whether
+// it shows on macOS too has not been measured (muster #761).
+func onMainThread() bool { return false }
+
 // current reports whether the calling thread is in the background class.
 func current() (bool, error) {
 	p, err := syscall.Getpriority(prioDarwinThread, 0)

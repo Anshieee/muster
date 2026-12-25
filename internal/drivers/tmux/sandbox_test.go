@@ -585,7 +585,8 @@ func TestSandboxedSessionReportsTheProfileInForceOnEveryRead(t *testing.T) {
 	if _, err := e.create("k1", "gamma", &fleet.SandboxSpec{Network: fleet.SandboxNetworkClosed}); err != nil {
 		t.Fatal(err)
 	}
-	e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000, title: "2_1_220"}, idleFixtureFor("gamma"))
+	e.f.addSession(fakeSession{name: "gamma", paneID: "%gamma", cwd: e.cwd, pid: 900, created: 1785760000, title: "2_1_220",
+		startCmd: strings.Join(launchArgv(t, e.f), " ")}, idleFixtureFor("gamma"))
 
 	st, err := e.d.State(context.Background(), testCaller, fleet.SessionRef{Machine: "testbox", ID: "gamma", Name: "gamma"})
 	if err != nil {
