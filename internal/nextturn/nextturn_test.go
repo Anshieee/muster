@@ -255,6 +255,9 @@ func TestConfirm_ARowTheModelHasNotAnsweredIsNotDelivered(t *testing.T) {
 	r.row(map[string]any{"type": "system", "subtype": "stop_hook_summary"})
 	r.row(map[string]any{"type": "assistant", "isApiErrorMessage": true,
 		"message": map[string]any{"model": "<synthetic>", "content": "API error"}})
+	// Each of the two signs of a row that is no response counts on its own.
+	r.row(map[string]any{"type": "assistant", "isApiErrorMessage": true,
+		"message": map[string]any{"model": "claude-test", "content": "API error"}})
 	r.row(map[string]any{"type": "assistant", "message": map[string]any{"model": "<synthetic>"}})
 	r.row(map[string]any{"type": "assistant", "isSidechain": true, "message": map[string]any{"model": "claude-test"}})
 	r.s.Confirm(r.transcript)
