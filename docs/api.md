@@ -173,7 +173,7 @@ the same on every machine running one build.
 | `POST` | `…/{id}/keys` | Deliver one raw key to the screen (incl. `BTab`: cycles the permission mode) | `keys` ⚠️ | yes |
 | `POST` | `…/{id}/interrupt` | The equivalent of Ctrl-C | `interrupt` | yes |
 | `POST` | `…/{id}/discard` | Clear unsent composer text without sending it | `discard` | yes |
-| `POST` | `…/{id}/rename` | Change the session's id, and the runtime's own title if it keeps one | `rename` | yes |
+| `POST` | `…/{id}/rename` | Change the session's name, and the runtime's own title if it keeps one (today the id moves with it — see the section) | `rename` | yes |
 | `POST` | `…/{id}/labels` | Set or delete caller-supplied labels | `label` | yes |
 | `POST` | `…/{id}/remote-control` | Turn a running session's remote control on or off | `remote-control` ⚠️ | yes |
 | `POST` | `…/{id}/model` | Switch a running session's model, to a value the runtime advertises | `model` | yes |
@@ -1269,7 +1269,7 @@ finished is `state`. Not to be confused with `state.turns`, the liveness count.
 |---|---|
 | `since` | A `next` from an earlier page. Omit it for the most recent `limit` turns. |
 | `limit` | 1–100, default 20. Over 100 is refused, not clamped. |
-| `startedAt` | The `startedAt` you saw. A recycled id is `409` instead of someone else's words. |
+| `startedAt` | The `startedAt` you saw. A session replaced since you looked is `409` instead of someone else's words. |
 
 `next` is returned even when `turns` is empty, so a poller always has a place to
 resume; call again until it stops moving. A poller that keeps `next` and sends it as
@@ -1356,7 +1356,7 @@ grant, **`record`**, which nothing implies and nobody holds by default.
 | `since` | A `next` from an earlier page of **this route**. Omit it for the most recent `limit` entries. A `turns` cursor is not accepted here (`400`), and this one is not accepted there. |
 | `before` | A `prev` from an earlier page: read the `limit` entries **before** it (muster #529). Not combinable with `since` (`400`); a `next` is not accepted here and a `prev` is not accepted as `since`. |
 | `limit` | 1–100, default 20. Over 100 is refused, not clamped. |
-| `startedAt` | The `startedAt` you saw. A recycled id is `409` instead of someone else's record. |
+| `startedAt` | The `startedAt` you saw. A session replaced since you looked is `409` instead of someone else's record. |
 
 **Reading back.** Open on the newest page (no `since`), then follow `prev` while `hasOlder` is
 true: `GET …/record?before=<prev>`. A page read this way carries its own `hasOlder` and `prev`, so
@@ -2805,12 +2805,27 @@ and have a person read or clear the composer at the pane (muster#149,
 ### `POST …/{id}/rename`
 
 ```json
-{ "name": "new-id" }
+{ "name": "new-name" }
 ```
 
-Changes the session's **id**, not a display label. Announced as
-`session.renamed` so subscribers can re-key. `202`, with the id half and the
-title half reported separately:
+Changes the session's **name**. **As built today the resolved name *is* the id, so
+a rename moves the id too** — a subscriber filtering by id must re-key, and the
+old id can be taken again by a later session, so a client that keeps addressing
+the id it held loses the session. Carry `?startedAt=` exactly as you would for a
+delete. Announced as `session.renamed` carrying `from`/`to`, the id that changed.
+
+> **Accepted, not built.** A contract that makes the id service-minted, opaque,
+> fixed for the session's life, and separate from the name — so a rename changes
+> only the name and a subscriber that filters by id never re-keys — is recorded
+> in [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
+> and built by #871–#873. Under it a session's `session.renamed` carries the
+> unchanging `id` and both names (`name`, `previousName`) instead of `from`/`to`,
+> and a call addressed through a name the session used to hold is refused for
+> `close`, `discard`, `keys`, `rename` and `interrupt` (the other verbs act). This
+> page keeps describing the build today; the sentence above changes when that
+> lands.
+
+`202`, with the name half and the title half reported separately:
 
 ```json
 {
@@ -2819,9 +2834,9 @@ title half reported separately:
 }
 ```
 
-The id half (`accepted`) is unconditional and synchronous. `title` is a
+The name half (`accepted`) is unconditional and synchronous. `title` is a
 SEPARATE fact (muster#222): on a runtime that keeps its own idea of a
-title apart from the id — the transcript a title-reconciling client would
+title apart from the name — the transcript a title-reconciling client would
 otherwise trust more than this API — whether that title was brought to the
 new name too, confirmed from the runtime's own record, never the screen.
 Four states, and a caller must treat them differently:
@@ -2829,13 +2844,13 @@ Four states, and a caller must treat them differently:
 - `"synced"` — done; nothing further to do.
 - `"pending"` — sent, not yet confirmed either way within this call's own
   time budget. Retry by **renaming to the same name again** — that
-  re-attempts only the title half, since the id has nothing left to change.
+  re-attempts only the title half, since the name has nothing left to change.
 - `"failed"` — did not happen and will not without acting again: most often
   a busy or stranded composer refused the delivery under the same rules
   `/input` already applies (nothing a person typed is ever overwritten —
   see `receipt.reason`). Retry the same way as `pending`.
 - `"not_applicable"` — this session's runtime keeps no title of its own
-  apart from its id; there is nothing for this half to do.
+  apart from its name; there is nothing for this half to do.
 
 `title` **absent** (the key missing entirely) means nothing is stated about
 the runtime's title at all — a peer built before this field existed. Never
@@ -2854,8 +2869,9 @@ unusable name, or no session found to address).
 ```
 
 Merges: a string sets a key, `null` deletes it, anything not named stays. The
-bounds apply to the result. Send `?startedAt=` so a recycled id is refused
-`409` instead of silently labelled. Needs the `label` grant — not `rename`.
+bounds apply to the result. Send `?startedAt=` so a session replaced since you
+looked is refused `409` instead of silently labelled. Needs the `label` grant —
+not `rename`.
 `200` with the whole session. Announced as `session.labels` with the complete
 map. Labels follow a rename and are forgotten when the session closes.
 

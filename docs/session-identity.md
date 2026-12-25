@@ -389,15 +389,25 @@ byte), `appliesTo` scopes it, and the precedence table above applies — a
 `fromSession` entry is always available, so `required` only decides whether a
 caller-supplied value for that name is refused.
 
-The value is the id the session has when it is created. A rename changes the
-id afterwards and does not change what the process already holds.
+The value is the id the session has when it is created. **As built today the
+resolved name *is* the id, so a rename moves the session's id** — the process
+keeps the value it booted with, which after a rename no longer matches the
+session's current id or name.
+
+> **Accepted, not built.** A contract that separates the id from the name — the
+> service mints an opaque id, fixed for the session's life, so a rename changes
+> only the name and this value stays current — is recorded in
+> [ADR 870](adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md)
+> and built by #871–#873. This page describes the build today.
 
 **Only runtimes that know the id before the process starts can honour it.** The
-terminal-multiplexer runtime names the session itself, so it does. The opencode
-runtime is handed its id by the runtime after the server is up, when the
-environment is already fixed — a `fromSession` entry that could reach it is
-refused at startup, with a message pointing at `appliesTo.runtimes`, rather than
-left to produce sessions that silently lack the variable.
+service resolves the id at create, so it exists before the process starts; whether
+a given runtime can export it that early — the terminal-multiplexer runtime names
+its own substrate handle, the opencode runtime is handed its handle only after
+its server is up — is what decides it. A `fromSession` entry that could reach a
+runtime which cannot export the id is refused at startup, with a message pointing
+at `appliesTo.runtimes`, rather than left to produce sessions that silently lack
+the variable.
 
 ### One name this service reserves: `MUSTER_SESSION_TOKEN_FILE`
 

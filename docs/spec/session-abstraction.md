@@ -530,15 +530,62 @@ as above.
 
 ```
 SessionRef {
-  machine : MachineId
-  id      : string        // opaque, scoped to (machine, runtime)
-  name?   : string
+  machine       : MachineId
+  id            : string        // opaque, made by the service, scoped to (machine, runtime); fixed for the session's life
+  name?         : string        // the session's current, human-facing handle; separate from the id
 }
 ```
 
-Ids are **machine-scoped and potentially recyclable**. A caller must never
-treat an id as a globally unique identity, and must never act destructively on
-an id match alone — see §5.4.
+A session also carries **`previousNames`** — the names this open session held
+earlier, newest first, absent when there are none — so a caller that addressed it
+by a name it used to hold can see the string it used in the answer (api-http.md
+§3). The list is kept durably for the life of the session, across a restart of the
+service (**accepted, not built: #871**). It is stated here and not in the block
+above because the
+block is held to the shape the code has today (`spec_fields_test.go`) and the
+field is built by muster #871–#873; the contract is this paragraph and
+`docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`.
+
+**Accepted, not built (#873).** **The id is made by the service and does not
+change; the `name` is a separate,
+mutable handle.** At create the service mints an opaque id — 10 characters,
+lower-case letters and digits, URL-safe (muster #869) — and the `name` follows the
+rules it always did, the driver owning sanitizing and numbering (api-http.md
+§3.1). A `rename` (§3) changes the name and nothing else, so the id is **fixed
+for the session's life**: it is the same before and after a rename, and a caller
+that holds it never has to re-key. Where a runtime has its own substrate handle —
+the multiplexer session's name, the runtime's own title — the driver moves it to
+match; where it has none (an agent runtime that speaks a protocol, ADR 805) the
+name is the service's alone. Where a runtime already addresses its sessions by a
+fixed id of its own — the subprocess runtime, whose session id does not move on a
+rename — the service **adopts that id** rather than mint one over it, and such a
+session's `session.renamed` takes the fixed form whatever the setting (§3). The
+runtime's own session id is never the name. As built today
+the resolved name *is* the id and a rename moves it.
+
+**Accepted, not built (#870).** **A service-made id is never given to another
+session.** It is machine-scoped, so
+a caller must never treat it as a globally unique identity, but it does not
+recur: once a session closes, its id is not handed to a new one. Only ids minted
+before this contract — which *were* the resolved name — can recur, because a name
+can be taken again. §5.4's rule against destroying on an id match alone rests on
+an id not being an identity a caller can corroborate by itself, not on reuse.
+
+A session is addressed by its id first, then its current name, then an old name;
+a live session's conversation id is not an address and keeps its own refusal
+(api-http.md §2). Authority does not depend on which of these was used: the
+service resolves the address to a session and runs every check on **that
+session**. The decision is muster #870
+(`docs/adr/870-a-session-has-a-fixed-id-made-by-the-service-and-a-separate-name.md`).
+
+**Accepted, not built (#873).** **Fixed ids come behind a setting, off by
+default**: with it off
+nothing on the wire changes, and a session created with it off has the old shape —
+its id is the resolved name, a rename moves it, and `session.renamed` carries
+`from`/`to` (api-http.md §4). Tracking earlier names (muster #871) and serving
+`rename` on every runtime (muster #872) hold whether or not the setting is on. A
+session created while the setting was on has a fixed id separate from a name, and
+one already fixed stays fixed even if the setting is later turned off.
 
 ### 2.3 SessionState
 
@@ -1313,16 +1360,16 @@ TitleSync {
 ```
 
 `rename` (§3) does not return the bare `Ack` above, for a reason that is not
-symmetry-breaking for its own sake: `rename`'s id half is not intent-only.
-By the time a driver's `rename` returns, the multiplexer-level id change has
-already happened or it has not — unlike `interrupt`/`close`, whose real
-completion is confirmed later, only, on the event stream (§4). Squeezing a
-second, genuinely-synchronous fact into `Ack` would violate §2.5's own
-doctrine; giving `rename` its own response type, with a field that can
-honestly say "pending", does not.
+symmetry-breaking for its own sake: `rename`'s name half is not intent-only.
+By the time a driver's `rename` returns, the name change at the multiplexer has
+already happened or it has not (the service's id does not move, §2.2) — unlike
+`interrupt`/`close`, whose real completion is confirmed later, only, on the
+event stream (§4). Squeezing a second, genuinely-synchronous fact into `Ack`
+would violate §2.5's own doctrine; giving `rename` its own response type, with
+a field that can honestly say "pending", does not.
 
 `title` is that second fact (muster #222): on a substrate whose runtime
-keeps its own idea of a title apart from the id — the transcript a
+keeps its own idea of a title apart from the name — the transcript a
 title-reconciling client would otherwise trust more than this API — this is
 whether that title was brought to the new name too. Four states, and they
 are not interchangeable:
@@ -1341,7 +1388,7 @@ are not interchangeable:
   being false, or the call erroring outright, before a title sync is ever
   attempted.
 - `not_applicable` — this session's runtime keeps no title of its own apart
-  from its id, so there is nothing for this half to do. Produced only by
+  from its name, so there is nothing for this half to do. Produced only by
   the service, for a driver that does not implement the optional
   title-syncing capability — never by a driver claiming it for its own
   runtime, which always resolves to one of the three states above.
@@ -2622,8 +2669,8 @@ subscribe(req, filter?)        -> EventStream
 
 **Labels are not an operation, and not a driver's concern** (muster #153). No substrate has a
 place to keep them and no driver observes them, so the service stores them itself, keyed by the
-session's `(runtime, id)` and corroborated by its `startedAt` (§5.4): a new session under a recycled
-id never inherits the old one's labels. They follow a rename, and they are forgotten when the
+session's `(runtime, id)` and corroborated by its `startedAt` (§5.4): a new session that takes an
+address the old one held never inherits the old one's labels. They follow a rename, and they are forgotten when the
 session is closed through the service or no longer appears in a complete, unfiltered listing — never
 on a filtered or failed one (§5.7). A `Session` read from a service that stores labels always
 carries `labels`, `{}` when there are none; one read from a service that predates them carries no
@@ -2801,40 +2848,73 @@ driver may ignore `force` (treat it as unset) before a prior call has proven
 this residue futile; forcing is a remedy for proven futility, not a shortcut
 around attempting the ordinary pass first.
 
-`rename` changes a session's **id**, and that is not a slip of wording. On a
-substrate where the id is the name an operator sees and every command targets,
-a "label" stored beside it would rename the session in this API and leave the
-human's terminal saying the old thing — solving nothing. So the handle itself
-moves.
+**Accepted, not built (#870 / #871 / #872 / #873).** `rename` changes a session's
+**name**, not its id. On a substrate where the
+name is what an operator sees and every command targets, the name is the
+substrate handle — but the id the service minted at create is a separate,
+opaque string (§2.2), and it does not move. A caller that holds the id keeps
+holding it across any number of renames; a caller that holds the name updates
+it from the event below. **As built today the resolved name *is* the id**, so a
+rename moves it; this paragraph is the contract those issues build, not the
+behaviour to rely on now.
 
-That makes ids **mutable as well as recyclable**, which sounds alarming until
-you notice §5.4 already forbids acting on an id alone. `startedAt` is the
-stable identity and it survives a rename; a mutable id is the same rule with a
-sharper edge, not a new hazard.
+That is the whole of the change: the id is no longer **mutable**, and a
+service-made id is never given to another session (§2.2) — §5.4 still forbids
+acting on an id alone, so `startedAt` remains the corroborating identity. What
+used to be a rename's address change is now a rename of a handle beside a fixed
+address.
 
-Three consequences are normative:
+Four consequences are normative:
 
 - **`rename` is corroborated exactly as `close` is.** Its failure is quieter
   than a wrong close and no less bad: it succeeds silently on a session the
   caller never meant, and leaves that session wearing a name belonging to
   somebody else's work.
-- **The service emits `session.renamed` carrying both ids.** Without it, a
-  subscriber filtering by id sees the old id go quiet and a stranger appear —
-  indistinguishable from a death and a birth, which is the one reading a
-  rename must never produce.
-- **A driver whose runtime keeps its own title follows the id with it**
-  (muster #222; RenameAck.Title above). The three names a session
-  carries from birth — its multiplexer id, its remote-control binding, and
-  the runtime's own idea of its title — are one string by construction
+- **Accepted, not built (#872 / #873).** **The service emits `session.renamed`
+  carrying the unchanging id and both names** (`id`, `name`, `previousName`;
+  api-http.md §4). It must not reuse
+  `from`/`to`: those named the id that changed, and a subscriber built before
+  this contract re-keys on them, so a name in `to` would make it read the frame
+  as a new session. With the id carried and unchanged, a subscriber filtering
+  by id needs no re-key at all, and one filtering by name updates from
+  `previousName` to `name`. The fixed form arrives with **#872** for a session
+  whose id is already fixed (the subprocess runtime) and with **#873** for the
+  terminal runtime while the setting is on; **every other session keeps
+  `from`/`to`**. **#871 does not change the event.**
+- **Accepted, not built (#871).** **An old name is an address, not an identity.**
+  The service resolves a
+  session-addressed call by id first, then the current name, then an old name,
+  and runs every check on the session it found — an old name opens nothing its
+  caller could not address by the present id. Five verbs — `close`, `discard`,
+  `keys`, `rename` and `interrupt` — addressed through an old name are refused `conflict`,
+  `reason: "stale-name"` (the message naming the session's id), and an old name
+  that fits several live sessions is refused `conflict`, `reason:
+  "ambiguous-name"` with the candidates: the action rests on the session the
+  address resolved to, corroborated by §5.4, never on the text of the name. An
+  old name lives for the open session only; after the close it resolves to
+  nothing (api-http.md §3). `interrupt` is in this set because it destroys work
+  in progress; the other verbs act through an old name — a `respond`, setting or
+  deleting `label`s, a switch of `model` or `effort`, and toggling
+  `remote-control` — each carrying its own guard on what it acts on (a request
+  nonce, the session a label is bound to, a toggle that can be turned back off).
+- **A driver whose runtime keeps its own title follows the name with it**
+  (muster #222; RenameAck.Title above). The two names a session carries on a
+  substrate that keeps its own title — its multiplexer name and the runtime's
+  own idea of its title — are one string by construction
   (`internal/drivers/tmux/naming.go`'s own invariant). A rename that moves
-  only the multiplexer's half of that leaves the other two drifted apart,
+  only the multiplexer's half of that leaves the two drifted apart,
   and a client that trusts the runtime's own record over the multiplexer's —
   a title-reconciling client is exactly this — "corrects" the disagreement
   by reverting the rename it never saw confirmed. `rename` bringing the
   title along too is what keeps that invariant true across a rename and not
   merely at birth.
 
-A driver on a substrate with no renaming returns `unsupported` (§5.6).
+**Accepted, not built (#872).** **`rename` is served on every runtime**. Where the substrate has a
+handle to move, the driver moves it; where it has none — an agent runtime that
+speaks a protocol, or one whose substrate offers no renaming — the service
+changes the name it holds and the driver's own `Rename` returns `unsupported`
+(§5.6), which is "nothing to move", not a failure of the `rename` verb. The
+runtime's own title is set where it has one.
 
 `subscribe` is not optional garnish. Federated callers must be able to learn
 about state changes without polling — see §5.5.
@@ -3449,12 +3529,22 @@ substrate offers:
   listed `unknown` with that reason instead of being relaunched without its
   context.
 
-### 5.4 Ids are recyclable; require consensus before destruction
+### 5.4 Require consensus before destruction
 
 Before any destructive operation, a driver must confirm that the session at an
-id is the session the caller meant — by corroborating at least one independent
-attribute (working directory, start time, name). Matching an id alone is not
-identification.
+address is the session the caller meant — by corroborating at least one
+independent attribute (working directory, start time, name). Matching an address
+alone is not identification.
+
+**The rule does not rest on a service-made id being reused.** A service-made id
+is never given to another session (§2.2, **accepted, not built: #870**), so it is
+not reuse the
+rule guards against: it guards against a **stale belief**. The caller's sighting
+of the session is separated from the destroy by time and, when the session is on
+another machine, by a round trip; the session it saw may have ended in between,
+and the handle the driver would act on — the substrate name, which *is* reused —
+may since belong to a different session. `startedAt` is what ties the destroy to
+the session the caller actually observed, reused id or not.
 
 **The operand this rule needs is `Request.Expect.StartedAt` (§2.6).** A caller
 quotes the start time it observed; the driver compares the live session against
@@ -3505,12 +3595,14 @@ through the same listing every other trigger does, so there is one classifier.
 The cost of the backstop is a state change in an uncovered session being
 published up to one interval late, instead of unboundedly late.
 
-Naming an id inherits §5.4's recyclability — a subscription to an id that dies
-and is recreated will carry events for the new session. That is safe only
-because the discontinuity is **announced**: the subscriber sees `session.closed`
-then `session.created` and can tell. A stream that silently swapped subjects
-would be §7.3's silent gap in another costume. This was open defect D4; see
-Appendix A, F22.
+Naming a session by a **name** inherits the reuse a name has — a subscription to
+a name that dies and is recreated will carry events for the new session. (A
+service-made **id** is never given to another session, §2.2 — **accepted, not
+built: #870** — so a subscription that names an id does not change subject.) The
+name case is safe only because the
+discontinuity is **announced**: the subscriber sees `session.closed` then
+`session.created` and can tell. A stream that silently swapped subjects would be
+§7.3's silent gap in another costume. This was open defect D4; see Appendix A, F22.
 
 ### 5.6 Degrade, never emulate
 
@@ -3756,8 +3848,8 @@ fail, so three guardrails govern it:
      absence/failure confusion §5.7 forbids, applied to routing instead of a
      single read.
    - more than one driver affirms it → refused, naming every runtime that
-     claims the id. §5.4 already requires consensus before acting on a
-     recycled id; two runtimes claiming the same one is exactly that case,
+     claims the id. §5.4 already requires consensus before acting on an
+     address; two runtimes claiming the same one is exactly that case,
      and it is surfaced rather than silently resolved by the default.
    - the check cannot be completed for every driver (one errors for a
      reason other than "never had this id") and nothing else affirms the id
@@ -4170,11 +4262,11 @@ At startup, per driver:
 Rule 4 is absolute. Automated destruction during a phase whose entire premise
 is *incomplete knowledge* is how a fleet eats its own work.
 
-**A recycled id is two facts, not one.** An id that is remembered but now holds
-a session started at a different time means the recorded session vanished AND a
-new one is present under its name. Reporting only "adopted" attributes one
-session's history to another — §5.4's recyclability, arriving in a third
-operation.
+**An address that now holds a different session is two facts, not one.** A
+remembered address that now holds a session started at a different time means the
+recorded session vanished AND a new one is present under the name it took.
+Reporting only "adopted" attributes one session's history to another — §5.4's
+lesson, arriving in a third operation.
 
 **An unread start time is not a different start time.** Identity is judged only
 on a start time that was actually read. If the listing cannot be read at all,
@@ -4834,12 +4926,15 @@ identifying selector closes that gap. This is §5.4's lesson ("a proxy for
 identity is not identity") arriving in a second operation, where it costs
 connections rather than correctness.
 
-One consequence had to be reasoned about rather than measured: naming an id
-inherits recyclability, so a subscription can silently change subject when an
-id is reused. It is acceptable here only because the stream announces the
-change — closed, then created — which is the same property §7.3 demands of
-reconnection. Had the stream not already been obliged to announce, this fix
-would have introduced a silent gap while closing a cost problem.
+One consequence had to be reasoned about rather than measured: naming a session
+by a **name** inherits the reuse a name has, so a subscription can silently change
+subject when a name is taken again. (A service-made id is never given to another
+session, §2.2 — **accepted, not built: #870** — so an id-named subscription does
+not.) It is acceptable here only
+because the stream announces the change — closed, then created — which is the same
+property §7.3 demands of reconnection. Had the stream not already been obliged to
+announce, this fix would have introduced a silent gap while closing a cost
+problem.
 
 **F23 · Two harness faults found while proving F22, both of the same kind.**
 Neither was in the driver, and both would have quietly devalued the tests that
