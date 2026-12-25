@@ -7,6 +7,13 @@ every entry sits under the release that actually carries it.
 
 ## Next version (unreleased)
 
+- **The service is no longer listed at nice 19 on Linux** (muster #761): a
+  background task (deleting a closed session's directory, measuring scratch
+  space) could lower the process's main thread, which then stayed lowered for the
+  life of the service, so a process listing showed the whole service at nice 19
+  while every working thread ran at 0. **What to do:** nothing; upgrade the
+  machines. A service already showing it keeps it until it restarts.
+
 - **`respond` no longer types into the text row of a permission or plan dialog**
   (muster #837): with the highlight on `Yes`/`No` after `Tab to amend`, or on
   `Tell Claude what to change`, `choice` typed its digit into the row, and
