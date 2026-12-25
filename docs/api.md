@@ -128,9 +128,17 @@ every configured peer, exactly one hop — peers never recurse.
 
 ## At a glance
 
+The service describes itself: **`GET /v1/openapi.json`** (muster #744) is an
+OpenAPI 3.1 document of every route the running build serves, with parameters,
+bodies, answers and the error envelope. Read it rather than guess a shape — a
+plural answer is `{"items": […], "sources": […], "complete": …}`, never a bare
+list. It needs a token and no grant, a session's own credential included, and is
+the same on every machine running one build.
+
 | Method | Path | Does | Grant | Relays |
 |---|---|---|---|---|
 | `GET` | `/v1/health` | Build stamp, uptime, drivers, current event cursor | — ⚠️ | no |
+| `GET` | `/v1/openapi.json` | The description of every route of the running build | none — authentication only | no |
 | `GET` | `/v1/machines` | Known machines and whether they answered | — ⚠️ | always |
 | `GET` | `/v1/whoami` | What the presented credential may do | none — authentication only | no |
 | `GET` | `/v1/runtimes` | Drivers present (and enabled runtimes that are not usable, with why) and the capabilities they declare | — ⚠️ | always |
@@ -3356,6 +3364,12 @@ answer, not a degraded response.
 
 `not_found` and `unreachable` must never be conflated. One is an answer; the
 other is the absence of one.
+
+**An unknown path or a wrong method answers in this envelope too** (muster #744):
+`404 not_found` with `reason: "no-such-route"`, or `405 invalid` with
+`reason: "method-not-allowed"` and an `Allow` header. Neither says anything about
+a session, and neither needs a token. A client that tells an older build from a
+missing session by a `404` with **no** envelope must accept either reason as well.
 
 A `conflict` may carry `reason` for finer classification than `kind` alone
 gives — e.g. `create`'s own `"replay-of-ended-session"`, or `revive`'s

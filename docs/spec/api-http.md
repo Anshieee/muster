@@ -51,6 +51,22 @@ served, and the federated ones have been exercised peer to peer.
 | `unsupported` | 501 | Driver lacks the capability (§4.3 of the model) — for a portable agent definition, `reason: "agent-spec-unsupported"`, and no reason when the definition names a plugin (§2.1 of the model); or a runtime this machine's operator enabled has no working driver and no retry under way (`reason: "runtime-unavailable"`, §3.1); or, on macOS, a create that would start the terminal runtime's session server from a context other than `Background` (`reason: "unsafe_server_context"`, `retryable: false`, §3.1); or a create whose `posture` the resolved runtime cannot enforce (`reason: "posture-unenforceable"`, `retryable: false`, §3.2); or a create on a machine whose operator REQUIRES a sandbox the resolved runtime cannot enforce (`reason: "sandbox-required"`, `retryable: false`, §3.2); or the record route on a machine whose operator refused it (`reason: "record-off"`, §3.2) — no grant would help; or a create whose runtime could not be started because its executable (or the sandbox launcher, or the directory it starts in) is missing or may not be run on this machine (`retryable: false`, §3.3) — nothing in the request was wrong, and it stays so until the machine is put right |
 | `unreachable` | 504 | **The machine did not answer.** Nothing is known. Also a call that would change one of this machine's own sessions, made while it is still reconciling what it found at start (`reason: "reconciling"`, `retryable: true`, with `Retry-After`; reads are answered); a runtime that is enabled and still being retried (`reason: "runtime-unavailable"`, `retryable: true`, §3.1); and a call that ran out of time — the request's deadline, a step's own budget (the message names it, §3.3), a wait for an operator's tool server (§3.3), or a caller that hung up — with `retryable: true`, **never `invalid`**: running out of time refuses nothing the caller asked for. Also a create whose start call on the terminal runtime got no answer, so its session may or may not exist (`reason: "create-outcome-unknown"`, `retryable: true`, §3.3). Likewise a runtime that **failed** on this machine without refusing anything: one that exited before it answered on every start attempt, that answered a request with a 5xx, or that could not be started at all for want of a process, memory, descriptor, port or sandbox prefix — `retryable: true`, never `invalid` (the machine could not do it now; a client that treats a 400 as final stops asking). The message names the status, the attempts or the step that failed, and never the runtime's own text, its path, a directory or an address |
 
+**A request no route takes is refused in the same envelope (muster #744).** A
+path the service has no route for is `404 not_found` with
+`reason: "no-such-route"`. A path it serves, asked with a method it does not
+serve, is `405 invalid` with `reason: "method-not-allowed"` and an `Allow` header
+naming the methods it does; this is the other refusal, besides `not-loopback`
+(§3.4), whose status departs from its kind's. Both messages name
+`GET /v1/openapi.json`. Neither is about a session or a machine: nothing was read
+or changed. No handler runs for either, so they are answered **with or without a
+credential**, and they are neither audited nor timed. A redirect to a cleaned
+path is unchanged.
+
+A service relaying to a peer **must** read either reason as "that peer's build
+has no such route", exactly as it reads the bare `404` or `405`, with no
+envelope, of a build that predates these reasons. It **must not** read any other
+enveloped `404` that way.
+
 **An answer the service cannot encode is an `unreachable`, never a success with
 no body** (muster #774): the service logs the encoder's error and answers 504
 with `retryable: false`. The call may already have been carried out, so read the
@@ -945,6 +961,16 @@ nothing. Only a positive answer may be cached; a relaying service asks again
 before refusing, so a peer that has since upgraded is not refused on stale
 evidence.
 
+**`GET /v1/openapi.json` describes the API of the running build** (muster #744):
+an OpenAPI 3.1 document naming every `/v1` route this build serves, with its
+parameters, request body, answers and the error envelope. The set of routes in it
+**must** equal the set the service registers, and a body's shape **must** be the
+one the handler reads or writes. It needs a bearer token and **no grant**, a
+session credential included; it is never relayed, and it **must** carry nothing
+about the machine that serves it: no name, peer, address, path or configured
+limit. `info.version` is the API's version, not the build's (`GET /v1/health`
+says the build).
+
 ### 3.1.1 The machine list
 
 An owner-signed list of the machines in a fleet (docs/machine-list.md) can be
@@ -1665,7 +1691,7 @@ guessing would attribute one session's history to another.
 Records older than the retention period are neither returned nor kept. `since`
 keeps records with `closedAt` at or after it; a malformed value is
 `400 invalid`. `scope` has the live list's meaning and the same one-hop rule
-(§13.1). A peer whose router has no such route answers a bare `404`; the
+(§13.1). A peer whose router has no such route says so (§2); the
 proxying service **must** report that source `degraded` with no items, never as
 an `ok` peer with nothing closed.
 
@@ -3433,7 +3459,7 @@ a **create** body need only `create`, like `name` and `marker`.
 
 Subscribers receive `session.labels` with the complete map after every change,
 and after a create that carried labels. A peer on a build without this route
-answers with its router's bare `404`; a relaying service **must** report that as
+answers with its router's `404` (§2); a relaying service **must** report that as
 `unsupported`, never as `not_found` — the session may be alive, and the peer
 simply cannot store labels.
 
@@ -3469,7 +3495,7 @@ Turning remote control on makes the session drivable from off the machine, which
 is an exposure change and not an input, so neither `send` nor `keys` implies it
 and the refusal names it. A call to a peer additionally needs `relay`, and the
 peer applies its own `remote-control` grant to this service's credential. A peer
-on a build without the route answers with its router's bare `404`; a relaying
+on a build without the route answers with its router's `404` (§2); a relaying
 service **must** report that as `unsupported`, never as `not_found`.
 
 The runtime's own slash command (`/rc`, `/remote-control`) is the same act typed
@@ -3512,8 +3538,8 @@ it is typed into the session as part of a slash command. The set for `model` is
 the runtime's declared models; the set for `effort` is whatever the operator
 declared for that machine and is absent when none was. A call to a peer
 additionally needs `relay`, and the peer applies its own grant and its own
-allow-list; a peer on a build without the route answers with its router's bare
-`404`, which a relaying service **must** report as `unsupported`.
+allow-list; a peer on a build without the route answers with its router's
+`404` (§2), which a relaying service **must** report as `unsupported`.
 
 The reply is the receipt `input` answers: `outcome` is what the driver saw
 (`queued`, or `submitted` where the runtime can say so, with the evidence in
@@ -3602,7 +3628,7 @@ the permission-bypass posture, or in `auto`, is started only for a caller who al
 start what only a sender could have created. A call to a peer additionally needs `relay`,
 and the peer applies its own `create` and `send` to this service's credential; the
 environment is forwarded exactly as a create's is. A peer on a build without the route
-answers with its router's bare `404`; a relaying service **must** report that as
+answers with its router's `404` (§2); a relaying service **must** report that as
 `unsupported`, never as `not_found`.
 
 `runtime` is an **optional** query parameter on every single-session endpoint
@@ -4682,8 +4708,8 @@ streamable HTTP transport, for a session to use from inside its own runtime.
 
 - **Loopback only.** The request's remote address, the address it was accepted
   on, `Host`, and `Origin` if present, must all name loopback; otherwise `403`
-  with kind `unauthorized`, reason `not-loopback`. This is the one refusal whose
-  status departs from its kind's. It adds no listener.
+  with kind `unauthorized`, reason `not-loopback`. Its status departs from its
+  kind's, as the router's `405` does (§2). It adds no listener.
 - **A live session credential only.** Any other valid credential is `401`,
   reason `session-only`. **One exception (muster #639):** a token minted for a
   session that has no id yet may `initialize`, `ping`, `tools/list` and notify,
@@ -5325,7 +5351,9 @@ the only one, which is why the list has no `since=`.
 ## 5. Authorization
 
 - Every request carries `Authorization: Bearer <token>`.
-- **There is no unauthenticated mode.** A service that can start processes and
+- **There is no unauthenticated mode.** (The router's `404` and `405`, §2, serve
+  no request: no handler runs and they say nothing about the machine.) A service
+  that can start processes and
   read paths is a remote-execution surface whatever its intent, so there is no
   configuration in which authentication is off — not for loopback, not for
   development.
@@ -5509,7 +5537,7 @@ the only one, which is why the list has no `since=`.
   argv or staged file. A request presenting it authenticates as
   `session:<machine>/<id>` and may reach exactly `GET /v1/sessions`,
   `POST /v1/machines/{machine}/sessions/{id}/input`, `GET /v1/whoami`,
-  `POST /v1/mcp`, and `POST /v1/machines/{machine}/requests/{request}/input` for
+  `GET /v1/openapi.json`, `POST /v1/mcp`, and `POST /v1/machines/{machine}/requests/{request}/input` for
   a request it received (muster #638, §3.4); every other route answers
   `401 unauthorized`, `reason: "session-credential"`. The
   credential holds no token for a peer: a send across a relay travels under the
